@@ -12,3 +12,7 @@ ENVIRONMENT = "production"
 INSTANCE_TYPE = "platform"
 
 JWT_SECRET = "super-secret-key-for-now"
+
+[[r2_buckets]]
+binding = "STORAGE"
+bucket_name = "webbios-platform"
