@@ -19,4 +19,4 @@ bucket_name = "webbios-platform"
 
 [[kv_namespaces]]
 binding = "CACHE_KV"
-id = "795db2837d3648eb84a3da7e4ba12e12"
+id = "03e1536bd4444ed3a6e1e84e523ec48e"
