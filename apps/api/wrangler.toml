@@ -16,3 +16,7 @@ JWT_SECRET = "super-secret-key-for-now"
 [[r2_buckets]]
 binding = "STORAGE"
 bucket_name = "webbios-platform"
+
+[[kv_namespaces]]
+binding = "CACHE_KV"
+id = "795db2837d3648eb84a3da7e4ba12e12"
