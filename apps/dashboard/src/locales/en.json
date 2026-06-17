@@ -15,7 +15,25 @@
       "underConstruction": "Feature under construction."
     },
     "loading": "Loading...",
-    "systemDefault": "Default"
+    "systemDefault": "Default",
+    "appLoader": {
+      "errorTitle": "Application Load Error",
+      "networkError": "Could not connect to app at {{url}}. The app might not be deployed or URL is incorrect.",
+      "moduleError": "Could not load module {{module}} from app {{app}}. The module might not be properly exported.",
+      "networkTipTitle": "💡 Troubleshooting tips:",
+      "networkTip1": "Check if the application is successfully deployed on Cloudflare Pages",
+      "networkTip2": "Check worker URL:",
+      "networkTip3": "Try uninstalling and reinstalling the app",
+      "moduleTipTitle": "💡 Troubleshooting tips:",
+      "moduleTip1": "App needs proper Vite Module Federation configuration",
+      "moduleTip2": "Check if remoteEntry.js exists",
+      "moduleTip3": "Module needs to export:",
+      "retry": "Retry",
+      "retrying": "Retrying...",
+      "retriedCount": "Tried {{count}} times",
+      "loadingApp": "Loading application...",
+      "initializing": "Initializing application interface..."
+    }
   },
   "sidebar": {
     "quickSearch": "Quick search...",
@@ -55,7 +73,24 @@
       "statusDownloading": "Downloading source code from Platform CDN...",
       "statusChecksum": "Verifying security checksum...",
       "statusDeploying": "Deploying new Worker version...",
-      "statusDone": "Done! System will reload in 3 seconds.",
+      "statusDone": "Done! The system will reload in 3 seconds.",
+      "progress": {
+        "inProgress": "Queuing for processing...",
+        "downloading": "Downloading installation package...",
+        "extracting": "Extracting files...",
+        "installing": "Installing libraries...",
+        "deployingApi": "Deploying Core API...",
+        "deployingDashboard": "Deploying Dashboard...",
+        "success": "Update complete! Reloading...",
+        "default": "Processing...",
+        "restoring": "Restoring progress...",
+        "errorPrefix": "Error: ",
+        "errorFailed": "Update failed",
+        "errorNoShop": "Could not determine Shop ID. Update cancelled.",
+        "errorNoJobId": "Did not receive Job ID from server.",
+        "statusUpdating": "Updating...",
+        "statusInit": "Initializing update process..."
+      },
       "releaseNotes": "Release Notes (v{{version}})",
       "releaseNotesIntro": "This version brings important bug fixes and performance improvements:",
       "releaseNote1": "Optimize Storefront page load speed by 15%.",
@@ -79,6 +114,45 @@
       "category": "WEBBIOS",
       "licenses": "Licenses",
       "updates": "Updates"
+    },
+    "backupRestore": {
+      "title": "Backup & Restore",
+      "description": "Backup and restore entire system configurations, settings, and data.",
+      "export": {
+        "title": "Export Data",
+        "description": "Create a backup of all current system configurations, installed apps, and data to download.",
+        "button": "Backup Now"
+      },
+      "restore": {
+        "title": "Restore Data",
+        "description": "Upload a previous backup file to restore system configurations and data.",
+        "button": "Select Backup File"
+      }
+    },
+    "cloudflareQuotas": {
+      "title": "Cloudflare Quotas",
+      "description": "Monitor and manage Cloudflare system resources utilized by WebbiOS.",
+      "dashboardBtn": "Open Cloudflare Dashboard",
+      "workers": {
+        "title": "Workers Requests",
+        "unit": "/ 100,000 (Free Tier)",
+        "desc": "Number of API calls & logic processing"
+      },
+      "d1": {
+        "title": "D1 Database Reads",
+        "unit": "/ 5,000,000 (Free Tier)",
+        "desc": "Number of DB read queries"
+      },
+      "r2": {
+        "title": "R2 Storage",
+        "unit": "/ 10 GB (Free Tier)",
+        "desc": "Storage capacity for images and media files"
+      },
+      "upgrade": {
+        "title": "Increase your limits today!",
+        "desc": "Upgrade to Webbi Pro or connect your Paid Cloudflare account to remove these limits.",
+        "button": "Explore upgrade plans"
+      }
     }
   },
   "dashboard": {
@@ -291,7 +365,16 @@
       "uninstall": "Uninstall",
       "openApp": "Open App",
       "restart": "Restart",
-      "stop": "Stop"
+      "stop": "Stop",
+      "confirmUninstall": "Are you sure you want to uninstall this app? All data and workers on Cloudflare will be deleted.",
+      "updateAvailable": "Update available",
+      "updating": "Updating...",
+      "update": "Update",
+      "updateSent": "Update request sent for",
+      "updateFailed": "Update failed: ",
+      "updateError": "Update error: ",
+      "appStore": "App Store",
+      "empty": "No apps installed yet."
     },
     "store": {
       "title": "Apps Store",
@@ -410,7 +493,10 @@
       "orderPrefix": "Order Prefix",
       "invoicePrefix": "Invoice Prefix",
       "languageVi": "Vietnamese (vi)",
-      "languageEn": "English (en)"
+      "languageEn": "English (en)",
+      "systemConfig": "System Configuration",
+      "cdnUrl": "CDN Domain (For Media Library)",
+      "cdnUrlDesc": "This domain must have a CNAME pointing to your Cloudflare R2 bucket."
     },
     "security": {
       "title": "System Security",
