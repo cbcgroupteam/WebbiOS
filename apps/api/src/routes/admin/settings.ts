@@ -174,11 +174,12 @@ settingsApp.put('/', async (c) => {
             body: JSON.stringify({ type: 'theme', targetId: 'wiki01', version: THEME_VERSION })
           });
           
-          const platformData = await platformRes.text();
+          const platformData = await platformRes.json() as any;
           if (!platformRes.ok) {
             console.error(`[Wiki Deploy] push-update failed (${platformRes.status}):`, platformData);
           } else {
             console.log(`[Wiki Deploy] push-update success:`, platformData);
+            return c.json({ success: true, jobId: platformData.jobId });
           }
         } catch (e: any) {
           console.error('[Wiki Deploy] Failed to setup wiki theme deployment:', e.message)
@@ -210,6 +211,27 @@ settingsApp.put('/', async (c) => {
   }
 })
 
+// Check Wiki Deploy Status (Proxy to Platform API)
+settingsApp.get('/wiki-deploy-status/:jobId', async (c) => {
+  const jobId = c.req.param('jobId');
+  const shopId = getShopId(c);
+  const PLATFORM_API_URL = 'https://platform.webbios.dev';
+  
+  try {
+    const platformRes = await fetch(`${PLATFORM_API_URL}/api/v1/platform/shops/${shopId}/install-logs`);
+    const platformData = await platformRes.json() as any;
+    
+    if (platformData.success && platformData.logs) {
+      const log = platformData.logs.find((l: any) => l.id === jobId);
+      if (log) {
+        return c.json({ success: true, status: log.status, errorMessage: log.errorMessage });
+      }
+    }
+    return c.json({ success: false, error: 'Job not found' }, 404);
+  } catch (err: any) {
+    return c.json({ success: false, error: err.message }, 500);
+  }
+});
 // Get system languages
 settingsApp.get('/languages', async (c) => {
   const db = getDb(c.env.DB)
