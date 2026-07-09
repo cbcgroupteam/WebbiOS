@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Plus, Pencil, Trash2, GripVertical, ChevronDown } from 'lucide-react';
-import { Button, Input, Combobox, IconPicker } from '@webbios/ui';
+import { Button, Input, Combobox, IconPicker, Modal } from '@webbios/ui';
 import { webbios } from '../../api';
 import * as LucideIcons from 'lucide-react';
 
@@ -27,6 +27,7 @@ interface MenuItem {
   children?: MenuItem[];
 }
 
+
 // Flat item used for rendering the tree as a list
 interface FlatItem {
   id: string;
@@ -41,6 +42,7 @@ export default function MenusPage() {
   const { t } = useTranslation();
   const [menus, setMenus] = useState<MenuItem[]>([]);
   const [permissions, setPermissions] = useState<{value: string, label: string}[]>([]);
+  const [systemLanguages, setSystemLanguages] = useState<{code: string, label: string}[]>([]);
   const [loading, setLoading] = useState(true);
   
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -48,8 +50,7 @@ export default function MenusPage() {
   
   const [formData, setFormData] = useState({
     title: '',
-    translationsEn: '',
-    translationsVi: '',
+    translations: [] as { lang: string, value: string }[],
     path: '',
     icon: '',
     parentId: '',
@@ -93,9 +94,42 @@ export default function MenusPage() {
     }
   };
 
+  const fetchLanguages = async () => {
+    try {
+      // Fetch dynamic languages from settings API
+      const [langsRes, settingsData] = await Promise.all([
+        (webbios as any).client.get('/settings/languages'),
+        webbios.settings.getSettings()
+      ]);
+
+      if (langsRes && langsRes.data) {
+        let activeLangsStr = settingsData['site.active_languages'];
+        let activeLangs: any[] = [];
+        if (typeof activeLangsStr === 'string') {
+          try { activeLangs = JSON.parse(activeLangsStr); } catch (e) {}
+        } else if (Array.isArray(activeLangsStr)) {
+          activeLangs = activeLangsStr;
+        }
+
+        const enabledCodes = activeLangs.map((al: any) => al.code);
+        const filteredLangs = langsRes.data.filter((l: any) => enabledCodes.includes(l.code));
+        
+        setSystemLanguages(filteredLangs.map((l: any) => ({ code: l.code, label: l.name })));
+      }
+    } catch (err) {
+      console.error(err);
+      // Fallback
+      setSystemLanguages([
+        { code: 'en', label: 'English' },
+        { code: 'vi', label: 'Tiếng Việt' }
+      ]);
+    }
+  };
+
   useEffect(() => {
     fetchMenus();
     fetchPermissions();
+    fetchLanguages();
   }, []);
 
   // Flatten tree to a list with depth info
@@ -132,10 +166,12 @@ export default function MenusPage() {
       const payload = {
         label: formData.title,
         isCategory: formData.isCategory,
-        translations: JSON.stringify({
-          en: formData.translationsEn,
-          vi: formData.translationsVi
-        }),
+        translations: JSON.stringify(
+          formData.translations.reduce((acc, curr) => {
+            if (curr.lang && curr.value) acc[curr.lang] = curr.value;
+            return acc;
+          }, {} as Record<string, string>)
+        ),
         path: formData.path || '',
         icon: formData.icon || null,
         parentId: formData.parentId || null,
@@ -170,8 +206,7 @@ export default function MenusPage() {
     setEditingId(null);
     setFormData({
       title: '',
-      translationsEn: '',
-      translationsVi: '',
+      translations: [],
       path: '',
       icon: '',
       parentId,
@@ -186,18 +221,19 @@ export default function MenusPage() {
 
   const openEditModal = (m: MenuItem) => {
     setEditingId(m.id);
-    let en = '', vi = '', isCategory = m.isCategory === true || (m as any).isCategory === 1 || (m as any).is_category === true || (m as any).is_category === 1 || false;
+    let transArr: { lang: string, value: string }[] = [];
+    let isCategory = m.isCategory === true || (m as any).isCategory === 1 || (m as any).is_category === true || (m as any).is_category === 1 || false;
     if (m.translations) {
       try {
         const transObj = typeof m.translations === 'string' ? JSON.parse(m.translations) : m.translations;
-        en = transObj.en || '';
-        vi = transObj.vi || '';
+        transArr = Object.entries(transObj)
+          .filter(([, v]) => typeof v === 'string' && v)
+          .map(([lang, value]) => ({ lang, value: value as string }));
       } catch (e) {}
     }
     setFormData({
       title: m.label || (m as any).title || '',
-      translationsEn: en,
-      translationsVi: vi,
+      translations: transArr,
       path: m.path || '',
       icon: m.icon || '',
       parentId: m.parentId || '',
@@ -383,28 +419,32 @@ export default function MenusPage() {
             onDragOver={(e) => handleDragOver(e, id)}
             onDragLeave={handleDragLeave}
             onDrop={(e) => handleDrop(e, id)}
-            className={`flex items-center justify-between py-3 px-4 border-b border-gray-100 bg-gray-50 hover:bg-gray-100 transition-all ${
+            className={`flex items-center justify-between py-3 px-4 border-b border-gray-100 dark:border-slate-800 bg-gray-50 dark:bg-slate-800/40 hover:bg-gray-100 dark:hover:bg-slate-800 transition-all ${
               isDragging ? 'opacity-30' : ''
-            } ${showChild ? 'bg-blue-50 ring-2 ring-blue-400 ring-inset' : ''} ${item.isSystem ? 'cursor-default' : ''}`}
+            } ${showChild ? 'bg-blue-50 dark:bg-blue-900/30 ring-2 ring-blue-400 ring-inset' : ''} ${item.isSystem ? 'cursor-default' : ''}`}
             style={{ paddingLeft: `${depth * 2 + 1}rem` }}
           >
             <div className="flex items-center space-x-3 w-full">
-              {item.isSystem ? <div className="w-4 h-4" /> : (
-                <div className="cursor-grab text-gray-400 hover:text-gray-600">
+              {item.isSystem ? (
+                <div className="text-gray-300 dark:text-slate-600 opacity-50 cursor-not-allowed">
+                  <GripVertical className="w-4 h-4" />
+                </div>
+              ) : (
+                <div className="cursor-grab text-gray-400 hover:text-gray-600 dark:hover:text-slate-400">
                   <GripVertical className="w-4 h-4" />
                 </div>
               )}
               <div className="w-4 h-4" />
               <div className="w-4 h-4" />
-              <span className="text-[11px] font-semibold text-gray-500 uppercase tracking-wider">
+              <span className="text-[11px] font-semibold text-gray-500 dark:text-slate-400 uppercase tracking-wider">
                 {item.label || (item as any).title}
-                {item.isSystem && <span className="ml-2 text-[9px] bg-gray-200 text-gray-600 px-1 py-0.5 rounded normal-case tracking-normal">{t('common.systemDefault')}</span>}
+                {item.isSystem && <span className="ml-2 text-[9px] bg-gray-200 dark:bg-slate-700 text-gray-600 dark:text-slate-300 px-1 py-0.5 rounded normal-case tracking-normal">{t('common.systemDefault')}</span>}
               </span>
             </div>
             <div className="flex items-center space-x-2 shrink-0">
-              <button onClick={() => openAddModal(item.id)} className="text-gray-400 hover:text-gray-700" title={t('system.menus.modal.addMenu')}><Plus className="w-4 h-4" /></button>
-              <button onClick={() => openEditModal(item)} className="text-blue-500 hover:text-blue-700"><Pencil className="w-4 h-4" /></button>
-              {!item.isSystem && <button onClick={() => handleDelete(item.id)} className="text-red-500 hover:text-red-700"><Trash2 className="w-4 h-4" /></button>}
+              <button onClick={() => openAddModal(item.id)} className="text-gray-400 hover:text-gray-700 dark:hover:text-slate-200" title={t('system.menus.modal.addMenu')}><Plus className="w-4 h-4" /></button>
+              <button onClick={() => openEditModal(item)} className="text-blue-500 hover:text-blue-700 dark:text-blue-400 dark:hover:text-blue-300"><Pencil className="w-4 h-4" /></button>
+              {!item.isSystem && <button onClick={() => handleDelete(item.id)} className="text-red-500 hover:text-red-700 dark:text-red-400 dark:hover:text-red-300"><Trash2 className="w-4 h-4" /></button>}
             </div>
           </div>
           {showAfter && (
@@ -426,36 +466,40 @@ export default function MenusPage() {
           onDragOver={(e) => handleDragOver(e, id)}
           onDragLeave={handleDragLeave}
           onDrop={(e) => handleDrop(e, id)}
-          className={`flex items-center justify-between py-3 px-4 border-b border-gray-100 bg-white hover:bg-gray-50 transition-all ${
+          className={`flex items-center justify-between py-3 px-4 border-b border-gray-100 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-gray-50 dark:hover:bg-slate-800/60 transition-all ${
             isDragging ? 'opacity-30' : ''
-          } ${showChild ? 'bg-blue-50 ring-2 ring-blue-400 ring-inset' : ''} ${item.isSystem ? 'cursor-default' : ''}`}
+          } ${showChild ? 'bg-blue-50 dark:bg-blue-900/30 ring-2 ring-blue-400 ring-inset' : ''} ${item.isSystem ? 'cursor-default' : ''}`}
           style={{ paddingLeft: `${depth * 2 + 1}rem` }}
         >
-          <div className="flex items-center space-x-3">
-            {item.isSystem ? <div className="w-4 h-4" /> : (
-              <div className="cursor-grab text-gray-400 hover:text-gray-600">
-                <GripVertical className="w-4 h-4" />
-              </div>
-            )}
-            {hasChildren ? (
-              <div className="w-4 h-4 flex justify-center items-center text-gray-500">
-                <ChevronDown size={14} strokeWidth={1.5} />
-              </div>
-            ) : (
-              <div className="w-4 h-4" />
-            )}
-            {IconComp ? <IconComp size={16} strokeWidth={1.5} className="text-gray-500" /> : <div className="w-4 h-4" />}
-            <span className="text-[13px] font-medium text-gray-800">
-              {item.label || (item as any).title}
-              {item.isSystem && <span className="ml-2 text-[10px] bg-gray-100 text-gray-500 px-1.5 py-0.5 rounded">{t('common.systemDefault')}</span>}
-            </span>
-            {item.path && <span className="text-xs text-gray-500 bg-gray-100 px-2 py-0.5 rounded">{item.path}</span>}
-            {!item.isVisible && <span className="text-xs text-red-500 bg-red-50 px-2 py-0.5 rounded">{t('system.menus.hidden')}</span>}
-          </div>
+            <div className="flex items-center space-x-3">
+              {item.isSystem ? (
+                <div className="text-gray-300 dark:text-slate-600 opacity-50 cursor-not-allowed">
+                  <GripVertical className="w-4 h-4" />
+                </div>
+              ) : (
+                <div className="cursor-grab text-gray-400 hover:text-gray-600 dark:hover:text-slate-400">
+                  <GripVertical className="w-4 h-4" />
+                </div>
+              )}
+              {hasChildren ? (
+                <div className="w-4 h-4 flex justify-center items-center text-gray-500 dark:text-slate-400">
+                  <ChevronDown size={14} strokeWidth={1.5} />
+                </div>
+              ) : (
+                <div className="w-4 h-4" />
+              )}
+              {IconComp ? <IconComp size={16} strokeWidth={1.5} className="text-gray-500 dark:text-slate-400" /> : <div className="w-4 h-4" />}
+              <span className="text-[13px] font-medium text-gray-800 dark:text-slate-200">
+                {item.label || (item as any).title}
+                {item.isSystem && <span className="ml-2 text-[10px] bg-gray-100 dark:bg-slate-800 text-gray-500 dark:text-slate-400 px-1.5 py-0.5 rounded border border-gray-200 dark:border-slate-700">{t('common.systemDefault')}</span>}
+              </span>
+              {item.path && <span className="text-xs text-gray-500 dark:text-slate-400 bg-gray-100 dark:bg-slate-800 px-2 py-0.5 rounded border border-gray-200 dark:border-slate-700">{item.path}</span>}
+              {!item.isVisible && <span className="text-xs text-red-500 dark:text-red-400 bg-red-50 dark:bg-red-900/30 px-2 py-0.5 rounded border border-red-100 dark:border-red-800/50">{t('system.menus.hidden')}</span>}
+            </div>
           <div className="flex items-center space-x-2">
-            <button onClick={() => openAddModal(item.id)} className="text-gray-400 hover:text-gray-700" title={t('system.menus.modal.addMenu')}><Plus className="w-4 h-4" /></button>
-            <button onClick={() => openEditModal(item)} className="text-blue-500 hover:text-blue-700"><Pencil className="w-4 h-4" /></button>
-            {!item.isSystem && <button onClick={() => handleDelete(item.id)} className="text-red-500 hover:text-red-700"><Trash2 className="w-4 h-4" /></button>}
+            <button onClick={() => openAddModal(item.id)} className="text-gray-400 hover:text-gray-700 dark:hover:text-slate-200" title={t('system.menus.modal.addMenu')}><Plus className="w-4 h-4" /></button>
+            <button onClick={() => openEditModal(item)} className="text-blue-500 hover:text-blue-700 dark:text-blue-400 dark:hover:text-blue-300"><Pencil className="w-4 h-4" /></button>
+            {!item.isSystem && <button onClick={() => handleDelete(item.id)} className="text-red-500 hover:text-red-700 dark:text-red-400 dark:hover:text-red-300"><Trash2 className="w-4 h-4" /></button>}
           </div>
         </div>
         {showAfter && (
@@ -469,22 +513,22 @@ export default function MenusPage() {
     <div className="space-y-6 font-sans">
       <div className="flex justify-between items-center">
         <div>
-          <h1 className="text-2xl font-bold text-cf-text flex items-center gap-2">
+          <h1 className="text-2xl font-bold text-cf-text dark:text-slate-100 flex items-center gap-2">
             {t('system.menus.title')}
           </h1>
-          <p className="text-sm text-cf-gray-text mt-1">{t('system.menus.description')}</p>
+          <p className="text-sm text-cf-gray-text dark:text-slate-400 mt-1">{t('system.menus.description')}</p>
         </div>
         <Button onClick={() => openAddModal()} className="flex items-center gap-2">
           <Plus className="w-4 h-4" /> {t('system.menus.addMenuLevel1')}
         </Button>
       </div>
 
-      <div className="bg-white shadow rounded-lg overflow-hidden border border-cf-border relative">
+      <div className="bg-white dark:bg-slate-900 shadow rounded-lg overflow-hidden border border-cf-border dark:border-slate-800 relative">
         {loading ? (
-          <div className="p-8 text-center text-gray-500">{t('system.menus.loading')}</div>
+          <div className="p-8 text-center text-gray-500 dark:text-slate-400">{t('system.menus.loading')}</div>
         ) : (
           <div className="flex flex-col">
-            <div className="bg-gray-50 py-3 px-4 border-b border-gray-200 font-medium text-xs text-gray-500 uppercase tracking-wider">
+            <div className="bg-gray-50 dark:bg-slate-800/80 py-3 px-4 border-b border-gray-200 dark:border-slate-800 font-medium text-xs text-gray-500 dark:text-slate-400 uppercase tracking-wider">
               {t('system.menus.structure')}
             </div>
             {flatItems.length > 0 ? (
@@ -492,43 +536,111 @@ export default function MenusPage() {
                 {flatItems.map(fi => renderFlatItem(fi))}
               </div>
             ) : (
-              <div className="p-8 text-center text-gray-500">No menus found.</div>
+              <div className="p-8 text-center text-gray-500 dark:text-slate-400">No menus found.</div>
             )}
           </div>
         )}
       </div>
 
-      {isModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-50">
-          <div className="bg-white rounded-lg p-6 w-full max-w-2xl max-h-[90vh] overflow-y-auto">
-            <h2 className="text-xl font-bold mb-4">{editingId ? t('system.menus.modal.editMenu') : t('system.menus.modal.addMenu')}</h2>
-            <form onSubmit={handleSubmit} className="space-y-4">
+      <Modal 
+        isOpen={isModalOpen} 
+        onClose={() => setIsModalOpen(false)} 
+        title={editingId ? t('system.menus.modal.editMenu') : t('system.menus.modal.addMenu')}
+        maxWidth="2xl"
+        footer={
+          <>
+            <Button type="button" variant="outline" onClick={() => setIsModalOpen(false)}>
+              {t('common.actions.cancel')}
+            </Button>
+            <Button type="submit" form="menu-form">
+              {t('common.actions.save')}
+            </Button>
+          </>
+        }
+      >
+        <form id="menu-form" onSubmit={handleSubmit} className="space-y-4">
               
               <div className="grid grid-cols-2 gap-4">
                 <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1">{t('system.menus.modal.titleFallback')}</label>
+                  <label className="block text-sm font-medium text-gray-700 dark:text-slate-300 mb-1">{t('system.menus.modal.titleFallback')}</label>
                   <Input value={formData.title} onChange={e => setFormData({...formData, title: e.target.value})} required />
                 </div>
                 <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1">{t('system.menus.modal.path')}</label>
-                  <Input value={formData.path} onChange={e => setFormData({...formData, path: e.target.value})} placeholder={t('system.menus.placeholders.path')} disabled={formData.isSystem} className={formData.isSystem ? 'bg-gray-100 text-gray-500 cursor-not-allowed' : ''} />
+                  <label className="block text-sm font-medium text-gray-700 dark:text-slate-300 mb-1">{t('system.menus.modal.path')}</label>
+                  <Input value={formData.path} onChange={e => setFormData({...formData, path: e.target.value})} placeholder={t('system.menus.placeholders.path')} disabled={formData.isSystem} className={formData.isSystem ? 'bg-gray-100 dark:bg-slate-800 text-gray-500 dark:text-slate-500 cursor-not-allowed' : ''} />
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-4">
-                <div className="bg-blue-50 p-3 rounded border border-blue-100">
-                  <label className="block text-sm font-medium text-blue-800 mb-1">{t('system.menus.modal.translationsEn')}</label>
-                  <Input value={formData.translationsEn} onChange={e => setFormData({...formData, translationsEn: e.target.value})} placeholder={t('system.menus.placeholders.translationsEn')} />
+              {systemLanguages.length > 1 && (
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between">
+                    <label className="block text-sm font-medium text-gray-700 dark:text-slate-300">
+                      Bản dịch (Translations)
+                    </label>
+                    <Button 
+                      type="button" 
+                      variant="outline" 
+                      onClick={() => setFormData({...formData, translations: [...formData.translations, { lang: '', value: '' }]})}
+                      className="h-8 text-xs px-3"
+                    >
+                      <Plus className="w-3.5 h-3.5 mr-1.5" /> Thêm bản dịch
+                    </Button>
+                  </div>
+                  
+                  {formData.translations.length > 0 && (
+                    <div className="space-y-2 bg-gray-50 dark:bg-slate-800/50 p-3 rounded border border-gray-100 dark:border-slate-800">
+                      {formData.translations.map((trans, index) => (
+                        <div key={index} className="flex items-center gap-2">
+                          <div className="w-1/3">
+                            <select
+                              value={trans.lang}
+                              onChange={(e) => {
+                                const newTrans = [...formData.translations];
+                                newTrans[index].lang = e.target.value;
+                                setFormData({...formData, translations: newTrans});
+                              }}
+                              className="w-full bg-white dark:bg-slate-900 border border-cf-border dark:border-slate-700 rounded-md text-sm py-2 px-3 focus:outline-none focus:ring-2 focus:ring-blue-500 dark:text-slate-200"
+                            >
+                              <option value="">-- Chọn ngôn ngữ --</option>
+                              {systemLanguages.map(lang => (
+                                <option key={lang.code} value={lang.code} disabled={formData.translations.some((t, i) => i !== index && t.lang === lang.code)}>
+                                  {lang.label} ({lang.code})
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                          <div className="flex-1">
+                            <Input
+                              value={trans.value}
+                              onChange={(e) => {
+                                const newTrans = [...formData.translations];
+                                newTrans[index].value = e.target.value;
+                                setFormData({...formData, translations: newTrans});
+                              }}
+                              placeholder="Nhập bản dịch..."
+                            />
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const newTrans = [...formData.translations];
+                              newTrans.splice(index, 1);
+                              setFormData({...formData, translations: newTrans});
+                            }}
+                            className="p-2 text-gray-400 hover:text-red-500 dark:hover:text-red-400 focus:outline-none"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
-                <div className="bg-green-50 p-3 rounded border border-green-100">
-                  <label className="block text-sm font-medium text-green-800 mb-1">{t('system.menus.modal.translationsVi')}</label>
-                  <Input value={formData.translationsVi} onChange={e => setFormData({...formData, translationsVi: e.target.value})} placeholder={t('system.menus.placeholders.translationsVi')} />
-                </div>
-              </div>
+              )}
 
               <div className="grid grid-cols-2 gap-4">
                 <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1">{t('system.menus.modal.parentMenu')}</label>
+                  <label className="block text-sm font-medium text-gray-700 dark:text-slate-300 mb-1">{t('system.menus.modal.parentMenu')}</label>
                   <Combobox 
                     options={parentOptions} 
                     value={formData.parentId} 
@@ -538,7 +650,7 @@ export default function MenusPage() {
                   />
                 </div>
                 <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1">{t('system.menus.modal.permissionId')}</label>
+                  <label className="block text-sm font-medium text-gray-700 dark:text-slate-300 mb-1">{t('system.menus.modal.permissionId')}</label>
                   <Combobox 
                     options={permissions} 
                     value={formData.permissionId} 
@@ -553,40 +665,35 @@ export default function MenusPage() {
 
               <div className="grid grid-cols-2 gap-4">
                 <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1">{t('system.menus.modal.icon')}</label>
+                  <label className="block text-sm font-medium text-gray-700 dark:text-slate-300 mb-1">{t('system.menus.modal.icon')}</label>
                   <IconPicker 
                     value={formData.icon} 
                     onChange={val => setFormData({...formData, icon: val})} 
                     title={t('common.placeholders.selectIconTitle')}
                     placeholder={t('system.menus.placeholders.icon')} 
                     searchPlaceholder={t('common.placeholders.search')} 
+                    clearText={t('common.actions.none')}
                   />
                 </div>
                 <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1">{t('system.menus.modal.position')}</label>
+                  <label className="block text-sm font-medium text-gray-700 dark:text-slate-300 mb-1">{t('system.menus.modal.position')}</label>
                   <Input type="number" value={formData.position as any} onChange={e => setFormData({...formData, position: parseInt(e.target.value)})} />
                 </div>
               </div>
 
               <div className="flex items-center space-x-6 pt-2">
                 <div className="flex items-center space-x-2">
-                  <input type="checkbox" id="isActive" checked={formData.isActive} onChange={e => setFormData({...formData, isActive: e.target.checked})} className="w-4 h-4 text-blue-600 rounded border-gray-300" />
-                  <label htmlFor="isActive" className="text-sm font-medium text-gray-700">{t('system.menus.modal.isActive')}</label>
+                  <input type="checkbox" id="isActive" checked={formData.isActive} onChange={e => setFormData({...formData, isActive: e.target.checked})} className="w-4 h-4 text-blue-600 dark:text-blue-500 rounded border-gray-300 dark:border-slate-600 dark:bg-slate-800" />
+                  <label htmlFor="isActive" className="text-sm font-medium text-gray-700 dark:text-slate-300">{t('system.menus.modal.isActive')}</label>
                 </div>
                 <div className="flex items-center space-x-2">
-                  <input type="checkbox" id="isCategory" checked={formData.isCategory} onChange={e => setFormData({...formData, isCategory: e.target.checked})} className="w-4 h-4 text-purple-600 rounded border-gray-300" />
-                  <label htmlFor="isCategory" className="text-sm font-medium text-gray-700">{t('system.menus.modal.isCategoryLabel')}</label>
+                  <input type="checkbox" id="isCategory" checked={formData.isCategory} onChange={e => setFormData({...formData, isCategory: e.target.checked})} className="w-4 h-4 text-purple-600 dark:text-purple-500 rounded border-gray-300 dark:border-slate-600 dark:bg-slate-800" />
+                  <label htmlFor="isCategory" className="text-sm font-medium text-gray-700 dark:text-slate-300">{t('system.menus.modal.isCategoryLabel')}</label>
                 </div>
               </div>
 
-              <div className="flex justify-end space-x-3 mt-6 pt-4 border-t">
-                <Button variant="outline" type="button" onClick={() => setIsModalOpen(false)}>{t('system.menus.modal.cancel')}</Button>
-                <Button type="submit">{t('system.menus.modal.save')}</Button>
-              </div>
             </form>
-          </div>
-        </div>
-      )}
+      </Modal>
     </div>
   );
 }

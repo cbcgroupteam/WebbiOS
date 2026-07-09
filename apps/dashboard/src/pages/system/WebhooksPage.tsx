@@ -1,7 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Webhook, Plus, Search, Trash2, Edit2, X } from 'lucide-react';
+import { Webhook, Plus, Trash2, Edit2 } from 'lucide-react';
 import { webbios } from '../../api';
+import { Button, SearchInput, Modal, FormField, Input, Select, Checkbox } from '@webbios/ui';
 
 const AVAILABLE_EVENTS = [
   { id: 'order.created', label: 'New order created' },
@@ -112,27 +113,19 @@ const WebhooksPage = () => {
     <div className="space-y-6 relative">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-semibold text-cf-text">Webhooks</h1>
-          <p className="text-sm text-cf-gray-text mt-1">{t('webhooks.description', 'Synchronize real-time data with external applications and systems.')}</p>
+          <h1 className="text-2xl font-semibold text-cf-text dark:text-slate-100">{t('sidebar.webhooks', 'Webhooks')}</h1>
+          <p className="text-sm text-cf-gray-text dark:text-slate-400 mt-1">{t('webhooks.description', 'Synchronize real-time data with external applications and systems.')}</p>
         </div>
-        <button 
-          onClick={() => { resetForm(); setIsModalOpen(true); }}
-          className="flex items-center space-x-2 bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-md transition-colors shadow-sm font-medium"
-        >
-          <Plus size={16} />
+        <Button onClick={() => { resetForm(); setIsModalOpen(true); }} variant="primary">
+          <Plus size={16} className="mr-2" />
           <span>{t('webhooks.create', 'Create Webhook')}</span>
-        </button>
+        </Button>
       </div>
 
-      <div className="bg-surface border border-cf-border rounded-xl shadow-sm overflow-hidden min-h-[400px]">
-        <div className="p-4 border-b border-cf-border flex justify-between items-center bg-gray-50/50">
-          <div className="relative w-64">
-            <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" size={16} />
-            <input 
-              type="text" 
-              placeholder={t('common.placeholders.search', 'Search...')} 
-              className="w-full pl-9 pr-4 py-2 bg-white border border-gray-300 rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
-            />
+      <div className="bg-surface border border-cf-border dark:bg-slate-900 dark:border-slate-800 rounded-xl shadow-sm overflow-hidden min-h-[400px]">
+        <div className="p-4 border-b border-cf-border dark:border-slate-800 flex justify-between items-center bg-gray-50/50 dark:bg-slate-900/50">
+          <div className="w-64">
+            <SearchInput placeholder={t('common.placeholders.search', 'Search...')} />
           </div>
         </div>
         
@@ -142,11 +135,11 @@ const WebhooksPage = () => {
           </div>
         ) : webhooks.length === 0 ? (
           <div className="flex flex-col items-center justify-center py-20 text-center animate-in fade-in">
-            <div className="w-16 h-16 bg-blue-50 rounded-full flex items-center justify-center mb-4">
-              <Webhook className="w-8 h-8 text-blue-500" />
+            <div className="w-16 h-16 bg-blue-50 dark:bg-blue-900/30 rounded-full flex items-center justify-center mb-4">
+              <Webhook className="w-8 h-8 text-blue-500 dark:text-blue-400" />
             </div>
-            <h3 className="text-lg font-medium text-gray-900">{t('webhooks.empty.title', 'No Webhooks found')}</h3>
-            <p className="text-sm text-gray-500 max-w-md mt-2">
+            <h3 className="text-lg font-medium text-gray-900 dark:text-slate-200">{t('webhooks.empty.title', 'No Webhooks found')}</h3>
+            <p className="text-sm text-gray-500 dark:text-slate-400 max-w-md mt-2">
               {t('webhooks.empty.description', 'Webhooks allow you to receive notifications via HTTP request whenever there is a data change event in the ERP (e.g., New order created).')}
             </p>
           </div>
@@ -154,7 +147,7 @@ const WebhooksPage = () => {
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse">
               <thead>
-                <tr className="bg-gray-50/50 text-xs uppercase text-gray-500 font-semibold border-b border-cf-border">
+                <tr className="bg-gray-50/50 dark:bg-slate-800/50 text-xs uppercase text-gray-500 dark:text-slate-400 font-semibold border-b border-cf-border dark:border-slate-800">
                   <th className="px-6 py-3">{t('webhooks.table.name', 'Webhook Name')}</th>
                   <th className="px-6 py-3">Endpoint URL</th>
                   <th className="px-6 py-3">{t('webhooks.table.events', 'Events')}</th>
@@ -162,36 +155,36 @@ const WebhooksPage = () => {
                   <th className="px-6 py-3 text-right">{t('webhooks.table.actions', 'Actions')}</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-gray-200">
+              <tbody className="divide-y divide-gray-200 dark:divide-slate-800">
                 {webhooks.map((wh) => (
-                  <tr key={wh.id} className="hover:bg-gray-50/50 transition-colors">
+                  <tr key={wh.id} className="hover:bg-gray-50/50 dark:hover:bg-slate-800/30 transition-colors">
                     <td className="px-6 py-4">
-                      <div className="font-medium text-gray-900">{wh.name}</div>
-                      <div className="text-xs text-gray-500 mt-1">ID: {wh.id}</div>
+                      <div className="font-medium text-gray-900 dark:text-slate-200">{wh.name}</div>
+                      <div className="text-xs text-gray-500 dark:text-slate-400 mt-1">ID: {wh.id}</div>
                     </td>
-                    <td className="px-6 py-4 text-sm text-blue-600 truncate max-w-[200px]" title={wh.url}>
+                    <td className="px-6 py-4 text-sm text-blue-600 dark:text-blue-400 truncate max-w-[200px]" title={wh.url}>
                       {wh.url}
                     </td>
                     <td className="px-6 py-4">
                       <div className="flex flex-wrap gap-1">
                         {Array.isArray(wh.events) && wh.events.map((ev: string) => (
-                          <span key={ev} className="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-blue-100 text-blue-800">
+                          <span key={ev} className="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-blue-100 text-blue-800 dark:bg-blue-900/30 dark:text-blue-300">
                             {ev}
                           </span>
                         ))}
                       </div>
                     </td>
                     <td className="px-6 py-4">
-                      <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium ${wh.status === 'active' ? 'bg-green-100 text-green-800' : 'bg-gray-100 text-gray-800'}`}>
+                      <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium ${wh.status === 'active' ? 'bg-green-100 text-green-800 dark:bg-green-900/30 dark:text-green-300' : 'bg-gray-100 text-gray-800 dark:bg-slate-800 dark:text-slate-300'}`}>
                         {wh.status === 'active' ? t('webhooks.status.active', 'Active') : t('webhooks.status.inactive', 'Inactive')}
                       </span>
                     </td>
                     <td className="px-6 py-4 text-right">
                       <div className="flex justify-end space-x-2">
-                        <button onClick={() => openEditModal(wh)} className="text-gray-400 hover:text-gray-900 transition-colors">
+                        <button onClick={() => openEditModal(wh)} className="text-gray-400 hover:text-gray-900 dark:hover:text-slate-200 transition-colors">
                           <Edit2 size={16} />
                         </button>
-                        <button onClick={() => handleDelete(wh.id)} className="text-gray-400 hover:text-red-600 transition-colors">
+                        <button onClick={() => handleDelete(wh.id)} className="text-gray-400 hover:text-red-600 dark:hover:text-red-400 transition-colors">
                           <Trash2 size={16} />
                         </button>
                       </div>
@@ -204,108 +197,96 @@ const WebhooksPage = () => {
         )}
       </div>
 
-      {/* Create Modal */}
-      {isModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 animate-in fade-in">
-          <div className="bg-white rounded-xl shadow-xl w-full max-w-2xl overflow-hidden flex flex-col max-h-[90vh]">
-            <div className="p-5 border-b border-gray-200 flex items-center justify-between">
-              <h2 className="text-lg font-semibold text-gray-900">{isEditMode ? t('webhooks.modal.editTitle', 'Edit Webhook') : t('webhooks.modal.createTitle', 'Create new Webhook')}</h2>
-              <button onClick={() => { setIsModalOpen(false); resetForm(); }} className="text-gray-400 hover:text-gray-600">
-                <X size={20} />
-              </button>
-            </div>
-            
-            <div className="p-5 overflow-y-auto flex-1 space-y-6">
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">{t('webhooks.modal.name', 'Webhook Name')}</label>
-                <input 
-                  type="text" 
-                  name="name"
-                  value={formData.name}
-                  onChange={handleInputChange}
-                  placeholder={t('webhooks.modal.namePlaceholder', 'e.g. Sync order to ERP')}
-                  className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500 text-sm"
-                />
-              </div>
+      {/* Create/Edit Modal */}
+      <Modal
+        isOpen={isModalOpen}
+        onClose={() => { setIsModalOpen(false); resetForm(); }}
+        title={isEditMode ? t('webhooks.modal.editTitle', 'Edit Webhook') : t('webhooks.modal.createTitle', 'Create new Webhook')}
+        maxWidth="lg"
+        footer={
+          <div className="flex justify-end space-x-3 w-full">
+            <Button 
+              variant="outline"
+              onClick={() => { setIsModalOpen(false); resetForm(); }}
+            >
+              {t('common.cancel', 'Cancel')}
+            </Button>
+            <Button 
+              variant="primary"
+              onClick={handleCreateOrUpdate}
+              disabled={isSaving || !formData.name || !formData.url}
+            >
+              {isSaving ? t('common.saving', 'Saving...') : t('webhooks.modal.save', 'Save Webhook')}
+            </Button>
+          </div>
+        }
+      >
+        <div className="space-y-6">
+          <FormField label={t('webhooks.modal.name', 'Webhook Name')}>
+            <Input 
+              name="name"
+              value={formData.name}
+              onChange={handleInputChange}
+              placeholder={t('webhooks.modal.namePlaceholder', 'e.g. Sync order to ERP')}
+              className="dark:bg-slate-800 dark:text-slate-200 dark:border-slate-700"
+            />
+          </FormField>
 
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">Endpoint URL</label>
-                <input 
-                  type="url" 
-                  name="url"
-                  value={formData.url}
-                  onChange={handleInputChange}
-                  placeholder="https://api.your-system.com/webhook"
-                  className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500 text-sm"
-                />
-                <p className="text-xs text-gray-500 mt-1">{t('webhooks.modal.urlHelp', 'Ensure your URL can receive HTTPS POST requests.')}</p>
-              </div>
+          <FormField label={t('webhooks.modal.url', 'Endpoint URL')} description={t('webhooks.modal.urlHelp', 'Ensure your URL can receive HTTPS POST requests.')}>
+            <Input 
+              type="url" 
+              name="url"
+              value={formData.url}
+              onChange={handleInputChange}
+              placeholder="https://api.your-system.com/webhook"
+              className="dark:bg-slate-800 dark:text-slate-200 dark:border-slate-700"
+            />
+          </FormField>
 
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">{t('webhooks.modal.secret', 'Secret Key (Authentication code)')}</label>
-                <input 
-                  type="text" 
-                  name="secret"
-                  value={formData.secret}
-                  onChange={handleInputChange}
-                  placeholder={t('webhooks.modal.secretPlaceholder', 'Leave empty if signature authentication is not required')}
-                  className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500 text-sm"
-                />
-              </div>
+          <FormField label={t('webhooks.modal.secret', 'Secret Key (Authentication code)')}>
+            <Input 
+              type="text" 
+              name="secret"
+              value={formData.secret}
+              onChange={handleInputChange}
+              placeholder={t('webhooks.modal.secretPlaceholder', 'Leave empty if signature authentication is not required')}
+              className="dark:bg-slate-800 dark:text-slate-200 dark:border-slate-700"
+            />
+          </FormField>
 
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-2">{t('webhooks.modal.events', 'Subscribe to events')}</label>
-                <div className="space-y-3 bg-gray-50 p-4 rounded-lg border border-gray-200">
-                  {AVAILABLE_EVENTS.map(event => (
-                    <label key={event.id} className="flex items-center space-x-3 cursor-pointer">
-                      <input 
-                        type="checkbox" 
-                        checked={formData.events.includes(event.id)}
-                        onChange={() => handleEventToggle(event.id)}
-                        className="w-4 h-4 text-blue-600 rounded border-gray-300 focus:ring-blue-500" 
-                      />
-                      <div>
-                        <div className="text-sm font-medium text-gray-900">{event.label}</div>
-                        <div className="text-xs text-gray-500">{event.id}</div>
-                      </div>
-                    </label>
-                  ))}
-                </div>
-              </div>
-              {isEditMode && (
-                <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1">{t('webhooks.modal.status', 'Status')}</label>
-                  <select
-                    name="status"
-                    value={formData.status}
-                    onChange={(e) => setFormData(prev => ({ ...prev, status: e.target.value }))}
-                    className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500 text-sm"
-                  >
-                    <option value="active">{t('webhooks.status.active', 'Active')}</option>
-                    <option value="inactive">{t('webhooks.status.inactive', 'Inactive')}</option>
-                  </select>
-                </div>
-              )}
-            </div>
-
-            <div className="p-5 border-t border-gray-200 flex justify-end space-x-3 bg-gray-50">
-              <button 
-                onClick={() => { setIsModalOpen(false); resetForm(); }}
-                className="px-4 py-2 bg-white border border-gray-300 rounded-md text-sm font-medium text-gray-700 hover:bg-gray-50"
-              >
-                {t('common.cancel', 'Cancel')}
-              </button>
-              <button 
-                onClick={handleCreateOrUpdate}
-                disabled={isSaving || !formData.name || !formData.url}
-                className="px-4 py-2 bg-blue-600 border border-transparent rounded-md text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50"
-              >
-                {isSaving ? t('common.saving', 'Saving...') : t('webhooks.modal.save', 'Save Webhook')}
-              </button>
+          <div>
+            <label className="block text-sm font-medium text-gray-700 dark:text-slate-300 mb-2">{t('webhooks.modal.events', 'Subscribe to events')}</label>
+            <div className="space-y-3 bg-gray-50 dark:bg-slate-800/50 p-4 rounded-lg border border-gray-200 dark:border-slate-700">
+              {AVAILABLE_EVENTS.map(event => (
+                <label key={event.id} className="flex items-center space-x-3 cursor-pointer">
+                  <Checkbox 
+                    checked={formData.events.includes(event.id)}
+                    onChange={() => handleEventToggle(event.id)}
+                  />
+                  <div>
+                    <div className="text-sm font-medium text-gray-900 dark:text-slate-200">{t(`webhooks.events.${event.id}`, event.label)}</div>
+                    <div className="text-xs text-gray-500 dark:text-slate-400">{event.id}</div>
+                  </div>
+                </label>
+              ))}
             </div>
           </div>
+          
+          {isEditMode && (
+            <FormField label={t('webhooks.modal.status', 'Status')}>
+              <Select
+                name="status"
+                value={formData.status}
+                onChange={(e) => setFormData(prev => ({ ...prev, status: e.target.value }))}
+                className="w-full"
+              >
+                <option value="active">{t('webhooks.status.active', 'Active')}</option>
+                <option value="inactive">{t('webhooks.status.inactive', 'Inactive')}</option>
+              </Select>
+            </FormField>
+          )}
         </div>
-      )}
+      </Modal>
 
     </div>
   );

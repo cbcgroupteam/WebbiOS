@@ -39,4 +39,11 @@ export class AuthModule {
   async changePassword(data: { currentPassword: string; newPassword: string }) {
     return this.client.post('/auth/change-password', data);
   }
+
+  /**
+   * Refreshes the authentication token.
+   */
+  async refreshToken(refreshToken: string) {
+    return this.client.post('/auth/refresh-token', { refreshToken });
+  }
 }

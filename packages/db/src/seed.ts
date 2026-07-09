@@ -23,13 +23,13 @@ export async function seed(env: { DB: D1Database }) {
     const ownerRoleId = ulid();
     const adminRoleId = ulid();
     const staffRoleId = ulid();
-    const customerRoleId = ulid();
+
 
     const rolesData = [
       { id: ownerRoleId, name: 'Chủ sở hữu', slug: 'owner', description: 'Toàn quyền. Không thể xóa hoặc thu hồi quyền.', isSystem: true },
       { id: adminRoleId, name: 'Quản trị viên', slug: 'admin', description: 'Gần toàn quyền. Không thể quản lý Owner.', isSystem: true },
-      { id: staffRoleId, name: 'Nhân viên', slug: 'staff', description: 'Xem/xử lý tác vụ theo quyền được gán.', isSystem: true },
-      { id: customerRoleId, name: 'Khách hàng', slug: 'customer', description: 'Tài khoản khách hàng đăng ký từ storefront.', isSystem: true },
+      { id: staffRoleId, name: 'Nhân viên', slug: 'staff', description: 'Xem/xử lý tác vụ theo quyền được gán.', isSystem: false },
+
     ];
 
     for (const role of rolesData) {

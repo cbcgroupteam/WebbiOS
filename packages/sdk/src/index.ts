@@ -14,6 +14,10 @@ import { UsersModule } from './modules/users';
 import { AuditLogsModule } from './modules/auditLogs';
 import { ApiKeysModule } from './modules/apiKeys';
 import { CrmModule } from './modules/crm';
+import { NotificationsModule } from './modules/notifications';
+import { CronJobsModule } from './modules/cronJobs';
+import { BackupModule } from './modules/backup';
+import { CloudflareModule } from './modules/cloudflare';
 
 /**
  * The main entry point for the WebbiOS SDK.
@@ -46,6 +50,10 @@ export class WebbiSDK {
   public auditLogs: AuditLogsModule;
   public apiKeys: ApiKeysModule;
   public crm: CrmModule;
+  public notifications: NotificationsModule;
+  public cronJobs: CronJobsModule;
+  public backup: BackupModule;
+  public cloudflare: CloudflareModule;
 
   /**
    * Initializes a new WebbiSDK instance.
@@ -71,6 +79,10 @@ export class WebbiSDK {
     this.auditLogs = new AuditLogsModule(this.client);
     this.apiKeys = new ApiKeysModule(this.client);
     this.crm = new CrmModule(this.client);
+    this.notifications = new NotificationsModule(this.client);
+    this.cronJobs = new CronJobsModule(this.client);
+    this.backup = new BackupModule(this.client);
+    this.cloudflare = new CloudflareModule(this.client);
   }
 
   /**
@@ -80,6 +92,24 @@ export class WebbiSDK {
    */
   setToken(token: string) {
     this.client.setToken(token);
+  }
+
+  /**
+   * Sets or updates the Refresh token for automatic rotation.
+   * 
+   * @param token - The Refresh token string.
+   */
+  setRefreshToken(token: string) {
+    this.client.setRefreshToken(token);
+  }
+
+  /**
+   * Registers a callback that will be triggered when the SDK automatically refreshes the token.
+   * 
+   * @param callback - The callback function.
+   */
+  onTokensRefreshed(callback: (accessToken: string, refreshToken: string) => void) {
+    this.client.onTokensRefreshed(callback);
   }
 
   /**
@@ -105,3 +135,8 @@ export * from './modules/users';
 export * from './modules/auditLogs';
 export * from './modules/apiKeys';
 export * from './modules/crm';
+export * from './modules/notifications';
+export * from './modules/cronJobs';
+export * from './modules/backup';
+export * from './modules/cloudflare';
+export * from './utils/export';

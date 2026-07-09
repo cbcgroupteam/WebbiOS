@@ -11,6 +11,7 @@ export type Bindings = {
   CACHE_KV: KVNamespace;
   STORAGE: R2Bucket;
   ASSETS: any; // Fetcher
+  CORE_API: any; // Fetcher
 };
 
 const app = new Hono<{ Bindings: Bindings }>();
@@ -37,6 +38,43 @@ function Document({ children, title, description, themeCssUrl }: { children: Rea
         <link rel="preload" href="/styles.css" as="style" />
         <link href="/styles.css" rel="stylesheet" />
         {themeCssUrl && <link href={themeCssUrl} rel="stylesheet" />}
+        <script dangerouslySetInnerHTML={{
+          __html: `
+            window.toggleTheme = function() {
+              const html = document.documentElement;
+              const isDark = html.classList.contains('dark');
+              if (isDark) {
+                html.classList.remove('dark');
+                localStorage.setItem('theme', 'light');
+              } else {
+                html.classList.add('dark');
+                localStorage.setItem('theme', 'dark');
+              }
+              // Update button icon/text if needed
+              const themeText = document.getElementById('theme-text');
+              if (themeText) themeText.textContent = isDark ? 'Light' : 'Dark';
+            };
+            
+            // Check saved theme on load
+            const savedTheme = localStorage.getItem('theme');
+            if (savedTheme === 'light') {
+              document.documentElement.classList.remove('dark');
+            } else if (savedTheme === 'dark') {
+              document.documentElement.classList.add('dark');
+            }
+            
+            document.addEventListener('DOMContentLoaded', () => {
+              const btn = document.getElementById('theme-toggle');
+              if (btn) btn.addEventListener('click', window.toggleTheme);
+              
+              // Set initial text
+              const themeText = document.getElementById('theme-text');
+              if (themeText) {
+                themeText.textContent = document.documentElement.classList.contains('dark') ? 'Dark' : 'Light';
+              }
+            });
+          `
+        }} />
       </head>
       <body>
         <div id="root">
@@ -73,9 +111,50 @@ app.get('*', async (c) => {
       themeConfig = themeData as ThemeConfig;
     }
 
-    const page = themeConfig.pages[path === '' ? '/' : path] || themeConfig.pages['/'];
+    let page = themeConfig.pages[path === '' ? '/' : path];
+    if (!page && themeConfig.pages['/*']) {
+      page = themeConfig.pages['/*'];
+    }
+    if (!page) {
+      page = themeConfig.pages['/'];
+    }
     if (!page) {
       return c.text('Page Not Found', 404);
+    }
+
+    // Data fetching for specific sections (like Wiki)
+    for (const section of page.sections) {
+      if (section.type === 'wiki-layout') {
+        try {
+          let currentSlug = path === '/' ? '' : path.substring(1);
+          let lang = '';
+          const pathSegments = path.split('/').filter(Boolean);
+          if (pathSegments.length > 0) {
+            const firstSegment = pathSegments[0];
+            if (/^[a-z]{2}(-[a-zA-Z]{2})?$/.test(firstSegment)) {
+              lang = firstSegment;
+              currentSlug = pathSegments.slice(1).join('/');
+            }
+          }
+
+          const res = await c.env.CORE_API.fetch(`http://internal/v1/public/wiki-data?slug=${currentSlug}&lang=${lang}`);
+          
+          if (res.ok) {
+            const apiRes = await res.json() as any;
+            if (apiRes.success && apiRes.data) {
+              section.props.wikiData = apiRes.data;
+              
+              if (apiRes.data.currentDocument && apiRes.data.currentDocument.title) {
+                page.title = apiRes.data.currentDocument.title + ' - ' + (themeConfig.themeName || 'Wiki');
+              }
+            }
+          } else {
+            console.error('Failed to fetch wiki data from CORE_API:', await res.text());
+          }
+        } catch (e) {
+          console.error('Failed to fetch wiki data:', e);
+        }
+      }
     }
 
     const stream = await renderToReadableStream(

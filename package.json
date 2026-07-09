@@ -1,6 +1,6 @@
 {
   "name": "webbios",
-  "version": "1.0.0",
+  "version": "1.0.31",
   "private": true,
   "scripts": {
     "build": "turbo run build",
@@ -13,6 +13,10 @@
     "deploy:docs": "turbo run build --filter=docs && npx wrangler pages deploy apps/docs/dist --project-name webbios-docs --branch master"
   },
   "devDependencies": {
+    "@types/adm-zip": "^0.5.5",
+    "@types/dotenv": "^8.2.3",
+    "adm-zip": "^0.5.10",
+    "dotenv": "^17.4.2",
     "prettier": "^3.2.5",
     "turbo": "^2.0.0",
     "typescript": "^5.4.5"

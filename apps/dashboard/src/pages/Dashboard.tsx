@@ -34,10 +34,10 @@ export default function Dashboard() {
 
   return (
     <div className="space-y-6 font-sans">
-      <div className="text-sm text-cf-gray-text font-medium">{t('dashboard.accountHome')}</div>
+      <div className="text-sm text-cf-gray-text dark:text-slate-400 font-medium">{t('dashboard.accountHome')}</div>
       
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <h1 className="text-3xl font-bold text-cf-text tracking-tight">
+        <h1 className="text-3xl font-bold text-cf-text dark:text-slate-200 tracking-tight">
           {t('dashboard.welcome', { name: user?.name || user?.email || 'Admin' })}
         </h1>
         <div className="flex items-center space-x-3">
@@ -48,20 +48,20 @@ export default function Dashboard() {
       </div>
 
       <div className="flex items-center justify-between pt-4">
-        <h2 className="text-lg font-semibold text-cf-text">{t('dashboard.ecommerceOverview')}</h2>
+        <h2 className="text-lg font-semibold text-cf-text dark:text-slate-200">{t('dashboard.ecommerceOverview')}</h2>
       </div>
 
       {loading ? (
         <div className="animate-pulse flex space-x-4">
-          <div className="h-32 bg-cf-border rounded w-full"></div>
-          <div className="h-32 bg-cf-border rounded w-full"></div>
-          <div className="h-32 bg-cf-border rounded w-full"></div>
+          <div className="h-32 bg-cf-border dark:bg-slate-800 rounded w-full"></div>
+          <div className="h-32 bg-cf-border dark:bg-slate-800 rounded w-full"></div>
+          <div className="h-32 bg-cf-border dark:bg-slate-800 rounded w-full"></div>
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
           {/* Revenue Card */}
-          <div className="bg-surface border border-cf-border rounded-lg overflow-hidden flex flex-col">
-            <div className="px-4 py-3 border-b border-cf-border flex items-center space-x-2 text-sm font-medium text-cf-gray-text">
+          <div className="bg-surface dark:bg-slate-900 border border-cf-border dark:border-slate-800 rounded-lg overflow-hidden flex flex-col">
+            <div className="px-4 py-3 border-b border-cf-border dark:border-slate-800 flex items-center space-x-2 text-sm font-medium text-cf-gray-text dark:text-slate-400">
               <DollarSign size={16} />
               <span>{t('dashboard.revenue')}</span>
             </div>
@@ -74,8 +74,8 @@ export default function Dashboard() {
           </div>
 
           {/* Orders Card */}
-          <div className="bg-surface border border-cf-border rounded-lg overflow-hidden flex flex-col">
-            <div className="px-4 py-3 border-b border-cf-border flex items-center space-x-2 text-sm font-medium text-cf-gray-text">
+          <div className="bg-surface dark:bg-slate-900 border border-cf-border dark:border-slate-800 rounded-lg overflow-hidden flex flex-col">
+            <div className="px-4 py-3 border-b border-cf-border dark:border-slate-800 flex items-center space-x-2 text-sm font-medium text-cf-gray-text dark:text-slate-400">
               <ShoppingCart size={16} />
               <span>{t('dashboard.orders')}</span>
             </div>
@@ -86,8 +86,8 @@ export default function Dashboard() {
           </div>
 
           {/* Customers Card */}
-          <div className="bg-surface border border-cf-border rounded-lg overflow-hidden flex flex-col">
-            <div className="px-4 py-3 border-b border-cf-border flex items-center space-x-2 text-sm font-medium text-cf-gray-text">
+          <div className="bg-surface dark:bg-slate-900 border border-cf-border dark:border-slate-800 rounded-lg overflow-hidden flex flex-col">
+            <div className="px-4 py-3 border-b border-cf-border dark:border-slate-800 flex items-center space-x-2 text-sm font-medium text-cf-gray-text dark:text-slate-400">
               <Users size={16} />
               <span>{t('dashboard.customers')}</span>
             </div>
@@ -98,8 +98,8 @@ export default function Dashboard() {
           </div>
 
           {/* Products Card */}
-          <div className="bg-surface border border-cf-border rounded-lg overflow-hidden flex flex-col">
-            <div className="px-4 py-3 border-b border-cf-border flex items-center space-x-2 text-sm font-medium text-cf-gray-text">
+          <div className="bg-surface dark:bg-slate-900 border border-cf-border dark:border-slate-800 rounded-lg overflow-hidden flex flex-col">
+            <div className="px-4 py-3 border-b border-cf-border dark:border-slate-800 flex items-center space-x-2 text-sm font-medium text-cf-gray-text dark:text-slate-400">
               <Package size={16} />
               <span>{t('dashboard.products')}</span>
             </div>

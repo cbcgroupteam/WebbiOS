@@ -2,7 +2,7 @@ import { Hono } from 'hono'
 import { sign } from 'hono/jwt'
 import { getDb } from '../../db'
 import { wbUsers, wbSessions, wbRoles, wbRolePermissions, wbPermissions } from '@webbios/db/src/schema'
-import { eq } from 'drizzle-orm'
+import { eq, lt } from 'drizzle-orm'
 import { verifyPassword, generateToken } from '../../utils/crypto'
 import { ulid } from 'ulid'
 import { authMiddleware } from '../../middlewares/auth'
@@ -85,6 +85,11 @@ authApp.post('/login', async (c) => {
     expiresAt: expiresAt.toISOString()
   })
 
+  // 6. Housekeeping: remove expired sessions for this user
+  await db.delete(wbSessions).where(
+    lt(wbSessions.expiresAt, new Date().toISOString())
+  )
+
   return c.json({
     accessToken,
     refreshToken,
@@ -97,6 +102,81 @@ authApp.post('/login', async (c) => {
       role: user.roleSlug,
       roleName: user.roleName
     }
+  })
+})
+
+authApp.post('/refresh-token', async (c) => {
+  const body = await c.req.json()
+  const { refreshToken } = body
+
+  if (!refreshToken) {
+    return c.json({ error: 'Refresh token is required' }, 400)
+  }
+
+  const db = getDb(c.env.DB)
+
+  // 1. Find session
+  const sessionRecords = await db.select().from(wbSessions).where(eq(wbSessions.refreshToken, refreshToken)).limit(1)
+  const session = sessionRecords[0]
+
+  if (!session) {
+    return c.json({ error: 'Invalid refresh token' }, 401)
+  }
+
+  // 2. Check expiration
+  if (new Date(session.expiresAt) < new Date()) {
+    await db.delete(wbSessions).where(eq(wbSessions.id, session.id))
+    return c.json({ error: 'Refresh token expired' }, 401)
+  }
+
+  // 3. Verify user status
+  const userRecords = await db.select({
+    id: wbUsers.id,
+    status: wbUsers.status,
+    roleSlug: wbRoles.slug
+  })
+  .from(wbUsers)
+  .leftJoin(wbRoles, eq(wbUsers.roleId, wbRoles.id))
+  .where(eq(wbUsers.id, session.userId))
+  .limit(1)
+
+  const user = userRecords[0]
+  if (!user || user.status !== 'active') {
+    await db.delete(wbSessions).where(eq(wbSessions.userId, session.userId))
+    return c.json({ error: 'Account is deactivated or not found' }, 403)
+  }
+
+  // 4. Token Rotation: Delete old session
+  await db.delete(wbSessions).where(eq(wbSessions.id, session.id))
+
+  // 5. Generate new tokens
+  const secret = c.env.JWT_SECRET || 'webbios-dev-secret-key'
+  const payload = {
+    sub: user.id,
+    role: user.roleSlug,
+    exp: Math.floor(Date.now() / 1000) + 60 * 60 * 2, // 2 hours
+  }
+  const newAccessToken = await sign(payload, secret)
+  
+  const newRefreshToken = generateToken()
+  const expiresAt = new Date()
+  expiresAt.setDate(expiresAt.getDate() + 30) // 30 days
+
+  await db.insert(wbSessions).values({
+    id: ulid(),
+    userId: user.id,
+    refreshToken: newRefreshToken,
+    userAgent: c.req.header('user-agent'),
+    ipAddress: c.req.header('x-real-ip') || c.req.header('cf-connecting-ip') || 'unknown',
+    expiresAt: expiresAt.toISOString()
+  })
+
+  // 6. Housekeeping (global cleanup of expired sessions could be done via cron, but we can do a lightweight one here)
+  // To avoid slowing down every request, we skip global cleanup and rely on the one in /login.
+
+  return c.json({
+    accessToken: newAccessToken,
+    refreshToken: newRefreshToken
   })
 })
 

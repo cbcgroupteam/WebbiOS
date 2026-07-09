@@ -25,6 +25,13 @@
   background-color: rgba(209, 213, 219, 1); /* #d1d5db */
 }
 
+.dark .thin-scrollbar:hover {
+  scrollbar-color: #475569 transparent;
+}
+.dark .thin-scrollbar:hover::-webkit-scrollbar-thumb {
+  background-color: rgba(71, 85, 105, 1); /* #475569 */
+}
+
 @layer base {
   body {
     @apply bg-background text-slate-900 antialiased font-sans;

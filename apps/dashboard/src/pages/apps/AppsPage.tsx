@@ -1,9 +1,10 @@
-import { Settings, ExternalLink, Trash2, CheckCircle2, Play, Square, Search, ArrowUpCircle, Store, RefreshCw, XCircle } from 'lucide-react';
+import { ExternalLink, Trash2, CheckCircle2, Play, Square, Search, ArrowUpCircle, Store, RefreshCw, XCircle } from 'lucide-react';
 import * as LucideIcons from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { webbios } from '../../api';
+import { PageHeader, Badge, Button } from '@webbios/ui';
 
 const AppsPage = () => {
   const { t } = useTranslation();
@@ -144,6 +145,20 @@ const AppsPage = () => {
     }
   };
 
+  const handleToggleStatus = async (appId: string) => {
+    try {
+      const res = await webbios.client.post(`/apps/${appId}/toggle-status`, {});
+      if (res.success) {
+        setInstalledApps(prev => prev.map(a => a.id === appId ? { ...a, status: res.status } : a));
+        window.dispatchEvent(new Event('menusUpdated'));
+      } else {
+        alert(res.error || 'Failed to toggle status');
+      }
+    } catch (err: any) {
+      alert(err.message);
+    }
+  };
+
   const filteredApps = installedApps.filter(app => 
     app.name.toLowerCase().includes(searchQuery.toLowerCase()) || 
     (app.description && app.description.toLowerCase().includes(searchQuery.toLowerCase()))
@@ -151,70 +166,74 @@ const AppsPage = () => {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-semibold text-cf-text">{t('apps.installed.title')}</h1>
-          <p className="text-sm text-cf-gray-text mt-1">{t('apps.installed.description')}</p>
-        </div>
-        
-        <div className="flex items-center gap-3">
-          <div className="relative">
-            <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
-              <Search size={18} className="text-gray-400" />
+      <PageHeader
+        title={t('apps.installed.title')}
+        description={t('apps.installed.description')}
+        actions={
+          <div className="flex items-center gap-3">
+            <div className="relative">
+              <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
+                <Search size={18} className="text-gray-400 dark:text-gray-500" />
+              </div>
+              <input
+                type="text"
+                className="block w-full pl-10 pr-3 py-2 border border-gray-300 dark:border-slate-700 rounded-lg focus:ring-blue-500 focus:border-blue-500 sm:text-sm bg-white dark:bg-slate-800 dark:text-slate-200 transition-colors"
+                placeholder={t('apps.store.searchPlaceholder', 'Search apps...')}
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+              />
             </div>
-            <input
-              type="text"
-              className="block w-full pl-10 pr-3 py-2 border border-gray-300 rounded-lg focus:ring-blue-500 focus:border-blue-500 sm:text-sm bg-white"
-              placeholder={t('apps.store.searchPlaceholder', 'Search apps...')}
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-            />
+            <Button
+              onClick={() => navigate('/apps/store')}
+              className="flex items-center gap-2 whitespace-nowrap"
+            >
+              <Store size={18} />
+              {t('apps.installed.appStore', 'App Store')}
+            </Button>
           </div>
-          <button
-            onClick={() => navigate('/apps/store')}
-            className="flex items-center gap-2 px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition-colors text-sm font-medium whitespace-nowrap"
-          >
-            <Store size={18} />
-            {t('apps.installed.appStore', 'App Store')}
-          </button>
-        </div>
-      </div>
+        }
+      />
 
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-6">
         {filteredApps.map(app => (
-          <div key={app.id} className="bg-surface border border-cf-border rounded-xl shadow-sm hover:shadow-md transition-shadow flex flex-col">
+          <div key={app.id} className="bg-surface dark:bg-slate-900 border border-cf-border dark:border-slate-800 rounded-xl shadow-sm hover:shadow-md transition-shadow flex flex-col relative">
+            
+            {/* Status Badge Positioned Absolute */}
+            <div className="absolute top-4 right-4">
+              <Badge variant={app.status === 'active' || app.status === 'running' ? 'success' : 'default'} className="flex items-center gap-1 font-medium px-2 py-0.5">
+                {app.status === 'active' || app.status === 'running' ? <CheckCircle2 size={12} /> : <Square size={12} />}
+                {app.status === 'active' || app.status === 'running' ? t('apps.installed.running', 'Running') : t('apps.installed.stopped', 'Stopped')}
+              </Badge>
+            </div>
+
             <div className="p-5 flex-1">
-              <div className="flex items-start justify-between mb-4">
-                <div className="flex items-center space-x-4 min-w-0">
-                  <div className="w-12 h-12 flex-shrink-0 bg-blue-50 text-2xl flex items-center justify-center rounded-lg border border-blue-100">
+              <div className="flex items-start justify-between mb-4 mt-2">
+                <div className="flex items-center space-x-4 min-w-0 pr-20">
+                  <div className="w-12 h-12 flex-shrink-0 bg-blue-50 dark:bg-slate-800 text-2xl flex items-center justify-center rounded-lg border border-blue-100 dark:border-slate-700 text-blue-600 dark:text-blue-400">
                     {(() => {
                       const IconComponent = app.icon ? (LucideIcons as any)[app.icon] : (LucideIcons as any)['Box'];
                       return IconComponent ? <IconComponent size={24} /> : null;
                     })()}
                   </div>
                   <div className="min-w-0 flex-1">
-                    <h3 className="text-lg font-medium text-cf-text truncate" title={app.name}>{app.name}</h3>
-                    <p className="text-sm text-cf-gray-text truncate">{app.author} • v{app.version}</p>
+                    <h3 className="text-lg font-medium text-cf-text dark:text-slate-100 truncate" title={app.name}>{app.name}</h3>
+                    <p className="text-sm text-cf-gray-text dark:text-slate-400 truncate">{app.author} • v{app.version}</p>
                   </div>
-                </div>
-                <div className={`flex-shrink-0 ml-4 px-2.5 py-1 rounded-full text-xs font-medium border flex items-center space-x-1 ${app.status === 'active' ? 'bg-green-50 text-green-700 border-green-200' : 'bg-gray-50 text-gray-600 border-gray-200'}`}>
-                  {app.status === 'active' ? <CheckCircle2 size={12} className="mr-1"/> : <Square size={12} className="mr-1"/>}
-                  {app.status === 'active' ? t('apps.installed.running', 'Running') : t('apps.installed.stopped', 'Stopped')}
                 </div>
               </div>
               
               {/* Update notification banner */}
               {app.hasUpdate && (
-                <div className={`mb-3 p-3 border rounded-lg ${activeJobs[app.id] ? (activeJobs[app.id].isError ? 'bg-red-50 border-red-200' : 'bg-blue-50 border-blue-200') : 'bg-amber-50 border-amber-200'}`}>
+                <div className={`mb-3 p-3 border rounded-lg ${activeJobs[app.id] ? (activeJobs[app.id].isError ? 'bg-red-50 dark:bg-red-900/20 border-red-200 dark:border-red-800/50' : 'bg-blue-50 dark:bg-blue-900/20 border-blue-200 dark:border-blue-800/50') : 'bg-amber-50 dark:bg-amber-900/20 border-amber-200 dark:border-amber-800/50'}`}>
                   {!activeJobs[app.id] ? (
                     <div className="flex items-center justify-between">
                       <div className="flex items-center gap-2">
-                        <ArrowUpCircle size={18} className="text-amber-600 flex-shrink-0" />
+                        <ArrowUpCircle size={18} className="text-amber-600 dark:text-amber-500 flex-shrink-0" />
                         <div>
-                          <p className="text-sm font-medium text-amber-800">
+                          <p className="text-sm font-medium text-amber-800 dark:text-amber-400">
                             {t('apps.installed.updateAvailable', 'Update available')}
                           </p>
-                          <p className="text-xs text-amber-600">
+                          <p className="text-xs text-amber-600 dark:text-amber-500">
                             v{app.version} → v{app.latestVersion}
                           </p>
                         </div>
@@ -224,8 +243,8 @@ const AppsPage = () => {
                         disabled={updatingAppId === app.id}
                         className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors ${
                           updatingAppId === app.id
-                            ? 'bg-gray-200 text-gray-400 cursor-not-allowed'
-                            : 'bg-amber-600 text-white hover:bg-amber-700'
+                            ? 'bg-gray-200 dark:bg-slate-700 text-gray-400 dark:text-slate-500 cursor-not-allowed'
+                            : 'bg-amber-600 text-white hover:bg-amber-700 dark:bg-amber-600 dark:hover:bg-amber-500'
                         }`}
                       >
                         {updatingAppId === app.id 
@@ -236,7 +255,7 @@ const AppsPage = () => {
                     </div>
                   ) : (
                     <div className="flex flex-col">
-                      <div className={`flex items-center space-x-2 text-sm mb-2 ${activeJobs[app.id].isError ? 'text-red-700' : 'text-blue-700'}`}>
+                      <div className={`flex items-center space-x-2 text-sm mb-2 ${activeJobs[app.id].isError ? 'text-red-700 dark:text-red-400' : 'text-blue-700 dark:text-blue-400'}`}>
                         {activeJobs[app.id].isError ? (
                           <XCircle size={16} className="text-red-500 flex-shrink-0" />
                         ) : (
@@ -245,9 +264,9 @@ const AppsPage = () => {
                         <span className="font-medium">{activeJobs[app.id].status}</span>
                       </div>
                       {!activeJobs[app.id].isError && activeJobs[app.id].progress > 0 && (
-                        <div className="w-full bg-blue-200/50 rounded-full h-1.5 overflow-hidden">
+                        <div className="w-full bg-blue-200/50 dark:bg-slate-700 rounded-full h-1.5 overflow-hidden">
                           <div
-                            className="bg-blue-600 h-1.5 rounded-full transition-all duration-500 ease-out"
+                            className="bg-blue-600 dark:bg-blue-500 h-1.5 rounded-full transition-all duration-500 ease-out"
                             style={{ width: `${activeJobs[app.id].progress}%` }}
                           ></div>
                         </div>
@@ -257,44 +276,43 @@ const AppsPage = () => {
                 </div>
               )}
               
-              <p className="text-sm text-gray-600 line-clamp-2">
+              <p className="text-sm text-gray-600 dark:text-slate-400 line-clamp-2">
                 {app.description}
               </p>
             </div>
             
-            <div className="border-t border-cf-border px-5 py-4 bg-background/50 flex items-center justify-between rounded-b-xl">
+            <div className="border-t border-cf-border dark:border-slate-800 px-5 py-4 bg-background/50 dark:bg-slate-900/50 flex items-center justify-between rounded-b-xl">
               <div className="flex space-x-2">
-                <button className="p-2 text-gray-500 hover:text-blue-600 hover:bg-blue-50 rounded-md transition-colors" title={t('apps.installed.settings')}>
-                  <Settings size={18} />
-                </button>
-                {app.status === 'active' ? (
-                  <button className="p-2 text-gray-500 hover:text-amber-600 hover:bg-amber-50 rounded-md transition-colors" title={t('apps.installed.stop', 'Stop')}>
+                {app.status === 'active' || app.status === 'running' ? (
+                  <button onClick={() => handleToggleStatus(app.id)} className="p-2 text-gray-500 dark:text-slate-400 hover:text-amber-600 dark:hover:text-amber-400 hover:bg-amber-50 dark:hover:bg-amber-900/30 rounded-md transition-colors" title={t('apps.installed.stop', 'Stop')}>
                     <Square size={18} />
                   </button>
                 ) : (
-                  <button className="p-2 text-gray-500 hover:text-green-600 hover:bg-green-50 rounded-md transition-colors" title={t('apps.installed.restart', 'Start')}>
+                  <button onClick={() => handleToggleStatus(app.id)} className="p-2 text-gray-500 dark:text-slate-400 hover:text-green-600 dark:hover:text-green-400 hover:bg-green-50 dark:hover:bg-green-900/30 rounded-md transition-colors" title={t('apps.installed.restart', 'Start')}>
                     <Play size={18} />
                   </button>
                 )}
                 <button 
                   onClick={() => handleUninstall(app.id)}
-                  className="p-2 text-gray-500 hover:text-red-600 hover:bg-red-50 rounded-md transition-colors" 
+                  className="p-2 text-gray-500 dark:text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-900/30 rounded-md transition-colors" 
                   title={t('apps.installed.uninstall')}
                 >
                   <Trash2 size={18} />
                 </button>
               </div>
-              <button className="flex items-center space-x-1 text-sm font-medium text-blue-600 hover:text-blue-700">
-                <span>{t('apps.installed.openApp')}</span>
-                <ExternalLink size={14} />
-              </button>
+              {app.workerUrl && (
+                <a href={app.workerUrl} target="_blank" rel="noreferrer" className="flex items-center space-x-1 text-sm font-medium text-blue-600 hover:text-blue-700 dark:text-blue-400 dark:hover:text-blue-300">
+                  <span>{t('apps.installed.openApp')}</span>
+                  <ExternalLink size={14} />
+                </a>
+              )}
             </div>
           </div>
         ))}
       </div>
-      {loading && <div className="p-4 text-center text-gray-500">{t('common.loading')}</div>}
+      {loading && <div className="p-4 text-center text-gray-500 dark:text-slate-400">{t('common.loading')}</div>}
       {!loading && installedApps.length === 0 && (
-        <div className="p-8 text-center text-gray-500 bg-surface border border-cf-border rounded-xl">
+        <div className="p-8 text-center text-gray-500 dark:text-slate-400 bg-surface dark:bg-slate-900 border border-cf-border dark:border-slate-800 rounded-xl">
           {t('apps.installed.empty', 'No applications installed yet.')}
         </div>
       )}

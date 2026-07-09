@@ -1,8 +1,43 @@
 import React, { useState, useEffect } from 'react';
-import { Save, Globe, Lock, Bell, Palette, Mail, ShieldAlert } from 'lucide-react';
+import { Save, Globe, Lock, Bell, Mail, MonitorPlay, HelpCircle, Link as LinkIcon } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import { webbios } from '../../api';
+import { webbios, resolveApiUrl } from '../../api';
 import { FormField, Input, Select, useToast } from '@webbios/ui';
+
+const TIMEZONES = typeof Intl !== 'undefined' && (Intl as any).supportedValuesOf 
+  ? (Intl as any).supportedValuesOf('timeZone') as string[]
+  : ['UTC', 'Asia/Ho_Chi_Minh', 'America/New_York', 'Europe/London', 'Asia/Tokyo'];
+
+const getOffsetValue = (tz: string) => {
+  try {
+    const formatter = new Intl.DateTimeFormat('en-US', { timeZone: tz, timeZoneName: 'shortOffset' });
+    const parts = formatter.formatToParts(new Date());
+    const offsetStr = parts.find(p => p.type === 'timeZoneName')?.value || ''; 
+    const match = offsetStr.match(/([+-])(\d+)(?::(\d+))?/);
+    if (!match) return 0;
+    const sign = match[1] === '-' ? -1 : 1;
+    const hours = parseInt(match[2], 10);
+    const minutes = parseInt(match[3] || '0', 10);
+    return sign * (hours * 60 + minutes);
+  } catch (e) {
+    return 0;
+  }
+};
+
+const SORTED_TIMEZONES = [...TIMEZONES].sort((a, b) => getOffsetValue(a) - getOffsetValue(b));
+
+const formatTimezone = (tz: string) => {
+  try {
+    const formatter = new Intl.DateTimeFormat('en-US', { timeZone: tz, timeZoneName: 'shortOffset' });
+    const parts = formatter.formatToParts(new Date());
+    let offset = parts.find(p => p.type === 'timeZoneName')?.value || 'UTC';
+    // Replace GMT with UTC if it returns GMT
+    offset = offset.replace('GMT', 'UTC');
+    return `(${offset}) ${tz}`;
+  } catch (e) {
+    return tz;
+  }
+};
 
 const SettingsPage = () => {
   const { t, i18n } = useTranslation();
@@ -12,16 +47,19 @@ const SettingsPage = () => {
   const { showToast } = useToast();
   const [systemLanguages, setSystemLanguages] = useState<any[]>([]);
 
+  const [isUploadingLogo, setIsUploadingLogo] = useState(false);
+  const [isUploadingFavicon, setIsUploadingFavicon] = useState(false);
+  const logoInputRef = React.useRef<HTMLInputElement>(null);
+  const faviconInputRef = React.useRef<HTMLInputElement>(null);
+  const [cdnUrl, setCdnUrl] = useState('');
+
   // Form State
   const [settings, setSettings] = useState<Record<string, any>>({
     'site.name': '',
     'site.phone': '',
-    'site.timezone': 'Asia/Ho_Chi_Minh (GMT+7)',
+    'site.timezone': Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Ho_Chi_Minh',
     'site.language': 'vi',
-    'site.currency': 'VND',
-    'site.measurement': 'kg',
-    'format.order_prefix': 'ORD-',
-    'format.invoice_prefix': 'INV-',
+    'site.maintenance': false,
     'security.require_2fa': false,
     'security.password_policy': 'medium',
     'smtp.host': '',
@@ -30,12 +68,23 @@ const SettingsPage = () => {
     'smtp.pass': '',
     'smtp.from': '',
     'system.license_plan': 'free',
-    'system.cdn_url': 'https://cdn.webbios.dev',
-    'system.auto_webp': true
+    'cloudflare.accountId': '',
+    'cloudflare.apiToken': '',
   });
 
   useEffect(() => {
     fetchSettings();
+  }, []);
+
+  useEffect(() => {
+    webbios.settings.getSettings().then(st => {
+      let url = st['system.cdn_url'] || 'https://cdn.webbios.dev';
+      if (url.startsWith('"')) url = JSON.parse(url);
+      if (url === 'https://cdn.webbios.dev') {
+        url = resolveApiUrl().replace('/v1/admin', '/v1/public');
+      }
+      setCdnUrl(url);
+    }).catch(console.error);
   }, []);
 
   const fetchSettings = async () => {
@@ -64,6 +113,39 @@ const SettingsPage = () => {
     }
   };
 
+  const handleUploadImage = async (e: React.ChangeEvent<HTMLInputElement>, type: 'logo' | 'favicon') => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    if (!file.type.startsWith('image/')) {
+      showToast('error', t('common.messages.invalidFile', 'Please select a valid image file.'));
+      return;
+    }
+
+    try {
+      if (type === 'logo') setIsUploadingLogo(true);
+      else setIsUploadingFavicon(true);
+
+      const res = await webbios.media.upload(file, 'Settings');
+      if (res.success && res.data?.url) {
+        setSettings(prev => ({ ...prev, [`site.${type}`]: res.data.url }));
+        showToast('success', t('settings.messages.uploadSuccess', 'Image uploaded successfully'));
+      } else {
+        showToast('error', res.error || 'Error uploading image');
+      }
+    } catch (error: any) {
+      showToast('error', error.message || 'Connection error');
+    } finally {
+      if (type === 'logo') {
+        setIsUploadingLogo(false);
+        if (logoInputRef.current) logoInputRef.current.value = '';
+      } else {
+        setIsUploadingFavicon(false);
+        if (faviconInputRef.current) faviconInputRef.current.value = '';
+      }
+    }
+  };
+
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) => {
     const { name, value, type } = e.target;
     if (type === 'checkbox') {
@@ -88,6 +170,8 @@ const SettingsPage = () => {
         await i18n.changeLanguage(settings['site.language']);
       }
 
+      window.dispatchEvent(new Event('settingsUpdated'));
+
       showToast('success', t('settings.messages.saveSuccess', 'Settings updated successfully'));
     } catch (err) {
       console.error('Failed to save settings', err);
@@ -98,22 +182,21 @@ const SettingsPage = () => {
   };
 
   const tabs = [
-    { id: 'general', name: t('settings.tabs.general', 'General Settings'), icon: Globe },
-    { id: 'languages', name: t('settings.tabs.languages', 'Khu vực & Ngôn ngữ'), icon: Globe },
+    { id: 'general', name: t('settings.tabs.general', 'General Settings'), icon: MonitorPlay },
+    { id: 'languages', name: t('settings.tabs.languages', 'Region & Language'), icon: Globe },
     { id: 'security', name: t('settings.tabs.security', 'Security'), icon: Lock },
     { id: 'notifications', name: t('settings.tabs.notifications', 'Notifications'), icon: Bell },
-    { id: 'appearance', name: t('settings.tabs.appearance', 'Appearance'), icon: Palette },
     { id: 'email', name: t('settings.tabs.email', 'Email'), icon: Mail },
+    { id: 'integrations', name: t('settings.tabs.integrations', 'Integrations'), icon: LinkIcon },
   ];
 
-  const isFreePlan = settings['system.license_plan'] === 'free';
 
   return (
     <div className="space-y-6 relative">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-semibold text-cf-text">{t('settings.title', 'System Settings')}</h1>
-          <p className="text-sm text-cf-gray-text mt-1">{t('settings.description', 'Configure system parameters and business standards')}</p>
+          <h1 className="text-2xl font-semibold text-cf-text dark:text-slate-100">{t('settings.title', 'System Settings')}</h1>
+          <p className="text-sm text-cf-gray-text dark:text-slate-400 mt-1">{t('settings.description', 'Configure system parameters and business standards')}</p>
         </div>
         <button 
           onClick={handleSave}
@@ -125,9 +208,9 @@ const SettingsPage = () => {
         </button>
       </div>
 
-      <div className="bg-surface border border-cf-border rounded-xl shadow-sm flex flex-col md:flex-row overflow-hidden min-h-[600px]">
+      <div className="bg-white dark:bg-slate-900 border border-cf-border dark:border-slate-800 rounded-xl shadow-sm flex flex-col md:flex-row overflow-hidden min-h-[600px]">
         {/* Settings Sidebar */}
-        <div className="w-full md:w-64 border-r border-cf-border bg-gray-50/30 flex-shrink-0">
+        <div className="w-full md:w-64 border-r border-cf-border dark:border-slate-800 bg-gray-50/50 dark:bg-slate-900/50 flex-shrink-0">
           <div className="p-4">
             <nav className="space-y-1">
               {tabs.map(tab => {
@@ -139,11 +222,11 @@ const SettingsPage = () => {
                     onClick={() => setActiveTab(tab.id)}
                     className={`w-full flex items-center space-x-3 px-3 py-2.5 rounded-lg transition-colors text-sm font-medium ${
                       isActive 
-                        ? 'bg-blue-50 text-blue-700' 
-                        : 'text-gray-600 hover:bg-gray-100 hover:text-gray-900'
+                        ? 'bg-blue-50 dark:bg-blue-900/30 text-blue-700 dark:text-blue-400' 
+                        : 'text-gray-600 dark:text-slate-400 hover:bg-gray-100 dark:hover:bg-slate-800 hover:text-gray-900 dark:hover:text-slate-200'
                     }`}
                   >
-                    <Icon size={18} className={isActive ? 'text-blue-600' : 'text-gray-400'} />
+                    <Icon size={18} className={isActive ? 'text-blue-600 dark:text-blue-400' : 'text-gray-400 dark:text-slate-500'} />
                     <span>{tab.name}</span>
                   </button>
                 );
@@ -153,7 +236,7 @@ const SettingsPage = () => {
         </div>
 
         {/* Settings Content */}
-        <div className="flex-1 p-6 md:p-8 bg-surface">
+        <div className="flex-1 p-6 md:p-8 bg-white dark:bg-slate-900">
           {isLoading ? (
             <div className="flex items-center justify-center h-full">
               <div className="w-8 h-8 border-4 border-[#0051c3] border-t-transparent rounded-full animate-spin"></div>
@@ -161,13 +244,14 @@ const SettingsPage = () => {
           ) : activeTab === 'general' ? (
             <div className="max-w-2xl space-y-8 animate-in fade-in duration-300">
               <div>
-                <h2 className="text-lg font-medium text-cf-text mb-4">{t('settings.general.siteInfo', 'Business Information')}</h2>
+                <h2 className="text-lg font-medium text-cf-text dark:text-slate-200 mb-4">{t('settings.general.siteInfo', 'Business Information')}</h2>
                 <div className="space-y-4">
                   <FormField label={t('settings.general.siteName', 'Business Name')}>
                     <Input 
                       name="site.name"
                       value={settings['site.name'] || ''}
                       onChange={handleInputChange}
+                      className="dark:bg-slate-800 dark:text-slate-200 dark:border-slate-700"
                     />
                   </FormField>
                   <FormField label={t('settings.general.sitePhone', 'Contact Phone')}>
@@ -175,218 +259,199 @@ const SettingsPage = () => {
                       name="site.phone"
                       value={settings['site.phone'] || ''}
                       onChange={handleInputChange}
+                      className="dark:bg-slate-800 dark:text-slate-200 dark:border-slate-700"
                     />
                   </FormField>
                 </div>
               </div>
 
-              <div className="pt-6 border-t border-cf-border">
-                <h2 className="text-lg font-medium text-cf-text mb-4">{t('settings.general.systemConfig', 'System Configuration')}</h2>
-                <div className="grid grid-cols-1 gap-y-4 gap-x-4 sm:grid-cols-2">
-                  <div className="sm:col-span-2">
-                    <FormField 
-                      label={t('settings.general.cdnUrl', 'CDN Domain (For Media Library)')}
-                      description={t('settings.general.cdnUrlDesc', 'This domain must have a CNAME pointing to your Cloudflare R2 bucket.')}
-                    >
-                      <Input 
-                        name="system.cdn_url"
-                        value={settings['system.cdn_url'] || ''}
-                        onChange={handleInputChange}
-                        placeholder="https://cdn.yourdomain.com"
-                      />
-                    </FormField>
+              <div className="pt-6 border-t border-cf-border dark:border-slate-800">
+                <h2 className="text-lg font-medium text-cf-text dark:text-slate-200 mb-4">{t('settings.general.logo', 'System Logo')} & {t('settings.general.favicon', 'Favicon')}</h2>
+                <div className="space-y-6">
+                  <div>
+                    <div className="flex items-center space-x-2 mb-2">
+                      <label className="block text-sm font-medium text-gray-700 dark:text-slate-300">{t('settings.general.logo', 'System Logo')}</label>
+                      <div className="relative group flex items-center">
+                        <HelpCircle size={14} className="text-gray-400 cursor-help" />
+                        <div className="absolute left-1/2 -translate-x-1/2 bottom-full mb-2 w-56 p-2 bg-gray-900 text-white text-xs rounded shadow-lg opacity-0 invisible group-hover:opacity-100 group-hover:visible transition-all z-10 text-center pointer-events-none">
+                          Logo chính của hệ thống. Kích thước khuyến nghị: 256x256px (tỷ lệ 1:1) hoặc 512x128px (tỷ lệ 4:1). Hỗ trợ SVG, PNG trong suốt.
+                          <div className="absolute left-1/2 -translate-x-1/2 top-full w-0 h-0 border-l-4 border-r-4 border-t-4 border-l-transparent border-r-transparent border-t-gray-900"></div>
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex items-center space-x-4">
+                      <div className="w-16 h-16 bg-gray-100 dark:bg-slate-800 rounded border border-gray-200 dark:border-slate-700 flex items-center justify-center overflow-hidden relative group">
+                        {isUploadingLogo ? (
+                          <div className="w-6 h-6 border-2 border-blue-500 border-t-transparent rounded-full animate-spin"></div>
+                        ) : settings['site.logo'] ? (
+                          <img src={`${cdnUrl.replace(/\/$/, '')}${settings['site.logo'].startsWith('/') ? '' : '/'}${settings['site.logo']}`} onError={(e) => { e.currentTarget.style.display = 'none'; }} className="w-full h-full object-contain p-1" />
+                        ) : (
+                          <img src="/logo.svg" alt="Logo" className="w-8 h-8 opacity-50" />
+                        )}
+                      </div>
+                      <input type="file" ref={logoInputRef} onChange={e => handleUploadImage(e, 'logo')} accept="image/*" className="hidden" />
+                      <button onClick={() => logoInputRef.current?.click()} className="bg-white dark:bg-slate-800 border border-gray-300 dark:border-slate-600 text-gray-700 dark:text-slate-300 px-4 py-2 rounded-md text-sm font-medium hover:bg-gray-50 dark:hover:bg-slate-700 transition-colors">
+                        {t('settings.general.uploadBtn', 'Upload Image')}
+                      </button>
+                    </div>
                   </div>
-                  <div className="sm:col-span-2">
-                    <div className="flex items-start justify-between p-4 border border-cf-border rounded-lg bg-gray-50/50">
-                      <div>
-                        <h3 className="text-sm font-medium text-gray-900">{t('settings.general.autoWebp', 'Auto Convert Images to WebP')}</h3>
-                        <p className="text-sm text-gray-500 mt-1">{t('settings.general.autoWebpDesc', 'Automatically convert uploaded images (jpg, png) to .webp format for faster loading.')}</p>
+                  <div>
+                    <div className="flex items-center space-x-2 mb-2">
+                      <label className="block text-sm font-medium text-gray-700 dark:text-slate-300">{t('settings.general.favicon', 'Favicon')}</label>
+                      <div className="relative group flex items-center">
+                        <HelpCircle size={14} className="text-gray-400 cursor-help" />
+                        <div className="absolute left-1/2 -translate-x-1/2 bottom-full mb-2 w-56 p-2 bg-gray-900 text-white text-xs rounded shadow-lg opacity-0 invisible group-hover:opacity-100 group-hover:visible transition-all z-10 text-center pointer-events-none">
+                          Biểu tượng nhỏ trên tab trình duyệt. Kích thước chuẩn: 32x32px hoặc 64x64px định dạng ICO hoặc PNG trong suốt.
+                          <div className="absolute left-1/2 -translate-x-1/2 top-full w-0 h-0 border-l-4 border-r-4 border-t-4 border-l-transparent border-r-transparent border-t-gray-900"></div>
+                        </div>
                       </div>
-                      <div className="ml-4 flex-shrink-0">
-                        <label className="relative inline-flex items-center cursor-pointer mt-1">
-                          <input type="checkbox" name="system.auto_webp" checked={settings['system.auto_webp'] === 'true' || settings['system.auto_webp'] === true} onChange={handleInputChange} className="sr-only peer" />
-                          <div className="w-11 h-6 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-blue-600"></div>
-                        </label>
+                    </div>
+                    <div className="flex items-center space-x-4">
+                      <div className="w-10 h-10 bg-gray-100 dark:bg-slate-800 rounded border border-gray-200 dark:border-slate-700 flex items-center justify-center overflow-hidden relative group">
+                        {isUploadingFavicon ? (
+                          <div className="w-4 h-4 border-2 border-blue-500 border-t-transparent rounded-full animate-spin"></div>
+                        ) : settings['site.favicon'] ? (
+                          <img src={`${cdnUrl.replace(/\/$/, '')}${settings['site.favicon'].startsWith('/') ? '' : '/'}${settings['site.favicon']}`} onError={(e) => { e.currentTarget.style.display = 'none'; }} className="w-full h-full object-contain p-1" />
+                        ) : (
+                          <img src="/favicon.svg" alt="Favicon" className="w-5 h-5 opacity-50" />
+                        )}
                       </div>
+                      <input type="file" ref={faviconInputRef} onChange={e => handleUploadImage(e, 'favicon')} accept="image/*" className="hidden" />
+                      <button onClick={() => faviconInputRef.current?.click()} className="bg-white dark:bg-slate-800 border border-gray-300 dark:border-slate-600 text-gray-700 dark:text-slate-300 px-4 py-2 rounded-md text-sm font-medium hover:bg-gray-50 dark:hover:bg-slate-700 transition-colors">
+                        {t('settings.general.uploadBtn', 'Upload Image')}
+                      </button>
                     </div>
                   </div>
                 </div>
               </div>
 
-              <div className="pt-6 border-t border-cf-border">
-                <h2 className="text-lg font-medium text-cf-text mb-4">{t('settings.general.regionAndLanguage', 'Region & Language')}</h2>
-                <div className="grid grid-cols-1 gap-y-4 gap-x-4 sm:grid-cols-2">
-                  <FormField label={t('settings.general.timezone', 'Timezone')}>
-                    <Select 
-                      name="site.timezone"
-                      value={settings['site.timezone'] || 'Asia/Ho_Chi_Minh (GMT+7)'}
-                      onChange={handleInputChange}
-                      className="w-full"
-                    >
-                      <option value="Asia/Ho_Chi_Minh (GMT+7)">Asia/Ho_Chi_Minh (GMT+7)</option>
-                      <option value="UTC">UTC</option>
-                    </Select>
-                  </FormField>
-                  <FormField label={t('settings.general.language', 'Default Language')}>
-                    <Select 
-                      name="site.language"
-                      value={settings['site.language'] || 'vi'}
-                      onChange={handleInputChange}
-                      className="w-full"
-                    >
-                      <option value="vi">{t('settings.general.languageVi', 'Tiếng Việt (vi)')}</option>
-                      <option value="en">{t('settings.general.languageEn', 'English - Int (en)')}</option>
-                      <option value="en-US">{t('settings.general.languageEnUS', 'English - US (en-US)')}</option>
-                      <option value="en-GB">{t('settings.general.languageEnGB', 'English - UK (en-GB)')}</option>
-                      <option value="es">{t('settings.general.languageEs', 'Español (es)')}</option>
-                      <option value="fr">{t('settings.general.languageFr', 'Français (fr)')}</option>
-                      <option value="de">{t('settings.general.languageDe', 'Deutsch (de)')}</option>
-                      <option value="id">{t('settings.general.languageId', 'Bahasa Indonesia (id)')}</option>
-                      <option value="th">{t('settings.general.languageTh', 'ไทย (th)')}</option>
-                      <option value="zh-CN">{t('settings.general.languageZhCN', '简体中文 (zh-CN)')}</option>
-                      <option value="zh-TW">{t('settings.general.languageZhTW', '繁體中文 (zh-TW)')}</option>
-                      <option value="ja">{t('settings.general.languageJa', '日本語 (ja)')}</option>
-                      <option value="ko">{t('settings.general.languageKo', '한국어 (ko)')}</option>
-                    </Select>
-                  </FormField>
-                  <FormField label={t('settings.general.currency', 'Default Currency')}>
-                    <Select 
-                      name="site.currency"
-                      value={settings['site.currency'] || 'VND'}
-                      onChange={handleInputChange}
-                      className="w-full"
-                    >
-                      <option value="VND">VND - Việt Nam Đồng</option>
-                      <option value="USD">USD - US Dollar</option>
-                    </Select>
-                  </FormField>
-                  <FormField label={t('settings.general.measurement', 'Measurement Unit')}>
-                    <Select 
-                      name="site.measurement"
-                      value={settings['site.measurement'] || 'kg'}
-                      onChange={handleInputChange}
-                      className="w-full"
-                    >
-                      <option value="kg">Kilogram (kg) & cm</option>
-                      <option value="lb">Pound (lb) & inch</option>
-                    </Select>
-                  </FormField>
+              <div className="pt-6 border-t border-cf-border dark:border-slate-800">
+                <div className="flex items-start justify-between">
+                  <div>
+                    <h3 className="text-base font-medium text-gray-900 dark:text-slate-200">{t('settings.general.maintenance', 'Maintenance Mode')}</h3>
+                    <p className="text-sm text-gray-500 dark:text-slate-400 mt-1">{t('settings.general.maintenanceDesc', 'When enabled, only Admins can access the system.')}</p>
+                  </div>
+                  <div className="ml-4">
+                    <label className="relative inline-flex items-center cursor-pointer">
+                      <input type="checkbox" name="site.maintenance" checked={settings['site.maintenance'] === 'true' || settings['site.maintenance'] === true} onChange={handleInputChange} className="sr-only peer" />
+                      <div className="w-11 h-6 bg-gray-200 dark:bg-slate-700 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-blue-600"></div>
+                    </label>
+                  </div>
                 </div>
               </div>
 
-              <div className="pt-6 border-t border-cf-border">
-                <h2 className="text-lg font-medium text-cf-text mb-4">{t('settings.general.formatOptions', 'Document Codes (Format)')}</h2>
-                <div className="grid grid-cols-1 gap-y-4 gap-x-4 sm:grid-cols-2">
-                  <FormField label={t('settings.general.orderPrefix', 'Order Prefix')}>
-                    <Input 
-                      name="format.order_prefix"
-                      value={settings['format.order_prefix'] || ''}
-                      onChange={handleInputChange}
-                      placeholder="ORD-"
-                    />
-                  </FormField>
-                  <FormField label={t('settings.general.invoicePrefix', 'Invoice Prefix')}>
-                    <Input 
-                      name="format.invoice_prefix"
-                      value={settings['format.invoice_prefix'] || ''}
-                      onChange={handleInputChange}
-                      placeholder="INV-"
-                    />
-                  </FormField>
-                </div>
-              </div>
             </div>
           ) : activeTab === 'languages' ? (
             <div className="max-w-2xl space-y-8 animate-in fade-in duration-300">
               <div>
-                <h2 className="text-lg font-medium text-cf-text mb-1">{t('settings.languages.title', 'Cấu hình Đa ngôn ngữ')}</h2>
-                <p className="text-sm text-gray-500 mb-6">{t('settings.languages.description', 'Lựa chọn các ngôn ngữ mà hệ thống của bạn sẽ hỗ trợ. Đánh dấu một ngôn ngữ làm mặc định.')}</p>
+                <h2 className="text-lg font-medium text-cf-text dark:text-slate-200 mb-1">{t('settings.languages.title', 'Region & Language')}</h2>
+                <p className="text-sm text-gray-500 dark:text-slate-400 mb-6">{t('settings.languages.description', 'Choose the timezone and languages your system will support.')}</p>
                 
-                <div className="space-y-4">
-                  {systemLanguages.map(lang => {
-                    const activeLanguages = settings['site.active_languages'] || [];
-                    const isChecked = activeLanguages.some((l: any) => l.code === lang.code);
-                    const isDefault = activeLanguages.some((l: any) => l.code === lang.code && l.is_default);
+                <div className="space-y-6">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <FormField label={t('settings.languages.timezone', 'Timezone')}>
+                      <Select 
+                        name="site.timezone"
+                        value={settings['site.timezone'] || Intl.DateTimeFormat().resolvedOptions().timeZone}
+                        onChange={handleInputChange}
+                        className="w-full dark:bg-slate-800 dark:text-slate-200 dark:border-slate-700"
+                      >
+                        {SORTED_TIMEZONES.map(tz => (
+                          <option key={tz} value={tz}>{formatTimezone(tz)}</option>
+                        ))}
+                      </Select>
+                    </FormField>
+                  </div>
 
-                    const handleCheck = (checked: boolean) => {
-                      let newActive = [...activeLanguages];
-                      if (checked) {
-                        // Add language
-                        newActive.push({ code: lang.code, is_default: newActive.length === 0 });
-                      } else {
-                        // Remove language
-                        newActive = newActive.filter((l: any) => l.code !== lang.code);
-                        // If we removed the default, make the first remaining one default
-                        if (isDefault && newActive.length > 0) {
-                          newActive[0].is_default = true;
-                        }
-                      }
-                      setSettings(prev => ({ ...prev, 'site.active_languages': newActive }));
-                    };
+                  <div className="pt-6 border-t border-cf-border dark:border-slate-800">
+                    <h3 className="text-sm font-medium text-gray-900 dark:text-slate-300 mb-4">{t('settings.languages.activeLanguages', 'Supported Languages')}</h3>
+                    <div className="space-y-4">
+                      {systemLanguages.map(lang => {
+                        const activeLanguages = settings['site.active_languages'] || [];
+                        const isChecked = activeLanguages.some((l: any) => l.code === lang.code);
+                        const isDefault = activeLanguages.some((l: any) => l.code === lang.code && l.is_default);
 
-                    const handleSetDefault = () => {
-                      const newActive = activeLanguages.map((l: any) => ({
-                        ...l,
-                        is_default: l.code === lang.code
-                      }));
-                      setSettings(prev => ({ ...prev, 'site.active_languages': newActive }));
-                    };
+                        const handleCheck = (checked: boolean) => {
+                          let newActive = [...activeLanguages];
+                          if (checked) {
+                            // Add language
+                            newActive.push({ code: lang.code, is_default: newActive.length === 0 });
+                          } else {
+                            // Remove language
+                            newActive = newActive.filter((l: any) => l.code !== lang.code);
+                            // If we removed the default, make the first remaining one default
+                            if (isDefault && newActive.length > 0) {
+                              newActive[0].is_default = true;
+                            }
+                          }
+                          setSettings(prev => ({ ...prev, 'site.active_languages': newActive }));
+                        };
 
-                    return (
-                      <div key={lang.code} className="flex items-center justify-between p-4 border border-cf-border rounded-lg bg-gray-50/50">
-                        <label className="flex items-center space-x-3 cursor-pointer">
-                          <input 
-                            type="checkbox" 
-                            className="w-4 h-4 text-blue-600 rounded border-gray-300 focus:ring-blue-500" 
-                            checked={isChecked}
-                            onChange={(e) => handleCheck(e.target.checked)}
-                          />
-                          <span className="text-sm font-medium text-gray-900">{lang.name} ({lang.code}) - {lang.nativeName}</span>
-                        </label>
-                        {isChecked && (
-                          <label className="flex items-center space-x-2 cursor-pointer text-sm">
-                            <input 
-                              type="radio" 
-                              name="default_language" 
-                              checked={isDefault}
-                              onChange={handleSetDefault}
-                              className="text-blue-600 focus:ring-blue-500"
-                            />
-                            <span className={isDefault ? "font-medium text-blue-600" : "text-gray-500"}>Mặc định</span>
-                          </label>
-                        )}
-                      </div>
-                    );
-                  })}
+                        const handleSetDefault = () => {
+                          const newActive = activeLanguages.map((l: any) => ({
+                            ...l,
+                            is_default: l.code === lang.code
+                          }));
+                          setSettings(prev => ({ ...prev, 'site.active_languages': newActive }));
+                        };
+
+                        return (
+                          <div key={lang.code} className="flex items-center justify-between p-4 border border-cf-border dark:border-slate-800 rounded-lg bg-gray-50/50 dark:bg-slate-800/50">
+                            <label className="flex items-center space-x-3 cursor-pointer">
+                              <input 
+                                type="checkbox" 
+                                className="w-4 h-4 text-blue-600 rounded border-gray-300 dark:border-slate-600 dark:bg-slate-700 focus:ring-blue-500" 
+                                checked={isChecked}
+                                onChange={(e) => handleCheck(e.target.checked)}
+                              />
+                              <span className="text-sm font-medium text-gray-900 dark:text-slate-200">{lang.name} ({lang.code}) - {lang.nativeName}</span>
+                            </label>
+                            {isChecked && (
+                              <label className="flex items-center space-x-2 cursor-pointer text-sm">
+                                <input 
+                                  type="radio" 
+                                  name="default_language" 
+                                  checked={isDefault}
+                                  onChange={handleSetDefault}
+                                  className="text-blue-600 focus:ring-blue-500"
+                                />
+                                <span className={isDefault ? "font-medium text-blue-600 dark:text-blue-400" : "text-gray-500 dark:text-slate-400"}>{t('settings.languages.setDefault', 'Default')}</span>
+                              </label>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
                 </div>
               </div>
             </div>
           ) : activeTab === 'security' ? (
             <div className="max-w-2xl space-y-8 animate-in fade-in duration-300">
               <div>
-                <h2 className="text-lg font-medium text-cf-text mb-1">{t('settings.security.title', 'System Security')}</h2>
+                <h2 className="text-lg font-medium text-cf-text dark:text-slate-200 mb-1">{t('settings.security.title', 'System Security')}</h2>
                 <div className="space-y-6 mt-6">
                   <div className="flex items-start justify-between">
                     <div>
-                      <h3 className="text-sm font-medium text-gray-900">{t('settings.security.require2fa', 'Require 2-Factor Authentication (2FA)')}</h3>
-                      <p className="text-sm text-gray-500 mt-1">{t('settings.security.require2faDesc', 'Force all employees to set up and use 2FA when logging in.')}</p>
+                      <h3 className="text-sm font-medium text-gray-900 dark:text-slate-200">{t('settings.security.require2fa', 'Require 2-Factor Authentication (2FA)')}</h3>
+                      <p className="text-sm text-gray-500 dark:text-slate-400 mt-1">{t('settings.security.require2faDesc', 'Force all employees to set up and use 2FA when logging in.')}</p>
                     </div>
                     <div className="ml-4">
                       <label className="relative inline-flex items-center cursor-pointer">
                         <input type="checkbox" name="security.require_2fa" checked={settings['security.require_2fa'] === 'true' || settings['security.require_2fa'] === true} onChange={handleInputChange} className="sr-only peer" />
-                        <div className="w-11 h-6 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-blue-600"></div>
+                        <div className="w-11 h-6 bg-gray-200 dark:bg-slate-700 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-blue-600"></div>
                       </label>
                     </div>
                   </div>
 
-                  <div className="pt-6 border-t border-cf-border">
-                    <h3 className="text-sm font-medium text-gray-900">{t('settings.security.passwordPolicy', 'Password Policy')}</h3>
-                    <p className="text-sm text-gray-500 mt-1 mb-4">{t('settings.security.passwordPolicyDesc', 'Define password complexity requirements for all accounts.')}</p>
+                  <div className="pt-6 border-t border-cf-border dark:border-slate-800">
+                    <h3 className="text-sm font-medium text-gray-900 dark:text-slate-200">{t('settings.security.passwordPolicy', 'Password Policy')}</h3>
+                    <p className="text-sm text-gray-500 dark:text-slate-400 mt-1 mb-4">{t('settings.security.passwordPolicyDesc', 'Define password complexity requirements for all accounts.')}</p>
                     <Select 
                       name="security.password_policy"
                       value={settings['security.password_policy'] || 'medium'}
                       onChange={handleInputChange}
-                      className="w-full"
+                      className="w-full dark:bg-slate-800 dark:text-slate-200 dark:border-slate-700"
                     >
                       <option value="low">{t('settings.security.policyLow', 'Low (Minimum 6 characters)')}</option>
                       <option value="medium">{t('settings.security.policyMedium', 'Medium (Minimum 8 characters, with numbers)')}</option>
@@ -399,91 +464,44 @@ const SettingsPage = () => {
           ) : activeTab === 'notifications' ? (
             <div className="max-w-2xl space-y-8 animate-in fade-in duration-300">
               <div>
-                <h2 className="text-lg font-medium text-cf-text mb-1">{t('settings.notifications.title', 'Notification Channels')}</h2>
-                <p className="text-sm text-gray-500 mb-6">{t('settings.notifications.description', 'Configure how the system sends notifications to the Admin team.')}</p>
+                <h2 className="text-lg font-medium text-cf-text dark:text-slate-200 mb-1">{t('settings.notifications.title', 'Notification Channels')}</h2>
+                <p className="text-sm text-gray-500 dark:text-slate-400 mb-6">{t('settings.notifications.description', 'Configure how the system sends notifications to the Admin team.')}</p>
                 
                 <div className="space-y-4">
                   <label className="flex items-center space-x-3">
-                    <input type="checkbox" className="w-4 h-4 text-blue-600 rounded border-gray-300 focus:ring-blue-500" defaultChecked />
-                    <span className="text-sm text-gray-700">{t('settings.notifications.email', 'Receive via Email')}</span>
+                    <input type="checkbox" className="w-4 h-4 text-blue-600 rounded border-gray-300 dark:border-slate-600 dark:bg-slate-700 focus:ring-blue-500" defaultChecked />
+                    <span className="text-sm text-gray-700 dark:text-slate-300">{t('settings.notifications.email', 'Receive via Email')}</span>
                   </label>
                   <label className="flex items-center space-x-3">
-                    <input type="checkbox" className="w-4 h-4 text-blue-600 rounded border-gray-300 focus:ring-blue-500" defaultChecked />
-                    <span className="text-sm text-gray-700">{t('settings.notifications.inApp', 'Receive via App (Web Push)')}</span>
+                    <input type="checkbox" className="w-4 h-4 text-blue-600 rounded border-gray-300 dark:border-slate-600 dark:bg-slate-700 focus:ring-blue-500" defaultChecked />
+                    <span className="text-sm text-gray-700 dark:text-slate-300">{t('settings.notifications.inApp', 'Receive via App (Web Push)')}</span>
                   </label>
                   <label className="flex items-center space-x-3 opacity-60">
-                    <input type="checkbox" disabled className="w-4 h-4 text-blue-600 rounded border-gray-300 focus:ring-blue-500" />
-                    <span className="text-sm text-gray-700">{t('settings.notifications.zalo', 'Receive via Zalo ZNS (In development)')}</span>
+                    <input type="checkbox" disabled className="w-4 h-4 text-blue-600 rounded border-gray-300 dark:border-slate-600 dark:bg-slate-700 focus:ring-blue-500" />
+                    <span className="text-sm text-gray-700 dark:text-slate-300">{t('settings.notifications.zalo', 'Receive via Zalo ZNS (In development)')}</span>
                   </label>
                 </div>
               </div>
               
-              <div className="pt-6 border-t border-cf-border">
-                <h3 className="text-sm font-medium text-gray-900 mb-4">{t('settings.notifications.events', 'Trigger Events')}</h3>
+              <div className="pt-6 border-t border-cf-border dark:border-slate-800">
+                <h3 className="text-sm font-medium text-gray-900 dark:text-slate-200 mb-4">{t('settings.notifications.events', 'Trigger Events')}</h3>
                 <div className="space-y-4">
                   <label className="flex items-center space-x-3">
-                    <input type="checkbox" className="w-4 h-4 text-blue-600 rounded border-gray-300 focus:ring-blue-500" defaultChecked />
-                    <span className="text-sm text-gray-700">{t('settings.notifications.onNewOrder', 'On new order')}</span>
+                    <input type="checkbox" className="w-4 h-4 text-blue-600 rounded border-gray-300 dark:border-slate-600 dark:bg-slate-700 focus:ring-blue-500" defaultChecked />
+                    <span className="text-sm text-gray-700 dark:text-slate-300">{t('settings.notifications.onNewOrder', 'On new order')}</span>
                   </label>
                   <label className="flex items-center space-x-3">
-                    <input type="checkbox" className="w-4 h-4 text-blue-600 rounded border-gray-300 focus:ring-blue-500" defaultChecked />
-                    <span className="text-sm text-gray-700">{t('settings.notifications.onNewUser', 'On new user registration')}</span>
+                    <input type="checkbox" className="w-4 h-4 text-blue-600 rounded border-gray-300 dark:border-slate-600 dark:bg-slate-700 focus:ring-blue-500" defaultChecked />
+                    <span className="text-sm text-gray-700 dark:text-slate-300">{t('settings.notifications.onNewUser', 'On new user registration')}</span>
                   </label>
                 </div>
-              </div>
-            </div>
-          ) : activeTab === 'appearance' ? (
-            <div className="max-w-2xl space-y-8 animate-in fade-in duration-300">
-              <div>
-                <h2 className="text-lg font-medium text-cf-text mb-1">{t('settings.appearance.title', 'ERP Appearance')}</h2>
-                <p className="text-sm text-gray-500 mb-6">{t('settings.appearance.description', 'Configure internal brand identity for the ERP.')}</p>
-
-                {isFreePlan ? (
-                  <div className="bg-amber-50 border border-amber-200 rounded-lg p-5 flex items-start space-x-4">
-                    <div className="flex-shrink-0">
-                      <ShieldAlert className="w-6 h-6 text-amber-500" />
-                    </div>
-                    <div>
-                      <h3 className="text-sm font-medium text-amber-800">{t('settings.appearance.freePlanNotice', 'Feature only available on Webbi Pro plan')}</h3>
-                      <p className="text-sm text-amber-700 mt-1 mb-4">{t('settings.appearance.freePlanDesc', 'To change Logo and Favicon, please upgrade to the Webbi Pro plan.')}</p>
-                      <button className="text-sm bg-white border border-amber-300 text-amber-800 px-4 py-1.5 rounded font-medium hover:bg-amber-100 transition-colors">
-                        {t('settings.appearance.upgradeBtn', 'Upgrade now')}
-                      </button>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="space-y-6">
-                    <div>
-                      <label className="block text-sm font-medium text-gray-700 mb-2">{t('settings.appearance.logo', 'System Logo')}</label>
-                      <div className="flex items-center space-x-4">
-                        <div className="w-16 h-16 bg-gray-100 rounded border border-gray-200 flex items-center justify-center overflow-hidden">
-                          <img src="/logo.svg" alt="Logo" className="w-8 h-8" />
-                        </div>
-                        <button className="bg-white border border-gray-300 text-gray-700 px-4 py-2 rounded-md text-sm font-medium hover:bg-gray-50 transition-colors">
-                          {t('settings.appearance.uploadBtn', 'Upload Image')}
-                        </button>
-                      </div>
-                    </div>
-                    <div>
-                      <label className="block text-sm font-medium text-gray-700 mb-2">{t('settings.appearance.favicon', 'Favicon')}</label>
-                      <div className="flex items-center space-x-4">
-                        <div className="w-10 h-10 bg-gray-100 rounded border border-gray-200 flex items-center justify-center overflow-hidden">
-                          <img src="/favicon.svg" alt="Favicon" className="w-5 h-5" />
-                        </div>
-                        <button className="bg-white border border-gray-300 text-gray-700 px-4 py-2 rounded-md text-sm font-medium hover:bg-gray-50 transition-colors">
-                          {t('settings.appearance.uploadBtn', 'Upload Image')}
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                )}
               </div>
             </div>
           ) : activeTab === 'email' ? (
             <div className="max-w-2xl space-y-8 animate-in fade-in duration-300">
               <div>
-                <h2 className="text-lg font-medium text-cf-text mb-1">{t('settings.email.title', 'Email Configuration (SMTP)')}</h2>
-                <p className="text-sm text-gray-500 mb-6">{t('settings.email.description', 'Configure the mail server for the system to send internal notification emails.')}</p>
+                <h2 className="text-lg font-medium text-cf-text dark:text-slate-200 mb-1">{t('settings.email.title', 'Email Configuration (SMTP)')}</h2>
+                <p className="text-sm text-gray-500 dark:text-slate-400 mb-6">{t('settings.email.description', 'Configure the mail server for the system to send internal notification emails.')}</p>
 
                 <div className="grid grid-cols-1 gap-y-4 gap-x-4 sm:grid-cols-2 mb-6">
                   <div className="sm:col-span-2">
@@ -493,6 +511,7 @@ const SettingsPage = () => {
                         value={settings['smtp.host'] || ''}
                         onChange={handleInputChange}
                         placeholder="smtp.gmail.com"
+                        className="dark:bg-slate-800 dark:text-slate-200 dark:border-slate-700"
                       />
                     </FormField>
                   </div>
@@ -502,6 +521,7 @@ const SettingsPage = () => {
                         name="smtp.port"
                         value={settings['smtp.port'] || '587'}
                         onChange={handleInputChange}
+                        className="dark:bg-slate-800 dark:text-slate-200 dark:border-slate-700"
                       />
                     </FormField>
                   </div>
@@ -513,6 +533,7 @@ const SettingsPage = () => {
                         value={settings['smtp.from'] || ''}
                         onChange={handleInputChange}
                         placeholder="no-reply@domain.com"
+                        className="dark:bg-slate-800 dark:text-slate-200 dark:border-slate-700"
                       />
                     </FormField>
                   </div>
@@ -522,6 +543,7 @@ const SettingsPage = () => {
                         name="smtp.user"
                         value={settings['smtp.user'] || ''}
                         onChange={handleInputChange}
+                        className="dark:bg-slate-800 dark:text-slate-200 dark:border-slate-700"
                       />
                     </FormField>
                   </div>
@@ -532,19 +554,20 @@ const SettingsPage = () => {
                         name="smtp.pass"
                         value={settings['smtp.pass'] || ''}
                         onChange={handleInputChange}
+                        className="dark:bg-slate-800 dark:text-slate-200 dark:border-slate-700"
                       />
                     </FormField>
                   </div>
                 </div>
 
-                <div className="bg-gradient-to-r from-blue-50 to-indigo-50 border border-blue-100 rounded-lg p-5 mt-8">
+                <div className="bg-gradient-to-r from-blue-50 to-indigo-50 dark:from-blue-900/20 dark:to-indigo-900/20 border border-blue-100 dark:border-blue-800/30 rounded-lg p-5 mt-8">
                   <div className="flex items-start">
                     <div className="flex-shrink-0 mt-1">
-                      <Mail className="w-6 h-6 text-blue-600" />
+                      <Mail className="w-6 h-6 text-blue-600 dark:text-blue-400" />
                     </div>
                     <div className="ml-4">
-                      <h3 className="text-sm font-medium text-blue-900">{t('settings.email.upsellBanner', 'Need to send bulk Email Marketing?')}</h3>
-                      <p className="text-sm text-blue-800 mt-1 mb-4">{t('settings.email.upsellDesc', 'Explore the professional Mailer App in the App Store with bulk templates and detailed statistics.')}</p>
+                      <h3 className="text-sm font-medium text-blue-900 dark:text-blue-300">{t('settings.email.upsellBanner', 'Need to send bulk Email Marketing?')}</h3>
+                      <p className="text-sm text-blue-800 dark:text-blue-400/80 mt-1 mb-4">{t('settings.email.upsellDesc', 'Explore the professional Mailer App in the App Store with bulk templates and detailed statistics.')}</p>
                       <button className="text-sm bg-blue-600 text-white px-4 py-1.5 rounded font-medium hover:bg-blue-700 transition-colors shadow-sm">
                         {t('settings.email.exploreApps', 'Explore App Store')}
                       </button>
@@ -552,6 +575,34 @@ const SettingsPage = () => {
                   </div>
                 </div>
 
+              </div>
+            </div>
+          ) : activeTab === 'integrations' ? (
+            <div className="max-w-2xl space-y-8 animate-in fade-in duration-300">
+              <div>
+                <h2 className="text-lg font-medium text-cf-text dark:text-slate-200 mb-1">{t('settings.integrations.cloudflare.title', 'Cloudflare Integration')}</h2>
+                <p className="text-sm text-gray-500 dark:text-slate-400 mb-6">{t('settings.integrations.cloudflare.description', 'Configure Cloudflare API credentials to fetch analytics and usage data.')}</p>
+                <div className="space-y-4">
+                  <FormField label={t('settings.integrations.cloudflare.accountId', 'Cloudflare Account ID')}>
+                    <Input 
+                      name="cloudflare.accountId"
+                      value={settings['cloudflare.accountId'] || ''}
+                      onChange={handleInputChange}
+                      placeholder="Enter Account ID"
+                      className="w-full"
+                    />
+                  </FormField>
+                  <FormField label={t('settings.integrations.cloudflare.apiToken', 'Cloudflare API Token')}>
+                    <Input 
+                      name="cloudflare.apiToken"
+                      type="password"
+                      value={settings['cloudflare.apiToken'] || ''}
+                      onChange={handleInputChange}
+                      placeholder="Enter API Token (needs Analytics Read permissions)"
+                      className="w-full"
+                    />
+                  </FormField>
+                </div>
               </div>
             </div>
           ) : null}

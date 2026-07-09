@@ -27,6 +27,7 @@
   "dependencies": {
     "hono": "^4.2.0",
     "ulidx": "^2.4.1",
+    "xlsx": "^0.18.5",
     "zod": "^3.23.8"
   },
   "devDependencies": {

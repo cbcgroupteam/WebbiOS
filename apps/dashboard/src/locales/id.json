@@ -584,5 +584,32 @@
       "confirmPassword": "Konfirmasi Kata Sandi",
       "update": "Perbarui"
     }
+  },
+  "login": {
+    "welcomeBack": "Selamat datang kembali",
+    "subtitle": "Platform pertumbuhan bisnis generasi berikutnya",
+    "email": "Email",
+    "password": "Kata sandi",
+    "rememberMe": "Ingat saya",
+    "forgotPassword": "Lupa kata sandi?",
+    "signIn": "Masuk",
+    "processing": "Memproses...",
+    "failed": "Gagal masuk. Silakan periksa kredensial Anda dan coba lagi.",
+    "heroTitle1": "Rasakan",
+    "heroTitle2": "ekosistem premium",
+    "heroSubtitle": "WebbiOS menggabungkan kekuatan Cloudflare dan desain modern untuk memberikan solusi manajemen perusahaan yang komprehensif.",
+    "feature1": {
+      "title": "Identitas Aman",
+      "desc": "WebbiOS adalah sistem manajemen terpusat untuk pelanggan perusahaan, memastikan data selalu terenkripsi penuh dan aman maksimal."
+    },
+    "feature2": {
+      "title": "Kecepatan Tak Tertandingi",
+      "desc": "Disebarkan sepenuhnya pada infrastruktur Edge global Cloudflare, memberikan pengalaman yang lancar dengan latensi nol di mana saja."
+    },
+    "feature3": {
+      "title": "Ekosistem yang Dapat Diperluas",
+      "desc": "Instal aplikasi tambahan dengan mudah dari pasar aplikasi WebbiOS untuk memperluas kemampuan manajemen perusahaan Anda."
+    },
+    "explore": "Jelajahi ekosistem"
   }
 }

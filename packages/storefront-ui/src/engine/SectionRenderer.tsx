@@ -9,6 +9,7 @@ import { Footer } from '../components/sections/Footer';
 import { Blog } from '../components/sections/Blog';
 import { BlogPost } from '../components/sections/BlogPost';
 import { ImageSection } from '../components/sections/ImageSection';
+import { WikiLayout } from '../components/sections/WikiLayout';
 
 // We will map section types to components here
 const sectionRegistry: Record<string, React.ComponentType<any>> = {
@@ -20,6 +21,7 @@ const sectionRegistry: Record<string, React.ComponentType<any>> = {
   blog: Blog,
   'blog-post': BlogPost,
   image: ImageSection,
+  'wiki-layout': WikiLayout,
 };
 
 export function registerSection(type: string, component: React.ComponentType<any>) {

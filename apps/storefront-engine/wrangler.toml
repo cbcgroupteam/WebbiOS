@@ -18,3 +18,7 @@ id = "a97c87f45d53428aac9e66738a9bfc9f"
 [[r2_buckets]]
 binding = "STORAGE"
 bucket_name = "webbios-platform"
+
+[[services]]
+binding = "CORE_API"
+service = "webbios-api-webbios-platform"

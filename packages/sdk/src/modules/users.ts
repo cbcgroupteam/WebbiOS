@@ -24,6 +24,10 @@ export class UsersModule {
     return this.client.get(`/users?${query.toString()}`);
   }
 
+  async get(id: string): Promise<{ data: User }> {
+    return this.client.get(`/users/${id}`);
+  }
+
   async getPermissions(id: string): Promise<{ data: string[] }> {
     return this.client.get(`/users/${id}/permissions`);
   }

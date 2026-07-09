@@ -3,9 +3,10 @@ import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as LucideIcons from 'lucide-react';
 import { Search, ChevronRight, ChevronDown, Menu, HelpCircle, User, PanelLeftClose, PanelLeftOpen, Bell, LogOut, Settings as SettingsIcon, Sparkles, Globe, Check } from 'lucide-react';
-import { Breadcrumb } from '@webbios/ui';
+import { Breadcrumb, useTheme } from '@webbios/ui';
 import { useNavigate, useLocation } from 'react-router-dom';
-import { useAuth } from '../App';
+import { useAuth, PublicSettingsContext } from '../App';
+import { useContext } from 'react';
 import { webbios } from '../api';
 import { useEffect } from 'react';
 import { useUpdateChecker } from '../hooks/useUpdateChecker';
@@ -34,19 +35,28 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
   const navigate = useNavigate();
   const location = useLocation();
   const { user, permissions, logout } = useAuth();
+  const { theme, setTheme } = useTheme();
   const { hasUpdate } = useUpdateChecker();
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
   const [isHoverExpanded, setIsHoverExpanded] = useState(false);
   const [isUserMenuOpen, setIsUserMenuOpen] = useState(false);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [isCmdOpen, setCmdOpen] = useState(false);
+  const [isNotificationsOpen, setIsNotificationsOpen] = useState(false);
+  const [notificationTab, setNotificationTab] = useState<'system' | 'internal'>('system');
+  const [sysNotifs, setSysNotifs] = useState<any[]>([]);
+  const [intNotifs, setIntNotifs] = useState<any[]>([]);
   const [isMobile, setIsMobile] = useState(window.innerWidth < 768);
   const [cdnUrl, setCdnUrl] = useState('https://cdn.webbios.dev');
   const [displayTimezone, setDisplayTimezone] = useState(localStorage.getItem('displayTimezone') || 'Local');
   const [activeLanguages, setActiveLanguages] = useState<any[]>([
     { code: 'vi', name: 'Tiếng Việt' },
+    { code: 'vi', name: 'Tiếng Việt' },
     { code: 'en', name: 'English' }
   ]);
+  const publicSettings = useContext(PublicSettingsContext);
+  const siteName = publicSettings?.['site.name'] || 'WebbiOS';
+  const siteLogo = publicSettings?.['site.logo'] ? `${cdnUrl.replace(/\/$/, '')}${publicSettings['site.logo'].startsWith('/') ? '' : '/'}${publicSettings['site.logo']}` : '/favicon.svg';
 
   useEffect(() => {
     Promise.all([
@@ -58,11 +68,11 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
         if (url.startsWith('"')) url = JSON.parse(url);
         setCdnUrl(url);
       }
-      
+
       if (settings['site.active_languages']) {
         let activeLangs = settings['site.active_languages'];
         if (typeof activeLangs === 'string') {
-          try { activeLangs = JSON.parse(activeLangs); } catch(e) {}
+          try { activeLangs = JSON.parse(activeLangs); } catch (e) { }
         }
         if (Array.isArray(activeLangs) && activeLangs.length > 0) {
           const mappedLangs = activeLangs.map((al: any) => {
@@ -117,6 +127,13 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
     return () => window.removeEventListener('menusUpdated', handleUpdate);
   }, [user]);
 
+  useEffect(() => {
+    if (user) {
+      webbios.notifications.getSystem().then(res => setSysNotifs(res.data || [])).catch(console.error);
+      webbios.notifications.getInternal().then(res => setIntNotifs(res.data || [])).catch(console.error);
+    }
+  }, [user]);
+
   const effectivelyCollapsed = isSidebarCollapsed && !isHoverExpanded;
 
 
@@ -141,7 +158,7 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
 
     // Determine localized label
     const currentLang = i18n.language; // 'en' or 'vi'
-    
+
     let translationsObj: any = apiItem.translations;
     if (typeof translationsObj === 'string') {
       try {
@@ -150,7 +167,7 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
         translationsObj = {};
       }
     }
-    
+
     const localizedLabel = translationsObj?.[currentLang] || apiItem.label || apiItem.title;
 
     const isCategory = apiItem.isCategory === true || apiItem.isCategory === 1 || apiItem.is_category === true || apiItem.is_category === 1 || false;
@@ -207,10 +224,10 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
     const isActive = item.path ? location.pathname === item.path : item.isActive;
 
     const activeStyle = isActive && !effectivelyCollapsed
-      ? 'bg-[#f3f4f6] text-[#1f2937]'
+      ? 'bg-[#f3f4f6] text-[#1f2937] dark:bg-slate-800 dark:text-slate-200'
       : effectivelyCollapsed && isActive
-        ? 'text-[#6b7280] bg-transparent'
-        : 'text-[#6b7280] hover:bg-[#f9fafb] hover:text-[#1f2937]';
+        ? 'text-[#6b7280] bg-transparent dark:text-slate-200'
+        : 'text-[#6b7280] hover:bg-[#f9fafb] hover:text-[#1f2937] dark:hover:bg-slate-800 dark:hover:text-slate-200';
 
     const paddingClass = level === 0 ? 'px-3' : 'pl-2 pr-3';
 
@@ -254,28 +271,28 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
     const traverse = (menu: MenuItemType[], currentPath: MenuItemType[]): MenuItemType[] | null => {
       for (const item of menu) {
         if (item.path === location.pathname) {
-            return [...currentPath, item];
+          return [...currentPath, item];
         }
         if (item.children && item.children.length > 0) {
-            const found = traverse(item.children, [...currentPath, item]);
-            if (found) return found;
+          const found = traverse(item.children, [...currentPath, item]);
+          if (found) return found;
         }
       }
       return null;
     }
     const foundPath = traverse(menuData, []);
-    
+
     if (foundPath) {
-       return foundPath.map(p => ({ label: p.label, href: p.path }));
+      return foundPath.map(p => ({ label: p.label, href: p.path }));
     }
-    return [{ label: "WebbiOS", href: "/" }];
+    return [{ label: siteName, href: "/" }];
   };
 
   return (
-    <div className="flex h-screen w-full bg-background font-sans text-cf-text">
+    <div className="flex h-screen w-full bg-background font-sans text-cf-text dark:bg-slate-950 dark:text-slate-200">
       {/* Mobile Sidebar Overlay */}
       {isMobile && isMobileMenuOpen && (
-        <div 
+        <div
           className="fixed inset-0 bg-black/50 z-40"
           onClick={() => setIsMobileMenuOpen(false)}
         />
@@ -285,29 +302,31 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
       <aside
         onMouseEnter={() => { if (isSidebarCollapsed && !isMobile) setIsHoverExpanded(true); }}
         onMouseLeave={() => { if (isSidebarCollapsed && !isMobile) setIsHoverExpanded(false); }}
-        className={`bg-surface border-r border-cf-border flex-col flex-shrink-0 transition-all duration-300 h-full 
+        className={`bg-surface border-r border-cf-border flex-col flex-shrink-0 transition-all duration-300 h-full dark:bg-slate-900 dark:border-slate-800 
           ${isMobile ? 'absolute z-50' : 'relative z-20'}
           ${isMobile ? (isMobileMenuOpen ? 'flex w-64 translate-x-0' : 'hidden -translate-x-full') : 'flex'} 
           ${effectivelyCollapsed && !isMobile ? 'w-[56px]' : 'w-64'}`}
       >
-        <div className="p-4 border-b border-cf-border flex items-center justify-center h-14">
+        <div className="p-4 border-b border-cf-border flex items-center justify-center h-14 dark:border-slate-800">
           <div className="flex items-center space-x-3 w-full justify-center">
-            <div className="flex-shrink-0">
-              <img src="/favicon.svg" alt="WebbiOS" width={28} height={28} />
-            </div>
-            {!effectivelyCollapsed && (
-              <div className="truncate text-sm font-medium text-cf-gray-text flex-1">
-                WebbiOS
+            <button onClick={() => navigate('/')} className="flex items-center space-x-3 w-full hover:opacity-80 transition-opacity">
+              <div className="flex-shrink-0">
+                <img src={siteLogo} alt={siteName} width={28} height={28} className="object-contain max-h-[28px]" onError={(e) => { e.currentTarget.src = '/favicon.svg'; }} />
               </div>
-            )}
+              {!effectivelyCollapsed && (
+                <div className="truncate text-sm font-medium text-cf-text dark:text-white flex-1 text-left max-w-[20ch]" title={siteName}>
+                  {siteName}
+                </div>
+              )}
+            </button>
           </div>
         </div>
 
         <nav className="flex-1 overflow-y-auto px-3 pb-4 thin-scrollbar">
           <div className="pt-3 pb-2">
-            <button 
+            <button
               onClick={() => setCmdOpen(true)}
-              className={`w-full flex items-center space-x-2 bg-surface border border-cf-border rounded-md px-3 py-1.5 text-[#6b7280] text-sm hover:bg-gray-50 transition-colors ${effectivelyCollapsed ? 'justify-center !px-0 bg-transparent border-transparent hover:bg-cf-hover' : ''}`}
+              className={`w-full flex items-center space-x-2 bg-surface border border-cf-border rounded-md px-3 py-1.5 text-[#6b7280] text-sm hover:bg-gray-50 transition-colors dark:bg-slate-800 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-700 ${effectivelyCollapsed ? 'justify-center !px-0 bg-transparent border-transparent hover:bg-cf-hover dark:hover:bg-slate-800' : ''}`}
             >
               <Search size={16} strokeWidth={1.5} className="text-[#6b7280] flex-shrink-0" />
               {!effectivelyCollapsed && (
@@ -315,7 +334,7 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
                   <span className="flex-1 truncate text-left text-gray-500">{t('sidebar.quickSearch') || 'Quick Search...'}</span>
                   <span className="text-xs flex items-center space-x-1 text-gray-400 flex-shrink-0">
                     <span>Ctrl</span>
-                    <span className="text-cf-text font-medium border border-cf-border rounded px-1.5 py-0.5 bg-background shadow-sm">K</span>
+                    <span className="text-cf-text font-medium border border-cf-border rounded px-1.5 py-0.5 bg-background shadow-sm dark:bg-slate-800 dark:border-slate-700 dark:text-slate-300">K</span>
                   </span>
                 </>
               )}
@@ -328,7 +347,7 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
         </nav>
 
         {/* Collapse Button */}
-        <div className="p-3 border-t border-cf-border">
+        <div className="p-3 border-t border-cf-border dark:border-slate-800">
           <button
             onClick={() => {
               setIsSidebarCollapsed(!isSidebarCollapsed);
@@ -344,10 +363,10 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
       </aside>
 
       {/* Main Content */}
-      <main className="flex-1 flex flex-col overflow-hidden min-w-0 bg-[#f9fafb]">
-        <header className="h-14 bg-surface border-b border-cf-border flex items-center justify-between px-4 lg:px-6">
+      <main className="flex-1 flex flex-col overflow-hidden min-w-0 bg-[#f9fafb] dark:bg-slate-950">
+        <header className="h-14 bg-surface border-b border-cf-border dark:bg-slate-900 dark:border-slate-800 flex items-center justify-between px-4 lg:px-6">
           <div className="flex items-center space-x-4">
-            <button 
+            <button
               className="md:hidden text-cf-gray-text"
               onClick={() => setIsMobileMenuOpen(true)}
             >
@@ -359,28 +378,106 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
           </div>
 
           <div className="flex items-center space-x-4 text-sm font-medium">
-            <button className="flex items-center space-x-2 text-cf-gray-text hover:text-cf-text">
+            <button
+              onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
+              className="flex items-center justify-center p-2 rounded-md text-cf-gray-text hover:text-blue-600 hover:bg-blue-50 dark:hover:text-blue-400 dark:hover:bg-slate-800 transition-colors"
+              title={theme === 'dark' ? "Sáng" : "Tối"}
+            >
+              {theme === 'dark' ? <LucideIcons.Sun size={18} /> : <LucideIcons.Moon size={18} />}
+            </button>
+            <button className="flex items-center space-x-2 text-cf-gray-text hover:text-blue-600 dark:hover:text-blue-400 transition-colors">
               <Sparkles size={16} strokeWidth={1.5} />
               <span>{t('header.askAI')}</span>
             </button>
-            <button className="flex items-center space-x-2 text-cf-gray-text hover:text-cf-text">
+            <button className="flex items-center space-x-2 text-cf-gray-text hover:text-blue-600 dark:hover:text-blue-400 transition-colors">
               <HelpCircle size={16} strokeWidth={1.5} />
               <span>{t('header.support')}</span>
             </button>
-            <button 
-              onClick={() => navigate('/webbios/updates')}
-              className="flex items-center space-x-2 text-cf-gray-text hover:text-cf-text relative"
-            >
-              <Bell size={20} strokeWidth={1.5} />
-              {hasUpdate && (
-                <span className="absolute -top-1 left-2.5 w-2 h-2 bg-red-500 rounded-full border-2 border-surface"></span>
+            <div className="relative">
+              <button
+                onClick={() => setIsNotificationsOpen(!isNotificationsOpen)}
+                className="flex items-center space-x-2 text-cf-gray-text hover:text-blue-600 dark:hover:text-blue-400 relative focus:outline-none transition-colors"
+              >
+                <Bell size={20} strokeWidth={1.5} />
+                {(sysNotifs.some(n => !n.isRead) || intNotifs.some(n => !n.isRead)) && (
+                  <span className="absolute -top-1 left-2.5 w-2 h-2 bg-red-500 rounded-full border-2 border-surface dark:border-slate-900"></span>
+                )}
+                <span className="hidden sm:inline">{t('header.notifications')}</span>
+              </button>
+
+              {isNotificationsOpen && (
+                <>
+                  <div className="fixed inset-0 z-40" onClick={() => setIsNotificationsOpen(false)}></div>
+                  <div className="absolute right-0 mt-2 w-80 bg-surface border border-cf-border rounded-lg shadow-lg z-50 animate-in fade-in slide-in-from-top-2 duration-200 dark:bg-slate-900 dark:border-slate-800">
+                    <div className="px-4 py-3 border-b border-cf-border flex justify-between items-center rounded-t-lg bg-gray-50/50 dark:bg-slate-800/50 dark:border-slate-800">
+                      <h3 className="font-semibold text-cf-text dark:text-slate-200">{t('notifications.title')}</h3>
+                    </div>
+
+                    <div className="flex border-b border-cf-border dark:border-slate-800">
+                      <button
+                        className={`flex-1 py-2 text-sm text-center font-medium ${notificationTab === 'system' ? 'text-blue-600 border-b-2 border-blue-600' : 'text-cf-gray-text hover:bg-gray-50 dark:hover:bg-slate-800'}`}
+                        onClick={() => setNotificationTab('system')}
+                      >
+                        {t('notifications.tabs.system')}
+                      </button>
+                      <button
+                        className={`flex-1 py-2 text-sm text-center font-medium ${notificationTab === 'internal' ? 'text-blue-600 border-b-2 border-blue-600' : 'text-cf-gray-text hover:bg-gray-50 dark:hover:bg-slate-800'}`}
+                        onClick={() => setNotificationTab('internal')}
+                      >
+                        {t('notifications.tabs.internal')}
+                      </button>
+                    </div>
+
+                    <div className="max-h-[300px] overflow-y-auto thin-scrollbar">
+                      {(notificationTab === 'system' ? sysNotifs : intNotifs).slice(0, 5).length === 0 ? (
+                        <div className="py-8 text-center text-cf-gray-text text-sm">
+                          {t('notifications.empty')}
+                        </div>
+                      ) : (
+                        (notificationTab === 'system' ? sysNotifs : intNotifs).slice(0, 5).map(n => (
+                          <div key={n.id} className={`p-3 border-b border-cf-border dark:border-slate-800 hover:bg-gray-50 dark:hover:bg-slate-800/50 cursor-pointer transition-colors ${!n.isRead ? 'bg-blue-50/30 dark:bg-blue-900/10' : ''}`}
+                            onClick={() => {
+                              if (notificationTab === 'internal' && !n.isRead) {
+                                webbios.notifications.markAsRead(n.id).then(() => {
+                                  setIntNotifs(prev => prev.map(p => p.id === n.id ? { ...p, isRead: true } : p));
+                                });
+                              }
+                              if (n.link) navigate(n.link);
+                              setIsNotificationsOpen(false);
+                            }}
+                          >
+                            <div className="flex justify-between items-start mb-1">
+                              <h4 className={`text-sm pr-2 leading-tight ${!n.isRead ? 'font-semibold text-cf-text dark:text-slate-200' : 'font-medium text-gray-700 dark:text-gray-300'}`}>{n.title}</h4>
+                              {!n.isRead && <span className="w-2 h-2 bg-blue-500 rounded-full mt-1.5 flex-shrink-0"></span>}
+                            </div>
+                            <p className="text-xs text-cf-gray-text line-clamp-2 mt-1 leading-snug">{n.content}</p>
+                            <span className="text-[10px] text-gray-400 mt-2 block font-medium">
+                              {new Date(n.createdAt).toLocaleDateString()}
+                            </span>
+                          </div>
+                        ))
+                      )}
+                    </div>
+
+                    <div className="p-2 border-t border-cf-border bg-gray-50/50 dark:bg-slate-800/50 dark:border-slate-800 rounded-b-lg">
+                      <button
+                        onClick={() => {
+                          setIsNotificationsOpen(false);
+                          navigate('/notifications');
+                        }}
+                        className="w-full py-1.5 text-sm text-blue-600 hover:bg-blue-50 hover:text-blue-700 rounded-md font-medium text-center dark:hover:bg-blue-900/20 transition-colors"
+                      >
+                        {t('notifications.viewAll')}
+                      </button>
+                    </div>
+                  </div>
+                </>
               )}
-              <span>{t('header.notifications')}</span>
-            </button>
+            </div>
 
             <div className="relative">
-              <button 
-                className="flex items-center space-x-2 text-cf-gray-text hover:text-cf-text ml-2 focus:outline-none"
+              <button
+                className="flex items-center space-x-2 text-cf-gray-text hover:text-blue-600 dark:hover:text-blue-400 ml-2 focus:outline-none transition-colors"
                 onClick={() => setIsUserMenuOpen(!isUserMenuOpen)}
               >
                 <div className="w-7 h-7 rounded-full bg-gradient-to-br from-blue-100 to-blue-200 flex items-center justify-center text-blue-700 font-bold border border-blue-200 overflow-hidden">
@@ -395,14 +492,14 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
               {isUserMenuOpen && (
                 <>
                   <div className="fixed inset-0 z-40" onClick={() => setIsUserMenuOpen(false)}></div>
-                  <div className="absolute right-0 mt-2 w-56 bg-surface border border-cf-border rounded-lg shadow-lg z-50 animate-in fade-in slide-in-from-top-2 duration-200">
-                    <div className="px-4 py-3 border-b border-cf-border bg-gray-50/50 rounded-t-lg">
-                      <p className="text-sm font-medium text-cf-text truncate">{user?.firstName} {user?.lastName}</p>
-                      <p className="text-xs text-gray-500 truncate mt-0.5">{user?.email}</p>
+                  <div className="absolute right-0 mt-2 w-56 bg-surface border border-cf-border rounded-lg shadow-lg z-50 animate-in fade-in slide-in-from-top-2 duration-200 dark:bg-slate-900 dark:border-slate-800">
+                    <div className="px-4 py-3 border-b border-cf-border bg-gray-50/50 rounded-t-lg dark:bg-slate-800/50 dark:border-slate-800">
+                      <p className="text-sm font-medium text-cf-text truncate dark:text-gray-200">{user?.firstName} {user?.lastName}</p>
+                      <p className="text-xs text-gray-500 truncate mt-0.5 dark:text-gray-400">{user?.email}</p>
                     </div>
                     <div className="py-1">
-                      <button 
-                        className="w-full text-left px-4 py-2 text-sm text-gray-700 hover:bg-gray-100 flex items-center space-x-2 transition-colors"
+                      <button
+                        className="w-full text-left px-4 py-2 text-sm text-gray-700 hover:bg-gray-100 flex items-center space-x-2 transition-colors dark:text-gray-300 dark:hover:bg-slate-800"
                         onClick={() => {
                           setIsUserMenuOpen(false);
                           navigate('/account');
@@ -411,8 +508,8 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
                         <User size={16} className="text-gray-400" />
                         <span>{t('header.account')}</span>
                       </button>
-                      <button 
-                        className="w-full text-left px-4 py-2 text-sm text-gray-700 hover:bg-gray-100 flex items-center space-x-2 transition-colors"
+                      <button
+                        className="w-full text-left px-4 py-2 text-sm text-gray-700 hover:bg-gray-100 flex items-center space-x-2 transition-colors dark:text-gray-300 dark:hover:bg-slate-800"
                         onClick={() => {
                           setIsUserMenuOpen(false);
                           navigate('/settings');
@@ -422,9 +519,9 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
                         <span>Cài đặt</span>
                       </button>
 
-                      <div className="relative group mt-1 border-t border-cf-border pt-1">
-                        <button 
-                          className="w-full text-left px-4 py-2 text-sm text-gray-700 hover:bg-gray-100 flex items-center justify-between transition-colors"
+                      <div className="relative group mt-1 border-t border-cf-border pt-1 dark:border-slate-800">
+                        <button
+                          className="w-full text-left px-4 py-2 text-sm text-gray-700 hover:bg-gray-100 flex items-center justify-between transition-colors dark:text-gray-300 dark:hover:bg-slate-800"
                           onClick={(e) => e.stopPropagation()}
                         >
                           <div className="flex items-center space-x-2">
@@ -433,12 +530,12 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
                           </div>
                           <ChevronRight size={14} className="text-gray-400" />
                         </button>
-                        
-                        <div className="absolute right-[calc(100%-4px)] top-0 w-40 bg-surface border border-cf-border rounded-lg shadow-lg hidden group-hover:block z-50 overflow-hidden">
+
+                        <div className="absolute right-[calc(100%-4px)] top-0 w-40 bg-surface border border-cf-border rounded-lg shadow-lg hidden group-hover:block z-50 overflow-hidden dark:bg-slate-900 dark:border-slate-800">
                           {activeLanguages.map((lang) => (
                             <button
                               key={lang.code}
-                              className="w-full text-left px-4 py-2 text-sm text-gray-700 hover:bg-gray-100 flex items-center justify-between"
+                              className="w-full text-left px-4 py-2 text-sm text-gray-700 hover:bg-gray-100 flex items-center justify-between dark:text-gray-300 dark:hover:bg-slate-800"
                               onClick={async () => {
                                 await webbios.settings.updateSettings({ 'site.language': JSON.stringify(lang.code) });
                                 await i18n.changeLanguage(lang.code);
@@ -451,9 +548,9 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
                           ))}
                         </div>
                       </div>
-                      <div className="relative group mt-1 border-t border-cf-border pt-1">
-                        <button 
-                          className="w-full text-left px-4 py-2 text-sm text-gray-700 hover:bg-gray-100 flex items-center justify-between transition-colors"
+                      <div className="relative group mt-1 border-t border-cf-border pt-1 dark:border-slate-800">
+                        <button
+                          className="w-full text-left px-4 py-2 text-sm text-gray-700 hover:bg-gray-100 flex items-center justify-between transition-colors dark:text-gray-300 dark:hover:bg-slate-800"
                           onClick={(e) => e.stopPropagation()}
                         >
                           <div className="flex items-center space-x-2">
@@ -462,12 +559,12 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
                           </div>
                           <ChevronRight size={14} className="text-gray-400" />
                         </button>
-                        
-                        <div className="absolute right-[calc(100%-4px)] top-0 w-40 bg-surface border border-cf-border rounded-lg shadow-lg hidden group-hover:block z-50 overflow-hidden">
-                          {[{val: 'UTC', label: 'Standard (UTC)'}, {val: 'Local', label: 'Local'}].map((tz) => (
+
+                        <div className="absolute right-[calc(100%-4px)] top-0 w-40 bg-surface border border-cf-border rounded-lg shadow-lg hidden group-hover:block z-50 overflow-hidden dark:bg-slate-900 dark:border-slate-800">
+                          {[{ val: 'UTC', label: 'Standard (UTC)' }, { val: 'Local', label: 'Local' }].map((tz) => (
                             <button
                               key={tz.val}
-                              className="w-full text-left px-4 py-2 text-sm text-gray-700 hover:bg-gray-100 flex items-center justify-between"
+                              className="w-full text-left px-4 py-2 text-sm text-gray-700 hover:bg-gray-100 flex items-center justify-between dark:text-gray-300 dark:hover:bg-slate-800"
                               onClick={() => {
                                 setDisplayTimezone(tz.val);
                                 localStorage.setItem('displayTimezone', tz.val);
@@ -483,9 +580,9 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
                         </div>
                       </div>
                     </div>
-                    <div className="py-1 border-t border-cf-border">
-                      <button 
-                        className="w-full text-left px-4 py-2 text-sm text-red-600 hover:bg-red-50 flex items-center space-x-2 transition-colors font-medium rounded-b-lg"
+                    <div className="py-1 border-t border-cf-border dark:border-slate-800">
+                      <button
+                        className="w-full text-left px-4 py-2 text-sm text-red-600 hover:bg-red-50 flex items-center space-x-2 transition-colors font-medium rounded-b-lg dark:hover:bg-red-900/20"
                         onClick={() => {
                           setIsUserMenuOpen(false);
                           logout();
@@ -509,7 +606,7 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
           </div>
         </div>
       </main>
-      
+
       {/* Global Search Command Palette */}
       <CommandPalette isOpen={isCmdOpen} onClose={() => setCmdOpen(false)} />
     </div>

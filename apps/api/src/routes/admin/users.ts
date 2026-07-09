@@ -56,6 +56,21 @@ usersApp.get('/', async (c) => {
   return c.json({ data: allUsers, meta: { total, page, limit } })
 })
 
+// Get user by id
+usersApp.get('/:id', async (c) => {
+  const db = getDb(c.env.DB)
+  const userId = c.req.param('id')
+  
+  const user = await db.select().from(wbUsers).where(eq(wbUsers.id, userId)).limit(1)
+  
+  if (!user || user.length === 0) {
+    return c.json({ success: false, error: 'User not found' }, 404)
+  }
+  
+  const { passwordHash: _, ...userResponse } = user[0]
+  return c.json({ success: true, data: userResponse })
+})
+
 // Get permissions for a user
 usersApp.get('/:id/permissions', async (c) => {
   const db = getDb(c.env.DB)

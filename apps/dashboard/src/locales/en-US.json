@@ -584,5 +584,32 @@
       "confirmPassword": "Confirm Password",
       "update": "Update Password"
     }
+  },
+  "login": {
+    "welcomeBack": "Welcome back",
+    "subtitle": "Next-Gen Business Growth Platform",
+    "email": "Email",
+    "password": "Password",
+    "rememberMe": "Remember me",
+    "forgotPassword": "Forgot password?",
+    "signIn": "Sign In",
+    "processing": "Processing...",
+    "failed": "Login failed. Please check your credentials and try again.",
+    "heroTitle1": "Experience",
+    "heroTitle2": "a premium ecosystem",
+    "heroSubtitle": "WebbiOS combines the power of Cloudflare and modern design to deliver a comprehensive enterprise management solution.",
+    "feature1": {
+      "title": "Secure Identity",
+      "desc": "WebbiOS is a centralized management system for enterprise customers, ensuring data is always fully encrypted and maximally secure."
+    },
+    "feature2": {
+      "title": "Unmatched Speed",
+      "desc": "Deployed entirely on Cloudflare's global Edge infrastructure, delivering a seamless experience with zero latency anywhere."
+    },
+    "feature3": {
+      "title": "Extensible Ecosystem",
+      "desc": "Easily install additional apps from the WebbiOS app marketplace to extend your enterprise management capabilities."
+    },
+    "explore": "Explore the ecosystem"
   }
 }

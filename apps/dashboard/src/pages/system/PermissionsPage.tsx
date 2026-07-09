@@ -1,34 +1,41 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Plus, Pencil, Trash2 } from 'lucide-react';
-import { Button, Input } from '@webbios/ui';
+import { Pencil } from 'lucide-react';
+import { Button, Input, PageHeader, Table, TableBody, TableCell, TableHead, TableHeader, TableRow, Badge, Modal, FormField, useToast, SearchInput } from '@webbios/ui';
 import { webbios } from '../../api';
 
-interface Permission {
+interface PermissionData {
   id: string;
+  name: string;
   slug: string;
+  groupName: string;
   description: string | null;
-  createdAt: string;
 }
 
 export default function PermissionsPage() {
   const { t } = useTranslation();
-  const [permissions, setPermissions] = useState<Permission[]>([]);
+  const { showToast } = useToast();
+  const [permissions, setPermissions] = useState<PermissionData[]>([]);
   const [loading, setLoading] = useState(true);
   
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   
   const [formData, setFormData] = useState({
-    slug: '',
     description: ''
   });
+  
+  const [editingPerm, setEditingPerm] = useState<PermissionData | null>(null);
+
+  const [search, setSearch] = useState('');
+  const [page, setPage] = useState(1);
+  const pageSize = 15;
 
   const fetchPermissions = async () => {
     try {
       setLoading(true);
       const res = await webbios.permissions.getPermissions();
-      setPermissions(res.data);
+      setPermissions(res.data as unknown as PermissionData[]);
     } catch (err) {
       console.error(err);
     } finally {
@@ -40,13 +47,12 @@ export default function PermissionsPage() {
     fetchPermissions();
   }, []);
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleSubmit = async (e?: React.FormEvent | React.MouseEvent) => {
+    if (e) e.preventDefault();
     try {
       if (editingId) {
-        await webbios.permissions.updatePermission(editingId, formData);
-      } else {
-        await webbios.permissions.createPermission(formData);
+        await webbios.permissions.updatePermission(editingId, { description: formData.description });
+        showToast('success', t('common.messages.saveSuccess', 'Saved successfully'));
       }
       setIsModalOpen(false);
       fetchPermissions();
@@ -55,103 +61,172 @@ export default function PermissionsPage() {
     }
   };
 
-  const handleDelete = async (id: string) => {
-    if (!confirm(t('system.permissions.confirmDelete'))) return;
-    try {
-      await webbios.permissions.deletePermission(id);
-      fetchPermissions();
-    } catch (err: any) {
-      alert(err.message || t('system.permissions.errorDeleting'));
-    }
-  };
-
-  const openAddModal = () => {
-    setEditingId(null);
-    setFormData({ slug: '', description: '' });
-    setIsModalOpen(true);
-  };
-
-  const openEditModal = (p: Permission) => {
+  const openEditModal = (p: PermissionData) => {
     setEditingId(p.id);
-    setFormData({ slug: p.slug, description: p.description || '' });
+    setEditingPerm(p);
+    setFormData({ description: p.description || '' });
     setIsModalOpen(true);
   };
+
+  const filteredPermissions = useMemo(() => {
+    if (!search) return permissions;
+    const lowerSearch = search.toLowerCase();
+    return permissions.filter(p => 
+      p.name?.toLowerCase().includes(lowerSearch) || 
+      p.slug.toLowerCase().includes(lowerSearch) ||
+      p.groupName.toLowerCase().includes(lowerSearch) ||
+      p.description?.toLowerCase().includes(lowerSearch)
+    );
+  }, [permissions, search]);
+
+  const total = filteredPermissions.length;
+  const totalPages = Math.ceil(total / pageSize);
+  const paginatedPermissions = filteredPermissions.slice((page - 1) * pageSize, page * pageSize);
+
+  useEffect(() => {
+    setPage(1);
+  }, [search]);
 
   return (
     <div className="space-y-6 font-sans">
-      <div className="flex justify-between items-center">
-        <div>
-          <h1 className="text-2xl font-bold text-cf-text flex items-center gap-2">
-            {t('system.permissions.title')}
-          </h1>
-          <p className="text-sm text-cf-gray-text mt-1">{t('system.permissions.description')}</p>
-        </div>
-        <Button onClick={openAddModal} className="flex items-center gap-2">
-          <Plus className="w-4 h-4" /> {t('system.permissions.addPermission')}
-        </Button>
-      </div>
+      <PageHeader
+        title={t('system.permissions.title')}
+        description={t('system.permissions.description')}
+      />
 
-      <div className="bg-white shadow rounded-lg overflow-hidden border border-cf-border">
-        <table className="min-w-full divide-y divide-cf-border">
-          <thead className="bg-gray-50">
-            <tr>
-              <th className="px-6 py-3 text-left text-xs font-medium text-cf-gray-text uppercase tracking-wider">{t('system.permissions.columns.slug')}</th>
-              <th className="px-6 py-3 text-left text-xs font-medium text-cf-gray-text uppercase tracking-wider">{t('system.permissions.columns.description')}</th>
-              <th className="px-6 py-3 text-left text-xs font-medium text-cf-gray-text uppercase tracking-wider">{t('system.permissions.columns.createdAt')}</th>
-              <th className="px-6 py-3 text-right text-xs font-medium text-cf-gray-text uppercase tracking-wider">{t('system.permissions.columns.actions')}</th>
-            </tr>
-          </thead>
-          <tbody className="bg-white divide-y divide-cf-border">
-            {loading ? (
-              <tr><td colSpan={4} className="px-6 py-4 text-center text-sm">{t('system.menus.loading')}</td></tr>
-            ) : permissions.map((p) => (
-              <tr key={p.id}>
-                <td className="px-6 py-4 whitespace-nowrap text-sm font-medium text-cf-text">
-                  <span className="bg-gray-100 text-gray-800 px-2 py-1 rounded-md border border-gray-200">{p.slug}</span>
-                </td>
-                <td className="px-6 py-4 text-sm text-cf-gray-text">{p.description}</td>
-                <td className="px-6 py-4 whitespace-nowrap text-sm text-cf-gray-text">
-                  {new Date(p.createdAt).toLocaleDateString()}
-                </td>
-                <td className="px-6 py-4 whitespace-nowrap text-right text-sm font-medium space-x-2">
-                  <button onClick={() => openEditModal(p)} className="text-blue-600 hover:text-blue-900"><Pencil className="w-4 h-4 inline" /></button>
-                  <button onClick={() => handleDelete(p.id)} className="text-red-600 hover:text-red-900"><Trash2 className="w-4 h-4 inline" /></button>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-
-      {isModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-50">
-          <div className="bg-white rounded-lg p-6 w-full max-w-md">
-            <h2 className="text-xl font-bold mb-4">{editingId ? t('system.permissions.modal.edit') : t('system.permissions.modal.add')}</h2>
-            <form onSubmit={handleSubmit} className="space-y-4">
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">{t('system.permissions.modal.slugLabel')}</label>
-                <Input 
-                  value={formData.slug} 
-                  onChange={e => setFormData({...formData, slug: e.target.value})}
-                  required
-                  placeholder={t('system.permissions.modal.slugPlaceholder')}
-                />
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">{t('system.permissions.modal.descriptionLabel')}</label>
-                <Input 
-                  value={formData.description} 
-                  onChange={e => setFormData({...formData, description: e.target.value})}
-                />
-              </div>
-              <div className="flex justify-end space-x-3 mt-6">
-                <Button variant="outline" type="button" onClick={() => setIsModalOpen(false)}>{t('system.menus.modal.cancel')}</Button>
-                <Button type="submit">{t('system.menus.modal.save')}</Button>
-              </div>
-            </form>
+      <div className="bg-surface dark:bg-slate-900 shadow-sm rounded-lg overflow-hidden border border-cf-border dark:border-slate-800 flex flex-col">
+        <div className="p-4 border-b border-cf-border dark:border-slate-800 flex items-center justify-between gap-4">
+          <div className="w-full max-w-sm">
+            <SearchInput
+              placeholder={t('common.placeholders.search', 'Search...')}
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              className="w-full"
+            />
           </div>
         </div>
-      )}
+
+        <div className="overflow-x-auto min-h-[300px]">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>{t('system.permissions.columns.name', 'Name')}</TableHead>
+                <TableHead>{t('system.permissions.columns.slug', 'Slug')}</TableHead>
+                <TableHead>{t('system.permissions.columns.group', 'Group')}</TableHead>
+                <TableHead>{t('system.permissions.columns.description', 'Description')}</TableHead>
+                <TableHead className="text-right">{t('system.permissions.columns.actions', 'Actions')}</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {loading ? (
+                <TableRow>
+                  <TableCell colSpan={5} className="text-center text-sm text-gray-500 dark:text-slate-400 py-8">
+                    {t('system.menus.loading', 'Loading...')}
+                  </TableCell>
+                </TableRow>
+              ) : paginatedPermissions.length === 0 ? (
+                <TableRow>
+                  <TableCell colSpan={5} className="text-center text-sm text-gray-500 dark:text-slate-400 py-8">
+                    {t('common.noData', 'No data available.')}
+                  </TableCell>
+                </TableRow>
+              ) : paginatedPermissions.map((p) => (
+                <TableRow key={p.id}>
+                  <TableCell>
+                    <div className="font-semibold text-gray-900 dark:text-slate-100">{p.name || p.slug}</div>
+                  </TableCell>
+                  <TableCell>
+                    <Badge variant="outline" className="text-gray-700 bg-gray-50 border-gray-200 dark:text-gray-300 dark:bg-slate-800/50 dark:border-slate-700">
+                      {p.slug}
+                    </Badge>
+                  </TableCell>
+                  <TableCell>
+                    <Badge variant="outline" className="uppercase text-[10px] tracking-wider text-blue-700 bg-blue-50 border-blue-200 dark:text-blue-400 dark:bg-blue-900/30 dark:border-blue-800/50">
+                      {p.groupName}
+                    </Badge>
+                  </TableCell>
+                  <TableCell className="text-sm text-gray-600 dark:text-slate-400">
+                    {p.description || <span className="italic text-gray-400 dark:text-slate-500">{t('system.permissions.noDescription', 'No description')}</span>}
+                  </TableCell>
+                  <TableCell className="text-right space-x-2">
+                    <button onClick={() => openEditModal(p)} className="text-blue-600 hover:text-blue-900 dark:text-blue-400 dark:hover:text-blue-300 p-2 rounded hover:bg-gray-100 dark:hover:bg-slate-800 transition-colors">
+                      <Pencil size={16} />
+                    </button>
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </div>
+
+        <div className="p-4 border-t border-cf-border dark:border-slate-800 flex items-center justify-between text-sm text-gray-500 dark:text-slate-400 bg-surface dark:bg-slate-900">
+          <span>{t('users.pagination.total', 'Total')}: {total}</span>
+          <div className="flex space-x-2">
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setPage(p => p - 1)}
+              disabled={page === 1}
+            >
+              {t('common.pagination.prev', 'Prev')}
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setPage(p => p + 1)}
+              disabled={page >= totalPages || total === 0}
+            >
+              {t('common.pagination.next', 'Next')}
+            </Button>
+          </div>
+        </div>
+      </div>
+
+      <Modal
+        isOpen={isModalOpen}
+        onClose={() => setIsModalOpen(false)}
+        title={t('system.permissions.modal.edit', 'Edit Permission')}
+        footer={
+          <div className="flex justify-end gap-3 w-full">
+            <Button variant="outline" type="button" onClick={() => setIsModalOpen(false)}>
+              {t('system.menus.modal.cancel', 'Cancel')}
+            </Button>
+            <Button variant="primary" type="button" onClick={handleSubmit}>
+              {t('system.menus.modal.save', 'Save')}
+            </Button>
+          </div>
+        }
+      >
+        <form id="permission-form" onSubmit={handleSubmit} className="space-y-6 pt-4">
+          <div className="bg-gray-50 dark:bg-slate-800/50 p-4 rounded-lg border border-gray-200 dark:border-slate-700 space-y-2 mb-4">
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-semibold text-gray-500 dark:text-slate-400 uppercase tracking-wider w-16">{t('system.permissions.columns.name', 'Name')}:</span>
+              <span className="text-sm font-medium text-gray-900 dark:text-slate-100">{editingPerm?.name || editingPerm?.slug}</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-semibold text-gray-500 dark:text-slate-400 uppercase tracking-wider w-16">{t('system.permissions.columns.slug', 'Slug')}:</span>
+              <Badge variant="outline" className="text-gray-700 bg-gray-50 border-gray-200 dark:text-gray-300 dark:bg-slate-800/50 dark:border-slate-700">
+                {editingPerm?.slug}
+              </Badge>
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-semibold text-gray-500 dark:text-slate-400 uppercase tracking-wider w-16">{t('system.permissions.columns.group', 'Group')}:</span>
+              <Badge variant="outline" className="uppercase text-[10px] tracking-wider text-blue-700 bg-blue-50 border-blue-200 dark:text-blue-400 dark:bg-blue-900/30 dark:border-blue-800/50">
+                {editingPerm?.groupName}
+              </Badge>
+            </div>
+          </div>
+
+          <FormField label={t('system.permissions.modal.descriptionLabel', 'Description')}>
+            <Input 
+              value={formData.description} 
+              onChange={e => setFormData({ description: e.target.value })}
+              placeholder={t('system.permissions.modal.descriptionPlaceholder', 'Enter permission description...')}
+              autoFocus
+            />
+          </FormField>
+        </form>
+      </Modal>
     </div>
   );
 }

@@ -584,5 +584,32 @@
       "confirmPassword": "確認密碼",
       "update": "更新密碼"
     }
+  },
+  "login": {
+    "welcomeBack": "歡迎回來",
+    "subtitle": "新一代業務增長平台",
+    "email": "電子郵件",
+    "password": "密碼",
+    "rememberMe": "記住我",
+    "forgotPassword": "忘記密碼？",
+    "signIn": "登入",
+    "processing": "處理中...",
+    "failed": "登入失敗。請檢查您的憑證並重試。",
+    "heroTitle1": "體驗",
+    "heroTitle2": "高級生態系統",
+    "heroSubtitle": "WebbiOS結合Cloudflare的強大功能和現代設計，提供全面的企業管理解決方案。",
+    "feature1": {
+      "title": "安全身份認證",
+      "desc": "WebbiOS是為企業客戶提供的集中管理系統，確保資料始終得到完全加密並得到最大程度的安全保護。"
+    },
+    "feature2": {
+      "title": "無與倫比的速度",
+      "desc": "完全部署在Cloudflare全球邊緣基礎設施上，無論在哪裡都能提供零延遲的流暢體驗。"
+    },
+    "feature3": {
+      "title": "可擴展生態系統",
+      "desc": "輕鬆從WebbiOS應用市場安裝其他應用，擴展您的企業管理功能。"
+    },
+    "explore": "探索生態系統"
   }
 }

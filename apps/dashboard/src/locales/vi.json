@@ -11,13 +11,28 @@
       "cancel": "Hủy",
       "create": "Tạo",
       "save": "Lưu thay đổi",
-      "delete": "Xóa"
+      "delete": "Xóa",
+      "saving": "Đang lưu...",
+      "none": "Không chọn"
     },
     "messages": {
-      "underConstruction": "Chức năng đang được phát triển."
+      "underConstruction": "Chức năng đang được phát triển.",
+      "deleteSuccess": "Xóa thành công",
+      "deleteFailed": "Xóa thất bại",
+      "connectionError": "Lỗi kết nối",
+      "saveSuccess": "Đã lưu thay đổi",
+      "saveFailed": "Lưu thất bại",
+      "createSuccess": "Tạo mới thành công",
+      "createFailed": "Tạo thất bại"
     },
     "loading": "Đang tải...",
+    "noData": "Không có dữ liệu",
     "systemDefault": "Mặc định",
+    "system": "Hệ thống",
+    "total": "Tổng số",
+    "prev": "Trước",
+    "next": "Sau",
+    "page": "Trang",
     "appLoader": {
       "errorTitle": "Lỗi nạp ứng dụng",
       "networkError": "Không thể kết nối đến ứng dụng tại {{url}}. Ứng dụng có thể chưa được deploy hoặc URL không chính xác.",
@@ -35,7 +50,13 @@
       "retriedCount": "Đã thử {{count}} lần",
       "loadingApp": "Đang nạp ứng dụng...",
       "initializing": "Đang khởi tạo giao diện ứng dụng..."
-    }
+    },
+    "pagination": {
+      "prev": "Trang trước",
+      "next": "Trang sau"
+    },
+    "copy": "Sao chép",
+    "copied": "Đã chép"
   },
   "sidebar": {
     "quickSearch": "Tìm kiếm nhanh...",
@@ -60,7 +81,8 @@
     "networking": "Mạng",
     "delivery": "Phân phối & Hiệu suất",
     "collapseSidebar": "Thu gọn",
-    "expandSidebar": "Mở rộng"
+    "expandSidebar": "Mở rộng",
+    "webhooks": "Webhooks"
   },
   "webbios": {
     "updates": {
@@ -120,6 +142,8 @@
     "backupRestore": {
       "title": "Sao lưu & Khôi phục",
       "description": "Sao lưu và khôi phục toàn bộ cấu hình, cài đặt, và dữ liệu của hệ thống.",
+      "infoMessage": "Toàn bộ dữ liệu giao dịch và tệp tin của hệ thống đã được lưu trữ an toàn trên Cloudflare D1 và R2, đồng thời được sao lưu tự động mỗi phút. Bạn có thể xem và phục hồi dữ liệu trực tiếp tại Cloudflare Dashboard.",
+      "openCloudflare": "Mở Cloudflare",
       "export": {
         "title": "Sao lưu dữ liệu (Export)",
         "description": "Tạo bản sao lưu tất cả cấu hình hệ thống, danh sách ứng dụng và dữ liệu hiện tại để tải về máy.",
@@ -135,25 +159,29 @@
       "title": "Hạn mức Cloudflare",
       "description": "Theo dõi và quản lý tài nguyên hệ thống Cloudflare mà WebbiOS đang sử dụng.",
       "dashboardBtn": "Mở Cloudflare Dashboard",
+      "upgradePaid": "Nâng cấp lên gói Paid",
       "workers": {
-        "title": "Workers Requests",
-        "unit": "/ 100,000 (Free Tier)",
-        "desc": "Số lượt gọi API & xử lý logic"
+        "title": "Workers (Tính toán)",
+        "requests": "Số lượt request",
+        "cpu": "Thời gian CPU"
       },
       "d1": {
-        "title": "D1 Database Reads",
-        "unit": "/ 5,000,000 (Free Tier)",
-        "desc": "Số lượt truy vấn đọc dữ liệu từ DB"
+        "title": "D1 (Cơ sở dữ liệu)",
+        "reads": "Số dòng đã đọc",
+        "writes": "Số dòng đã ghi",
+        "storage": "Dung lượng lưu trữ"
       },
       "r2": {
-        "title": "R2 Storage",
-        "unit": "/ 10 GB (Free Tier)",
-        "desc": "Dung lượng lưu trữ ảnh và file media"
+        "title": "R2 (Lưu trữ tệp)",
+        "storage": "Dung lượng lưu trữ",
+        "classA": "Tác vụ nhóm A (Ghi/Xóa)",
+        "classB": "Tác vụ nhóm B (Đọc)"
       },
-      "upgrade": {
-        "title": "Mở rộng giới hạn ngay hôm nay!",
-        "desc": "Nâng cấp lên gói Webbi Pro hoặc kết nối tài khoản Cloudflare Paid của bạn để loại bỏ các giới hạn trên.",
-        "button": "Khám phá các gói nâng cấp"
+      "do": {
+        "title": "Durable Objects",
+        "requests": "Số lượt request",
+        "duration": "Thời lượng tính toán",
+        "sqlReads": "Số dòng SQL đọc"
       }
     }
   },
@@ -277,18 +305,21 @@
       "errorSaving": "Lỗi khi lưu quyền",
       "errorDeleting": "Lỗi khi xóa quyền",
       "columns": {
+        "name": "Tên quyền",
         "slug": "Slug",
+        "group": "Nhóm",
         "description": "Mô tả",
         "createdAt": "Thời gian tải lên",
         "actions": "Thao tác"
       },
+      "noDescription": "Không có mô tả",
       "modal": {
         "add": "Thêm quyền mới",
         "edit": "Sửa quyền",
         "slugLabel": "Slug (VD: users:read)",
         "descriptionLabel": "Mô tả",
         "slugPlaceholder": "module:action",
-        "descriptionPlaceholder": "e.g. Allows user to read lists"
+        "descriptionPlaceholder": "VD: Cho phép người dùng đọc danh sách"
       }
     },
     "roles": {
@@ -349,12 +380,12 @@
   },
   "media": {
     "title": "Thư viện Media",
-    "description": "Quản lý hình ảnh và tập tin",
+    "description": "Quản lý hình ảnh và tệp tin",
     "upload": "Tải lên",
     "uploadFile": "Tải tệp tin",
     "uploadFolder": "Tải thư mục",
     "newFolder": "Tạo thư mục",
-    "search": "Tìm kiếm tập tin...",
+    "search": "Tìm kiếm...",
     "searchBtn": "Tìm kiếm",
     "filter": "Lọc",
     "filterAll": "Tất cả",
@@ -381,20 +412,21 @@
     "grid": "Dạng lưới",
     "list": "Dạng danh sách",
     "delete": "Xóa",
-    "empty": "Không có tập tin nào",
-    "emptyUploadFirst": "Chưa có tập tin nào. Hãy tải lên tập tin đầu tiên!",
-    "details": "Thông tin tập tin",
-    "filename": "Tên tập tin",
+    "empty": "Không có tệp tin nào",
+    "emptyUploadFirst": "Chưa có tệp tin nào. Hãy tải lên tệp tin đầu tiên!",
+    "details": "Thông tin tệp tin",
+    "filename": "Tên tệp tin",
     "altTag": "Thẻ Alt (Cho SEO)",
+    "altTagPlaceholder": "Nhập văn bản mô tả giúp tối ưu công cụ tìm kiếm...",
     "cdnLink": "Đường dẫn URL / CDN",
-    "viewFile": "Xem tập tin",
+    "viewFile": "Xem tệp tin",
     "download": "Tải xuống",
     "uploading": "Đang tải lên...",
-    "confirmDelete": "Bạn có chắc chắn muốn xóa tập tin này?",
+    "confirmDelete": "Bạn có chắc chắn muốn xóa tệp tin này?",
     "confirmBulkDelete": "Bạn có chắc chắn muốn xóa {{count}} mục đã chọn?",
     "copyUrl": "Sao chép URL",
     "urlCopied": "Đã sao chép URL!",
-    "showingResults": "Hiển thị {{start}} đến {{end}} trong số {{total}} tập tin",
+    "showingResults": "Hiển thị {{start}} đến {{end}} trong số {{total}} tệp tin",
     "prev": "Trước",
     "next": "Sau",
     "columns": {
@@ -418,13 +450,13 @@
     "selected": "Đã chọn {{count}} mục",
     "selectAll": "Chọn tất cả",
     "deselectAll": "Bỏ chọn tất cả",
-    "dragDropTitle": "Kéo & thả tập tin vào đây",
-    "dragDropSubtitle": "hoặc nhấn Tải lên để chọn tập tin",
+    "dragDropTitle": "Kéo & thả tệp tin vào đây",
+    "dragDropSubtitle": "hoặc nhấn Tải lên để chọn tệp tin",
     "dimensions": "Kích thước ảnh",
     "fileSize": "Dung lượng",
     "uploadedBy": "Người tải lên",
     "createdAt": "Thời gian tải lên",
-    "renameSuccess": "Đã đổi tên tập tin thành công",
+    "renameSuccess": "Đã đổi tên tệp tin thành công",
     "folder": "Thư mục",
     "file": "Tệp tin"
   },
@@ -456,6 +488,8 @@
       "search": "Tìm kiếm...",
       "filter": "Danh mục",
       "install": "Cài đặt",
+      "installed": "Đã cài đặt",
+      "installing": "Đang cài đặt...",
       "free": "Miễn phí",
       "paid": "Trả phí",
       "reviews": "Đánh giá",
@@ -487,7 +521,8 @@
     },
     "status": {
       "active": "Hoạt động",
-      "inactive": "Vô hiệu hóa"
+      "inactive": "Vô hiệu hóa",
+      "archived": "Đã lưu trữ"
     },
     "actions": {
       "edit": "Cập nhật",
@@ -512,7 +547,21 @@
       "autoGenerate": "Tạo ngẫu nhiên",
       "smtpWarning": "Hệ thống chưa được cấu hình SMTP.",
       "smtpLink": "Cấu hình ngay",
-      "confirmArchive": "Bạn có chắc chắn muốn xoá (lưu trữ) người dùng này không?"
+      "confirmArchive": "Bạn có chắc chắn muốn xoá (lưu trữ) người dùng này không?",
+      "saveWithoutEmail": "Lưu (không gửi email)",
+      "permissionsTitle": "Quyền hạn",
+      "fromRole": "Từ vai trò",
+      "additionalPermissions": "Quyền hạn bổ sung",
+      "rolePermsHelp": "Quyền hạn mặc định được gán tự động dựa theo vai trò đã chọn. Không thể thay đổi các quyền này.",
+      "additionalPermsHelp": "Các quyền hạn mở rộng nằm ngoài vai trò chính. Bạn có thể cấp thêm cho người dùng này nếu cần.",
+      "allPermsGranted": "Vai trò {{role}} đã có đầy đủ quyền hạn, không cần bổ sung thêm quyền nào khác.",
+      "selectRole": "Chọn vai trò",
+      "personalInfo": "Thông tin cá nhân",
+      "confirmLock": "Bạn có chắc chắn muốn khoá người dùng này không?",
+      "generatedPasswordMsg": "Vui lòng sao chép và lưu trữ mật khẩu này cẩn thận."
+    },
+    "pagination": {
+      "total": "Tổng cộng"
     }
   },
   "audit": {
@@ -534,7 +583,92 @@
       "all": "Tất cả thời gian",
       "today": "Hôm nay",
       "last7Days": "7 ngày qua",
-      "last30Days": "30 ngày qua"
+      "last30Days": "30 ngày qua",
+      "thisYear": "Năm nay",
+      "custom": "Tuỳ chỉnh",
+      "startDate": "Từ ngày",
+      "endDate": "Đến ngày",
+      "apply": "Áp dụng"
+    },
+    "exportModal": {
+      "title": "Xuất dữ liệu nhật ký",
+      "timeRange": "Thời gian xuất",
+      "format": "Định dạng file",
+      "formatText": "Plain Text (.txt)",
+      "formatExcel": "Excel (.xlsx)",
+      "formatCsv": "CSV (.csv)",
+      "cancel": "Hủy",
+      "export": "Xuất file"
+    }
+  },
+  "cronJobs": {
+    "title": "Cron Jobs",
+    "description": "Quản lý các tác vụ định kỳ, gọi API tự động và workers chạy ngầm.",
+    "search": "Tìm kiếm cron jobs...",
+    "createJob": "Tạo tác vụ mới",
+    "noJobs": "Không tìm thấy tác vụ nào",
+    "getStarted": "Bắt đầu bằng cách tạo một tác vụ định kỳ mới.",
+    "columns": {
+      "jobName": "Tên tác vụ",
+      "schedule": "Lịch chạy",
+      "nextRun": "Lần chạy tiếp theo",
+      "lastRun": "Lần chạy trước",
+      "status": "Trạng thái",
+      "actions": "Thao tác"
+    },
+    "status": {
+      "active": "Đang hoạt động",
+      "paused": "Tạm dừng"
+    },
+    "actions": {
+      "pause": "Tạm dừng",
+      "resume": "Tiếp tục",
+      "delete": "Xoá"
+    },
+    "modal": {
+      "createTitle": "Tạo tác vụ mới",
+      "nameLabel": "Tên tác vụ",
+      "namePlaceholder": "vd: Gửi email sinh nhật",
+      "typeLabel": "Loại tác vụ",
+      "typeHttpRequest": "HTTP Request",
+      "typeAppEvent": "Sự kiện ứng dụng (App Event)",
+      "typeSystemCleanup": "Dọn dẹp hệ thống",
+      "frequencyLabel": "Tần suất",
+      "freqMinute": "Mỗi phút",
+      "freqHour": "Mỗi giờ",
+      "freqDay": "Hàng ngày",
+      "freqWeek": "Hàng tuần",
+      "freqMonth": "Hàng tháng",
+      "freqCustom": "Tùy chỉnh (Cron)",
+      "timeLabel": "Vào lúc (Giờ)",
+      "dayOfWeekLabel": "Ngày trong tuần",
+      "dayOfMonthLabel": "Ngày trong tháng",
+      "cronLabel": "Biểu thức Cron",
+      "cronPlaceholder": "vd: 0 8 * * *",
+      "urlLabel": "Đường dẫn API (URL)",
+      "urlPlaceholder": "https://api.example.com/webhook",
+      "methodLabel": "Phương thức HTTP",
+      "triggerEventLabel": "Sự kiện kích hoạt (Trigger)",
+      "triggerEventOrderCreated": "Có đơn hàng mới",
+      "triggerEventUserRegistered": "Khách hàng đăng ký",
+      "triggerEventDaily": "Sự kiện kiểm tra hàng ngày",
+      "actionLabel": "Hành động (Action)",
+      "actionSendEmail": "Gửi Email",
+      "actionNotifySlack": "Gửi tin nhắn Slack",
+      "actionUpdateCrm": "Cập nhật CRM",
+      "targetLabel": "Mục tiêu dọn dẹp",
+      "targetTempFiles": "File tạm (Temp Files)",
+      "targetExpiredSessions": "Phiên đăng nhập hết hạn",
+      "targetOldAuditLogs": "Audit Logs (> 30 ngày)",
+      "payloadLabel": "Cấu hình Payload (JSON)",
+      "cancel": "Hủy",
+      "create": "Tạo tác vụ"
+    },
+    "messages": {
+      "createSuccess": "Tạo tác vụ thành công",
+      "updateSuccess": "Cập nhật trạng thái thành công",
+      "deleteSuccess": "Đã xoá tác vụ",
+      "error": "Đã xảy ra lỗi"
     }
   },
   "settings": {
@@ -549,23 +683,20 @@
     },
     "tabs": {
       "general": "Cài đặt chung",
+      "languages": "Khu vực & Ngôn ngữ",
       "security": "Bảo mật",
       "notifications": "Thông báo",
-      "appearance": "Giao diện",
       "email": "Email"
     },
     "general": {
       "siteInfo": "Thông tin doanh nghiệp",
       "siteName": "Tên doanh nghiệp",
       "sitePhone": "Số điện thoại liên hệ",
-      "regionAndLanguage": "Khu vực & Ngôn ngữ",
-      "timezone": "Múi giờ",
-      "language": "Ngôn ngữ mặc định",
-      "currency": "Tiền tệ mặc định",
-      "measurement": "Đơn vị đo lường",
-      "formatOptions": "Mã chứng từ (Định dạng)",
-      "orderPrefix": "Tiền tố Đơn hàng",
-      "invoicePrefix": "Tiền tố Hóa đơn",
+      "logo": "Logo hệ thống",
+      "favicon": "Favicon",
+      "uploadBtn": "Tải ảnh lên",
+      "maintenance": "Chế độ bảo trì",
+      "maintenanceDesc": "Khi bật, chỉ Admin mới có thể truy cập hệ thống. Người dùng khác sẽ thấy trang bảo trì.",
       "languageVi": "Tiếng Việt (vi)",
       "languageEn": "English (en)",
       "systemConfig": "Cấu hình hệ thống",
@@ -594,15 +725,13 @@
       "onNewOrder": "Khi có đơn hàng mới",
       "onNewUser": "Khi có người dùng mới đăng ký"
     },
-    "appearance": {
-      "title": "Giao diện ERP",
-      "description": "Cấu hình nhận diện thương hiệu nội bộ cho ERP.",
-      "logo": "Logo hệ thống",
-      "favicon": "Favicon",
-      "uploadBtn": "Tải ảnh lên",
-      "freePlanNotice": "Tính năng chỉ dành cho gói Webbi Pro",
-      "freePlanDesc": "Để thay đổi Logo và Favicon, vui lòng nâng cấp lên gói Webbi Pro.",
-      "upgradeBtn": "Nâng cấp ngay"
+    "languages": {
+      "title": "Khu vực & Ngôn ngữ",
+      "description": "Lựa chọn múi giờ và các ngôn ngữ mà hệ thống của bạn sẽ hỗ trợ.",
+      "timezone": "Múi giờ của bạn",
+      "defaultLanguage": "Ngôn ngữ mặc định",
+      "activeLanguages": "Ngôn ngữ hỗ trợ",
+      "setDefault": "Mặc định"
     },
     "email": {
       "title": "Cấu hình Email (SMTP)",
@@ -640,6 +769,20 @@
   "account": {
     "title": "Tài khoản của tôi",
     "description": "Quản lý thông tin cá nhân và bảo mật tài khoản",
+    "messages": {
+      "pleaseSelectImage": "Vui lòng chọn một tệp hình ảnh",
+      "avatarUpdated": "Cập nhật ảnh đại diện thành công",
+      "errorSavingAvatar": "Lỗi khi lưu ảnh đại diện",
+      "errorUploadingImage": "Lỗi khi tải ảnh lên",
+      "pleaseEnterFullName": "Vui lòng nhập đầy đủ họ tên",
+      "profileUpdated": "Cập nhật hồ sơ thành công!",
+      "updateFailed": "Cập nhật thất bại",
+      "pleaseEnterPassword": "Vui lòng nhập thông tin mật khẩu",
+      "passwordsDoNotMatch": "Mật khẩu không khớp",
+      "passwordTooShort": "Mật khẩu mới phải có ít nhất 8 ký tự",
+      "passwordChanged": "Thay đổi mật khẩu thành công!",
+      "passwordChangeFailed": "Thay đổi mật khẩu thất bại"
+    },
     "tabs": {
       "profile": "Hồ sơ cá nhân",
       "security": "Đổi mật khẩu"
@@ -657,6 +800,98 @@
       "newPassword": "Mật khẩu mới",
       "confirmPassword": "Xác nhận mật khẩu mới",
       "update": "Đổi mật khẩu"
+    }
+  },
+  "login": {
+    "welcomeBack": "Chào mừng trở lại",
+    "subtitle": "Nền tảng tăng trưởng doanh nghiệp thế hệ mới",
+    "email": "Email",
+    "password": "Mật khẩu",
+    "rememberMe": "Ghi nhớ đăng nhập",
+    "forgotPassword": "Quên mật khẩu?",
+    "signIn": "Đăng nhập",
+    "processing": "Đang xử lý...",
+    "failed": "Đăng nhập thất bại. Vui lòng kiểm tra lại thông tin.",
+    "heroTitle1": "Trải nghiệm",
+    "heroTitle2": "hệ sinh thái đẳng cấp",
+    "heroSubtitle": "WebbiOS kết hợp sức mạnh của Cloudflare và thiết kế hiện đại để mang đến giải pháp quản trị doanh nghiệp toàn diện.",
+    "feature1": {
+      "title": "Định danh an toàn",
+      "desc": "WebbiOS là hệ thống quản trị tập trung dành cho các khách hàng doanh nghiệp, đảm bảo dữ liệu luôn được mã hóa và bảo mật tối đa."
+    },
+    "feature2": {
+      "title": "Tốc độ vượt trội",
+      "desc": "Được triển khai hoàn toàn trên hạ tầng Edge toàn cầu của Cloudflare, mang đến trải nghiệm mượt mà không độ trễ ở bất cứ đâu."
+    },
+    "feature3": {
+      "title": "Hệ sinh thái mở rộng",
+      "desc": "Cài đặt các ứng dụng bổ sung từ chợ ứng dụng WebbiOS dễ dàng để mở rộng tính năng quản lý doanh nghiệp."
+    },
+    "explore": "Khám phá hệ sinh thái"
+  },
+  "notifications": {
+    "title": "Thông báo",
+    "system": "Hệ thống",
+    "internal": "Nội bộ",
+    "viewAll": "Xem tất cả thông báo",
+    "markAsRead": "Đánh dấu đã đọc",
+    "empty": "Không có thông báo nào",
+    "tabs": {
+      "system": "Hệ thống",
+      "internal": "Nội bộ"
+    }
+  },
+  "domains": {
+    "description": "Quản lý và đăng ký tên miền tùy chỉnh cho hệ thống ERP của bạn.",
+    "add": "Thêm tên miền",
+    "empty": {
+      "title": "Chưa có tên miền nào",
+      "description": "Kết nối một tên miền hiện có hoặc tìm và đăng ký tên miền mới trực tiếp qua WebbiOS để tăng cường nhận diện thương hiệu của bạn."
+    },
+    "find": "Tìm tên miền mới"
+  },
+  "webhooks": {
+    "description": "Đồng bộ hóa dữ liệu thời gian thực với các ứng dụng và hệ thống bên ngoài.",
+    "create": "Tạo Webhook",
+    "empty": {
+      "title": "Không tìm thấy Webhook nào",
+      "description": "Webhook cho phép bạn nhận thông báo qua HTTP request mỗi khi có sự kiện thay đổi dữ liệu trong ERP (ví dụ: Đơn hàng mới được tạo)."
+    },
+    "table": {
+      "name": "Tên Webhook",
+      "events": "Sự kiện",
+      "status": "Trạng thái",
+      "actions": "Thao tác"
+    },
+    "status": {
+      "active": "Hoạt động",
+      "inactive": "Vô hiệu hóa"
+    },
+    "modal": {
+      "editTitle": "Chỉnh sửa Webhook",
+      "createTitle": "Tạo Webhook mới",
+      "name": "Tên Webhook",
+      "namePlaceholder": "vd. Đồng bộ đơn hàng sang ERP",
+      "url": "Đường dẫn (Endpoint URL)",
+      "urlHelp": "Đảm bảo URL của bạn có thể nhận các yêu cầu HTTP POST.",
+      "secret": "Mã bí mật (Secret Key)",
+      "secretPlaceholder": "Để trống nếu không yêu cầu xác thực chữ ký",
+      "events": "Đăng ký sự kiện",
+      "status": "Trạng thái",
+      "save": "Lưu Webhook"
+    },
+    "events": {
+      "order": {
+        "created": "Đơn hàng mới được tạo",
+        "paid": "Đơn hàng đã thanh toán"
+      },
+      "product": {
+        "created": "Sản phẩm mới được tạo",
+        "updated": "Sản phẩm được cập nhật"
+      },
+      "user": {
+        "registered": "Khách hàng mới đăng ký"
+      }
     }
   }
 }

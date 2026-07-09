@@ -1,8 +1,8 @@
 import { Hono } from 'hono'
 import { getDb } from '../../db'
-import { wbAuditLogs, wbUsers } from '@webbios/db/src/schema'
+import { wbAuditLogs, wbUsers, wbStats } from '@webbios/db/src/schema'
 import { authMiddleware } from '../../middlewares/auth'
-import { eq, desc, and, gte } from 'drizzle-orm'
+import { eq, desc, and, gte, lte, like, or, count } from 'drizzle-orm'
 
 type Bindings = {
   DB: D1Database
@@ -19,24 +19,50 @@ auditLogsApp.get('/', async (c) => {
   const page = parseInt(url.searchParams.get('page') || '1')
   const limit = parseInt(url.searchParams.get('limit') || '20')
   const timeFilter = url.searchParams.get('timeFilter') || 'all'
+  const startDate = url.searchParams.get('startDate')
+  const endDate = url.searchParams.get('endDate')
+  const searchQuery = url.searchParams.get('search') || ''
   
   const offset = (page - 1) * limit
+
+  const formatSqliteDate = (d: Date) => d.toISOString().replace('T', ' ').substring(0, 19);
 
   let conditions = undefined;
   
   if (timeFilter !== 'all') {
     const now = new Date();
-    let pastDate = new Date();
     
-    if (timeFilter === 'today') {
-      pastDate.setHours(0, 0, 0, 0);
-    } else if (timeFilter === 'last7Days') {
-      pastDate.setDate(now.getDate() - 7);
-    } else if (timeFilter === 'last30Days') {
-      pastDate.setDate(now.getDate() - 30);
+    if (timeFilter === 'custom' && startDate && endDate) {
+      const start = new Date(startDate);
+      const end = new Date(endDate);
+      end.setHours(23, 59, 59, 999);
+      conditions = and(
+        gte(wbAuditLogs.createdAt, formatSqliteDate(start)),
+        lte(wbAuditLogs.createdAt, formatSqliteDate(end))
+      );
+    } else {
+      let pastDate = new Date();
+      if (timeFilter === 'today') {
+        pastDate.setHours(0, 0, 0, 0);
+      } else if (timeFilter === 'last7Days') {
+        pastDate.setDate(now.getDate() - 7);
+      } else if (timeFilter === 'last30Days') {
+        pastDate.setDate(now.getDate() - 30);
+      } else if (timeFilter === 'thisYear') {
+        pastDate = new Date(now.getFullYear(), 0, 1);
+      }
+      conditions = gte(wbAuditLogs.createdAt, formatSqliteDate(pastDate));
     }
-    
-    conditions = gte(wbAuditLogs.createdAt, pastDate.toISOString());
+  }
+
+  if (searchQuery) {
+    const searchCondition = or(
+      like(wbAuditLogs.action, `%${searchQuery}%`),
+      like(wbAuditLogs.resourceType, `%${searchQuery}%`),
+      like(wbAuditLogs.resourceTitle, `%${searchQuery}%`),
+      like(wbUsers.email, `%${searchQuery}%`)
+    );
+    conditions = conditions ? and(conditions, searchCondition) : searchCondition;
   }
 
   const logs = await db.select({
@@ -60,8 +86,25 @@ auditLogsApp.get('/', async (c) => {
   .limit(limit)
   .offset(offset)
 
-  const totalRes = await db.select({ count: wbAuditLogs.id }).from(wbAuditLogs).where(conditions)
-  const total = totalRes.length
+  let total = 0;
+  if (timeFilter === 'all' && !searchQuery) {
+    const statRes = await db.select({ value: wbStats.value }).from(wbStats).where(
+      and(
+        eq(wbStats.appSlug, 'system'),
+        eq(wbStats.entity, 'audit_log'),
+        eq(wbStats.metric, 'total')
+      )
+    ).limit(1);
+    total = statRes[0]?.value || 0;
+  } else {
+    // We must apply the same joins if searchQuery involves wbUsers
+    const countQuery = db.select({ value: count() }).from(wbAuditLogs);
+    if (searchQuery) {
+       countQuery.leftJoin(wbUsers, eq(wbAuditLogs.userId, wbUsers.id));
+    }
+    const totalRes = await countQuery.where(conditions);
+    total = totalRes[0].value;
+  }
 
   return c.json({ data: logs, meta: { total, page, limit } })
 })

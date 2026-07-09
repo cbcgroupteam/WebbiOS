@@ -10,6 +10,7 @@ database_id = "fd1e1975-5699-4587-a065-1533c3fafa48"
 [vars]
 ENVIRONMENT = "production"
 INSTANCE_TYPE = "platform"
+WORKER_NAME = "webbios-api"
 
 JWT_SECRET = "super-secret-key-for-now"
 CLOUDFLARE_ACCOUNT_ID = "758fa917167175fd22e07a08e402a0c0"
@@ -18,7 +19,15 @@ CLOUDFLARE_ACCOUNT_ID = "758fa917167175fd22e07a08e402a0c0"
 binding = "STORAGE"
 bucket_name = "webbios-platform"
 
+[[kv_namespaces]]
+binding = "CACHE_KV"
+id = "a97c87f45d53428aac9e66738a9bfc9f"
+
 # Service Bindings — App Workers (0ms latency inter-worker calls)
 [[services]]
 binding = "CRM_API"
 service = "wb-api-crm"
+
+[[services]]
+binding = "PM_API"
+service = "wb-api-pm"

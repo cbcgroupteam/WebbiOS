@@ -1,169 +1,432 @@
-import { useState } from 'react';
-import { Search, Plus, Clock, Play, Pause, RefreshCw, MoreVertical, Calendar } from 'lucide-react';
+import { useState, useEffect } from 'react';
+import { Clock, Play, Pause, Calendar, Trash2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-
-// Mock Data
-const MOCK_JOBS = [
-  {
-    id: '1',
-    name: 'Sync KiotViet Inventory',
-    taskType: 'http_request',
-    cronExpression: '*/15 * * * *',
-    nextRunAt: new Date(Date.now() + 1000 * 60 * 5).toISOString(),
-    lastRunAt: new Date(Date.now() - 1000 * 60 * 10).toISOString(),
-    status: 'active'
-  },
-  {
-    id: '2',
-    name: 'Send Birthday Emails',
-    taskType: 'app_event',
-    cronExpression: '0 8 * * *',
-    nextRunAt: new Date(Date.now() + 1000 * 60 * 60 * 12).toISOString(),
-    lastRunAt: new Date(Date.now() - 1000 * 60 * 60 * 12).toISOString(),
-    status: 'active'
-  },
-  {
-    id: '3',
-    name: 'Daily Database Backup',
-    taskType: 'system_cleanup',
-    cronExpression: '0 2 * * *',
-    nextRunAt: new Date(Date.now() + 1000 * 60 * 60 * 6).toISOString(),
-    lastRunAt: new Date(Date.now() - 1000 * 60 * 60 * 18).toISOString(),
-    status: 'paused'
-  }
-];
+import { webbios } from '../../api';
+import type { CronJob } from '@webbios/sdk';
+import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell, SearchInput, Button, Modal, Select } from '@webbios/ui';
 
 const CronJobsPage = () => {
   const { t } = useTranslation();
-  const [jobs] = useState(MOCK_JOBS);
+  const [jobs, setJobs] = useState<CronJob[]>([]);
+  const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
+  
+  // Modal states
+  const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
+  const [creating, setCreating] = useState(false);
+  const [formData, setFormData] = useState({
+    name: '',
+    taskType: 'http_request',
+    scheduleType: 'day', // 'minute', 'hour', 'day', 'week', 'month', 'custom'
+    scheduleTime: '00:00', // HH:mm
+    scheduleDayOfWeek: '1',
+    scheduleDayOfMonth: '1',
+    customCron: '',
+    
+    // HTTP Request
+    httpUrl: '',
+    httpMethod: 'POST',
+    
+    // App Event
+    appEventTrigger: 'order.created',
+    appEventAction: 'send_email',
+    
+    // System Cleanup
+    cleanupTarget: 'temp_files'
+  });
 
-  const filteredJobs = jobs.filter(job => 
-    job.name.toLowerCase().includes(searchQuery.toLowerCase())
-  );
+  // Debounce search
+  useEffect(() => {
+    const handler = setTimeout(() => {
+      setDebouncedSearch(searchQuery);
+    }, 500);
+    return () => clearTimeout(handler);
+  }, [searchQuery]);
+
+  const fetchJobs = async () => {
+    try {
+      setLoading(true);
+      const res = await webbios.cronJobs.list({ search: debouncedSearch });
+      setJobs(res.data);
+    } catch (err) {
+      console.error(err);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    fetchJobs();
+  }, [debouncedSearch]);
+
+  const handleCreate = async () => {
+    if (!formData.name) return;
+    
+    // 1. Build Cron Expression
+    let finalCron = formData.customCron;
+    if (formData.scheduleType !== 'custom') {
+      const [h, m] = formData.scheduleTime.split(':');
+      if (formData.scheduleType === 'minute') finalCron = '* * * * *';
+      else if (formData.scheduleType === 'hour') finalCron = `0 * * * *`;
+      else if (formData.scheduleType === 'day') finalCron = `${m || 0} ${h || 0} * * *`;
+      else if (formData.scheduleType === 'week') finalCron = `${m || 0} ${h || 0} * * ${formData.scheduleDayOfWeek}`;
+      else if (formData.scheduleType === 'month') finalCron = `${m || 0} ${h || 0} ${formData.scheduleDayOfMonth} * *`;
+    }
+    if (!finalCron) return;
+
+    // 2. Build Payload
+    let finalPayload: any = {};
+    if (formData.taskType === 'http_request') {
+      finalPayload = { url: formData.httpUrl, method: formData.httpMethod };
+    } else if (formData.taskType === 'app_event') {
+      finalPayload = { event: formData.appEventTrigger, action: formData.appEventAction };
+    } else if (formData.taskType === 'system_cleanup') {
+      finalPayload = { target: formData.cleanupTarget };
+    }
+    
+    try {
+      setCreating(true);
+      const res = await webbios.cronJobs.create({
+        name: formData.name,
+        taskType: formData.taskType,
+        cronExpression: finalCron,
+        payload: JSON.stringify(finalPayload)
+      });
+      
+      if (res.success) {
+        setIsCreateModalOpen(false);
+        // Reset
+        setFormData(prev => ({ ...prev, name: '', customCron: '', httpUrl: '' }));
+        fetchJobs();
+      } else {
+        alert(res.error || t('cronJobs.messages.error'));
+      }
+    } catch (err: any) {
+      alert(err.message);
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const handleToggleStatus = async (job: CronJob) => {
+    try {
+      const newStatus = job.status === 'active' ? 'paused' : 'active';
+      const res = await webbios.cronJobs.updateStatus(job.id, newStatus);
+      if (res.success) {
+        setJobs(jobs.map(j => j.id === job.id ? { ...j, status: newStatus } : j));
+      }
+    } catch (err) {
+      console.error(err);
+    }
+  };
+
+  const handleDelete = async (id: string) => {
+    if (!confirm(t('common.actions.delete') + '?')) return;
+    try {
+      const res = await webbios.cronJobs.delete(id);
+      if (res.success) {
+        fetchJobs();
+      }
+    } catch (err) {
+      console.error(err);
+    }
+  };
 
   return (
     <div className="space-y-6">
       {/* Header */}
-      <div className="flex justify-between items-center">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-semibold text-gray-900">{t('Cron Jobs')}</h1>
-          <p className="mt-1 text-sm text-gray-500">
-            {t('Manage scheduled tasks, automated API calls, and background workers.')}
-          </p>
+          <h1 className="text-2xl font-semibold text-cf-text dark:text-slate-100">{t('cronJobs.title')}</h1>
+          <p className="text-sm text-cf-gray-text dark:text-slate-400 mt-1">{t('cronJobs.description')}</p>
         </div>
-        <button className="flex items-center px-4 py-2 bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 transition-colors shadow-sm text-sm font-medium">
-          <Plus className="w-4 h-4 mr-2" />
-          {t('Create Job')}
-        </button>
+        <div className="flex space-x-2">
+          <Button onClick={() => setIsCreateModalOpen(true)}>
+            {t('cronJobs.createJob')}
+          </Button>
+        </div>
       </div>
 
       {/* Toolbar */}
-      <div className="flex flex-col sm:flex-row justify-between items-center gap-4 bg-white p-4 rounded-xl shadow-sm border border-gray-100">
-        <div className="relative w-full sm:w-96">
-          <Search className="w-5 h-5 absolute left-3 top-1/2 transform -translate-y-1/2 text-gray-400" />
-          <input
-            type="text"
-            placeholder={t('Search cron jobs...')}
-            className="w-full pl-10 pr-4 py-2 border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 text-sm"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-          />
+      <div className="bg-white dark:bg-slate-900 border border-cf-border dark:border-slate-800 rounded-lg shadow-sm overflow-hidden">
+        <div className="p-4 border-b border-cf-border dark:border-slate-800 flex flex-wrap items-center gap-4 bg-gray-50/50 dark:bg-slate-800/50">
+          <div className="relative flex-1 min-w-[200px] max-w-sm">
+            <SearchInput 
+              placeholder={t('cronJobs.search')} 
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              onClear={() => setSearchQuery('')}
+            />
+          </div>
         </div>
-        
-        <div className="flex items-center gap-3 w-full sm:w-auto">
-          <button className="flex items-center px-3 py-2 text-sm font-medium text-gray-700 bg-gray-50 border border-gray-200 rounded-lg hover:bg-gray-100 transition-colors w-full sm:w-auto justify-center">
-            <RefreshCw className="w-4 h-4 mr-2" />
-            {t('Refresh')}
-          </button>
-        </div>
-      </div>
 
-      {/* Table List */}
-      <div className="bg-white rounded-xl shadow-sm border border-gray-100 overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse">
-            <thead>
-              <tr className="bg-gray-50/50 border-b border-gray-100">
-                <th className="px-6 py-4 font-medium text-gray-500 text-sm">{t('Job Name')}</th>
-                <th className="px-6 py-4 font-medium text-gray-500 text-sm">{t('Schedule')}</th>
-                <th className="px-6 py-4 font-medium text-gray-500 text-sm">{t('Next Run')}</th>
-                <th className="px-6 py-4 font-medium text-gray-500 text-sm">{t('Last Run')}</th>
-                <th className="px-6 py-4 font-medium text-gray-500 text-sm">{t('Status')}</th>
-                <th className="px-6 py-4 font-medium text-gray-500 text-sm text-right">{t('Actions')}</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-gray-100">
-              {filteredJobs.map((job) => (
-                <tr key={job.id} className="hover:bg-gray-50/50 transition-colors">
-                  <td className="px-6 py-4">
+        {/* Table List */}
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>{t('cronJobs.columns.jobName')}</TableHead>
+              <TableHead>{t('cronJobs.columns.schedule')}</TableHead>
+              <TableHead>{t('cronJobs.columns.nextRun')}</TableHead>
+              <TableHead>{t('cronJobs.columns.lastRun')}</TableHead>
+              <TableHead>{t('cronJobs.columns.status')}</TableHead>
+              <TableHead className="text-right">{t('cronJobs.columns.actions')}</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {loading ? (
+              <TableRow>
+                <TableCell colSpan={6} className="h-24 text-center text-cf-gray-text dark:text-slate-400">
+                  {t('common.loading')}
+                </TableCell>
+              </TableRow>
+            ) : jobs.length === 0 ? (
+              <TableRow>
+                <TableCell colSpan={6} className="h-48 text-center text-cf-gray-text dark:text-slate-400">
+                  <div className="flex flex-col items-center justify-center space-y-3">
+                    <Clock className="h-10 w-10 text-cf-light-text dark:text-slate-600" />
+                    <p className="text-lg font-medium text-cf-text dark:text-slate-300">{t('cronJobs.noJobs')}</p>
+                    <p className="text-sm">{t('cronJobs.getStarted')}</p>
+                  </div>
+                </TableCell>
+              </TableRow>
+            ) : (
+              jobs.map((job) => (
+                <TableRow key={job.id}>
+                  <TableCell>
                     <div className="flex items-center">
-                      <div className="w-8 h-8 rounded-lg bg-indigo-50 flex items-center justify-center mr-3 flex-shrink-0">
-                        <Clock className="w-4 h-4 text-indigo-600" />
+                      <div className="w-8 h-8 rounded-lg bg-indigo-50 dark:bg-indigo-900/30 flex items-center justify-center mr-3 flex-shrink-0">
+                        <Clock className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
                       </div>
                       <div>
-                        <div className="font-medium text-gray-900 text-sm">{job.name}</div>
-                        <div className="text-xs text-gray-500 mt-0.5">{job.taskType}</div>
+                        <div className="font-medium text-cf-text dark:text-slate-200">{job.name}</div>
+                        <div className="text-xs text-cf-gray-text dark:text-slate-400 mt-0.5">{job.taskType}</div>
                       </div>
                     </div>
-                  </td>
-                  <td className="px-6 py-4">
-                    <span className="inline-flex items-center px-2.5 py-1 rounded-md text-xs font-medium bg-gray-100 text-gray-700 font-mono">
-                      {job.cronExpression}
+                  </TableCell>
+                  <TableCell>
+                    <span className="inline-flex items-center px-2.5 py-1 rounded-md text-xs font-medium bg-gray-100 dark:bg-slate-800 text-gray-700 dark:text-slate-300 font-mono">
+                      {job.cronExpression || '-'}
                     </span>
-                  </td>
-                  <td className="px-6 py-4">
-                    <div className="flex items-center text-sm text-gray-600">
-                      <Calendar className="w-4 h-4 mr-2 text-gray-400" />
+                  </TableCell>
+                  <TableCell>
+                    <div className="flex items-center text-sm text-cf-text dark:text-slate-300">
+                      <Calendar className="w-4 h-4 mr-2 text-cf-gray-text dark:text-slate-500" />
                       {new Date(job.nextRunAt).toLocaleString()}
                     </div>
-                  </td>
-                  <td className="px-6 py-4 text-sm text-gray-600">
-                    {new Date(job.lastRunAt).toLocaleString()}
-                  </td>
-                  <td className="px-6 py-4">
+                  </TableCell>
+                  <TableCell className="text-cf-gray-text dark:text-slate-400">
+                    {job.lastRunAt ? new Date(job.lastRunAt).toLocaleString() : '-'}
+                  </TableCell>
+                  <TableCell>
                     {job.status === 'active' ? (
-                      <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-medium bg-emerald-50 text-emerald-700 border border-emerald-100">
+                      <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-medium bg-emerald-50 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border border-emerald-100 dark:border-emerald-500/20">
                         <span className="w-1.5 h-1.5 bg-emerald-500 rounded-full mr-1.5 animate-pulse"></span>
-                        {t('Active')}
+                        {t('cronJobs.status.active')}
                       </span>
                     ) : (
-                      <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-medium bg-amber-50 text-amber-700 border border-amber-100">
+                      <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-medium bg-amber-50 dark:bg-amber-500/10 text-amber-700 dark:text-amber-400 border border-amber-100 dark:border-amber-500/20">
                         <span className="w-1.5 h-1.5 bg-amber-500 rounded-full mr-1.5"></span>
-                        {t('Paused')}
+                        {t('cronJobs.status.paused')}
                       </span>
                     )}
-                  </td>
-                  <td className="px-6 py-4">
+                  </TableCell>
+                  <TableCell className="text-right">
                     <div className="flex items-center justify-end gap-2">
                       {job.status === 'active' ? (
-                        <button className="p-1.5 text-gray-400 hover:text-amber-600 hover:bg-amber-50 rounded-lg transition-colors" title={t('Pause')}>
+                        <button onClick={() => handleToggleStatus(job)} className="p-1.5 text-cf-gray-text dark:text-slate-400 hover:text-amber-600 dark:hover:text-amber-400 hover:bg-amber-50 dark:hover:bg-amber-500/10 rounded-lg transition-colors" title={t('cronJobs.actions.pause')}>
                           <Pause className="w-4 h-4" />
                         </button>
                       ) : (
-                        <button className="p-1.5 text-gray-400 hover:text-emerald-600 hover:bg-emerald-50 rounded-lg transition-colors" title={t('Resume')}>
+                        <button onClick={() => handleToggleStatus(job)} className="p-1.5 text-cf-gray-text dark:text-slate-400 hover:text-emerald-600 dark:hover:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-500/10 rounded-lg transition-colors" title={t('cronJobs.actions.resume')}>
                           <Play className="w-4 h-4" />
                         </button>
                       )}
-                      <button className="p-1.5 text-gray-400 hover:text-gray-600 hover:bg-gray-100 rounded-lg transition-colors">
-                        <MoreVertical className="w-4 h-4" />
+                      <button onClick={() => handleDelete(job.id)} className="p-1.5 text-cf-gray-text dark:text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10 rounded-lg transition-colors" title={t('cronJobs.actions.delete')}>
+                        <Trash2 className="w-4 h-4" />
                       </button>
                     </div>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-        
-        {filteredJobs.length === 0 && (
-          <div className="p-12 text-center">
-            <Clock className="w-12 h-12 text-gray-300 mx-auto mb-4" />
-            <h3 className="text-lg font-medium text-gray-900">{t('No jobs found')}</h3>
-            <p className="mt-1 text-gray-500 text-sm">{t('Get started by creating a new scheduled task.')}</p>
-          </div>
-        )}
+                  </TableCell>
+                </TableRow>
+              ))
+            )}
+          </TableBody>
+        </Table>
       </div>
+
+      <Modal
+        isOpen={isCreateModalOpen}
+        onClose={() => setIsCreateModalOpen(false)}
+        title={t('cronJobs.modal.createTitle')}
+        maxWidth="md"
+        footer={
+          <>
+            <Button variant="outline" onClick={() => setIsCreateModalOpen(false)}>
+              {t('cronJobs.modal.cancel')}
+            </Button>
+            <Button onClick={handleCreate} disabled={creating || !formData.name}>
+              {t('cronJobs.modal.create')}
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-4 pt-2">
+          {/* General info */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-sm font-medium text-cf-text dark:text-slate-300 mb-1">{t('cronJobs.modal.nameLabel')}</label>
+              <input
+                type="text"
+                value={formData.name}
+                onChange={e => setFormData({ ...formData, name: e.target.value })}
+                placeholder={t('cronJobs.modal.namePlaceholder')}
+                className="w-full px-3 py-2 bg-white dark:bg-slate-900 text-cf-text dark:text-slate-100 border border-cf-border dark:border-slate-700 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
+              />
+            </div>
+            <div>
+              <label className="block text-sm font-medium text-cf-text dark:text-slate-300 mb-1">{t('cronJobs.modal.typeLabel')}</label>
+              <Select
+                value={formData.taskType}
+                onChange={(e) => setFormData({ ...formData, taskType: e.target.value })}
+              >
+                <option value="http_request">{t('cronJobs.modal.typeHttpRequest')}</option>
+                <option value="app_event">{t('cronJobs.modal.typeAppEvent')}</option>
+                <option value="system_cleanup">{t('cronJobs.modal.typeSystemCleanup')}</option>
+              </Select>
+            </div>
+          </div>
+
+          <div className="border-t border-cf-border dark:border-slate-800 pt-4">
+            <h4 className="text-sm font-medium text-cf-text dark:text-slate-300 mb-3">{t('cronJobs.modal.frequencyLabel')}</h4>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <Select
+                  value={formData.scheduleType}
+                  onChange={(e) => setFormData({ ...formData, scheduleType: e.target.value })}
+                >
+                  <option value="minute">{t('cronJobs.modal.freqMinute')}</option>
+                  <option value="hour">{t('cronJobs.modal.freqHour')}</option>
+                  <option value="day">{t('cronJobs.modal.freqDay')}</option>
+                  <option value="week">{t('cronJobs.modal.freqWeek')}</option>
+                  <option value="month">{t('cronJobs.modal.freqMonth')}</option>
+                  <option value="custom">{t('cronJobs.modal.freqCustom')}</option>
+                </Select>
+              </div>
+
+              {['day', 'week', 'month'].includes(formData.scheduleType) && (
+                <div>
+                  <input
+                    type="time"
+                    value={formData.scheduleTime}
+                    onChange={(e) => setFormData({ ...formData, scheduleTime: e.target.value })}
+                    className="w-full px-3 py-2 bg-white dark:bg-slate-900 text-cf-text dark:text-slate-100 border border-cf-border dark:border-slate-700 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  />
+                </div>
+              )}
+              
+              {formData.scheduleType === 'week' && (
+                <div>
+                  <Select value={formData.scheduleDayOfWeek} onChange={(e) => setFormData({ ...formData, scheduleDayOfWeek: e.target.value })}>
+                    <option value="1">Monday</option>
+                    <option value="2">Tuesday</option>
+                    <option value="3">Wednesday</option>
+                    <option value="4">Thursday</option>
+                    <option value="5">Friday</option>
+                    <option value="6">Saturday</option>
+                    <option value="0">Sunday</option>
+                  </Select>
+                </div>
+              )}
+
+              {formData.scheduleType === 'month' && (
+                <div>
+                  <input
+                    type="number"
+                    min="1" max="31"
+                    placeholder="Day of Month (1-31)"
+                    value={formData.scheduleDayOfMonth}
+                    onChange={(e) => setFormData({ ...formData, scheduleDayOfMonth: e.target.value })}
+                    className="w-full px-3 py-2 bg-white dark:bg-slate-900 text-cf-text dark:text-slate-100 border border-cf-border dark:border-slate-700 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  />
+                </div>
+              )}
+            </div>
+
+            {formData.scheduleType === 'custom' && (
+              <div className="mt-4">
+                <label className="block text-sm font-medium text-cf-text dark:text-slate-300 mb-1">{t('cronJobs.modal.cronLabel')}</label>
+                <input
+                  type="text"
+                  value={formData.customCron}
+                  onChange={e => setFormData({ ...formData, customCron: e.target.value })}
+                  placeholder={t('cronJobs.modal.cronPlaceholder')}
+                  className="w-full px-3 py-2 bg-white dark:bg-slate-900 text-cf-text dark:text-slate-100 border border-cf-border dark:border-slate-700 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500 font-mono"
+                />
+              </div>
+            )}
+          </div>
+
+          <div className="border-t border-cf-border dark:border-slate-800 pt-4">
+            {formData.taskType === 'http_request' && (
+              <div className="space-y-4">
+                <div>
+                  <label className="block text-sm font-medium text-cf-text dark:text-slate-300 mb-1">{t('cronJobs.modal.methodLabel')}</label>
+                  <div className="sm:w-1/2">
+                    <Select value={formData.httpMethod} onChange={(e) => setFormData({ ...formData, httpMethod: e.target.value })}>
+                      <option value="GET">GET</option>
+                      <option value="POST">POST</option>
+                      <option value="PUT">PUT</option>
+                      <option value="DELETE">DELETE</option>
+                    </Select>
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-sm font-medium text-cf-text dark:text-slate-300 mb-1">{t('cronJobs.modal.urlLabel')}</label>
+                  <input
+                    type="url"
+                    value={formData.httpUrl}
+                    onChange={e => setFormData({ ...formData, httpUrl: e.target.value })}
+                    placeholder={t('cronJobs.modal.urlPlaceholder')}
+                    className="w-full px-3 py-2 bg-white dark:bg-slate-900 text-cf-text dark:text-slate-100 border border-cf-border dark:border-slate-700 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  />
+                </div>
+              </div>
+            )}
+
+            {formData.taskType === 'app_event' && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-sm font-medium text-cf-text dark:text-slate-300 mb-1">{t('cronJobs.modal.triggerEventLabel')}</label>
+                  <Select value={formData.appEventTrigger} onChange={(e) => setFormData({ ...formData, appEventTrigger: e.target.value })}>
+                    <option value="order.created">{t('cronJobs.modal.triggerEventOrderCreated')}</option>
+                    <option value="user.registered">{t('cronJobs.modal.triggerEventUserRegistered')}</option>
+                    <option value="system.daily">{t('cronJobs.modal.triggerEventDaily')}</option>
+                  </Select>
+                </div>
+                <div>
+                  <label className="block text-sm font-medium text-cf-text dark:text-slate-300 mb-1">{t('cronJobs.modal.actionLabel')}</label>
+                  <Select value={formData.appEventAction} onChange={(e) => setFormData({ ...formData, appEventAction: e.target.value })}>
+                    <option value="send_email">{t('cronJobs.modal.actionSendEmail')}</option>
+                    <option value="notify_slack">{t('cronJobs.modal.actionNotifySlack')}</option>
+                    <option value="update_crm">{t('cronJobs.modal.actionUpdateCrm')}</option>
+                  </Select>
+                </div>
+              </div>
+            )}
+
+            {formData.taskType === 'system_cleanup' && (
+              <div>
+                <label className="block text-sm font-medium text-cf-text dark:text-slate-300 mb-1">{t('cronJobs.modal.targetLabel')}</label>
+                <Select value={formData.cleanupTarget} onChange={(e) => setFormData({ ...formData, cleanupTarget: e.target.value })}>
+                  <option value="temp_files">{t('cronJobs.modal.targetTempFiles')}</option>
+                  <option value="expired_sessions">{t('cronJobs.modal.targetExpiredSessions')}</option>
+                  <option value="audit_logs">{t('cronJobs.modal.targetOldAuditLogs')}</option>
+                </Select>
+              </div>
+            )}
+          </div>
+        </div>
+      </Modal>
     </div>
   );
 };

@@ -14,39 +14,33 @@ app.post('/install', async (c) => {
       return c.json({ success: false, error: 'Missing required fields' }, 400);
     }
 
-    // Call the God Platform API to enqueue the update job
-    const platformApiUrl = 'https://platform.webbios.dev';
+    // 1. Gọi sang Platform Gateway để kích hoạt GitHub Actions
+    // Platform Gateway sẽ tự động lấy thông tin credentials từ môi trường
+    const platformUrl = `https://platform.webbios.dev/api/v1/platform/shops/${shopId}/push-update`;
     
-    // In a real production scenario, this call would include an Authorization header
-    // with the Shop's License Key to verify the request on the Platform side.
-    const response = await fetch(`${platformApiUrl}/api/v1/platform/shops/${shopId}/push-update`, {
+    const platformRes = await fetch(platformUrl, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json'
       },
-      body: JSON.stringify({
-        type,
-        targetId,
-        version,
-        previousVersion: body.previousVersion
-      })
+      body: JSON.stringify({ type, targetId, version })
     });
 
-    const data = await response.json();
-
-    if (response.ok && data.success) {
-      return c.json({
-        success: true,
-        message: 'Update job queued successfully',
-        jobId: data.jobId
-      });
-    } else {
-      return c.json({
-        success: false,
-        error: data.error || 'Failed to queue update on platform'
-      }, 500);
+    if (!platformRes.ok) {
+      const errText = await platformRes.text();
+      throw new Error(`Platform Gateway Error: ${errText}`);
     }
+
+    const platformData = await platformRes.json();
+
+    return c.json({
+      success: true,
+      message: 'Update job queued successfully. It will take a few minutes to complete.',
+      jobId: platformData.jobId
+    });
+
   } catch (err: any) {
+    console.error('Update install error:', err);
     return c.json({ success: false, error: err.message }, 500);
   }
 });

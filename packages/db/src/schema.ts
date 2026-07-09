@@ -330,3 +330,23 @@ export const wbLanguages = sqliteTable('wb_languages', {
   flag: text('flag').notNull(), // 'vn', 'us'
   isActive: integer('is_active', { mode: 'boolean' }).notNull().default(true),
 });
+
+// ============================================================
+// 16. wb_notifications — Internal notifications
+// ============================================================
+export const wbNotifications = sqliteTable('wb_notifications', {
+  id: text('id').primaryKey(), // ULID
+  userId: text('user_id').references(() => wbUsers.id, { onDelete: 'cascade' }), // Nullable for global
+  type: text('type').notNull().default('internal'), // internal, system, etc.
+  title: text('title').notNull(),
+  content: text('content').notNull(),
+  link: text('link'),
+  isRead: integer('is_read', { mode: 'boolean' }).notNull().default(false),
+  createdAt: text('created_at').notNull().default(sql`(datetime('now'))`),
+}, (table) => {
+  return {
+    userIdx: index('idx_wb_notifications_user').on(table.userId),
+    createdIdx: index('idx_wb_notifications_created').on(table.createdAt),
+    isReadIdx: index('idx_wb_notifications_read').on(table.isRead),
+  };
+});

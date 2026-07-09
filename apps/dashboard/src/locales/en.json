@@ -11,13 +11,28 @@
       "cancel": "Cancel",
       "create": "Create",
       "save": "Save changes",
-      "delete": "Delete"
+      "delete": "Delete",
+      "saving": "Saving...",
+      "none": "None"
     },
     "messages": {
-      "underConstruction": "Feature under construction."
+      "underConstruction": "Feature under construction.",
+      "deleteSuccess": "Deleted successfully",
+      "deleteFailed": "Delete failed",
+      "connectionError": "Connection error",
+      "saveSuccess": "Changes saved successfully",
+      "saveFailed": "Failed to save changes",
+      "createSuccess": "Created successfully",
+      "createFailed": "Failed to create"
     },
     "loading": "Loading...",
+    "noData": "No data available",
     "systemDefault": "Default",
+    "system": "System",
+    "total": "Total",
+    "prev": "Prev",
+    "next": "Next",
+    "page": "Page",
     "appLoader": {
       "errorTitle": "Application Load Error",
       "networkError": "Could not connect to app at {{url}}. The app might not be deployed or URL is incorrect.",
@@ -35,7 +50,13 @@
       "retriedCount": "Tried {{count}} times",
       "loadingApp": "Loading application...",
       "initializing": "Initializing application interface..."
-    }
+    },
+    "pagination": {
+      "prev": "Previous",
+      "next": "Next"
+    },
+    "copy": "Copy",
+    "copied": "Copied"
   },
   "sidebar": {
     "quickSearch": "Quick search...",
@@ -60,7 +81,8 @@
     "networking": "Networking",
     "delivery": "Delivery & performance",
     "collapseSidebar": "Collapse sidebar",
-    "expandSidebar": "Expand sidebar"
+    "expandSidebar": "Expand sidebar",
+    "webhooks": "Webhooks"
   },
   "webbios": {
     "updates": {
@@ -120,6 +142,8 @@
     "backupRestore": {
       "title": "Backup & Restore",
       "description": "Backup and restore entire system configurations, settings, and data.",
+      "infoMessage": "All transaction data and files are safely encrypted and stored in Cloudflare D1 and R2, and backed up automatically every minute. You can view and restore raw data directly in the Cloudflare Dashboard.",
+      "openCloudflare": "Open Cloudflare",
       "export": {
         "title": "Export Data",
         "description": "Create a backup of all current system configurations, installed apps, and data to download.",
@@ -135,25 +159,29 @@
       "title": "Cloudflare Quotas",
       "description": "Monitor and manage Cloudflare system resources utilized by WebbiOS.",
       "dashboardBtn": "Open Cloudflare Dashboard",
+      "upgradePaid": "Upgrade to Paid",
       "workers": {
-        "title": "Workers Requests",
-        "unit": "/ 100,000 (Free Tier)",
-        "desc": "Number of API calls & logic processing"
+        "title": "Workers (Compute)",
+        "requests": "Requests",
+        "cpu": "CPU Time"
       },
       "d1": {
-        "title": "D1 Database Reads",
-        "unit": "/ 5,000,000 (Free Tier)",
-        "desc": "Number of DB read queries"
+        "title": "D1 (Database)",
+        "reads": "Rows Read",
+        "writes": "Rows Written",
+        "storage": "Storage"
       },
       "r2": {
-        "title": "R2 Storage",
-        "unit": "/ 10 GB (Free Tier)",
-        "desc": "Storage capacity for images and media files"
+        "title": "R2 (Object Storage)",
+        "storage": "Storage",
+        "classA": "Class A Operations",
+        "classB": "Class B Operations"
       },
-      "upgrade": {
-        "title": "Increase your limits today!",
-        "desc": "Upgrade to Webbi Pro or connect your Paid Cloudflare account to remove these limits.",
-        "button": "Explore upgrade plans"
+      "do": {
+        "title": "Durable Objects",
+        "requests": "Requests",
+        "duration": "Compute Duration",
+        "sqlReads": "SQL Rows Read"
       }
     }
   },
@@ -271,11 +299,14 @@
       "errorSaving": "Error saving permission",
       "errorDeleting": "Error deleting permission",
       "columns": {
+        "name": "Name",
         "slug": "Slug",
+        "group": "Group",
         "description": "Description",
         "createdAt": "Created At",
         "actions": "Actions"
       },
+      "noDescription": "No description",
       "modal": {
         "add": "Add new permission",
         "edit": "Edit permission",
@@ -422,7 +453,6 @@
     "folder": "Folder",
     "file": "File"
   },
-
   "apps": {
     "installed": {
       "title": "Installed Apps",
@@ -451,6 +481,8 @@
       "search": "Search...",
       "filter": "Categories",
       "install": "Install",
+      "installed": "Installed",
+      "installing": "Installing...",
       "free": "Free",
       "paid": "Paid",
       "reviews": "Reviews",
@@ -482,7 +514,8 @@
     },
     "status": {
       "active": "Active",
-      "inactive": "Inactive"
+      "inactive": "Inactive",
+      "archived": "Archived"
     },
     "actions": {
       "edit": "Edit",
@@ -507,7 +540,21 @@
       "autoGenerate": "Auto Generate",
       "smtpWarning": "SMTP is not configured in the system.",
       "smtpLink": "Configure Now",
-      "confirmArchive": "Are you sure you want to archive this user?"
+      "confirmArchive": "Are you sure you want to archive this user?",
+      "saveWithoutEmail": "Save without email",
+      "permissionsTitle": "Permissions",
+      "fromRole": "From Role",
+      "additionalPermissions": "Additional Permissions",
+      "rolePermsHelp": "Default permissions assigned automatically based on the selected role. These cannot be changed.",
+      "additionalPermsHelp": "Additional permissions beyond the main role. You can grant these to this user if needed.",
+      "allPermsGranted": "The role {{role}} already has all permissions, no additional permissions needed.",
+      "selectRole": "Select Role",
+      "personalInfo": "Personal Information",
+      "confirmLock": "Are you sure you want to lock this user?",
+      "generatedPasswordMsg": "Please copy and save this password safely."
+    },
+    "pagination": {
+      "total": "Total"
     }
   },
   "audit": {
@@ -529,7 +576,92 @@
       "all": "All time",
       "today": "Today",
       "last7Days": "Last 7 days",
-      "last30Days": "Last 30 days"
+      "last30Days": "Last 30 days",
+      "thisYear": "This year",
+      "custom": "Custom",
+      "startDate": "From Date",
+      "endDate": "To Date",
+      "apply": "Apply"
+    },
+    "exportModal": {
+      "title": "Export Audit Logs",
+      "timeRange": "Time Range",
+      "format": "File Format",
+      "formatText": "Plain Text (.txt)",
+      "formatExcel": "Excel (.xlsx)",
+      "formatCsv": "CSV (.csv)",
+      "cancel": "Cancel",
+      "export": "Export"
+    }
+  },
+  "cronJobs": {
+    "title": "Cron Jobs",
+    "description": "Manage scheduled tasks, automated API calls, and background workers.",
+    "search": "Search cron jobs...",
+    "createJob": "Create Job",
+    "noJobs": "No jobs found",
+    "getStarted": "Get started by creating a new scheduled task.",
+    "columns": {
+      "jobName": "Job Name",
+      "schedule": "Schedule",
+      "nextRun": "Next Run",
+      "lastRun": "Last Run",
+      "status": "Status",
+      "actions": "Actions"
+    },
+    "status": {
+      "active": "Active",
+      "paused": "Paused"
+    },
+    "actions": {
+      "pause": "Pause",
+      "resume": "Resume",
+      "delete": "Delete"
+    },
+    "modal": {
+      "createTitle": "Create New Job",
+      "nameLabel": "Job Name",
+      "namePlaceholder": "e.g., Send birthday emails",
+      "typeLabel": "Task Type",
+      "typeHttpRequest": "HTTP Request",
+      "typeAppEvent": "App Event",
+      "typeSystemCleanup": "System Cleanup",
+      "frequencyLabel": "Frequency",
+      "freqMinute": "Every minute",
+      "freqHour": "Every hour",
+      "freqDay": "Daily",
+      "freqWeek": "Weekly",
+      "freqMonth": "Monthly",
+      "freqCustom": "Custom (Cron)",
+      "timeLabel": "At (Time)",
+      "dayOfWeekLabel": "Day of week",
+      "dayOfMonthLabel": "Day of month",
+      "cronLabel": "Cron Expression",
+      "cronPlaceholder": "e.g., 0 8 * * *",
+      "urlLabel": "API URL",
+      "urlPlaceholder": "https://api.example.com/webhook",
+      "methodLabel": "HTTP Method",
+      "triggerEventLabel": "Trigger Event",
+      "triggerEventOrderCreated": "New Order Created",
+      "triggerEventUserRegistered": "User Registered",
+      "triggerEventDaily": "Daily Check Event",
+      "actionLabel": "Action",
+      "actionSendEmail": "Send Email",
+      "actionNotifySlack": "Notify Slack",
+      "actionUpdateCrm": "Update CRM",
+      "targetLabel": "Cleanup Target",
+      "targetTempFiles": "Temp Files",
+      "targetExpiredSessions": "Expired Sessions",
+      "targetOldAuditLogs": "Audit Logs (> 30 days)",
+      "payloadLabel": "Payload Config (JSON)",
+      "cancel": "Cancel",
+      "create": "Create Job"
+    },
+    "messages": {
+      "createSuccess": "Job created successfully",
+      "updateSuccess": "Status updated successfully",
+      "deleteSuccess": "Job deleted",
+      "error": "An error occurred"
     }
   },
   "settings": {
@@ -544,23 +676,20 @@
     },
     "tabs": {
       "general": "General",
+      "languages": "Region & Language",
       "security": "Security",
       "notifications": "Notifications",
-      "appearance": "Appearance",
       "email": "Email"
     },
     "general": {
       "siteInfo": "Business Information",
       "siteName": "Business Name",
       "sitePhone": "Contact Phone",
-      "regionAndLanguage": "Region & Language",
-      "timezone": "Timezone",
-      "language": "Default Language",
-      "currency": "Default Currency",
-      "measurement": "Measurement Unit",
-      "formatOptions": "Document Formats",
-      "orderPrefix": "Order Prefix",
-      "invoicePrefix": "Invoice Prefix",
+      "logo": "System Logo",
+      "favicon": "Favicon",
+      "uploadBtn": "Upload Image",
+      "maintenance": "Maintenance Mode",
+      "maintenanceDesc": "When enabled, only Admins can access the system. Other users will see a maintenance page.",
       "languageVi": "Vietnamese (vi)",
       "languageEn": "English (en)",
       "systemConfig": "System Configuration",
@@ -589,15 +718,13 @@
       "onNewOrder": "On new order",
       "onNewUser": "On new user registration"
     },
-    "appearance": {
-      "title": "ERP Appearance",
-      "description": "Configure internal brand identity for the ERP.",
-      "logo": "System Logo",
-      "favicon": "Favicon",
-      "uploadBtn": "Upload image",
-      "freePlanNotice": "Feature available for Webbi Pro only",
-      "freePlanDesc": "To change Logo and Favicon, please upgrade to the Webbi Pro plan.",
-      "upgradeBtn": "Upgrade Now"
+    "languages": {
+      "title": "Region & Language",
+      "description": "Choose the timezone and languages your system will support.",
+      "timezone": "Your Timezone",
+      "defaultLanguage": "Default Language",
+      "activeLanguages": "Supported Languages",
+      "setDefault": "Default"
     },
     "email": {
       "title": "Email Configuration (SMTP)",
@@ -652,6 +779,98 @@
       "newPassword": "New Password",
       "confirmPassword": "Confirm Password",
       "update": "Update Password"
+    }
+  },
+  "login": {
+    "welcomeBack": "Welcome back",
+    "subtitle": "Next-Gen Business Growth Platform",
+    "email": "Email",
+    "password": "Password",
+    "rememberMe": "Remember me",
+    "forgotPassword": "Forgot password?",
+    "signIn": "Sign In",
+    "processing": "Processing...",
+    "failed": "Login failed. Please check your credentials and try again.",
+    "heroTitle1": "Experience",
+    "heroTitle2": "a premium ecosystem",
+    "heroSubtitle": "WebbiOS combines the power of Cloudflare and modern design to deliver a comprehensive enterprise management solution.",
+    "feature1": {
+      "title": "Secure Identity",
+      "desc": "WebbiOS is a centralized management system for enterprise customers, ensuring data is always fully encrypted and maximally secure."
+    },
+    "feature2": {
+      "title": "Unmatched Speed",
+      "desc": "Deployed entirely on Cloudflare's global Edge infrastructure, delivering a seamless experience with zero latency anywhere."
+    },
+    "feature3": {
+      "title": "Extensible Ecosystem",
+      "desc": "Easily install additional apps from the WebbiOS app marketplace to extend your enterprise management capabilities."
+    },
+    "explore": "Explore the ecosystem"
+  },
+  "notifications": {
+    "title": "Notifications",
+    "system": "System",
+    "internal": "Internal",
+    "viewAll": "View all notifications",
+    "markAsRead": "Mark as read",
+    "empty": "No notifications",
+    "tabs": {
+      "system": "System Updates",
+      "internal": "Internal"
+    }
+  },
+  "domains": {
+    "description": "Manage and register custom domains for your ERP system.",
+    "add": "Add domain",
+    "empty": {
+      "title": "No domains yet",
+      "description": "Connect an existing domain or find and register a new one directly through WebbiOS to enhance your brand identity."
+    },
+    "find": "Find new domain"
+  },
+  "webhooks": {
+    "description": "Synchronize real-time data with external applications and systems.",
+    "create": "Create Webhook",
+    "empty": {
+      "title": "No Webhooks found",
+      "description": "Webhooks allow you to receive notifications via HTTP request whenever there is a data change event in the ERP (e.g., New order created)."
+    },
+    "table": {
+      "name": "Webhook Name",
+      "events": "Events",
+      "status": "Status",
+      "actions": "Actions"
+    },
+    "status": {
+      "active": "Active",
+      "inactive": "Inactive"
+    },
+    "modal": {
+      "editTitle": "Edit Webhook",
+      "createTitle": "Create new Webhook",
+      "name": "Webhook Name",
+      "namePlaceholder": "e.g. Sync order to ERP",
+      "url": "Endpoint URL",
+      "urlHelp": "Ensure your URL can receive HTTPS POST requests.",
+      "secret": "Secret Key (Authentication code)",
+      "secretPlaceholder": "Leave empty if signature authentication is not required",
+      "events": "Subscribe to events",
+      "status": "Status",
+      "save": "Save Webhook"
+    },
+    "events": {
+      "order": {
+        "created": "New order created",
+        "paid": "Order paid"
+      },
+      "product": {
+        "created": "New product created",
+        "updated": "Product updated"
+      },
+      "user": {
+        "registered": "New customer registered"
+      }
     }
   }
 }

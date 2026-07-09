@@ -1,8 +1,26 @@
 import { Hono } from 'hono';
 import { Env } from '../../bindings';
 import { getDb } from '../../db';
-import { wbInstalledApps, wbMenus } from '@webbios/db/src/schema';
-import { eq } from 'drizzle-orm';
+import { wbInstalledApps, wbMenus, wbSettings } from '@webbios/db/src/schema';
+import { eq, inArray } from 'drizzle-orm';
+
+async function getCloudflareCredentials(c: any, db: any) {
+  const cfSettings = await db.select().from(wbSettings).where(inArray(wbSettings.key, ['cloudflare.accountId', 'cloudflare.apiToken'])).all()
+  let accountId = c.env.CLOUDFLARE_ACCOUNT_ID
+  let apiToken = c.env.CLOUDFLARE_API_TOKEN
+  
+  for (const s of cfSettings) {
+    try {
+      const parsed = JSON.parse(s.value)
+      if (s.key === 'cloudflare.accountId') accountId = parsed
+      if (s.key === 'cloudflare.apiToken') apiToken = parsed
+    } catch {
+      if (s.key === 'cloudflare.accountId') accountId = s.value
+      if (s.key === 'cloudflare.apiToken') apiToken = s.value
+    }
+  }
+  return { cfAccountId: accountId, cfToken: apiToken }
+}
 
 const PLATFORM_API_URL = 'https://platform.webbios.dev';
 
@@ -40,9 +58,9 @@ function isNewerVersion(v1: string, v2: string): boolean {
 
 // Helper: Extract shopId from the request context
 function getShopId(c: any): string {
-  // Try to determine shopId from the worker name or env
-  // In production, the worker name follows convention: webbios-api-{shopId}
-  // For now we default to WEBBIOS_PLATFORM
+  if (c.env.SHOP_ID) {
+    return c.env.SHOP_ID;
+  }
   return 'WEBBIOS_PLATFORM';
 }
 
@@ -130,9 +148,85 @@ app.delete('/:id', async (c) => {
       return c.json({ success: false, error: 'App not found' }, 404);
     }
 
-    // 2. Try to delete Cloudflare Pages project
-    const cfToken = c.env.CLOUDFLARE_API_TOKEN;
-    const cfAccountId = c.env.CLOUDFLARE_ACCOUNT_ID;
+    // 2. Trigger app's internal uninstall hook BEFORE deleting Pages project
+    if (appInfo.workerUrl) {
+      try {
+        console.log(`Triggering uninstall hook for ${appInfo.slug} at ${appInfo.workerUrl}`);
+        const uninstallRes = await fetch(`${appInfo.workerUrl}/api/internal/uninstall`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            // Send JWT secret to authenticate the internal request
+            'x-webbios-internal-token': c.env.JWT_SECRET
+          }
+        });
+        
+        if (uninstallRes.ok) {
+          console.log(`✅ Successfully executed uninstall hook for ${appInfo.slug}`);
+        } else {
+          console.warn(`Uninstall hook for ${appInfo.slug} returned ${uninstallRes.status}`);
+        }
+      } catch (err) {
+        console.warn(`Failed to call uninstall hook for ${appInfo.slug}:`, err);
+      }
+    }
+
+    // 3. Database Cleanup (Drop tables specific to this app)
+    if (appInfo.slug) {
+      try {
+        const prefix = `${appInfo.slug}_`;
+        console.log(`Cleaning up D1 tables with prefix: ${prefix}`);
+        
+        // Query sqlite_master directly using raw D1 binding
+        const stmt = c.env.DB.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE ?");
+        const { results } = await stmt.bind(`${prefix}%`).all<{ name: string }>();
+        
+        if (results && results.length > 0) {
+          console.log(`Found ${results.length} tables to delete:`, results.map(r => r.name).join(', '));
+          
+          // Try batch drop first with defer_foreign_keys
+          // This perfectly handles foreign key dependencies by deferring constraint checks until the end of the transaction
+          try {
+            const dropStatements = results.map(r => `DROP TABLE IF EXISTS ${r.name};`).join('\n');
+            const execQuery = `PRAGMA defer_foreign_keys = ON;\n${dropStatements}`;
+            console.log(`Attempting batch drop...`);
+            await c.env.DB.exec(execQuery);
+          } catch (batchErr) {
+            console.warn(`Batch drop failed (likely due to corrupt schema or missing referenced tables). Falling back to iterative drop:`, batchErr);
+            
+            // Fallback: Iterative drop with retries to resolve dependencies
+            let remaining = results.map(r => r.name);
+            let lastRemainingCount = remaining.length + 1;
+            
+            while (remaining.length > 0 && remaining.length < lastRemainingCount) {
+              lastRemainingCount = remaining.length;
+              const failed = [];
+              for (const tableName of remaining) {
+                try {
+                  console.log(`Fallback: Dropping table ${tableName}...`);
+                  await c.env.DB.prepare(`DROP TABLE IF EXISTS ${tableName}`).run();
+                } catch (dropErr) {
+                  failed.push(tableName);
+                }
+              }
+              remaining = failed;
+            }
+            if (remaining.length > 0) {
+              console.warn(`Could not drop ${remaining.length} tables due to permanent constraint locks or missing referenced tables:`, remaining);
+            }
+          }
+          
+          console.log(`✅ Database cleanup completed for ${appInfo.slug}`);
+        } else {
+          console.log(`No tables found with prefix ${prefix}`);
+        }
+      } catch (dbErr) {
+        console.warn(`Failed to clean up tables for ${appInfo.slug}:`, dbErr);
+      }
+    }
+
+    // 4. Try to delete Cloudflare Pages project
+    const { cfToken, cfAccountId } = await getCloudflareCredentials(c, db);
 
     if (cfToken && cfAccountId && appInfo.workerUrl) {
       try {
@@ -156,7 +250,7 @@ app.delete('/:id', async (c) => {
             }
           );
 
-          const deleteData: any = await deleteRes.json();
+          const deleteData: any = await deleteRes.json().catch(() => ({}));
           if (!deleteRes.ok) {
             console.warn(`Failed to delete Pages project ${projectName}:`, deleteData);
             // Don't block uninstall if CF deletion fails
@@ -170,15 +264,39 @@ app.delete('/:id', async (c) => {
       }
     }
 
-    // 3. Delete related menus
+    // 5. Delete metadata
     if (appInfo.slug) {
       await db.delete(wbMenus).where(eq(wbMenus.appSlug, appInfo.slug));
     }
-
-    // 4. Delete app record
     await db.delete(wbInstalledApps).where(eq(wbInstalledApps.id, id));
 
-    return c.json({ success: true, message: 'App uninstalled and Cloudflare resources cleaned up' });
+    return c.json({ success: true, message: 'App uninstalled and resources cleaned up' });
+  } catch (err: any) {
+    return c.json({ success: false, error: err.message }, 500);
+  }
+});
+
+app.post('/:id/toggle-status', async (c) => {
+  try {
+    const id = c.req.param('id');
+    const db = getDb(c.env.DB);
+    
+    const [appInfo] = await db.select().from(wbInstalledApps).where(eq(wbInstalledApps.id, id));
+    if (!appInfo) {
+      return c.json({ success: false, error: 'App not found' }, 404);
+    }
+    
+    const newStatus = appInfo.status === 'active' ? 'stopped' : 'active';
+    await db.update(wbInstalledApps).set({ status: newStatus }).where(eq(wbInstalledApps.id, id));
+    
+    // Also update visibility of menus based on app status
+    if (appInfo.slug) {
+      await db.update(wbMenus)
+        .set({ isVisible: newStatus === 'active' })
+        .where(eq(wbMenus.appSlug, appInfo.slug));
+    }
+    
+    return c.json({ success: true, status: newStatus });
   } catch (err: any) {
     return c.json({ success: false, error: err.message }, 500);
   }
@@ -194,8 +312,7 @@ app.post('/install', async (c) => {
     }
 
     const db = getDb(c.env.DB);
-    const cfToken = c.env.CLOUDFLARE_API_TOKEN;
-    const cfAccountId = c.env.CLOUDFLARE_ACCOUNT_ID;
+    const { cfToken, cfAccountId } = await getCloudflareCredentials(c, db);
 
     // 1. Verify the zip exists in R2 (using R2 binding)
     // Normalize version: strip 'v' to support standard format webbios-apps-crm-1.0.4.zip
@@ -277,6 +394,21 @@ app.post('/install', async (c) => {
       }
     }
 
+    // 5.2 If targetId is pm, initialize schema via PM Worker Service Binding
+    if (targetId === 'pm' && c.env.PM_API) {
+      try {
+        const migrateRes = await c.env.PM_API.fetch('https://wb-api-pm.internal/migrate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' }
+        });
+        const migrateData: any = await migrateRes.json().catch(() => ({}));
+        console.log('✅ PM DB schema initialized via Service Binding:', migrateData.message);
+      } catch (schemaErr) {
+        console.error('Failed to initialize PM schema:', schemaErr);
+        // Do not fail installation if schema is already there or fails
+      }
+    }
+
     // 6. Fire-and-forget: queue deploy job on platform (background)
     // This will trigger the actual deployment of zip to CF Pages
     let jobId: string | null = null;
@@ -326,6 +458,12 @@ function getAppMetadata(targetId: string, version: string, shopId: string) {
       name: 'WebbiOS Wiki',
       description: 'Knowledge base and document management with AI RAG',
       iconUrl: 'BookOpen',
+      author: 'Webbi'
+    },
+    pm: {
+      name: 'Quản lý Dự án',
+      description: 'Project management, tasks, boards, and team collaboration',
+      iconUrl: 'Kanban',
       author: 'Webbi'
     }
   };
@@ -517,16 +655,16 @@ async function insertAppMenus(db: any, targetId: string) {
     }).onConflictDoNothing();
 
     await db.insert(wbMenus).values({
-      id: 'menu_app_wiki_reports',
+      id: 'menu_app_wiki_folders',
       parentId: wikiMenuId,
-      label: 'Reports',
-      icon: 'BarChart2',
-      path: '/apps/wiki/reports',
+      label: 'Folders',
+      icon: 'Folder',
+      path: '/apps/wiki/folders',
       appSlug: 'wiki',
       position: 2,
       isSystem: false,
       isCategory: false,
-      translations: '{"en":"Reports","vi":"Báo cáo"}'
+      translations: '{"en":"Folders","vi":"Thư mục"}'
     }).onConflictDoNothing();
 
     await db.insert(wbMenus).values({
@@ -540,6 +678,71 @@ async function insertAppMenus(db: any, targetId: string) {
       isSystem: false,
       isCategory: false,
       translations: '{"en":"Settings","vi":"Cài đặt"}'
+    }).onConflictDoNothing();
+  } else if (targetId === 'pm') {
+    const pmMenuId = 'menu_app_pm_root';
+    await db.insert(wbMenus).values({
+      id: pmMenuId,
+      label: 'Project Management',
+      icon: null,
+      path: '',
+      appSlug: 'pm',
+      position: 8,
+      isSystem: false,
+      isCategory: true,
+      translations: '{"en":"Project Management","vi":"Quản lý Dự án"}'
+    }).onConflictDoNothing();
+
+    await db.insert(wbMenus).values({
+      id: 'menu_app_pm_boards',
+      parentId: pmMenuId,
+      label: 'Boards',
+      icon: 'Kanban',
+      path: '/apps/pm/boards',
+      appSlug: 'pm',
+      position: 1,
+      isSystem: false,
+      isCategory: false,
+      translations: '{"en":"Boards","vi":"Bảng công việc"}'
+    }).onConflictDoNothing();
+
+    await db.insert(wbMenus).values({
+      id: 'menu_app_pm_my_tasks',
+      parentId: pmMenuId,
+      label: 'My Tasks',
+      icon: 'CheckSquare',
+      path: '/apps/pm/my-tasks',
+      appSlug: 'pm',
+      position: 2,
+      isSystem: false,
+      isCategory: false,
+      translations: '{"en":"My Tasks","vi":"Công việc của tôi"}'
+    }).onConflictDoNothing();
+
+    await db.insert(wbMenus).values({
+      id: 'menu_app_pm_notes',
+      parentId: pmMenuId,
+      label: 'Notes',
+      icon: 'FileText',
+      path: '/apps/pm/notes',
+      appSlug: 'pm',
+      position: 3,
+      isSystem: false,
+      isCategory: false,
+      translations: '{"en":"Notes","vi":"Ghi chú"}'
+    }).onConflictDoNothing();
+
+    await db.insert(wbMenus).values({
+      id: 'menu_app_pm_chat',
+      parentId: pmMenuId,
+      label: 'Chat',
+      icon: 'MessageSquare',
+      path: '/apps/pm/chat',
+      appSlug: 'pm',
+      position: 4,
+      isSystem: false,
+      isCategory: false,
+      translations: '{"en":"Chat","vi":"Trò chuyện"}'
     }).onConflictDoNothing();
   }
 }
@@ -580,6 +783,10 @@ app.post('/update', async (c) => {
     await db.update(wbInstalledApps)
       .set({ version, status: 'updating' })
       .where(eq(wbInstalledApps.slug, targetId));
+
+    // 2.5 Sync menus
+    await db.delete(wbMenus).where(eq(wbMenus.appSlug, targetId));
+    await insertAppMenus(db, targetId);
 
     // 3. Fire-and-forget: queue platform deploy job (background)
     let jobId: string | null = null;

@@ -75,6 +75,10 @@ import appsApp from './routes/admin/apps'
 import usersApp from './routes/admin/users'
 import auditLogsApp from './routes/admin/audit_logs'
 import apiKeysApp from './routes/admin/api_keys'
+import notificationsApp from './routes/admin/notifications'
+import cronJobsApp from './routes/admin/cron_jobs'
+import backupApp from './routes/admin/backup'
+import cloudflareApp from './routes/admin/cloudflare'
 
 import storefrontConfigApp from './routes/storefront/config'
 import publicApp from './routes/public'
@@ -94,6 +98,11 @@ app.route('/v1/admin/apps', appsApp)
 app.route('/v1/admin/users', usersApp)
 app.route('/v1/admin/audit-logs', auditLogsApp)
 app.route('/v1/admin/api-keys', apiKeysApp)
+app.route('/v1/admin/notifications', notificationsApp)
+app.route('/v1/admin/cron-jobs', cronJobsApp)
+app.route('/v1/admin/backup', backupApp)
+app.route('/v1/admin/cloudflare', cloudflareApp)
+
 // Gateway: Forward CRM requests to CRM Worker via Service Binding
 app.all('/v1/admin/crm/*', async (c) => {
   const crmApi = c.env.CRM_API;
@@ -120,4 +129,17 @@ app.all('/v1/admin/crm/*', async (c) => {
 // Storefront routes
 app.route('/v1/storefront/config', storefrontConfigApp)
 
-export default app
+export default {
+  async fetch(request: Request, env: Bindings, ctx: ExecutionContext) {
+    const url = new URL(request.url);
+    
+    // Route to API if hostname starts with api. or path starts with /v1/ or /setup-owner or /seed
+    if (url.hostname.startsWith('api.') || url.pathname.startsWith('/v1/') || url.pathname === '/seed' || url.pathname === '/setup-owner') {
+      return app.fetch(request, env, ctx);
+    }
+
+    // API Worker no longer serves Dashboard static files. 
+    // They are served directly from Cloudflare Pages.
+    return new Response('Not Found', { status: 404 });
+  }
+}

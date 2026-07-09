@@ -11,6 +11,7 @@ export * from './components/sections/Footer';
 export * from './components/sections/Blog';
 export * from './components/sections/BlogPost';
 export * from './components/sections/ImageSection';
+export * from './components/sections/WikiLayout';
 
 // Engine
 export * from './engine/SectionRenderer';

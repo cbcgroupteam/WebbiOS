@@ -133,25 +133,25 @@ export const UpdatesPage = () => {
   return (
     <div className="p-6 max-w-4xl mx-auto space-y-6">
       <div>
-        <h1 className="text-2xl font-semibold text-cf-text">{t('webbios.updates.title')}</h1>
-        <p className="text-cf-gray-text mt-1">{t('webbios.updates.subtitle')}</p>
+        <h1 className="text-2xl font-semibold text-cf-text dark:text-slate-100">{t('webbios.updates.title')}</h1>
+        <p className="text-cf-gray-text dark:text-slate-400 mt-1">{t('webbios.updates.subtitle')}</p>
       </div>
 
-      <div className="bg-surface border border-cf-border rounded-lg shadow-sm overflow-hidden">
-        <div className="p-6 border-b border-cf-border">
+      <div className="bg-surface dark:bg-slate-900 border border-cf-border dark:border-slate-800 rounded-lg shadow-sm overflow-hidden">
+        <div className="p-6 border-b border-cf-border dark:border-slate-800">
           <div className="flex items-center justify-between">
             <div className="flex items-center space-x-4">
-              <div className="bg-gray-100 p-3 rounded-full text-cf-gray-text">
+              <div className="bg-gray-100 dark:bg-slate-800 p-3 rounded-full text-cf-gray-text dark:text-slate-400">
                 <DownloadCloud size={28} />
               </div>
               <div>
-                <h2 className="text-lg font-medium text-cf-text">{t('webbios.updates.versionStatus')}</h2>
+                <h2 className="text-lg font-medium text-cf-text dark:text-slate-100">{t('webbios.updates.versionStatus')}</h2>
                 <div className="flex items-center mt-1 space-x-2">
-                  <span className="text-sm text-cf-gray-text">{t('webbios.updates.current')} <span className="font-medium text-cf-text">v{currentVersion}</span></span>
+                  <span className="text-sm text-cf-gray-text dark:text-slate-400">{t('webbios.updates.current')} <span className="font-medium text-cf-text dark:text-slate-100">v{currentVersion}</span></span>
                   {hasUpdate && (
                     <>
-                      <span className="text-gray-300">→</span>
-                      <span className="text-sm text-blue-600 font-medium">{t('webbios.updates.latest')} v{latestVersion}</span>
+                      <span className="text-gray-300 dark:text-slate-600">→</span>
+                      <span className="text-sm text-blue-600 dark:text-blue-400 font-medium">{t('webbios.updates.latest')} v{latestVersion}</span>
                     </>
                   )}
                 </div>
@@ -168,7 +168,7 @@ export const UpdatesPage = () => {
                 <span>{isUpdating ? t('webbios.updates.updating') : t('webbios.updates.updateTo', { version: latestVersion })}</span>
               </button>
             ) : (
-              <div className="bg-green-50 text-green-700 px-3 py-1.5 rounded-md flex items-center space-x-1.5">
+              <div className="bg-green-50 dark:bg-green-900/20 text-green-700 dark:text-green-400 px-3 py-1.5 rounded-md flex items-center space-x-1.5 border border-transparent dark:border-green-800/30">
                 <CheckCircle size={16} />
                 <span className="text-sm font-medium">{t('webbios.updates.upToDate')}</span>
               </div>
@@ -176,20 +176,20 @@ export const UpdatesPage = () => {
           </div>
 
           {(isUpdating || hasError) && (
-            <div className={`mt-6 p-4 rounded border ${hasError ? 'bg-red-50 border-red-100' : 'bg-gray-50 border-gray-100'}`}>
+            <div className={`mt-6 p-4 rounded border ${hasError ? 'bg-red-50 dark:bg-red-900/20 border-red-100 dark:border-red-900/50' : 'bg-gray-50 dark:bg-slate-800/50 border-gray-100 dark:border-slate-700/50'}`}>
               <div className="flex flex-col space-y-3">
-                <div className={`flex items-center space-x-3 text-sm ${hasError ? 'text-red-700' : 'text-gray-700'}`}>
+                <div className={`flex items-center space-x-3 text-sm ${hasError ? 'text-red-700 dark:text-red-400' : 'text-gray-700 dark:text-slate-300'}`}>
                   {hasError ? (
-                    <XCircle size={16} className="text-red-500" />
+                    <XCircle size={16} className="text-red-500 dark:text-red-400" />
                   ) : (
-                    <RefreshCw size={16} className="text-blue-500 animate-spin" />
+                    <RefreshCw size={16} className="text-blue-500 dark:text-blue-400 animate-spin" />
                   )}
                   <span className="font-medium">{updateStatus}</span>
                 </div>
                 {updateProgress > 0 && !hasError && (
-                  <div className="w-full bg-gray-200 rounded-full h-2.5 overflow-hidden">
+                  <div className="w-full bg-gray-200 dark:bg-slate-700 rounded-full h-2.5 overflow-hidden">
                     <div
-                      className="bg-blue-600 h-2.5 rounded-full transition-all duration-500 ease-out"
+                      className="bg-blue-600 dark:bg-blue-500 h-2.5 rounded-full transition-all duration-500 ease-out"
                       style={{ width: `${updateProgress}%` }}
                     ></div>
                   </div>
@@ -200,12 +200,12 @@ export const UpdatesPage = () => {
         </div>
 
         {hasUpdate && !isUpdating && (
-          <div className="p-6 bg-gray-50">
-            <h3 className="font-medium text-cf-text flex items-center space-x-2">
-              <AlertTriangle size={16} className="text-orange-500" />
+          <div className="p-6 bg-gray-50 dark:bg-slate-800/50">
+            <h3 className="font-medium text-cf-text dark:text-slate-100 flex items-center space-x-2">
+              <AlertTriangle size={16} className="text-orange-500 dark:text-orange-400" />
               <span>{t('webbios.updates.releaseNotes', { version: latestVersion })}</span>
             </h3>
-            <div className="mt-3 text-sm text-gray-600 space-y-2 prose whitespace-pre-line">
+            <div className="mt-3 text-sm text-gray-600 dark:text-slate-300 space-y-2 prose dark:prose-invert whitespace-pre-line">
               {(() => {
                 if (!releaseNotes) return t('webbios.updates.releaseNotesIntro');
                 try {

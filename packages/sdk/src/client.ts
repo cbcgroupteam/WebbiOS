@@ -21,6 +21,9 @@ export interface WebbiSDKOptions {
 export class ApiClient {
   private endpoint: string;
   private token?: string;
+  private refreshToken?: string;
+  private refreshPromise?: Promise<any>;
+  private onTokenRefreshed?: (accessToken: string, refreshToken: string) => void;
   private refreshCallback?: () => void;
 
   /**
@@ -41,6 +44,22 @@ export class ApiClient {
   }
 
   /**
+   * Sets or updates the Refresh token for automatic rotation.
+   * @param token - The Refresh token string.
+   */
+  setRefreshToken(token: string) {
+    this.refreshToken = token;
+  }
+
+  /**
+   * Registers a callback that will be triggered when the SDK automatically refreshes the token.
+   * @param cb - The callback function.
+   */
+  onTokensRefreshed(cb: (accessToken: string, refreshToken: string) => void) {
+    this.onTokenRefreshed = cb;
+  }
+
+  /**
    * Registers a callback that will be triggered when an API request
    * fails with a 401 Unauthorized status code.
    * @param cb - The callback function.
@@ -57,7 +76,7 @@ export class ApiClient {
    * @returns A promise resolving to the parsed JSON response.
    * @throws Will throw an Error if the response status is not OK (2xx).
    */
-  async fetch(path: string, options: RequestInit = {}) {
+  async fetch(path: string, options: RequestInit = {}): Promise<any> {
     const headers = new Headers(options.headers || {});
     
     if (this.token) {
@@ -74,7 +93,14 @@ export class ApiClient {
     });
 
     if (response.status === 401) {
-      // Token is invalid or expired
+      if (this.refreshToken && !path.includes('/refresh-token')) {
+        const refreshed = await this.tryRefresh();
+        if (refreshed) {
+          return this.fetch(path, options);
+        }
+      }
+
+      // Token is invalid or expired and cannot be refreshed
       if (typeof window !== 'undefined') {
         // Dispatch event for UI to handle logout if in browser
         window.dispatchEvent(new CustomEvent('auth:logout'));
@@ -91,6 +117,37 @@ export class ApiClient {
     }
 
     return data;
+  }
+
+  private async tryRefresh(): Promise<boolean> {
+    if (this.refreshPromise) {
+      return this.refreshPromise.then(() => true).catch(() => false);
+    }
+
+    this.refreshPromise = fetch(`${this.endpoint}/auth/refresh-token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ refreshToken: this.refreshToken }),
+    }).then(async (res) => {
+      if (!res.ok) throw new Error('Refresh failed');
+      const data = await res.json();
+      
+      this.token = data.accessToken;
+      this.refreshToken = data.refreshToken;
+      
+      if (this.onTokenRefreshed) {
+        this.onTokenRefreshed(data.accessToken, data.refreshToken);
+      }
+    });
+
+    try {
+      await this.refreshPromise;
+      return true;
+    } catch {
+      return false;
+    } finally {
+      this.refreshPromise = undefined;
+    }
   }
 
   /**

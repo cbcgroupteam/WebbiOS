@@ -584,5 +584,32 @@
       "confirmPassword": "비밀번호 확인",
       "update": "업데이트"
     }
+  },
+  "login": {
+    "welcomeBack": "환영합니다",
+    "subtitle": "차세대 비즈니스 성장 플랫폼",
+    "email": "이메일",
+    "password": "비밀번호",
+    "rememberMe": "로그인 유지",
+    "forgotPassword": "비밀번호를 잊으셨나요?",
+    "signIn": "로그인",
+    "processing": "처리 중...",
+    "failed": "로그인 실패. 자격 증명을 확인하고 다시 시도하세요.",
+    "heroTitle1": "경험하세요",
+    "heroTitle2": "프리미엄 에코시스템",
+    "heroSubtitle": "WebbiOS는 Cloudflare의 성능과 모던한 디자인을 결합하여 포괄적인 기업 관리 솔루션을 제공합니다.",
+    "feature1": {
+      "title": "안전한 신원 확인",
+      "desc": "WebbiOS는 기업 고객을 위한 중앙 집중식 관리 시스템으로, 데이터가 항상 완전히 암호화되고 최대한 보호되도록 보장합니다."
+    },
+    "feature2": {
+      "title": "비교할 수 없는 속도",
+      "desc": "Cloudflare의 글로벌 Edge 인프라에 완벽하게 배포되어, 어디서나 지연 없는 매끄러운 경험을 제공합니다."
+    },
+    "feature3": {
+      "title": "확장 가능한 에코시스템",
+      "desc": "WebbiOS 앱 마켓플레이스에서 추가 앱을 쉽게 설치하여 기업 관리 기능을 확장하세요."
+    },
+    "explore": "에코시스템 탐색하기"
   }
 }
