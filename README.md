@@ -4,8 +4,8 @@
     <source media="(prefers-color-scheme: light)" srcset="./.github/assets/logo-light.png">
     <img alt="WebbiOS Logo" src="./.github/assets/logo-light.png" height="80" style="margin-bottom: 20px;">
   </picture>
-  <p><strong>WebbiOS | Next-Gen Business Growth Platform</strong></p>
-  <p>Build websites, apps, and management systems on Cloudflare's edge network. Open source. Free forever. Deploy in seconds.</p>
+  <p><strong>WebbiOS | Open-Source Development Platform on Cloudflare</strong></p>
+  <p>A complete, ready-to-use platform for building websites, applications, and internal management systems on Cloudflare's edge network. Built by CBC GROUP, shared with the community.</p>
 
   *Read this in other languages: [Tiếng Việt](README.vi.md).*
 
@@ -16,28 +16,19 @@
   </p>
 </div>
 
-> [!WARNING]
-> **🚧 EARLY ALPHA / WORK IN PROGRESS 🚧**
-> 
-> WebbiOS is currently under heavy active development. To share this system with the community, we are refining the architecture and codebase. The core platform and essential applications are expected to be fully completed and reach a stable state by **August 25, 2026**.
-> 
-> At this stage, the codebase is unstable, features are incomplete, and documentation may be outdated. **Please do not use this in production yet.** Bug reports regarding incomplete features or installation issues may not be addressed until the official Beta release.
-
 ---
 
 ## 🚀 Overview
 
-**Born from the real-world infrastructure challenges at CBC GROUP, we struggled to find a unified platform to power our diverse product ecosystem — from our corporate homepage cbcgroup.vn and e-commerce storefront coolmom.vn, to mobile app backends, internal CRMs, marketing automation, and complex ERP systems. Our core criteria were extremely strict: absolute performance, infinite scalability, maximum security, and full ownership of source code and data, all while keeping infrastructure costs to an absolute minimum — ideally zero.**
+**WebbiOS is a complete, production-ready development platform built and operated internally at CBC GROUP.**
 
-We evaluated a wide range of leading commercial SaaS and open-source solutions worldwide. The results were a true dilemma: solutions powerful enough to meet our needs were prohibitively expensive, while affordable platforms lacked essential features and scalability.
+Born from real-world engineering and infrastructure needs at CBC GROUP, WebbiOS was developed to power our entire internal and product ecosystem — from our corporate website (`cbcgroup.vn`) and e-commerce storefront (`coolmom.vn`), to mobile app backends, internal CRMs, marketing automation, and complex ERP systems. From day one, our engineering standards were strict: maximum performance, effortless scalability, strong security, and full ownership of both source code and data — all while keeping infrastructure costs as close to zero as possible.
 
-On the other hand, building a completely new platform from scratch would require a massive investment of time, effort, and financial resources. At that critical juncture, we discovered Cloudflare and realized that their breakthrough ecosystem (Workers, D1, R2, KV, Cache API) was the perfect missing piece to thoroughly solve our most demanding requirements.
+After evaluating numerous commercial SaaS products and open-source alternatives, we found a persistent gap: capable solutions were prohibitively expensive, while affordable options lacked flexibility and scalability. Discovering Cloudflare's serverless edge ecosystem (Workers, D1, R2, KV, Queues, AI, and Cache API) gave us the ideal foundation to solve these challenges cleanly and sustainably.
 
-**And thus, the WebbiOS platform was born.**
+Built 100% on Cloudflare's infrastructure, WebbiOS has proven itself in daily production at CBC GROUP — removing the burden of server operations, optimizing costs, and letting our engineering team focus completely on building great products and serving customers.
 
-Over the years, our core technology system — built 100% on Cloudflare's infrastructure — has run our business smoothly and relentlessly. WebbiOS completely liberated us from the burden of server management, optimized our budget, and most importantly: allowed our team to focus 100% of their dedication on perfecting our products and serving our customers.
-
-Realizing that CBC GROUP's challenge is a shared "pain point" for millions of other businesses globally, we decided to **open-source WebbiOS**. Our goal is to share this power and empower the business and developer community, enabling anyone to build heavy-duty enterprise systems without worrying about infrastructure barriers.
+**Today, WebbiOS is a complete codebase that anyone can freely clone, deploy, and use right away.** We are open-sourcing WebbiOS to give back to the developer community, spread positive values, and invite developers everywhere to join us in building and refining an optimal open-source platform on Cloudflare.
 
 ## 🏗️ Architecture
 

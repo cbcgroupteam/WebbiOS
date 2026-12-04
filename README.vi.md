@@ -4,8 +4,8 @@
     <source media="(prefers-color-scheme: light)" srcset="./.github/assets/logo-light.png">
     <img alt="WebbiOS Logo" src="./.github/assets/logo-light.png" height="80" style="margin-bottom: 20px;">
   </picture>
-  <p><strong>WebbiOS | Nền tảng Tăng trưởng Doanh nghiệp Thế hệ Mới</strong></p>
-  <p>Xây dựng website, ứng dụng mobile và hệ thống quản lý nội bộ trên nền tảng Cloudflare. Mã nguồn mở. Miễn phí mãi mãi. Triển khai trong vài giây.</p>
+  <p><strong>WebbiOS | Nền tảng Lập trình Mã nguồn mở trên Cloudflare</strong></p>
+  <p>Bộ mã nguồn hoàn chỉnh, sẵn sàng sử dụng ngay để xây dựng website, ứng dụng và hệ thống quản trị nội bộ tối ưu trên hạ tầng Cloudflare. Phát triển bởi CBC GROUP và chia sẻ vì cộng đồng.</p>
 
   *Đọc tài liệu bằng ngôn ngữ khác: [English](README.md).*
 
@@ -16,28 +16,19 @@
   </p>
 </div>
 
-> [!WARNING]
-> **🚧 PHIÊN BẢN ALPHA / ĐANG TRONG QUÁ TRÌNH PHÁT TRIỂN 🚧**
-> 
-> WebbiOS hiện đang được phát triển rất tích cực. Để chia sẻ hệ thống này với cộng đồng, chúng tôi đang tinh chỉnh lại kiến trúc và mã nguồn. Nền tảng cốt lõi và các ứng dụng thiết yếu dự kiến sẽ hoàn thiện và đạt trạng thái ổn định vào **ngày 25/08/2026**.
-> 
-> Ở giai đoạn này, mã nguồn có thể chưa ổn định, các tính năng chưa hoàn thiện và tài liệu có thể bị lỗi thời. **Vui lòng chưa sử dụng cho môi trường production.** Báo cáo lỗi liên quan đến các tính năng chưa hoàn thiện hoặc vấn đề cài đặt có thể sẽ không được xử lý cho đến khi ra mắt phiên bản Beta chính thức.
-
 ---
 
 ## 🚀 Tổng quan
 
-**Xuất phát từ chính bài toán thực tế tại CBC GROUP, chúng tôi từng trăn trở đi tìm một nền tảng thống nhất để vận hành hệ sinh thái sản phẩm đa dạng của mình — từ trang chủ công ty cbcgroup.vn, nền tảng thương mại điện tử coolmom.vn, backend cho mobile app, cho đến hệ thống CRM nội bộ, tự động hóa tiếp thị (Marketing Automation) và hệ thống ERP phức tạp. Tiêu chí cốt lõi của chúng tôi rất khắt khe: Hiệu năng tuyệt đối, khả năng mở rộng vô hạn, bảo mật tối đa, tự chủ hoàn toàn mã nguồn và dữ liệu, nhưng chi phí hạ tầng phải ở mức tối thiểu — thậm chí bằng 0.**
+**WebbiOS là nền tảng lập trình hoàn chỉnh được phát triển và vận hành để phục vụ nội bộ công ty CBC GROUP.**
 
-Chúng tôi đã khảo sát hàng loạt các giải pháp SaaS thương mại lẫn mã nguồn mở (open-source) hàng đầu trên thế giới. Kết quả thật sự bế tắc: Giải pháp đủ mạnh để đáp ứng nhu cầu thì chi phí quá đắt đỏ, trong khi những nền tảng giá rẻ lại thiếu hụt tính năng và không thể mở rộng.
+Xuất phát từ chính nhu cầu kỹ thuật và hạ tầng thực tế tại CBC GROUP, WebbiOS ra đời nhằm thống nhất và vận hành toàn bộ hệ sinh thái sản phẩm của chúng tôi — từ trang chủ công ty (`cbcgroup.vn`), nền tảng thương mại điện tử (`coolmom.vn`), backend cho ứng dụng di động, cho đến hệ thống CRM nội bộ, tự động hóa tiếp thị (Marketing Automation) và các nghiệp vụ ERP phức tạp. Ngay từ đầu, các tiêu chí đặt ra rất khắt khe: hiệu năng cao, mở rộng linh hoạt, bảo mật tối đa, làm chủ hoàn toàn mã nguồn và dữ liệu, đồng thời tối ưu chi phí hạ tầng xuống mức thấp nhất có thể.
 
-Mặt khác, việc tự xây dựng một hệ thống nền tảng hoàn toàn mới đòi hỏi nguồn lực khổng lồ về thời gian, công sức và tài chính. Giữa lúc đó, chúng tôi tìm đến Cloudflare và nhận ra rằng: Hệ sinh thái đột phá của Cloudflare (Workers, D1, R2, KV, Cache API) chính là mảnh ghép hoàn hảo để giải quyết triệt để mọi yêu cầu khắt khe nhất.
+Sau khi đánh giá nhiều giải pháp SaaS thương mại cũng như mã nguồn mở trên thị trường, chúng tôi nhận thấy khoảng trống lớn giữa chi phí, hiệu năng và khả năng tùy biến. Khi tiếp cận hệ sinh thái serverless trên nền tảng Cloudflare (Workers, D1, R2, KV, Queues, AI và Cache API), chúng tôi đã tìm thấy lời giải trọn vẹn và bền vững cho bài toán đó.
 
-**Và nền tảng WebbiOS đã ra đời từ bối cảnh đó.**
+Được xây dựng 100% trên hạ tầng Cloudflare, WebbiOS đã và đang vận hành ổn định trong thực tế tại CBC GROUP — giúp loại bỏ gánh nặng quản trị máy chủ, tối ưu ngân sách và để đội ngũ kỹ sư tập trung hoàn toàn vào việc phát triển sản phẩm và phục vụ khách hàng.
 
-Trong những năm qua, hệ thống công nghệ cốt lõi của chúng tôi — được xây dựng 100% trên hạ tầng Cloudflare — đã vận hành doanh nghiệp một cách trơn tru và bền bỉ. WebbiOS giúp chúng tôi giải phóng hoàn toàn gánh nặng quản trị máy chủ, tối ưu hóa ngân sách, và quan trọng nhất: Cho phép đội ngũ tập trung 100% tâm huyết vào việc hoàn thiện sản phẩm và phục vụ khách hàng.
-
-Nhận ra rằng bài toán của CBC GROUP cũng chính là "nỗi đau" chung của hàng triệu doanh nghiệp khác trên toàn cầu, chúng tôi quyết định **open-source WebbiOS**. Mục tiêu của chúng tôi là chia sẻ sức mạnh này và trao quyền cho cộng đồng doanh nghiệp & nhà phát triển, giúp bất kỳ ai cũng có thể kiến tạo nên những hệ thống hạng nặng mà không phải bận tâm về rào cản hạ tầng.
+**Đây là bộ mã nguồn đã hoàn chỉnh — bất kỳ cá nhân hay doanh nghiệp nào cũng có thể tải về, triển khai và sử dụng ngay.** CBC GROUP quyết định chia sẻ mã nguồn WebbiOS với cộng đồng nhằm lan tỏa những giá trị tích cực, đồng thời mong muốn đồng hành cùng các lập trình viên để cùng nhau xây dựng và hoàn thiện một bộ mã nguồn ngày càng tối ưu hơn trên nền tảng Cloudflare.
 
 ## 🏗️ Kiến trúc
 
