@@ -31,3 +31,24 @@ service = "wb-api-crm"
 [[services]]
 binding = "PM_API"
 service = "wb-api-pm"
+
+# Workers AI binding (free tier, zero-latency inference)
+[ai]
+binding = "AI"
+
+[[vectorize]]
+binding = "VECTOR_INDEX"
+index_name = "webbios_rag_data_vectors"
+
+[triggers]
+crons = ["* * * * *"]
+
+# Cloudflare Queues - Event Bus for WebbiOS
+[[queues.producers]]
+binding = "EVENTS_QUEUE"
+queue = "webbios-events"
+
+# NOTE: Consumer is configured separately via Cloudflare Dashboard/API
+# to avoid deploy conflicts when Worker name includes shop suffix.
+# Do NOT add [[queues.consumers]] here.
+

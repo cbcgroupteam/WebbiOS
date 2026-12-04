@@ -1,5 +1,5 @@
 import { useTranslation } from 'react-i18next';
-import { Globe, Plus } from 'lucide-react';
+import {  Globe, Plus , HelpCircle } from 'lucide-react';
 import { SearchInput, Button } from '@webbios/ui';
 
 const DomainsPage = () => {
@@ -9,7 +9,16 @@ const DomainsPage = () => {
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-semibold text-cf-text dark:text-slate-100">{t('sidebar.domains', 'Domains')}</h1>
+          <div className="flex items-center gap-2">
+            <h1 className="text-2xl font-semibold text-cf-text dark:text-slate-100">{t('sidebar.domains', 'Domains')}</h1>
+            <button
+              onClick={() => window.dispatchEvent(new CustomEvent('webbios:open-support', { detail: { docId: t('domains.guideDocId') } }))}
+              className="text-cf-gray-text hover:text-blue-600 dark:hover:text-blue-400 transition-colors focus:outline-none mt-1"
+              title={t('common.viewGuide', 'View user guide')}
+            >
+              <HelpCircle size={18} strokeWidth={1.5} />
+            </button>
+          </div>
           <p className="text-sm text-cf-gray-text dark:text-slate-400 mt-1">{t('domains.description', 'Manage and register custom domains for your ERP system.')}</p>
         </div>
         <Button variant="primary">

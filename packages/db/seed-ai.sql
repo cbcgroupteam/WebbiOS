@@ -1,0 +1,13 @@
+-- Bỏ qua lỗi nếu đã tồn tại
+INSERT OR IGNORE INTO wb_ai_providers (id, provider, display_name, credentials_enc, is_active, health_status) VALUES
+('01KV9ZM4DHCFWORKERSAI12345', 'cloudflare', 'Cloudflare Workers AI', NULL, 1, 'healthy');
+
+INSERT OR IGNORE INTO wb_ai_model_configs (id, provider_id, model_type, model_id, display_name, max_tokens, temperature, dimensions, is_default_chat, is_default_embedding) VALUES
+('01KV9ZM4DHCFLAMA38BINSTRUCT', '01KV9ZM4DHCFWORKERSAI12345', 'chat', '@cf/meta/llama-3.1-8b-instruct-fp8', 'Llama 3.1 8B Instruct (Cloudflare)', 4096, 0.7, NULL, 1, 0),
+('01KV9ZM4DHCFBAAIBGEM3EMBEDD', '01KV9ZM4DHCFWORKERSAI12345', 'embedding', '@cf/baai/bge-m3', 'BGE-M3 (Embedding)', 1024, 0, 1024, 0, 1);
+
+-- CHATBOT TEMPLATES (Hỗ trợ i18n JSON)
+INSERT OR IGNORE INTO wb_chatbot_templates (id, name, description, system_prompt, welcome_message, theme_color, translations) VALUES
+('customer-support', 'Chăm sóc khách hàng', 'Trợ lý ảo giúp trả lời các câu hỏi thường gặp và hỗ trợ khách hàng mua sắm.', 'Bạn là một nhân viên chăm sóc khách hàng nhiệt tình, thân thiện. Nhiệm vụ của bạn là giải đáp thắc mắc và hỗ trợ người dùng.', 'Xin chào! Tôi có thể giúp gì cho bạn hôm nay?', '#3b82f6', '{"en":{"name":"Customer Support","description":"Virtual assistant to answer FAQs and support shopping.","system_prompt":"You are an enthusiastic and friendly customer support agent. Your task is to answer queries and assist users.","welcome_message":"Hello! How can I help you today?"}}'),
+('internal-copilot', 'Trợ lý Nội bộ', 'Trợ lý dành riêng cho nhân viên, giúp tìm kiếm thông tin từ Wiki và quy trình công ty.', 'Bạn là một trợ lý nội bộ của công ty. Bạn giúp nhân viên tìm kiếm tài liệu và giải đáp thắc mắc nội bộ một cách bảo mật.', 'Chào đồng nghiệp! Tôi có thể giúp bạn tìm thông tin gì?', '#10b981', '{"en":{"name":"Internal Copilot","description":"Assistant for employees to find info from Wiki and processes.","system_prompt":"You are an internal copilot. You help employees find documents securely.","welcome_message":"Hi team! How can I help you today?"}}'),
+('sales-assistant', 'Trợ lý Bán hàng', 'Bot chuyên tư vấn sản phẩm, chốt sale và thu thập thông tin khách hàng tiềm năng.', 'Bạn là một chuyên gia bán hàng năng động. Hãy tư vấn sản phẩm phù hợp nhất và khuyến khích khách hàng chốt đơn.', 'Chào mừng quý khách! Quý khách đang tìm kiếm sản phẩm nào ạ?', '#f59e0b', '{"en":{"name":"Sales Assistant","description":"Sales bot for product recommendations and lead generation.","system_prompt":"You are a dynamic sales expert. Recommend the best products and encourage purchases.","welcome_message":"Welcome! What products are you looking for?"}}');

@@ -56,7 +56,8 @@
       "next": "Next"
     },
     "copy": "Copy",
-    "copied": "Copied"
+    "copied": "Copied",
+    "viewGuide": "View user guide"
   },
   "sidebar": {
     "quickSearch": "Quick search...",
@@ -183,38 +184,37 @@
         "duration": "Compute Duration",
         "sqlReads": "SQL Rows Read"
       }
-    }
+    },
+    "backupRestoreGuideDocId": "01KY1ECM08W46V5HJ3RVXQG3Z7",
+    "cloudflareQuotasGuideDocId": "01KY1EGNR8KQYC1ZW2EPQ3SCPS",
+    "updatesGuideDocId": "01KY1EJ87BPD80H6REQG5AG9BC"
   },
   "dashboard": {
-    "accountHome": "Account home",
-    "add": "Add",
-    "analytics": "Analytics",
-    "last24h": "Last 24 hours",
-    "security": "Security",
-    "securityInsights": "Security insights",
-    "encryptedRate": "Encrypted request rate",
-    "performance": "Performance",
-    "cpuTime": "CPU time (P90)",
-    "workersErrors": "Workers errors",
-    "activity": "Activity",
-    "workersInvocations": "Workers invocations",
-    "buildMinutes": "Build minutes",
-    "domains": "Domains",
-    "sitesFaster": "Your sites, faster and safer",
-    "boostPerformance": "Boost performance, block attacks, and stop bad bots",
-    "addDomain": "Add a domain",
-    "workersAndPages": "Workers and Pages",
-    "zeroTrust": "Zero Trust security",
-    "secureAccess": "Secure access for your team and tools",
-    "controlWho": "Control who reaches your internal apps and data, without a VPN",
-    "getStarted": "Get started",
-    "welcome": "Welcome, {{name}}",
-    "createReport": "Create report",
-    "ecommerceOverview": "E-commerce Overview",
+    "title": "Dashboard Overview",
     "revenue": "Revenue",
     "orders": "Orders",
     "customers": "Customers",
-    "products": "Products"
+    "products": "Products",
+    "timeFilter": {
+      "label": "Time:",
+      "today": "Today",
+      "yesterday": "Yesterday",
+      "last7days": "Last 7 days",
+      "last30days": "Last 30 days",
+      "thisMonth": "This month",
+      "lastMonth": "Last month"
+    },
+    "actions": {
+      "customize": "Customize Dashboard",
+      "save": "Save changes",
+      "cancel": "Cancel",
+      "addWidget": "Add Widget",
+      "removeWidget": "Remove Widget"
+    },
+    "errors": {
+      "noPermission": "No permission to access"
+    },
+    "guideDocId": "01KY1BMRHVXAEQM8DX220HE3C0"
   },
   "products": {
     "title": "Products",
@@ -343,7 +343,10 @@
         "namePlaceholder": "e.g. Admin",
         "slugPlaceholder": "e.g. admin"
       }
-    }
+    },
+    "rolesGuideDocId": "01KY1DYZDCYJFY27VGQ1ZQWMWS",
+    "permissionsGuideDocId": "01KY1E1ZE946609N7XEHZF8FQ5",
+    "menusGuideDocId": "01KY1E487HPGKGXAFH359NK1K4"
   },
   "header": {
     "askAI": "Ask AI",
@@ -374,6 +377,7 @@
   },
   "media": {
     "title": "Media Library",
+    "guideDocId": "01KXT10FBH6RFAC2XG1QXG3JND",
     "description": "Manage images and files",
     "upload": "Upload",
     "uploadFile": "Upload file",
@@ -497,7 +501,13 @@
         "inventory": "Inventory"
       },
       "priceMonthly": "${{price}}/month"
-    }
+    },
+    "guideDocId": "01KY1D51NGK3FEFX8RZ69N4ZHQ",
+    "storeGuideDocId": "01KY1D758EWS5WQECAYYYZZK7F",
+    "wikiDocumentsGuideDocId": "01KWXK45FD5S0PTA7QWXFB251R",
+    "wikiFoldersGuideDocId": "01KWZYKCHQ5807QJPX64PGZ789",
+    "wikiSettingsGuideDocId": "01KW6BC1EQG0DY7X7TPSNPGPR1",
+    "chatbotGuideDocId": "01KY1DNPBCJQTRZV4EHQZ11BD3"
   },
   "users": {
     "title": "User Management",
@@ -555,7 +565,8 @@
     },
     "pagination": {
       "total": "Total"
-    }
+    },
+    "guideDocId": "01KY1DXBXJF8RF6397DW066ZW4"
   },
   "audit": {
     "title": "Audit Logs",
@@ -592,7 +603,8 @@
       "formatCsv": "CSV (.csv)",
       "cancel": "Cancel",
       "export": "Export"
-    }
+    },
+    "guideDocId": "01KY1E5FD021ESMYJXCZA68RWQ"
   },
   "cronJobs": {
     "title": "Cron Jobs",
@@ -662,7 +674,8 @@
       "updateSuccess": "Status updated successfully",
       "deleteSuccess": "Job deleted",
       "error": "An error occurred"
-    }
+    },
+    "guideDocId": "01KY1E6M93Z8FEBRZ3J19N6E0M"
   },
   "settings": {
     "title": "System Settings",
@@ -737,7 +750,8 @@
       "upsellBanner": "Need to send Bulk Email Marketing?",
       "upsellDesc": "Discover the professional Mailer App in the App Store with various templates and detailed analytics.",
       "exploreApps": "Explore App Store"
-    }
+    },
+    "guideDocId": "01KY1E7WQR1741M5FQ3D332071"
   },
   "apiKeys": {
     "title": "API Keys",
@@ -757,7 +771,8 @@
       "name": "API Key Name",
       "scopes": "Scopes",
       "secretWarning": "Please copy this Secret Code. It will only be displayed once!"
-    }
+    },
+    "guideDocId": "01KY1E319TWWS5ZFTWK1D51KRP"
   },
   "account": {
     "title": "My Account",
@@ -779,7 +794,8 @@
       "newPassword": "New Password",
       "confirmPassword": "Confirm Password",
       "update": "Update Password"
-    }
+    },
+    "guideDocId": "01KY1EN7TYH2DNFGDPM98QCKCE"
   },
   "login": {
     "welcomeBack": "Welcome back",
@@ -827,7 +843,8 @@
       "title": "No domains yet",
       "description": "Connect an existing domain or find and register a new one directly through WebbiOS to enhance your brand identity."
     },
-    "find": "Find new domain"
+    "find": "Find new domain",
+    "guideDocId": "01KY1E9FEB59Y013JRS6TDYQ80"
   },
   "webhooks": {
     "description": "Synchronize real-time data with external applications and systems.",
@@ -871,6 +888,7 @@
       "user": {
         "registered": "New customer registered"
       }
-    }
+    },
+    "guideDocId": "01KY1EAKG3K6EMGQQYGDJTKG9W"
   }
 }

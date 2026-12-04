@@ -2,15 +2,16 @@ import { useState } from 'react';
 import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as LucideIcons from 'lucide-react';
-import { Search, ChevronRight, ChevronDown, Menu, HelpCircle, User, PanelLeftClose, PanelLeftOpen, Bell, LogOut, Settings as SettingsIcon, Sparkles, Globe, Check } from 'lucide-react';
+import { Search, ChevronRight, ChevronDown, Menu, HelpCircle, User, PanelLeftClose, PanelLeftOpen, Bell, LogOut, Settings as SettingsIcon, Globe, Check } from 'lucide-react';
 import { Breadcrumb, useTheme } from '@webbios/ui';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { useAuth, PublicSettingsContext } from '../App';
-import { useContext } from 'react';
+import { useContext, useEffect } from 'react';
 import { webbios } from '../api';
-import { useEffect } from 'react';
 import { useUpdateChecker } from '../hooks/useUpdateChecker';
 import { CommandPalette } from '../components/CommandPalette';
+import { InternalChatWidget } from '../components/InternalChatWidget';
+import { SupportDrawer } from '../components/SupportDrawer';
 
 interface LayoutProps {
   children: ReactNode;
@@ -37,9 +38,14 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
   const { user, permissions, logout } = useAuth();
   const { theme, setTheme } = useTheme();
   const { hasUpdate } = useUpdateChecker();
-  const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
+  const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(() => {
+    return localStorage.getItem('webbios_sidebar_collapsed') === 'true';
+  });
   const [isHoverExpanded, setIsHoverExpanded] = useState(false);
   const [isUserMenuOpen, setIsUserMenuOpen] = useState(false);
+  const [isSupportDrawerOpen, setIsSupportDrawerOpen] = useState(false);
+  const [supportUrl, setSupportUrl] = useState('https://wiki.webbios.dev');
+  const [supportDocId, setSupportDocId] = useState<string | undefined>();
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [isCmdOpen, setCmdOpen] = useState(false);
   const [isNotificationsOpen, setIsNotificationsOpen] = useState(false);
@@ -57,6 +63,9 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
   const publicSettings = useContext(PublicSettingsContext);
   const siteName = publicSettings?.['site.name'] || 'WebbiOS';
   const siteLogo = publicSettings?.['site.logo'] ? `${cdnUrl.replace(/\/$/, '')}${publicSettings['site.logo'].startsWith('/') ? '' : '/'}${publicSettings['site.logo']}` : '/favicon.svg';
+
+  const searchParams = new URLSearchParams(location.search);
+  const isHiddenHeader = searchParams.get('hideHeader') === 'true';
 
   useEffect(() => {
     Promise.all([
@@ -99,6 +108,23 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
       window.removeEventListener('resize', handleResize);
       window.removeEventListener('keydown', handleKeydown);
     };
+  }, []);
+
+  useEffect(() => {
+    const handleOpenSupport = (e: Event) => {
+      const customEvent = e as CustomEvent;
+      if (customEvent.detail?.url) {
+        setSupportUrl(customEvent.detail.url);
+      }
+      if (customEvent.detail?.docId) {
+        setSupportDocId(customEvent.detail.docId);
+      } else {
+        setSupportDocId(undefined); // Reset if not provided
+      }
+      setIsSupportDrawerOpen(true);
+    };
+    window.addEventListener('webbios:open-support', handleOpenSupport);
+    return () => window.removeEventListener('webbios:open-support', handleOpenSupport);
   }, []);
 
   const [expandedMenus, setExpandedMenus] = useState<Record<string, boolean>>({
@@ -236,7 +262,10 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
         <button
           onClick={() => {
             if (hasChildren) toggleMenu(item.id);
-            else if (item.path) navigate(item.path);
+            else if (item.path) {
+              const navigatePath = item.path.startsWith('/') ? item.path : `/${item.path}`;
+              navigate(navigatePath);
+            }
           }}
           className={`flex items-center justify-between py-1.5 rounded-md transition-colors w-full ${paddingClass} ${activeStyle} ${effectivelyCollapsed ? 'justify-center !px-0' : ''}`}
         >
@@ -287,6 +316,10 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
     }
     return [{ label: siteName, href: "/" }];
   };
+
+  if (isHiddenHeader) {
+    return <div className="h-screen w-full bg-white dark:bg-slate-900 overflow-hidden">{children}</div>;
+  }
 
   return (
     <div className="flex h-screen w-full bg-background font-sans text-cf-text dark:bg-slate-950 dark:text-slate-200">
@@ -350,7 +383,9 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
         <div className="p-3 border-t border-cf-border dark:border-slate-800">
           <button
             onClick={() => {
-              setIsSidebarCollapsed(!isSidebarCollapsed);
+              const nextState = !isSidebarCollapsed;
+              setIsSidebarCollapsed(nextState);
+              localStorage.setItem('webbios_sidebar_collapsed', String(nextState));
               setIsHoverExpanded(false);
             }}
             className={`flex items-center w-full p-2 text-cf-gray-text hover:bg-cf-hover rounded-md hover:text-cf-text transition-colors ${effectivelyCollapsed ? 'justify-center' : 'justify-start space-x-3'}`}
@@ -380,16 +415,21 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
           <div className="flex items-center space-x-4 text-sm font-medium">
             <button
               onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
-              className="flex items-center justify-center p-2 rounded-md text-cf-gray-text hover:text-blue-600 hover:bg-blue-50 dark:hover:text-blue-400 dark:hover:bg-slate-800 transition-colors"
+              className="relative flex items-center w-14 h-8 p-1 bg-slate-200 dark:bg-slate-700 rounded-full cursor-pointer transition-colors focus:outline-none focus:ring-2 focus:ring-blue-500/50 ring-1 ring-inset ring-transparent dark:ring-slate-600"
               title={theme === 'dark' ? "Sáng" : "Tối"}
             >
-              {theme === 'dark' ? <LucideIcons.Sun size={18} /> : <LucideIcons.Moon size={18} />}
+              <div className="flex-1 flex items-center justify-center z-10 text-amber-500">
+                <LucideIcons.Sun size={16} />
+              </div>
+              <div className="flex-1 flex items-center justify-center z-10 text-slate-400 dark:text-slate-300">
+                <LucideIcons.Moon size={16} />
+              </div>
+              <div className={`absolute left-1 top-1 w-6 h-6 bg-white dark:bg-slate-900 rounded-full shadow transform transition-transform duration-300 ease-in-out ${theme === 'dark' ? 'translate-x-[24px]' : 'translate-x-0'}`}></div>
             </button>
-            <button className="flex items-center space-x-2 text-cf-gray-text hover:text-blue-600 dark:hover:text-blue-400 transition-colors">
-              <Sparkles size={16} strokeWidth={1.5} />
-              <span>{t('header.askAI')}</span>
-            </button>
-            <button className="flex items-center space-x-2 text-cf-gray-text hover:text-blue-600 dark:hover:text-blue-400 transition-colors">
+            <button 
+              onClick={() => setIsSupportDrawerOpen(!isSupportDrawerOpen)}
+              className="flex items-center space-x-2 text-cf-gray-text hover:text-blue-600 dark:hover:text-blue-400 transition-colors"
+            >
               <HelpCircle size={16} strokeWidth={1.5} />
               <span>{t('header.support')}</span>
             </button>
@@ -402,7 +442,7 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
                 {(sysNotifs.some(n => !n.isRead) || intNotifs.some(n => !n.isRead)) && (
                   <span className="absolute -top-1 left-2.5 w-2 h-2 bg-red-500 rounded-full border-2 border-surface dark:border-slate-900"></span>
                 )}
-                <span className="hidden sm:inline">{t('header.notifications')}</span>
+                <span className="ml-1 font-medium">{t('header.notifications')}</span>
               </button>
 
               {isNotificationsOpen && (
@@ -600,15 +640,27 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
           </div>
         </header>
 
-        <div className="flex-1 overflow-auto p-6 md:p-8">
-          <div className="max-w-[1200px] mx-auto">
-            {children}
+        <div className="flex-1 flex overflow-hidden">
+          <div className="flex-1 overflow-auto p-6 md:p-8 transition-all duration-300">
+            <div className="mx-auto">
+              {children}
+            </div>
           </div>
+          
+          <SupportDrawer 
+            isOpen={isSupportDrawerOpen} 
+            onClose={() => setIsSupportDrawerOpen(false)} 
+            url={supportUrl}
+            docId={supportDocId}
+          />
         </div>
       </main>
 
       {/* Global Search Command Palette */}
       <CommandPalette isOpen={isCmdOpen} onClose={() => setCmdOpen(false)} />
+      
+      {/* Internal Chatbot Widget */}
+      <InternalChatWidget />
     </div>
   );
 };

@@ -1,0 +1,1 @@
+ALTER TABLE `wb_chatbot_profiles` ADD `position` text DEFAULT 'bottom-right';

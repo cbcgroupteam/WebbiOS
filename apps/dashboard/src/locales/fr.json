@@ -153,7 +153,10 @@
         "desc": "Passez à Webbi Pro pour supprimer ces limites.",
         "button": "Explorer les forfaits"
       }
-    }
+    },
+    "backupRestoreGuideDocId": "01KY1ECM08W46V5HJ3RVXQG3Z7",
+    "cloudflareQuotasGuideDocId": "01KY1EGNR8KQYC1ZW2EPQ3SCPS",
+    "updatesGuideDocId": "01KY1EJ87BPD80H6REQG5AG9BC"
   },
   "dashboard": {
     "accountHome": "Accueil du compte",
@@ -184,7 +187,8 @@
     "revenue": "Revenus",
     "orders": "Commandes",
     "customers": "Clients",
-    "products": "Produits"
+    "products": "Produits",
+    "guideDocId": "01KY1BMRHVXAEQM8DX220HE3C0"
   },
   "products": {
     "title": "Produits",
@@ -310,7 +314,10 @@
         "namePlaceholder": "ex. Admin",
         "slugPlaceholder": "ex. admin"
       }
-    }
+    },
+    "rolesGuideDocId": "01KY1DYZDCYJFY27VGQ1ZQWMWS",
+    "permissionsGuideDocId": "01KY1E1ZE946609N7XEHZF8FQ5",
+    "menusGuideDocId": "01KY1E487HPGKGXAFH359NK1K4"
   },
   "header": {
     "askAI": "Demander à l'IA",
@@ -396,7 +403,13 @@
         "inventory": "Inventaire"
       },
       "priceMonthly": "{{price}} $/mois"
-    }
+    },
+    "guideDocId": "01KY1D51NGK3FEFX8RZ69N4ZHQ",
+    "storeGuideDocId": "01KY1D758EWS5WQECAYYYZZK7F",
+    "wikiDocumentsGuideDocId": "01KWXK45FD5S0PTA7QWXFB251R",
+    "wikiFoldersGuideDocId": "01KWZYKCHQ5807QJPX64PGZ789",
+    "wikiSettingsGuideDocId": "01KW6BC1EQG0DY7X7TPSNPGPR1",
+    "chatbotGuideDocId": "01KY1DNPBCJQTRZV4EHQZ11BD3"
   },
   "users": {
     "title": "Gestion des utilisateurs",
@@ -439,7 +452,8 @@
       "smtpWarning": "SMTP n'est pas configuré.",
       "smtpLink": "Configurer",
       "confirmArchive": "Voulez-vous vraiment archiver cet utilisateur ?"
-    }
+    },
+    "guideDocId": "01KY1DXBXJF8RF6397DW066ZW4"
   },
   "audit": {
     "title": "Journaux d'audit",
@@ -461,7 +475,8 @@
       "today": "Aujourd'hui",
       "last7Days": "7 derniers jours",
       "last30Days": "30 derniers jours"
-    }
+    },
+    "guideDocId": "01KY1E5FD021ESMYJXCZA68RWQ"
   },
   "settings": {
     "title": "Paramètres du système",
@@ -541,7 +556,8 @@
       "upsellBanner": "Besoin d'envoyer des e-mails en masse ?",
       "upsellDesc": "Découvrez l'application Mailer dans l'App Store.",
       "exploreApps": "Explorer l'App Store"
-    }
+    },
+    "guideDocId": "01KY1E7WQR1741M5FQ3D332071"
   },
   "apiKeys": {
     "title": "Clés API",
@@ -561,7 +577,8 @@
       "name": "Nom",
       "scopes": "Portées",
       "secretWarning": "Veuillez copier ce code secret. Il ne s'affichera qu'une seule fois !"
-    }
+    },
+    "guideDocId": "01KY1E319TWWS5ZFTWK1D51KRP"
   },
   "account": {
     "title": "Mon compte",
@@ -583,7 +600,8 @@
       "newPassword": "Nouveau mot de passe",
       "confirmPassword": "Confirmer le mot de passe",
       "update": "Mettre à jour"
-    }
+    },
+    "guideDocId": "01KY1EN7TYH2DNFGDPM98QCKCE"
   },
   "login": {
     "welcomeBack": "Bon retour",
@@ -611,5 +629,14 @@
       "desc": "Installez facilement des applications supplémentaires depuis la marketplace WebbiOS pour étendre les capacités de gestion de votre entreprise."
     },
     "explore": "Explorer l'écosystème"
+  },
+  "cronJobs": {
+    "guideDocId": "01KY1E6M93Z8FEBRZ3J19N6E0M"
+  },
+  "domains": {
+    "guideDocId": "01KY1E9FEB59Y013JRS6TDYQ80"
+  },
+  "webhooks": {
+    "guideDocId": "01KY1EAKG3K6EMGQQYGDJTKG9W"
   }
 }

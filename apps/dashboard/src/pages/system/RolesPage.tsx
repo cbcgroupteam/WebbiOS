@@ -54,6 +54,7 @@ export default function RolesPage() {
     <div className="space-y-6 font-sans">
       <PageHeader
         title={t('system.roles.title')}
+          guideDocId={t('system.rolesGuideDocId')}
         description={t('system.roles.description')}
         actions={
           <Button onClick={() => navigate('/system/roles/create')} className="flex items-center gap-2">

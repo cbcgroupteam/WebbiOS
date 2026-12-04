@@ -5,6 +5,9 @@ import { Env } from '../../bindings';
 
 const app = new Hono<{ Bindings: Env }>();
 
+import { wbSettings } from '@webbios/db/src/schema';
+import { eq } from 'drizzle-orm';
+
 app.post('/install', async (c) => {
   try {
     const body = await c.req.json();
@@ -14,10 +17,55 @@ app.post('/install', async (c) => {
       return c.json({ success: false, error: 'Missing required fields' }, 400);
     }
 
-    // 1. Gọi sang Platform Gateway để kích hoạt GitHub Actions
+    const db = getDb(c.env.DB);
+
+    // 1. Auto-create Vectorize index if needed
+    try {
+      const accountIdRecord = await db.select().from(wbSettings).where(eq(wbSettings.key, 'cloudflare.accountId')).limit(1);
+      const apiTokenRecord = await db.select().from(wbSettings).where(eq(wbSettings.key, 'cloudflare.apiToken')).limit(1);
+
+      const accountId = accountIdRecord[0]?.value;
+      const apiToken = apiTokenRecord[0]?.value;
+
+      if (accountId && apiToken) {
+        console.log('[Update] Attempting to auto-create Vectorize index...');
+        const vectorizeUrl = `https://api.cloudflare.com/client/v4/accounts/${accountId}/vectorize/v2/indexes`;
+
+        const vectorizeRes = await fetch(vectorizeUrl, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${apiToken}`
+          },
+          body: JSON.stringify({
+            name: 'webbios_rag_data_vectors',
+            config: {
+              dimensions: 768,
+              metric: 'cosine'
+            }
+          })
+        });
+
+        const data: any = await vectorizeRes.json();
+        if (vectorizeRes.ok && data.success) {
+          console.log('[Update] Successfully created Vectorize index.');
+        } else if (data.errors && data.errors[0]?.code === 10014) {
+          // Code 10014 usually means index already exists
+          console.log('[Update] Vectorize index already exists.');
+        } else {
+          console.warn('[Update] Failed to create Vectorize index, but continuing update:', data.errors);
+        }
+      } else {
+        console.warn('[Update] Missing Cloudflare credentials. Skipping Vectorize auto-creation.');
+      }
+    } catch (vectorizeErr) {
+      console.error('[Update] Error during Vectorize auto-creation (ignored):', vectorizeErr);
+    }
+
+    // 2. Gọi sang Platform Gateway để kích hoạt GitHub Actions
     // Platform Gateway sẽ tự động lấy thông tin credentials từ môi trường
     const platformUrl = `https://platform.webbios.dev/api/v1/platform/shops/${shopId}/push-update`;
-    
+
     const platformRes = await fetch(platformUrl, {
       method: 'POST',
       headers: {
@@ -31,7 +79,7 @@ app.post('/install', async (c) => {
       throw new Error(`Platform Gateway Error: ${errText}`);
     }
 
-    const platformData = await platformRes.json();
+    const platformData: any = await platformRes.json();
 
     return c.json({
       success: true,
@@ -49,7 +97,7 @@ app.post('/install', async (c) => {
 app.post('/upgrade-db', async (c) => {
   try {
     const db = getDb(c.env.DB);
-    
+
     // Upgrade for Webhooks (v1.0.26)
     await db.run(sql`
       CREATE TABLE IF NOT EXISTS \`wb_webhooks\` (
@@ -63,7 +111,7 @@ app.post('/upgrade-db', async (c) => {
         \`updated_at\` text DEFAULT (datetime('now')) NOT NULL
       );
     `);
-    
+
     await db.run(sql`
       CREATE INDEX IF NOT EXISTS \`idx_wb_webhooks_status\` ON \`wb_webhooks\` (\`status\`);
     `);
@@ -98,7 +146,66 @@ app.post('/upgrade-db', async (c) => {
       FROM \`wb_menus\` WHERE label = 'Cài đặt' AND is_system = 1;
     `);
 
-    // Future: Add other upgrade scripts here if needed
+    // Upgrade for CRM Tables (shops, order sources, payment methods)
+    await db.run(sql`
+      CREATE TABLE IF NOT EXISTS \`crm_shops\` (
+        \`id\` text PRIMARY KEY NOT NULL,
+        \`name\` text NOT NULL,
+        \`slug\` text,
+        \`website\` text,
+        \`status\` text DEFAULT 'active',
+        \`created_at\` text DEFAULT (datetime('now'))
+      );
+    `);
+
+    await db.run(sql`
+      CREATE TABLE IF NOT EXISTS \`crm_order_sources\` (
+        \`id\` text PRIMARY KEY NOT NULL,
+        \`name\` text NOT NULL,
+        \`code\` text NOT NULL UNIQUE,
+        \`status\` text DEFAULT 'active',
+        \`created_at\` text DEFAULT (datetime('now'))
+      );
+    `);
+
+    await db.run(sql`
+      CREATE TABLE IF NOT EXISTS \`crm_payment_methods\` (
+        \`id\` text PRIMARY KEY NOT NULL,
+        \`name\` text NOT NULL,
+        \`code\` text NOT NULL UNIQUE,
+        \`description\` text,
+        \`status\` text DEFAULT 'active',
+        \`created_at\` text DEFAULT (datetime('now'))
+      );
+    `);
+
+    // Seed default rows into D1 if empty
+    await db.run(sql`
+      INSERT OR IGNORE INTO \`crm_shops\` (id, name, slug, website) VALUES
+      ('shop_0', 'Gian hàng mặc định', 'default', 'default'),
+    `);
+
+    await db.run(sql`
+      INSERT OR IGNORE INTO \`crm_order_sources\` (id, name, code) VALUES
+      ('src_1', 'Website', 'website'),
+      ('src_2', 'Facebook', 'facebook'),
+      ('src_3', 'Instagram', 'instagram'),
+      ('src_4', 'Telegram', 'telegram'),
+      ('src_5', 'TikTok', 'tiktok'),
+      ('src_6', 'Shopee', 'shopee'),
+      ('src_7', 'Lazada', 'lazada'),
+      ('src_8', 'Zalo', 'zalo'),
+      ('src_9', 'Khác', 'other');
+    `);
+
+    await db.run(sql`
+      INSERT OR IGNORE INTO \`crm_payment_methods\` (id, name, code) VALUES
+      ('pm_1', 'Thanh toán khi nhận hàng (COD)', 'cod'),
+      ('pm_2', 'Chuyển khoản ngân hàng', 'bank_transfer'),
+      ('pm_3', 'Tiền mặt', 'cash'),
+      ('pm_4', 'Quẹt thẻ POS', 'card_pos'),
+      ('pm_5', 'Ví điện tử Momo / VNPay', 'e_wallet');
+    `);
 
     return c.json({ success: true, message: 'Database schema upgraded successfully' });
   } catch (err: any) {

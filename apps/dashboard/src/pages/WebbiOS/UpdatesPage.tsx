@@ -1,12 +1,13 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
-import { DownloadCloud, RefreshCw, CheckCircle, AlertTriangle, XCircle } from 'lucide-react';
+import { DownloadCloud, RefreshCw, CheckCircle, AlertTriangle, XCircle, HelpCircle } from 'lucide-react';
 import { useUpdateChecker } from '../../hooks/useUpdateChecker';
 import { useTranslation } from 'react-i18next';
 import { webbios } from '../../api';
 
 export const UpdatesPage = () => {
   const { t, i18n } = useTranslation();
-  const { hasUpdate, latestVersion, releaseNotes } = useUpdateChecker();
+  // Pass true to force refresh update check on page visit
+  const { hasUpdate, latestVersion, releaseNotes, loadingCheck, checkUpdate } = useUpdateChecker(true);
   const [isUpdating, setIsUpdating] = useState(false);
   const [updateStatus, setUpdateStatus] = useState<string | null>(null);
   const [updateProgress, setUpdateProgress] = useState(0);
@@ -132,9 +133,29 @@ export const UpdatesPage = () => {
 
   return (
     <div className="p-6 max-w-4xl mx-auto space-y-6">
-      <div>
-        <h1 className="text-2xl font-semibold text-cf-text dark:text-slate-100">{t('webbios.updates.title')}</h1>
-        <p className="text-cf-gray-text dark:text-slate-400 mt-1">{t('webbios.updates.subtitle')}</p>
+      <div className="flex items-center justify-between">
+        <div>
+          <div className="flex items-center gap-2">
+            <h1 className="text-2xl font-semibold text-cf-text dark:text-slate-100">{t('webbios.updates.title')}</h1>
+            <button
+              onClick={() => window.dispatchEvent(new CustomEvent('webbios:open-support', { detail: { docId: t('webbios.updatesGuideDocId') } }))}
+              className="text-cf-gray-text hover:text-blue-600 dark:hover:text-blue-400 transition-colors focus:outline-none mt-1"
+              title={t('common.viewGuide', 'View user guide')}
+            >
+              <HelpCircle size={18} strokeWidth={1.5} />
+            </button>
+          </div>
+          <p className="text-cf-gray-text dark:text-slate-400 mt-1">{t('webbios.updates.subtitle')}</p>
+        </div>
+
+        <button
+          onClick={() => checkUpdate(true)}
+          disabled={loadingCheck}
+          className="border border-cf-border hover:bg-gray-50 dark:hover:bg-slate-800 text-cf-text dark:text-slate-200 px-3.5 py-2 rounded-md font-medium text-sm transition-colors flex items-center space-x-2 shadow-xs"
+        >
+          <RefreshCw className={loadingCheck ? 'animate-spin' : ''} size={15} />
+          <span>{loadingCheck ? 'Đang kiểm tra...' : 'Kiểm tra bản mới'}</span>
+        </button>
       </div>
 
       <div className="bg-surface dark:bg-slate-900 border border-cf-border dark:border-slate-800 rounded-lg shadow-sm overflow-hidden">

@@ -79,6 +79,8 @@ import notificationsApp from './routes/admin/notifications'
 import cronJobsApp from './routes/admin/cron_jobs'
 import backupApp from './routes/admin/backup'
 import cloudflareApp from './routes/admin/cloudflare'
+import aiApp from './routes/admin/ai'
+import chatbotApp from './routes/admin/chatbot'
 
 import storefrontConfigApp from './routes/storefront/config'
 import publicApp from './routes/public'
@@ -102,32 +104,41 @@ app.route('/v1/admin/notifications', notificationsApp)
 app.route('/v1/admin/cron-jobs', cronJobsApp)
 app.route('/v1/admin/backup', backupApp)
 app.route('/v1/admin/cloudflare', cloudflareApp)
+app.route('/v1/admin/ai', aiApp)
+app.route('/v1/admin/chatbot', chatbotApp)
 
 // Gateway: Forward CRM requests to CRM Worker via Service Binding
 app.all('/v1/admin/crm/*', async (c) => {
-  const crmApi = c.env.CRM_API;
-  if (!crmApi) {
-    return c.json({ success: false, error: 'CRM service not available' }, 503);
-  }
-  // Strip the /v1/admin/crm prefix, pass the rest to CRM Worker
   const url = new URL(c.req.url);
-  const crmPath = url.pathname.replace('/v1/admin/crm', '');
-  const targetUrl = new URL(crmPath + url.search, 'https://wb-api-crm.internal');
+  const crmPath = url.pathname.replace('/v1/admin/crm', '') || '/';
+  const crmApi = c.env.CRM_API;
 
-  const res = await crmApi.fetch(targetUrl.toString(), {
-    method: c.req.method,
-    headers: c.req.raw.headers,
-    body: c.req.method !== 'GET' && c.req.method !== 'HEAD' ? c.req.raw.body : undefined,
-  });
+  if (crmApi) {
+    try {
+      const targetUrl = new URL(crmPath + url.search, 'https://wb-api-crm.internal');
+      const res = await crmApi.fetch(targetUrl.toString(), {
+        method: c.req.method,
+        headers: c.req.raw.headers,
+        body: c.req.method !== 'GET' && c.req.method !== 'HEAD' ? c.req.raw.body : undefined,
+      });
 
-  return new Response(res.body, {
-    status: res.status,
-    headers: res.headers,
-  });
+      return new Response(res.body, {
+        status: res.status,
+        headers: res.headers,
+      });
+    } catch (err: any) {
+      console.warn('CRM Service binding error:', err);
+      return c.json({ success: false, error: 'CRM App Service Binding unavailable' }, 503);
+    }
+  }
+
+  return c.json({ success: false, error: 'CRM App Service Binding not bound' }, 404);
 });
 
 // Storefront routes
 app.route('/v1/storefront/config', storefrontConfigApp)
+
+import { ragSyncHandler } from './cron/rag-sync';
 
 export default {
   async fetch(request: Request, env: Bindings, ctx: ExecutionContext) {
@@ -141,5 +152,15 @@ export default {
     // API Worker no longer serves Dashboard static files. 
     // They are served directly from Cloudflare Pages.
     return new Response('Not Found', { status: 404 });
+  },
+  async scheduled(event: ScheduledEvent, env: Bindings, ctx: ExecutionContext) {
+    await ragSyncHandler(env as any, ctx);
+  },
+  async queue(batch: MessageBatch<any>, env: Bindings, ctx: ExecutionContext) {
+    for (const message of batch.messages) {
+      const eventData = message.body;
+      console.log(`[Queue Consumer] Processing event: ${eventData?.event} (ID: ${eventData?.id})`, eventData);
+      message.ack();
+    }
   }
 }

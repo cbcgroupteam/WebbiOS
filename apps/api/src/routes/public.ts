@@ -34,6 +34,36 @@ publicApp.get('/settings', async (c) => {
   }
 })
 
+// Resolve Wiki URL by Document ID
+publicApp.get('/wiki-resolve', async (c) => {
+  const docId = c.req.query('id') || '';
+  const langCode = c.req.query('lang') || 'vi';
+
+  if (!docId) {
+    return c.json({ success: false, error: 'Missing document ID' }, 400);
+  }
+
+  try {
+    const result = await c.env.DB.prepare(`
+      SELECT 
+        target.slug as documentSlug, 
+        f.slug as folderSlug
+      FROM wiki_documents target
+      JOIN wiki_documents origin ON origin.translation_group_id = target.translation_group_id
+      JOIN wiki_folders f ON target.folder_id = f.id
+      WHERE origin.id = ? AND target.language_code = ? AND target.visibility = 'public' AND target.status = 'published'
+    `).bind(docId, langCode).first();
+
+    if (!result) {
+      return c.json({ success: false, error: 'Document not found' }, 404);
+    }
+
+    return c.json({ success: true, data: result });
+  } catch (err: any) {
+    return c.json({ success: false, error: err.message }, 500);
+  }
+});
+
 // Get Wiki Public Data
 publicApp.get('/wiki-data', async (c) => {
   const currentSlug = c.req.query('slug') || '';

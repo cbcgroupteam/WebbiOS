@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Save, Globe, Lock, Bell, Mail, MonitorPlay, HelpCircle, Link as LinkIcon } from 'lucide-react';
+import { Save, Globe, Lock, Bell, Mail, MonitorPlay, HelpCircle, Link as LinkIcon, Bot } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { webbios, resolveApiUrl } from '../../api';
 import { FormField, Input, Select, useToast } from '@webbios/ui';
@@ -188,6 +188,7 @@ const SettingsPage = () => {
     { id: 'notifications', name: t('settings.tabs.notifications', 'Notifications'), icon: Bell },
     { id: 'email', name: t('settings.tabs.email', 'Email'), icon: Mail },
     { id: 'integrations', name: t('settings.tabs.integrations', 'Integrations'), icon: LinkIcon },
+    { id: 'ai', name: t('settings.tabs.ai', 'Artificial Intelligence'), icon: Bot },
   ];
 
 
@@ -195,7 +196,16 @@ const SettingsPage = () => {
     <div className="space-y-6 relative">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-semibold text-cf-text dark:text-slate-100">{t('settings.title', 'System Settings')}</h1>
+          <div className="flex items-center gap-2">
+            <h1 className="text-2xl font-semibold text-cf-text dark:text-slate-100">{t('settings.title', 'System Settings')}</h1>
+            <button
+              onClick={() => window.dispatchEvent(new CustomEvent('webbios:open-support', { detail: { docId: t('settings.guideDocId') } }))}
+              className="text-cf-gray-text hover:text-blue-600 dark:hover:text-blue-400 transition-colors focus:outline-none mt-1"
+              title={t('common.viewGuide', 'View user guide')}
+            >
+              <HelpCircle size={18} strokeWidth={1.5} />
+            </button>
+          </div>
           <p className="text-sm text-cf-gray-text dark:text-slate-400 mt-1">{t('settings.description', 'Configure system parameters and business standards')}</p>
         </div>
         <button 
@@ -602,6 +612,52 @@ const SettingsPage = () => {
                       className="w-full"
                     />
                   </FormField>
+                </div>
+              </div>
+            </div>
+          ) : activeTab === 'ai' ? (
+            <div className="max-w-2xl space-y-8 animate-in fade-in duration-300">
+              <div>
+                <h2 className="text-lg font-medium text-cf-text dark:text-slate-200 mb-1">{t('settings.ai.title', 'AI Configuration')}</h2>
+                <p className="text-sm text-gray-500 dark:text-slate-400 mb-6">{t('settings.ai.description', 'Configure global AI providers such as Cloudflare AI, Gemini, OpenAI, etc. used by apps like Chatbot and Wiki.')}</p>
+                
+                <div className="space-y-6">
+                  <div className="pt-4">
+                    <h3 className="text-base font-medium mb-4">Cloudflare AI</h3>
+                    <div className="space-y-4">
+                      <FormField label={t('settings.ai.cfToken', 'Cloudflare Workers AI Token (Optional)')}>
+                        <Input 
+                          name="ai.cfToken"
+                          type="password"
+                          value={settings['ai.cfToken'] || ''}
+                          onChange={handleInputChange}
+                          placeholder="Leave blank to use the default platform Cloudflare AI binding"
+                          className="w-full"
+                        />
+                      </FormField>
+                    </div>
+                  </div>
+
+                  <div className="pt-6 border-t border-cf-border dark:border-slate-800">
+                    <h3 className="text-base font-medium mb-4">Google Gemini</h3>
+                    <div className="space-y-4">
+                      <FormField label={t('settings.ai.geminiKey', 'Gemini API Key')}>
+                        <Input 
+                          name="ai.geminiKey"
+                          type="password"
+                          value={settings['ai.geminiKey'] || ''}
+                          onChange={handleInputChange}
+                          placeholder="Enter your Gemini API Key"
+                          className="w-full"
+                        />
+                      </FormField>
+                    </div>
+                  </div>
+                  
+                  <div className="pt-6 border-t border-cf-border dark:border-slate-800">
+                    <h3 className="text-base font-medium mb-4">OpenAI / Claude (Coming soon)</h3>
+                    <p className="text-sm text-muted-foreground">Support for ChatGPT and Anthropic Claude is coming in future updates.</p>
+                  </div>
                 </div>
               </div>
             </div>

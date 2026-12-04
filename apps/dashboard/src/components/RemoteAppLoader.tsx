@@ -24,7 +24,7 @@ export default function RemoteAppLoader({ appSlug, workerUrl, moduleName }: Remo
       setErrorType('unknown');
       
       const remoteName = `webbios${appSlug.charAt(0).toUpperCase() + appSlug.slice(1)}`;
-      const url = `${workerUrl}/assets/remoteEntry.js`;
+      const url = `${workerUrl}/assets/remoteEntry.js?t=${Date.now()}`;
       
       // Step 1: Check if the remote entry URL is accessible
       try {

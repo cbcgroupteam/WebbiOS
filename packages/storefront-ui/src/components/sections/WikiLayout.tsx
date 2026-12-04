@@ -26,11 +26,13 @@ export interface WikiLayoutProps {
     currentLanguage?: string;
     defaultLanguage?: string;
     availableLanguages?: any[];
+    availableLanguages?: any[];
     documentTranslations?: any[];
   };
+  isEmbed?: boolean;
 }
 
-export function WikiLayout({ id, header, sidebar, footer, wikiData }: WikiLayoutProps) {
+export function WikiLayout({ id, header, sidebar, footer, wikiData, isEmbed }: WikiLayoutProps) {
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
 
   // Mock data if wikiData is not provided
@@ -111,6 +113,7 @@ export function WikiLayout({ id, header, sidebar, footer, wikiData }: WikiLayout
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 dark:bg-[#0f1117] font-sans text-slate-900 dark:text-slate-200">
       {/* Top Header */}
+      {!isEmbed && (
       <header className="sticky top-0 z-40 w-full border-b border-slate-200 dark:border-slate-800/60 bg-white/80 dark:bg-[#0f1117]/80 backdrop-blur-md">
         <div className="max-w-[1400px] mx-auto w-full px-4 sm:px-6 lg:px-8">
           <div className="flex h-16 items-center justify-between">
@@ -182,11 +185,13 @@ export function WikiLayout({ id, header, sidebar, footer, wikiData }: WikiLayout
           </div>
         </div>
       </header>
+      )}
 
       {/* Main Layout */}
       <div className="flex-1 max-w-[1400px] mx-auto w-full px-4 sm:px-6 lg:px-8 flex">
         
         {/* Left Sidebar */}
+        {!isEmbed && (
         <aside 
           className={`fixed inset-y-0 left-0 z-30 w-64 mt-16 bg-white dark:bg-[#0f1117] border-r border-slate-200 dark:border-slate-800/60 transition-transform duration-300 lg:static lg:translate-x-0 lg:mt-0 lg:h-[calc(100vh-4rem)] ${isSidebarOpen ? 'translate-x-0' : '-translate-x-full'}`}
         >
@@ -222,13 +227,14 @@ export function WikiLayout({ id, header, sidebar, footer, wikiData }: WikiLayout
             </nav>
           </div>
         </aside>
+        )}
 
         {/* Content Area */}
         <main className="flex-1 w-full min-w-0">
-          <div className="px-4 py-8 md:px-8 lg:px-12 max-w-3xl mx-auto lg:ml-0 lg:mr-auto">
+          <div className={`py-8 md:px-8 lg:px-12 max-w-3xl mx-auto lg:ml-0 lg:mr-auto ${isEmbed ? 'px-0' : 'px-4'}`}>
             
             {/* Breadcrumbs */}
-            {currentFolder && currentDoc && (
+            {!isEmbed && currentFolder && currentDoc && (
               <div className="flex items-center gap-2 text-sm text-slate-500 dark:text-slate-400 mb-8 font-medium">
                 <span className="hover:text-slate-900 dark:hover:text-slate-200 cursor-pointer">{header.logoText || 'Docs'}</span>
                 <ChevronRight size={14} />
@@ -288,7 +294,7 @@ export function WikiLayout({ id, header, sidebar, footer, wikiData }: WikiLayout
         </main>
 
         {/* Right Sidebar (Table of Contents) */}
-        {tocHeaders.length > 0 && (
+        {!isEmbed && tocHeaders.length > 0 && (
           <aside className="hidden xl:block w-64 flex-shrink-0 relative">
             <div className="sticky top-16 h-[calc(100vh-4rem)] overflow-y-auto py-10 pl-6">
               <h4 className="font-semibold text-slate-900 dark:text-white mb-4 text-sm">On this page</h4>
@@ -315,7 +321,7 @@ export function WikiLayout({ id, header, sidebar, footer, wikiData }: WikiLayout
       </div>
 
       {/* Mobile overlay */}
-      {isSidebarOpen && (
+      {!isEmbed && isSidebarOpen && (
         <div 
           className="fixed inset-0 z-20 bg-slate-900/50 backdrop-blur-sm lg:hidden"
           onClick={() => setIsSidebarOpen(false)}

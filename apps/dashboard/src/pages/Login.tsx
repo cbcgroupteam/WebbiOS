@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { useNavigate, Link } from 'react-router-dom';
+import { useNavigate, Link, useLocation } from 'react-router-dom';
 import { useAuth } from '../App';
 import { Button, Input, Checkbox } from '@webbios/ui';
 import { webbios } from '../api';
@@ -8,6 +8,7 @@ import { useTranslation } from 'react-i18next';
 
 export default function Login() {
   const navigate = useNavigate();
+  const location = useLocation();
   const { login } = useAuth();
   const { t } = useTranslation();
 
@@ -28,7 +29,11 @@ export default function Login() {
       const data = await webbios.auth.login(email, password);
       // login(newToken, newRefreshToken, rememberMe)
       login(data.accessToken, data.refreshToken, rememberMe);
-      navigate('/');
+      
+      const from = location.state?.from?.pathname 
+        ? location.state.from.pathname + (location.state.from.search || '')
+        : '/';
+      navigate(from);
     } catch (err: any) {
       setError(err.message || t('login.failed', 'Login failed. Please check your credentials and try again.'));
     } finally {

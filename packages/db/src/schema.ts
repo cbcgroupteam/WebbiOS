@@ -350,3 +350,173 @@ export const wbNotifications = sqliteTable('wb_notifications', {
     isReadIdx: index('idx_wb_notifications_read').on(table.isRead),
   };
 });
+
+// ============================================================
+// 17. wb_ai_providers — AI Provider configurations (Cloudflare AI, Gemini, etc.)
+// ============================================================
+export const wbAiProviders = sqliteTable('wb_ai_providers', {
+  id: text('id').primaryKey(),                         // ULID
+  provider: text('provider').notNull(),                 // 'cloudflare' | 'gemini'
+  displayName: text('display_name').notNull(),          // 'Cloudflare AI', 'Google Gemini'
+  credentialsEnc: text('credentials_enc'),              // AES-256-GCM encrypted JSON: { apiKey, accountId }
+  isActive: integer('is_active', { mode: 'boolean' }).notNull().default(true),
+  lastHealthCheck: text('last_health_check'),           // ISO timestamp
+  healthStatus: text('health_status').notNull().default('unknown'), // 'healthy' | 'error' | 'unknown'
+  createdAt: text('created_at').notNull().default(sql`(datetime('now'))`),
+  updatedAt: text('updated_at').notNull().default(sql`(datetime('now'))`),
+}, (table) => {
+  return {
+    providerIdx: index('idx_wb_ai_providers_provider').on(table.provider),
+    activeIdx: index('idx_wb_ai_providers_active').on(table.isActive),
+  };
+});
+
+// ============================================================
+// 18. wb_ai_model_configs — AI Model configurations per provider
+// ============================================================
+export const wbAiModelConfigs = sqliteTable('wb_ai_model_configs', {
+  id: text('id').primaryKey(),                         // ULID
+  providerId: text('provider_id').notNull().references(() => wbAiProviders.id, { onDelete: 'cascade' }),
+  modelType: text('model_type').notNull(),              // 'chat' | 'embedding'
+  modelId: text('model_id').notNull(),                  // '@cf/zhipuai/glm-4.7-flash' | 'gemini-2.5-flash'
+  displayName: text('display_name').notNull(),          // 'GLM 4.7 Flash'
+  maxTokens: integer('max_tokens').notNull().default(4096),
+  temperature: real('temperature').notNull().default(0.7),
+  dimensions: integer('dimensions'),                    // For embedding models only (768, 1024)
+  isDefaultChat: integer('is_default_chat', { mode: 'boolean' }).notNull().default(false),
+  isDefaultEmbedding: integer('is_default_embedding', { mode: 'boolean' }).notNull().default(false),
+  createdAt: text('created_at').notNull().default(sql`(datetime('now'))`),
+  updatedAt: text('updated_at').notNull().default(sql`(datetime('now'))`),
+}, (table) => {
+  return {
+    providerIdx: index('idx_wb_ai_models_provider').on(table.providerId),
+    typeIdx: index('idx_wb_ai_models_type').on(table.modelType),
+    defaultChatIdx: index('idx_wb_ai_models_default_chat').on(table.isDefaultChat),
+    defaultEmbedIdx: index('idx_wb_ai_models_default_embed').on(table.isDefaultEmbedding),
+  };
+});
+
+// ============================================================
+// 19. wb_chatbot_profiles — Configuration for each AI Bot
+// ============================================================
+export const wbChatbotProfiles = sqliteTable('wb_chatbot_profiles', {
+  id: text('id').primaryKey(),                         // ULID
+  name: text('name').notNull(),
+  description: text('description'),
+  type: text('type').notNull().default('public'),       // 'public' | 'internal'
+  
+  // AI Config references
+  chatModelConfigId: text('chat_model_config_id').references(() => wbAiModelConfigs.id, { onDelete: 'set null' }),
+  
+  // Prompt & Behavior
+  systemPrompt: text('system_prompt'),
+  welcomeMessage: text('welcome_message').default('Xin chào! Tôi có thể giúp gì cho bạn?'),
+  tone: text('tone').default('professional'),
+  
+  // Widget customization
+  themeColor: text('theme_color').default('#6366f1'),
+  avatarUrl: text('avatar_url'),
+  position: text('position').default('bottom-right'),
+  
+  // Security
+  visibility: text('visibility').default('public'),     // 'public', 'private', 'roles'
+  allowedRoles: text('allowed_roles').default('[]'),    // JSON array of role IDs
+  
+  isActive: integer('is_active', { mode: 'boolean' }).notNull().default(true),
+  createdBy: text('created_by'),                        // User ID who created it
+  createdAt: text('created_at').notNull().default(sql`(datetime('now'))`),
+  updatedAt: text('updated_at').notNull().default(sql`(datetime('now'))`),
+}, (table) => {
+  return {
+    typeIdx: index('idx_wb_bot_profiles_type').on(table.type),
+    activeIdx: index('idx_wb_bot_profiles_active').on(table.isActive),
+  };
+});
+
+// ============================================================
+// 20. wb_chatbot_knowledge — Data sources attached to a bot
+// ============================================================
+export const wbChatbotKnowledge = sqliteTable('wb_chatbot_knowledge', {
+  id: text('id').primaryKey(),                         // ULID
+  botId: text('bot_id').notNull().references(() => wbChatbotProfiles.id, { onDelete: 'cascade' }),
+  sourceType: text('source_type').notNull(),            // 'wiki' | 'crm' | 'upload' | 'url'
+  sourceId: text('source_id'),                          // ID of wiki article, file ID, etc.
+  name: text('name').notNull(),                         // Display name for the source
+  syncStatus: text('sync_status').default('pending'),   // 'pending' | 'synced' | 'error'
+  lastSyncAt: text('last_sync_at'),
+  createdAt: text('created_at').notNull().default(sql`(datetime('now'))`),
+}, (table) => {
+  return {
+    botIdx: index('idx_wb_bot_knowledge_bot').on(table.botId),
+  };
+});
+
+// ============================================================
+// 21. wb_chatbot_sessions — Chat conversation sessions
+// ============================================================
+export const wbChatbotSessions = sqliteTable('wb_chatbot_sessions', {
+  id: text('id').primaryKey(),                         // ULID
+  botId: text('bot_id').notNull().references(() => wbChatbotProfiles.id, { onDelete: 'cascade' }),
+  userId: text('user_id'),                              // Internal user ID (if logged in)
+  visitorId: text('visitor_id'),                        // Anonymous visitor ID (cookie based)
+  title: text('title').default('New Chat'),             // Auto-generated from first message
+  status: text('status').default('active'),             // 'active' | 'archived' | 'handoff'
+  createdAt: text('created_at').notNull().default(sql`(datetime('now'))`),
+  updatedAt: text('updated_at').notNull().default(sql`(datetime('now'))`),
+}, (table) => {
+  return {
+    botIdx: index('idx_wb_bot_sessions_bot').on(table.botId),
+    userIdx: index('idx_wb_bot_sessions_user').on(table.userId),
+    visitorIdx: index('idx_wb_bot_sessions_visitor').on(table.visitorId),
+  };
+});
+
+// ============================================================
+// 22. wb_chatbot_messages — Individual messages in a session
+// ============================================================
+export const wbChatbotMessages = sqliteTable('wb_chatbot_messages', {
+  id: text('id').primaryKey(),                         // ULID
+  sessionId: text('session_id').notNull().references(() => wbChatbotSessions.id, { onDelete: 'cascade' }),
+  role: text('role').notNull(),                         // 'user' | 'assistant' | 'system'
+  content: text('content').notNull(),
+  tokensUsed: integer('tokens_used').default(0),
+  latencyMs: integer('latency_ms').default(0),
+  feedback: text('feedback'),                           // 'like' | 'dislike' | null
+  createdAt: text('created_at').notNull().default(sql`(datetime('now'))`),
+}, (table) => {
+  return {
+    sessionIdx: index('idx_wb_bot_messages_session').on(table.sessionId),
+  };
+});
+
+// ============================================================
+// 23. wb_rag_data — RAG vector metadata
+// ============================================================
+export const wbRagData = sqliteTable('wb_rag_data', {
+  id: text('id').primaryKey(),                         // ULID
+  sourceType: text('source_type').notNull(),            // 'wiki' | 'crm' | 'pm'
+  sourceId: text('source_id').notNull(),                // ID of wiki document, CRM product, etc.
+  content: text('content').notNull(),                   // Text chunk content
+  metadata: text('metadata', { mode: 'json' }),         // JSON metadata (e.g. title, tags)
+  vectorId: text('vector_id'),                          // ID in Cloudflare Vectorize
+  tokenCount: integer('token_count').default(0),        // Size of the chunk
+  createdAt: text('created_at').notNull().default(sql`(datetime('now'))`),
+}, (table) => {
+  return {
+    sourceIdx: index('idx_wb_rag_data_source').on(table.sourceType, table.sourceId),
+  };
+});
+
+// ============================================================
+// 24. wb_chatbot_templates — Pre-configured bot templates
+// ============================================================
+export const wbChatbotTemplates = sqliteTable('wb_chatbot_templates', {
+  id: text('id').primaryKey(),                          // ULID or readable ID like 'customer-support'
+  name: text('name').notNull(),
+  description: text('description'),
+  systemPrompt: text('system_prompt'),
+  welcomeMessage: text('welcome_message'),
+  themeColor: text('theme_color').default('#6366f1'),
+  translations: text('translations', { mode: 'json' }), // i18n JSON: { "en": { "name": "...", "description": "..." } }
+  createdAt: text('created_at').notNull().default(sql`(datetime('now'))`),
+});

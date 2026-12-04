@@ -264,6 +264,7 @@ const AppsStorePage = () => {
     <div className="space-y-6">
       <PageHeader
         title={t('apps.store.title')}
+          guideDocId={t('apps.storeGuideDocId')}
         description={t('apps.store.description')}
       />
 

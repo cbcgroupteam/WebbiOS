@@ -91,6 +91,7 @@ app.get('*', async (c) => {
   const url = new URL(c.req.url);
   const path = url.pathname;
   const domain = url.hostname;
+  const isEmbed = url.searchParams.get('embed') === 'true';
 
   try {
     // Phase 2: Read from KV cache based on domain
@@ -159,7 +160,7 @@ app.get('*', async (c) => {
 
     const stream = await renderToReadableStream(
       <Document title={page.title} description={page.description}>
-        <SectionRenderer sections={page.sections} currentPath={path} />
+        <SectionRenderer sections={page.sections} currentPath={path} isEmbed={isEmbed} />
       </Document>,
       {
         onError(error) {

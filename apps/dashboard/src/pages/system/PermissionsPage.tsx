@@ -91,6 +91,7 @@ export default function PermissionsPage() {
     <div className="space-y-6 font-sans">
       <PageHeader
         title={t('system.permissions.title')}
+          guideDocId={t('system.permissionsGuideDocId')}
         description={t('system.permissions.description')}
       />
 

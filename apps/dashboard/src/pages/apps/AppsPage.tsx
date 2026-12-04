@@ -168,6 +168,7 @@ const AppsPage = () => {
     <div className="space-y-6">
       <PageHeader
         title={t('apps.installed.title')}
+          guideDocId={t('apps.guideDocId')}
         description={t('apps.installed.description')}
         actions={
           <div className="flex items-center gap-3">

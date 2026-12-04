@@ -153,7 +153,10 @@
         "desc": "Tingkatkan ke Webbi Pro untuk menghapus batas.",
         "button": "Jelajahi paket"
       }
-    }
+    },
+    "backupRestoreGuideDocId": "01KY1ECM08W46V5HJ3RVXQG3Z7",
+    "cloudflareQuotasGuideDocId": "01KY1EGNR8KQYC1ZW2EPQ3SCPS",
+    "updatesGuideDocId": "01KY1EJ87BPD80H6REQG5AG9BC"
   },
   "dashboard": {
     "accountHome": "Beranda akun",
@@ -184,7 +187,8 @@
     "revenue": "Pendapatan",
     "orders": "Pesanan",
     "customers": "Pelanggan",
-    "products": "Produk"
+    "products": "Produk",
+    "guideDocId": "01KY1BMRHVXAEQM8DX220HE3C0"
   },
   "products": {
     "title": "Produk",
@@ -310,7 +314,10 @@
         "namePlaceholder": "mis. Admin",
         "slugPlaceholder": "e.g. admin"
       }
-    }
+    },
+    "rolesGuideDocId": "01KY1DYZDCYJFY27VGQ1ZQWMWS",
+    "permissionsGuideDocId": "01KY1E1ZE946609N7XEHZF8FQ5",
+    "menusGuideDocId": "01KY1E487HPGKGXAFH359NK1K4"
   },
   "header": {
     "askAI": "Tanya AI",
@@ -396,7 +403,13 @@
         "inventory": "Inventaris"
       },
       "priceMonthly": "${{price}}/bulan"
-    }
+    },
+    "guideDocId": "01KY1D51NGK3FEFX8RZ69N4ZHQ",
+    "storeGuideDocId": "01KY1D758EWS5WQECAYYYZZK7F",
+    "wikiDocumentsGuideDocId": "01KWXK45FD5S0PTA7QWXFB251R",
+    "wikiFoldersGuideDocId": "01KWZYKCHQ5807QJPX64PGZ789",
+    "wikiSettingsGuideDocId": "01KW6BC1EQG0DY7X7TPSNPGPR1",
+    "chatbotGuideDocId": "01KY1DNPBCJQTRZV4EHQZ11BD3"
   },
   "users": {
     "title": "Manajemen Pengguna",
@@ -439,7 +452,8 @@
       "smtpWarning": "SMTP belum dikonfigurasi.",
       "smtpLink": "Konfigurasi",
       "confirmArchive": "Yakin ingin mengarsipkan?"
-    }
+    },
+    "guideDocId": "01KY1DXBXJF8RF6397DW066ZW4"
   },
   "audit": {
     "title": "Log Audit",
@@ -461,7 +475,8 @@
       "today": "Hari Ini",
       "last7Days": "7 Hari Terakhir",
       "last30Days": "30 Hari Terakhir"
-    }
+    },
+    "guideDocId": "01KY1E5FD021ESMYJXCZA68RWQ"
   },
   "settings": {
     "title": "Pengaturan Sistem",
@@ -541,7 +556,8 @@
       "upsellBanner": "Kirim email massal?",
       "upsellDesc": "Gunakan aplikasi Mailer.",
       "exploreApps": "Jelajahi App Store"
-    }
+    },
+    "guideDocId": "01KY1E7WQR1741M5FQ3D332071"
   },
   "apiKeys": {
     "title": "API Keys",
@@ -561,7 +577,8 @@
       "name": "Nama",
       "scopes": "Cakupan",
       "secretWarning": "Salin Kode Rahasia ini!"
-    }
+    },
+    "guideDocId": "01KY1E319TWWS5ZFTWK1D51KRP"
   },
   "account": {
     "title": "Akun Saya",
@@ -583,7 +600,8 @@
       "newPassword": "Kata Sandi Baru",
       "confirmPassword": "Konfirmasi Kata Sandi",
       "update": "Perbarui"
-    }
+    },
+    "guideDocId": "01KY1EN7TYH2DNFGDPM98QCKCE"
   },
   "login": {
     "welcomeBack": "Selamat datang kembali",
@@ -611,5 +629,14 @@
       "desc": "Instal aplikasi tambahan dengan mudah dari pasar aplikasi WebbiOS untuk memperluas kemampuan manajemen perusahaan Anda."
     },
     "explore": "Jelajahi ekosistem"
+  },
+  "cronJobs": {
+    "guideDocId": "01KY1E6M93Z8FEBRZ3J19N6E0M"
+  },
+  "domains": {
+    "guideDocId": "01KY1E9FEB59Y013JRS6TDYQ80"
+  },
+  "webhooks": {
+    "guideDocId": "01KY1EAKG3K6EMGQQYGDJTKG9W"
   }
 }

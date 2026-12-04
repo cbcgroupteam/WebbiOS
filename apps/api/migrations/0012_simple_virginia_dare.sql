@@ -1,0 +1,1 @@
+DROP TABLE `wb_ai_document_chunks`;

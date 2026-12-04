@@ -31,12 +31,17 @@ export function registerSection(type: string, component: React.ComponentType<any
 interface SectionRendererProps {
   sections: SectionConfig[];
   currentPath?: string;
+  isEmbed?: boolean;
 }
 
-export function SectionRenderer({ sections, currentPath }: SectionRendererProps) {
+export function SectionRenderer({ sections, currentPath, isEmbed }: SectionRendererProps) {
+  const visibleSections = isEmbed 
+    ? sections.filter(s => s.type !== 'header' && s.type !== 'footer')
+    : sections;
+
   return (
     <>
-      {sections.map((section) => {
+      {visibleSections.map((section) => {
         const Component = sectionRegistry[section.type];
         if (!Component) {
           console.warn(`Section type "${section.type}" not found in registry.`);
@@ -45,7 +50,7 @@ export function SectionRenderer({ sections, currentPath }: SectionRendererProps)
 
         return (
           <Suspense key={section.id} fallback={<div className="h-24 animate-pulse bg-muted" />}>
-            <Component {...section.props} id={section.id} currentPath={currentPath} />
+            <Component {...section.props} id={section.id} currentPath={currentPath} isEmbed={isEmbed} />
           </Suspense>
         );
       })}

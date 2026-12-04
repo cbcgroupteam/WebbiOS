@@ -138,7 +138,8 @@ const AccountPage = () => {
     <div className="max-w-4xl mx-auto space-y-6 relative">
 
       <PageHeader 
-        title={t('account.title')} 
+        title={t('account.title')}
+          guideDocId={t('account.guideDocId')} 
         description={t('account.description')} 
       />
 

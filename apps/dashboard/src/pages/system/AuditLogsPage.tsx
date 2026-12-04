@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { Download, Activity, X } from 'lucide-react';
+import {  Download, Activity, X , HelpCircle } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { exportData } from '@webbios/sdk';
 import type { ExportFormat } from '@webbios/sdk';
@@ -117,7 +117,16 @@ const AuditLogsPage = () => {
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-semibold text-cf-text dark:text-slate-100">{t('audit.title')}</h1>
+          <div className="flex items-center gap-2">
+            <h1 className="text-2xl font-semibold text-cf-text dark:text-slate-100">{t('audit.title')}</h1>
+            <button
+              onClick={() => window.dispatchEvent(new CustomEvent('webbios:open-support', { detail: { docId: t('audit.guideDocId') } }))}
+              className="text-cf-gray-text hover:text-blue-600 dark:hover:text-blue-400 transition-colors focus:outline-none mt-1"
+              title={t('common.viewGuide', 'View user guide')}
+            >
+              <HelpCircle size={18} strokeWidth={1.5} />
+            </button>
+          </div>
           <p className="text-sm text-cf-gray-text dark:text-slate-400 mt-1">{t('audit.description')}</p>
         </div>
         <div className="flex space-x-2">

@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { Clock, Play, Pause, Calendar, Trash2 } from 'lucide-react';
+import {  Clock, Play, Pause, Calendar, Trash2 , HelpCircle } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { webbios } from '../../api';
 import type { CronJob } from '@webbios/sdk';
@@ -33,7 +33,10 @@ const CronJobsPage = () => {
     appEventAction: 'send_email',
     
     // System Cleanup
-    cleanupTarget: 'temp_files'
+    cleanupTarget: 'temp_files',
+    
+    // RAG Pipeline
+    ragSource: 'wiki'
   });
 
   // Debounce search
@@ -83,6 +86,9 @@ const CronJobsPage = () => {
       finalPayload = { event: formData.appEventTrigger, action: formData.appEventAction };
     } else if (formData.taskType === 'system_cleanup') {
       finalPayload = { target: formData.cleanupTarget };
+      if (formData.cleanupTarget === 'create_chunks') {
+        finalPayload.source = formData.ragSource;
+      }
     }
     
     try {
@@ -138,7 +144,16 @@ const CronJobsPage = () => {
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-semibold text-cf-text dark:text-slate-100">{t('cronJobs.title')}</h1>
+          <div className="flex items-center gap-2">
+            <h1 className="text-2xl font-semibold text-cf-text dark:text-slate-100">{t('cronJobs.title')}</h1>
+            <button
+              onClick={() => window.dispatchEvent(new CustomEvent('webbios:open-support', { detail: { docId: t('cronJobs.guideDocId') } }))}
+              className="text-cf-gray-text hover:text-blue-600 dark:hover:text-blue-400 transition-colors focus:outline-none mt-1"
+              title={t('common.viewGuide', 'View user guide')}
+            >
+              <HelpCircle size={18} strokeWidth={1.5} />
+            </button>
+          </div>
           <p className="text-sm text-cf-gray-text dark:text-slate-400 mt-1">{t('cronJobs.description')}</p>
         </div>
         <div className="flex space-x-2">
@@ -415,13 +430,27 @@ const CronJobsPage = () => {
             )}
 
             {formData.taskType === 'system_cleanup' && (
-              <div>
-                <label className="block text-sm font-medium text-cf-text dark:text-slate-300 mb-1">{t('cronJobs.modal.targetLabel')}</label>
-                <Select value={formData.cleanupTarget} onChange={(e) => setFormData({ ...formData, cleanupTarget: e.target.value })}>
-                  <option value="temp_files">{t('cronJobs.modal.targetTempFiles')}</option>
-                  <option value="expired_sessions">{t('cronJobs.modal.targetExpiredSessions')}</option>
-                  <option value="audit_logs">{t('cronJobs.modal.targetOldAuditLogs')}</option>
-                </Select>
+              <div className="space-y-4">
+                <div>
+                  <label className="block text-sm font-medium text-cf-text dark:text-slate-300 mb-1">{t('cronJobs.modal.targetLabel')}</label>
+                  <Select value={formData.cleanupTarget} onChange={(e) => setFormData({ ...formData, cleanupTarget: e.target.value })}>
+                    <option value="temp_files">{t('cronJobs.modal.targetTempFiles')}</option>
+                    <option value="expired_sessions">{t('cronJobs.modal.targetExpiredSessions')}</option>
+                    <option value="audit_logs">{t('cronJobs.modal.targetOldAuditLogs')}</option>
+                    <option value="create_chunks">{t('cronJobs.modal.targetCreateChunks', 'Tạo Chunking dữ liệu')}</option>
+                    <option value="save_vectorize">{t('cronJobs.modal.targetSaveVectorize', 'Tạo Embedding & Lưu Vectorize')}</option>
+                  </Select>
+                </div>
+                {formData.cleanupTarget === 'create_chunks' && (
+                  <div>
+                    <label className="block text-sm font-medium text-cf-text dark:text-slate-300 mb-1">{t('cronJobs.modal.sourceLabel', 'Nguồn dữ liệu')}</label>
+                    <Select value={formData.ragSource} onChange={(e) => setFormData({ ...formData, ragSource: e.target.value })}>
+                      <option value="wiki">Wiki</option>
+                      <option value="crm">CRM (Sắp tới)</option>
+                      <option value="pm">Project Management (Sắp tới)</option>
+                    </Select>
+                  </div>
+                )}
               </div>
             )}
           </div>

@@ -1,5 +1,5 @@
 import { useState, useEffect, createContext, useContext } from 'react';
-import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
+import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import Login from './pages/Login';
 import ForgotPassword from './pages/ForgotPassword';
 import Dashboard from './pages/Dashboard';
@@ -61,12 +61,15 @@ import ApiKeysPage from './pages/system/ApiKeysPage';
 import AccountPage from './pages/AccountPage';
 import AppContainer from './pages/apps/AppContainer';
 import { NotificationsPage } from './pages/notifications/NotificationsPage';
+import ThemesPage from './pages/themes/ThemesPage';
+import ThemeBuilderPage from './pages/themes/ThemeBuilderPage';
 
 const ProtectedRoute = ({ children }: { children: React.ReactNode }) => {
   const { isAuthenticated, user } = useAuth();
   const settings = useContext(PublicSettingsContext);
+  const location = useLocation();
 
-  if (!isAuthenticated) return <Navigate to="/login" replace />;
+  if (!isAuthenticated) return <Navigate to="/login" state={{ from: location }} replace />;
 
   if (settings['site.maintenance'] === true || settings['site.maintenance'] === 'true') {
      if (user?.role !== 'owner' && user?.role !== 'admin') {
@@ -88,6 +91,22 @@ const ProtectedRoute = ({ children }: { children: React.ReactNode }) => {
   }
 
   return <DashboardLayout>{children}</DashboardLayout>;
+};
+
+const FullScreenProtectedRoute = ({ children }: { children: React.ReactNode }) => {
+  const { isAuthenticated, user } = useAuth();
+  const settings = useContext(PublicSettingsContext);
+  const location = useLocation();
+
+  if (!isAuthenticated) return <Navigate to="/login" state={{ from: location }} replace />;
+
+  if (settings['site.maintenance'] === true || settings['site.maintenance'] === 'true') {
+     if (user?.role !== 'owner' && user?.role !== 'admin') {
+        return <Navigate to="/login" state={{ from: location }} replace />;
+     }
+  }
+
+  return <>{children}</>;
 };
 
 import { useTranslation } from 'react-i18next';
@@ -401,6 +420,8 @@ function App() {
           <Route path="/api-keys" element={<ProtectedRoute><ApiKeysPage /></ProtectedRoute>} />
           <Route path="/account" element={<ProtectedRoute><AccountPage /></ProtectedRoute>} />
           <Route path="/notifications" element={<ProtectedRoute><NotificationsPage /></ProtectedRoute>} />
+          <Route path="/themes" element={<ProtectedRoute><ThemesPage /></ProtectedRoute>} />
+          <Route path="/themes/:themeId/builder" element={<FullScreenProtectedRoute><ThemeBuilderPage /></FullScreenProtectedRoute>} />
 
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>

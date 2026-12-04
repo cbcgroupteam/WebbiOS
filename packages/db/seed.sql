@@ -120,3 +120,11 @@ INSERT INTO wb_settings ("key", "value", group_name) VALUES
 ('site.currency', '"VND"', 'site'),
 ('system.version', '"1.0.0"', 'system');
 
+-- AI PROVIDERS (Default Cloudflare Workers AI)
+INSERT INTO wb_ai_providers (id, provider, display_name, credentials_enc, is_active, health_status) VALUES
+('01KV9ZM4DHCFWORKERSAI12345', 'cloudflare', 'Cloudflare Workers AI', NULL, 1, 'healthy');
+
+-- AI MODEL CONFIGS
+INSERT INTO wb_ai_model_configs (id, provider_id, model_type, model_id, display_name, max_tokens, temperature, dimensions, is_default_chat, is_default_embedding) VALUES
+('01KV9ZM4DHCFLAMA38BINSTRUCT', '01KV9ZM4DHCFWORKERSAI12345', 'chat', '@cf/meta/llama-3-8b-instruct', 'Llama 3 8B Instruct', 4096, 0.7, NULL, 1, 0),
+('01KV9ZM4DHCFBAAIBGEM3EMBEDD', '01KV9ZM4DHCFWORKERSAI12345', 'embedding', '@cf/baai/bge-m3', 'BGE-M3 (Embedding)', 1024, 0, 1024, 0, 1);

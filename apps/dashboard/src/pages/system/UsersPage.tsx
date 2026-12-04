@@ -133,6 +133,7 @@ const UsersPage = () => {
     <div className="space-y-6">
       <PageHeader
         title={t('users.title')}
+          guideDocId={t('users.guideDocId')}
         description={t('users.description')}
         actions={
           <Button onClick={() => navigate('/users/create')} className="flex items-center space-x-2">

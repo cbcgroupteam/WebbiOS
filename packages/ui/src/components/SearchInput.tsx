@@ -37,7 +37,7 @@ const SearchInput = React.forwardRef<HTMLInputElement, SearchInputProps>(
             <button
               type="button"
               onClick={handleClear}
-              className="hover:text-cf-text focus:outline-none flex items-center justify-center rounded-full p-0.5 hover:bg-gray-100 transition-colors"
+              className="hover:text-cf-text dark:hover:text-slate-100 focus:outline-none flex items-center justify-center rounded-full p-0.5 hover:bg-gray-100 dark:hover:bg-slate-800 transition-colors text-cf-gray-text dark:text-slate-400"
             >
               <X className="h-3.5 w-3.5" />
             </button>

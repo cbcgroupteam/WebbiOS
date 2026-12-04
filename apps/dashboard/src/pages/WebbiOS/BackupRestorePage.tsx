@@ -1,5 +1,5 @@
 import { useState, useRef } from 'react';
-import { DatabaseBackup, Download, UploadCloud, Loader2 } from 'lucide-react';
+import {  DatabaseBackup, Download, UploadCloud, Loader2 , HelpCircle } from 'lucide-react';
 import { Button, useToast } from '@webbios/ui';
 import { useTranslation } from 'react-i18next';
 import { webbios } from '../../api';
@@ -67,7 +67,16 @@ export function BackupRestorePage() {
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="text-2xl font-semibold text-cf-text dark:text-slate-100">{t('webbios.backupRestore.title')}</h1>
+        <div className="flex items-center gap-2">
+            <h1 className="text-2xl font-semibold text-cf-text dark:text-slate-100">{t('webbios.backupRestore.title')}</h1>
+            <button
+              onClick={() => window.dispatchEvent(new CustomEvent('webbios:open-support', { detail: { docId: t('webbios.backupRestoreGuideDocId') } }))}
+              className="text-cf-gray-text hover:text-blue-600 dark:hover:text-blue-400 transition-colors focus:outline-none mt-1"
+              title={t('common.viewGuide', 'View user guide')}
+            >
+              <HelpCircle size={18} strokeWidth={1.5} />
+            </button>
+          </div>
         <p className="mt-2 text-sm text-cf-gray-text dark:text-slate-400">
           {t('webbios.backupRestore.description')}
         </p>

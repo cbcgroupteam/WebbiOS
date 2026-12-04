@@ -54,10 +54,20 @@ export default function AppContainer() {
   const getModuleName = (slug: string, path: string): string => {
     const route = path.split('/')[0];
     if (slug === 'crm') {
-      if (path === 'orders/create') return './CreateOrderPage';
+      if (path === 'orders/new') return './CreateOrderPage';
+      if (path.startsWith('orders/') && path !== 'orders') return './OrderDetailPage';
+      if (route === 'settings') return './CRMSettingsPage';
       if (route === 'customers') return './CustomersPage';
       if (route === 'reports') return './ReportsPage';
       if (route === 'products') return './ProductsPage';
+      if (route === 'attributes') return './AttributesPage';
+      if (path === 'product-types/new' || (path.startsWith('product-types/') && path !== 'product-types')) return './CreateProductTypePage';
+      if (route === 'product-types') return './ProductTypesPage';
+      if (path === 'collections/new' || (path.startsWith('collections/') && path !== 'collections')) return './CreateCollectionPage';
+      if (route === 'collections') return './CollectionsPage';
+      if (path === 'shops/new' || (path.startsWith('shops/') && path !== 'shops')) return './CreateShopPage';
+      if (route === 'shops') return './ShopsPage';
+      if (route === 'order-sources' || route === 'order_sources') return './OrderSourcesPage';
       if (route === 'inventory') return './InventoryPage';
       if (route === 'purchase_orders') return './PurchaseOrdersPage';
       if (route === 'suppliers') return './SuppliersPage';

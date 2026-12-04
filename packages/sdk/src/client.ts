@@ -79,8 +79,10 @@ export class ApiClient {
   async fetch(path: string, options: RequestInit = {}): Promise<any> {
     const headers = new Headers(options.headers || {});
     
-    if (this.token) {
-      headers.set('Authorization', `Bearer ${this.token}`);
+    const authToken = this.token || (typeof localStorage !== 'undefined' ? (localStorage.getItem('webbios_token') || localStorage.getItem('token') || undefined) : undefined);
+
+    if (authToken) {
+      headers.set('Authorization', `Bearer ${authToken}`);
     }
     
     if (!headers.has('Content-Type') && !(options.body instanceof FormData)) {

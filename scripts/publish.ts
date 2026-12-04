@@ -1,6 +1,7 @@
 import { execSync } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
+
 // Load .env.platform for Cloudflare credentials
 const envPath = path.join(process.cwd(), '.env.platform');
 if (fs.existsSync(envPath)) {
@@ -18,7 +19,7 @@ console.log('Using CF Account:', process.env.CLOUDFLARE_ACCOUNT_ID ? `Loaded (${
 const runCmd = (cmd: string, cwd: string = process.cwd()): string => {
   console.log(`\n> ${cmd}`);
   try {
-    return execSync(cmd, { cwd, encoding: 'utf-8', stdio: 'inherit' });
+    return execSync(cmd, { cwd, encoding: 'utf-8', stdio: 'inherit' }) as any;
   } catch (error: any) {
     console.error(`Command failed: ${cmd}`);
     process.exit(1);
@@ -44,13 +45,14 @@ const publish = async () => {
   if (fs.existsSync(releaseDir)) fs.rmSync(releaseDir, { recursive: true, force: true });
   fs.mkdirSync(releaseDir);
   
-  // We will just zip the entire repo except node_modules and .git for simplicity in this PoC
-  // using tar.exe which is available on Windows 10+
   console.log(`\n🗜️ Zipping release files...`);
   const zipFile = path.join(releaseDir, `webbios-core-${version}.zip`);
   if (fs.existsSync(zipFile)) fs.rmSync(zipFile);
   
   // Run tar excluding node_modules, .git, caches, built assets, and old zips
+  // IMPORTANT: We do NOT exclude 'dist' here because the Platform Gateway runner needs 
+  // the built output (apps/dashboard/dist) to deploy to Cloudflare Pages,
+  // and it also needs the source code / package.json to run `pnpm install` successfully.
   const excludePaths = [
     '--exclude', 'node_modules', 
     '--exclude', '.git', 
@@ -58,7 +60,6 @@ const publish = async () => {
     '--exclude', '.gemini', 
     '--exclude', 'webbios-release',
     '--exclude', '.turbo',
-    '--exclude', 'dist',
     '--exclude', 'branding',
     '--exclude', 'docs',
     '--exclude', '*.zip'
@@ -67,7 +68,6 @@ const publish = async () => {
   
   console.log(`\n☁️ Uploading to R2 Bucket (webbios-platform)...`);
   // We use wrangler to upload the file to R2
-  // Make sure CLOUDFLARE_API_TOKEN is set in environment
   runCmd(`npx.cmd wrangler r2 object put webbios-platform/webbios-core/webbios-core-${version}.zip --file="${zipFile}" --remote`);
 
   console.log(`\n📡 Registering version on Platform Gateway...`);

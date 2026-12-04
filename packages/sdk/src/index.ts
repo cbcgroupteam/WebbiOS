@@ -18,6 +18,8 @@ import { NotificationsModule } from './modules/notifications';
 import { CronJobsModule } from './modules/cronJobs';
 import { BackupModule } from './modules/backup';
 import { CloudflareModule } from './modules/cloudflare';
+import { AiModule } from './modules/ai';
+import { ChatbotModule } from './modules/chatbot';
 
 /**
  * The main entry point for the WebbiOS SDK.
@@ -54,6 +56,10 @@ export class WebbiSDK {
   public cronJobs: CronJobsModule;
   public backup: BackupModule;
   public cloudflare: CloudflareModule;
+  /** Artificial Intelligence module */
+  public ai: AiModule;
+  /** AI Chatbot module */
+  public chatbot: ChatbotModule;
 
   /**
    * Initializes a new WebbiSDK instance.
@@ -83,6 +89,8 @@ export class WebbiSDK {
     this.cronJobs = new CronJobsModule(this.client);
     this.backup = new BackupModule(this.client);
     this.cloudflare = new CloudflareModule(this.client);
+    this.ai = new AiModule(this.client);
+    this.chatbot = new ChatbotModule(this.client);
   }
 
   /**
@@ -139,4 +147,7 @@ export * from './modules/notifications';
 export * from './modules/cronJobs';
 export * from './modules/backup';
 export * from './modules/cloudflare';
+export * from './modules/ai';
+export * from './modules/chatbot';
 export * from './utils/export';
+export * from './utils/format';

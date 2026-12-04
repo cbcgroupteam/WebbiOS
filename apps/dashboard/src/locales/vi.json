@@ -56,7 +56,8 @@
       "next": "Trang sau"
     },
     "copy": "Sao chép",
-    "copied": "Đã chép"
+    "copied": "Đã chép",
+    "viewGuide": "Xem hướng dẫn sử dụng"
   },
   "sidebar": {
     "quickSearch": "Tìm kiếm nhanh...",
@@ -183,38 +184,37 @@
         "duration": "Thời lượng tính toán",
         "sqlReads": "Số dòng SQL đọc"
       }
-    }
+    },
+    "backupRestoreGuideDocId": "01KY1ECM08W46V5HJ3RVXQG3Z7",
+    "cloudflareQuotasGuideDocId": "01KY1EGNR8KQYC1ZW2EPQ3SCPS",
+    "updatesGuideDocId": "01KY1EJ87BPD80H6REQG5AG9BC"
   },
   "dashboard": {
-    "accountHome": "Trang tổng quan",
-    "add": "Thêm mới",
-    "analytics": "Phân tích",
-    "last24h": "24 giờ qua",
-    "security": "Bảo mật",
-    "securityInsights": "Sự cố bảo mật",
-    "encryptedRate": "Tỷ lệ mã hóa",
-    "performance": "Hiệu suất",
-    "cpuTime": "Thời gian CPU (P90)",
-    "workersErrors": "Lỗi Workers",
-    "activity": "Hoạt động",
-    "workersInvocations": "Lượt gọi Workers",
-    "buildMinutes": "Phút build",
-    "domains": "Tên miền",
-    "sitesFaster": "Web nhanh hơn và an toàn hơn",
-    "boostPerformance": "Tăng tốc, chặn tấn công và chặn bot xấu",
-    "addDomain": "Thêm tên miền",
-    "workersAndPages": "Workers và Pages",
-    "zeroTrust": "Bảo mật Zero Trust",
-    "secureAccess": "Truy cập an toàn cho nhóm của bạn",
-    "controlWho": "Kiểm soát ai truy cập ứng dụng nội bộ, không cần VPN",
-    "getStarted": "Bắt đầu ngay",
-    "welcome": "Xin chào, {{name}}",
-    "createReport": "Tạo báo cáo",
-    "ecommerceOverview": "Tổng quan E-commerce",
+    "title": "Trang tổng quan",
     "revenue": "Doanh thu",
     "orders": "Đơn hàng",
     "customers": "Khách hàng",
-    "products": "Sản phẩm"
+    "products": "Sản phẩm",
+    "timeFilter": {
+      "label": "Thời gian:",
+      "today": "Hôm nay",
+      "yesterday": "Hôm qua",
+      "last7days": "7 ngày qua",
+      "last30days": "30 ngày qua",
+      "thisMonth": "Tháng này",
+      "lastMonth": "Tháng trước"
+    },
+    "actions": {
+      "customize": "Tuỳ chỉnh Dashboard",
+      "save": "Lưu thay đổi",
+      "cancel": "Huỷ",
+      "addWidget": "Thêm Widget",
+      "removeWidget": "Xoá Widget"
+    },
+    "errors": {
+      "noPermission": "Không có quyền truy cập"
+    },
+    "guideDocId": "01KY1BMRHVXAEQM8DX220HE3C0"
   },
   "products": {
     "title": "Sản phẩm",
@@ -349,7 +349,10 @@
         "namePlaceholder": "Ví dụ: Admin",
         "slugPlaceholder": "Ví dụ: admin"
       }
-    }
+    },
+    "rolesGuideDocId": "01KY1DYZDCYJFY27VGQ1ZQWMWS",
+    "permissionsGuideDocId": "01KY1E1ZE946609N7XEHZF8FQ5",
+    "menusGuideDocId": "01KY1E487HPGKGXAFH359NK1K4"
   },
   "header": {
     "askAI": "Hỏi AI",
@@ -380,6 +383,7 @@
   },
   "media": {
     "title": "Thư viện Media",
+    "guideDocId": "01KXT10FBH6RFAC2XG1QXG3JND",
     "description": "Quản lý hình ảnh và tệp tin",
     "upload": "Tải lên",
     "uploadFile": "Tải tệp tin",
@@ -504,7 +508,13 @@
         "inventory": "Quản lý kho"
       },
       "priceMonthly": "{{price}}/tháng"
-    }
+    },
+    "guideDocId": "01KY1D51NGK3FEFX8RZ69N4ZHQ",
+    "storeGuideDocId": "01KY1D758EWS5WQECAYYYZZK7F",
+    "wikiDocumentsGuideDocId": "01KWXK45FD5S0PTA7QWXFB251R",
+    "wikiFoldersGuideDocId": "01KWZYKCHQ5807QJPX64PGZ789",
+    "wikiSettingsGuideDocId": "01KW6BC1EQG0DY7X7TPSNPGPR1",
+    "chatbotGuideDocId": "01KY1DNPBCJQTRZV4EHQZ11BD3"
   },
   "users": {
     "title": "Quản lý người dùng",
@@ -562,7 +572,8 @@
     },
     "pagination": {
       "total": "Tổng cộng"
-    }
+    },
+    "guideDocId": "01KY1DXBXJF8RF6397DW066ZW4"
   },
   "audit": {
     "title": "Nhật ký hệ thống",
@@ -599,7 +610,8 @@
       "formatCsv": "CSV (.csv)",
       "cancel": "Hủy",
       "export": "Xuất file"
-    }
+    },
+    "guideDocId": "01KY1E5FD021ESMYJXCZA68RWQ"
   },
   "cronJobs": {
     "title": "Cron Jobs",
@@ -669,7 +681,8 @@
       "updateSuccess": "Cập nhật trạng thái thành công",
       "deleteSuccess": "Đã xoá tác vụ",
       "error": "Đã xảy ra lỗi"
-    }
+    },
+    "guideDocId": "01KY1E6M93Z8FEBRZ3J19N6E0M"
   },
   "settings": {
     "title": "Cài đặt hệ thống",
@@ -686,7 +699,8 @@
       "languages": "Khu vực & Ngôn ngữ",
       "security": "Bảo mật",
       "notifications": "Thông báo",
-      "email": "Email"
+      "email": "Email",
+      "ai": "Trí tuệ nhân tạo"
     },
     "general": {
       "siteInfo": "Thông tin doanh nghiệp",
@@ -744,7 +758,14 @@
       "upsellBanner": "Bạn cần gửi Email Marketing hàng loạt?",
       "upsellDesc": "Khám phá Ứng dụng Mailer chuyên nghiệp trong App Store với hàng loạt template và thống kê chi tiết.",
       "exploreApps": "Khám phá App Store"
-    }
+    },
+    "ai": {
+      "title": "Cấu hình AI",
+      "description": "Cấu hình các nhà cung cấp AI toàn cầu như Cloudflare AI, Gemini, OpenAI... dùng chung cho Chatbot, Wiki.",
+      "cfToken": "Cloudflare Workers AI Token (Tùy chọn)",
+      "geminiKey": "Khóa API Gemini"
+    },
+    "guideDocId": "01KY1E7WQR1741M5FQ3D332071"
   },
   "apiKeys": {
     "title": "API Keys",
@@ -764,7 +785,8 @@
       "name": "Tên API Key",
       "scopes": "Quyền truy cập (Scopes)",
       "secretWarning": "Vui lòng sao chép Secret Code này. Nó sẽ chỉ được hiển thị một lần duy nhất!"
-    }
+    },
+    "guideDocId": "01KY1E319TWWS5ZFTWK1D51KRP"
   },
   "account": {
     "title": "Tài khoản của tôi",
@@ -800,7 +822,8 @@
       "newPassword": "Mật khẩu mới",
       "confirmPassword": "Xác nhận mật khẩu mới",
       "update": "Đổi mật khẩu"
-    }
+    },
+    "guideDocId": "01KY1EN7TYH2DNFGDPM98QCKCE"
   },
   "login": {
     "welcomeBack": "Chào mừng trở lại",
@@ -848,7 +871,8 @@
       "title": "Chưa có tên miền nào",
       "description": "Kết nối một tên miền hiện có hoặc tìm và đăng ký tên miền mới trực tiếp qua WebbiOS để tăng cường nhận diện thương hiệu của bạn."
     },
-    "find": "Tìm tên miền mới"
+    "find": "Tìm tên miền mới",
+    "guideDocId": "01KY1E9FEB59Y013JRS6TDYQ80"
   },
   "webhooks": {
     "description": "Đồng bộ hóa dữ liệu thời gian thực với các ứng dụng và hệ thống bên ngoài.",
@@ -892,6 +916,7 @@
       "user": {
         "registered": "Khách hàng mới đăng ký"
       }
-    }
+    },
+    "guideDocId": "01KY1EAKG3K6EMGQQYGDJTKG9W"
   }
 }

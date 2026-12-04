@@ -153,7 +153,10 @@
         "desc": "升级到 Webbi Pro 消除这些限制。",
         "button": "探索升级计划"
       }
-    }
+    },
+    "backupRestoreGuideDocId": "01KY1ECM08W46V5HJ3RVXQG3Z7",
+    "cloudflareQuotasGuideDocId": "01KY1EGNR8KQYC1ZW2EPQ3SCPS",
+    "updatesGuideDocId": "01KY1EJ87BPD80H6REQG5AG9BC"
   },
   "dashboard": {
     "accountHome": "账户首页",
@@ -184,7 +187,8 @@
     "revenue": "收入",
     "orders": "订单",
     "customers": "客户",
-    "products": "产品"
+    "products": "产品",
+    "guideDocId": "01KY1BMRHVXAEQM8DX220HE3C0"
   },
   "products": {
     "title": "产品",
@@ -310,7 +314,10 @@
         "namePlaceholder": "例如 管理员",
         "slugPlaceholder": "e.g. admin"
       }
-    }
+    },
+    "rolesGuideDocId": "01KY1DYZDCYJFY27VGQ1ZQWMWS",
+    "permissionsGuideDocId": "01KY1E1ZE946609N7XEHZF8FQ5",
+    "menusGuideDocId": "01KY1E487HPGKGXAFH359NK1K4"
   },
   "header": {
     "askAI": "询问 AI",
@@ -396,7 +403,13 @@
         "inventory": "库存"
       },
       "priceMonthly": "${{price}}/月"
-    }
+    },
+    "guideDocId": "01KY1D51NGK3FEFX8RZ69N4ZHQ",
+    "storeGuideDocId": "01KY1D758EWS5WQECAYYYZZK7F",
+    "wikiDocumentsGuideDocId": "01KWXK45FD5S0PTA7QWXFB251R",
+    "wikiFoldersGuideDocId": "01KWZYKCHQ5807QJPX64PGZ789",
+    "wikiSettingsGuideDocId": "01KW6BC1EQG0DY7X7TPSNPGPR1",
+    "chatbotGuideDocId": "01KY1DNPBCJQTRZV4EHQZ11BD3"
   },
   "users": {
     "title": "用户管理",
@@ -439,7 +452,8 @@
       "smtpWarning": "SMTP 未配置。",
       "smtpLink": "立即配置",
       "confirmArchive": "确定要归档此用户吗？"
-    }
+    },
+    "guideDocId": "01KY1DXBXJF8RF6397DW066ZW4"
   },
   "audit": {
     "title": "审计日志",
@@ -461,7 +475,8 @@
       "today": "今天",
       "last7Days": "过去7天",
       "last30Days": "过去30天"
-    }
+    },
+    "guideDocId": "01KY1E5FD021ESMYJXCZA68RWQ"
   },
   "settings": {
     "title": "系统设置",
@@ -541,7 +556,8 @@
       "upsellBanner": "需要群发邮件？",
       "upsellDesc": "探索应用商店的 Mailer。",
       "exploreApps": "应用商店"
-    }
+    },
+    "guideDocId": "01KY1E7WQR1741M5FQ3D332071"
   },
   "apiKeys": {
     "title": "API 密钥",
@@ -561,7 +577,8 @@
       "name": "名称",
       "scopes": "权限",
       "secretWarning": "请复制此安全码。仅显示一次！"
-    }
+    },
+    "guideDocId": "01KY1E319TWWS5ZFTWK1D51KRP"
   },
   "account": {
     "title": "我的账户",
@@ -583,7 +600,8 @@
       "newPassword": "新密码",
       "confirmPassword": "确认密码",
       "update": "更新密码"
-    }
+    },
+    "guideDocId": "01KY1EN7TYH2DNFGDPM98QCKCE"
   },
   "login": {
     "welcomeBack": "欢迎回来",
@@ -611,5 +629,14 @@
       "desc": "轻松从WebbiOS应用市场安装其他应用，扩展您的企业管理功能。"
     },
     "explore": "探索生态系统"
+  },
+  "cronJobs": {
+    "guideDocId": "01KY1E6M93Z8FEBRZ3J19N6E0M"
+  },
+  "domains": {
+    "guideDocId": "01KY1E9FEB59Y013JRS6TDYQ80"
+  },
+  "webhooks": {
+    "guideDocId": "01KY1EAKG3K6EMGQQYGDJTKG9W"
   }
 }

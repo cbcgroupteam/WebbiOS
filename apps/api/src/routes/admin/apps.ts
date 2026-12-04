@@ -1,14 +1,14 @@
 import { Hono } from 'hono';
 import { Env } from '../../bindings';
 import { getDb } from '../../db';
-import { wbInstalledApps, wbMenus, wbSettings } from '@webbios/db/src/schema';
+import { wbInstalledApps, wbMenus, wbSettings, wbStats } from '@webbios/db/src/schema';
 import { eq, inArray } from 'drizzle-orm';
 
 async function getCloudflareCredentials(c: any, db: any) {
   const cfSettings = await db.select().from(wbSettings).where(inArray(wbSettings.key, ['cloudflare.accountId', 'cloudflare.apiToken'])).all()
   let accountId = c.env.CLOUDFLARE_ACCOUNT_ID
   let apiToken = c.env.CLOUDFLARE_API_TOKEN
-  
+
   for (const s of cfSettings) {
     try {
       const parsed = JSON.parse(s.value)
@@ -160,7 +160,7 @@ app.delete('/:id', async (c) => {
             'x-webbios-internal-token': c.env.JWT_SECRET
           }
         });
-        
+
         if (uninstallRes.ok) {
           console.log(`✅ Successfully executed uninstall hook for ${appInfo.slug}`);
         } else {
@@ -176,14 +176,14 @@ app.delete('/:id', async (c) => {
       try {
         const prefix = `${appInfo.slug}_`;
         console.log(`Cleaning up D1 tables with prefix: ${prefix}`);
-        
+
         // Query sqlite_master directly using raw D1 binding
         const stmt = c.env.DB.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE ?");
         const { results } = await stmt.bind(`${prefix}%`).all<{ name: string }>();
-        
+
         if (results && results.length > 0) {
           console.log(`Found ${results.length} tables to delete:`, results.map(r => r.name).join(', '));
-          
+
           // Try batch drop first with defer_foreign_keys
           // This perfectly handles foreign key dependencies by deferring constraint checks until the end of the transaction
           try {
@@ -193,11 +193,11 @@ app.delete('/:id', async (c) => {
             await c.env.DB.exec(execQuery);
           } catch (batchErr) {
             console.warn(`Batch drop failed (likely due to corrupt schema or missing referenced tables). Falling back to iterative drop:`, batchErr);
-            
+
             // Fallback: Iterative drop with retries to resolve dependencies
             let remaining = results.map(r => r.name);
             let lastRemainingCount = remaining.length + 1;
-            
+
             while (remaining.length > 0 && remaining.length < lastRemainingCount) {
               lastRemainingCount = remaining.length;
               const failed = [];
@@ -215,7 +215,7 @@ app.delete('/:id', async (c) => {
               console.warn(`Could not drop ${remaining.length} tables due to permanent constraint locks or missing referenced tables:`, remaining);
             }
           }
-          
+
           console.log(`✅ Database cleanup completed for ${appInfo.slug}`);
         } else {
           console.log(`No tables found with prefix ${prefix}`);
@@ -264,9 +264,13 @@ app.delete('/:id', async (c) => {
       }
     }
 
-    // 5. Delete metadata
     if (appInfo.slug) {
       await db.delete(wbMenus).where(eq(wbMenus.appSlug, appInfo.slug));
+      try {
+        await db.delete(wbStats).where(eq(wbStats.appSlug, appInfo.slug));
+      } catch (statsErr) {
+        console.warn('Failed to clean up wbStats:', statsErr);
+      }
     }
     await db.delete(wbInstalledApps).where(eq(wbInstalledApps.id, id));
 
@@ -280,22 +284,22 @@ app.post('/:id/toggle-status', async (c) => {
   try {
     const id = c.req.param('id');
     const db = getDb(c.env.DB);
-    
+
     const [appInfo] = await db.select().from(wbInstalledApps).where(eq(wbInstalledApps.id, id));
     if (!appInfo) {
       return c.json({ success: false, error: 'App not found' }, 404);
     }
-    
+
     const newStatus = appInfo.status === 'active' ? 'stopped' : 'active';
     await db.update(wbInstalledApps).set({ status: newStatus }).where(eq(wbInstalledApps.id, id));
-    
+
     // Also update visibility of menus based on app status
     if (appInfo.slug) {
       await db.update(wbMenus)
         .set({ isVisible: newStatus === 'active' })
         .where(eq(wbMenus.appSlug, appInfo.slug));
     }
-    
+
     return c.json({ success: true, status: newStatus });
   } catch (err: any) {
     return c.json({ success: false, error: err.message }, 500);
@@ -314,23 +318,25 @@ app.post('/install', async (c) => {
     const db = getDb(c.env.DB);
     const { cfToken, cfAccountId } = await getCloudflareCredentials(c, db);
 
-    // 1. Verify the zip exists in R2 (using R2 binding)
-    // Normalize version: strip 'v' to support standard format webbios-apps-crm-1.0.4.zip
-    const versionNorm = version.startsWith('v') ? version.substring(1) : version;
-    const zipKey = `webbios-apps/${targetId}/webbios-apps-${targetId}-${versionNorm}.zip`;
-    let zipExists = false;
-    try {
-      const r2Obj = await c.env.STORAGE.head(zipKey);
-      zipExists = r2Obj !== null;
-    } catch {
-      zipExists = false;
-    }
+    // 1. Verify the zip exists in R2 (only for platform instance with central STORAGE binding)
+    if (c.env.INSTANCE_TYPE === 'platform' && c.env.STORAGE) {
+      const versionNorm = version.startsWith('v') ? version.substring(1) : version;
+      const zipKey = `webbios-apps/${targetId}/webbios-app-${targetId}-${versionNorm}.zip`;
+      const altZipKey = `webbios-apps/${targetId}/webbios-apps-${targetId}-${versionNorm}.zip`;
+      let zipExists = false;
+      try {
+        const r2Obj = (await c.env.STORAGE.head(zipKey)) || (await c.env.STORAGE.head(altZipKey));
+        zipExists = r2Obj !== null;
+      } catch {
+        zipExists = false;
+      }
 
-    if (!zipExists) {
-      return c.json({
-        success: false,
-        error: `Version ${version} of app ${targetId} has not been uploaded to the repository. Expected file: ${zipKey}`
-      }, 400);
+      if (!zipExists) {
+        return c.json({
+          success: false,
+          error: `Version ${version} of app ${targetId} has not been uploaded to the repository. Expected file: ${zipKey}`
+        }, 400);
+      }
     }
 
     // 2. Determine the Pages project name and workerUrl
@@ -379,18 +385,71 @@ app.post('/install', async (c) => {
     // 5. Add menus for known apps
     await insertAppMenus(db, targetId);
 
-    // 5.1 If targetId is crm, initialize schema via CRM Worker Service Binding
-    if (targetId === 'crm' && c.env.CRM_API) {
+    // 5.1 If targetId is crm, initialize schema via D1 directly & CRM Worker Service Binding
+    if (targetId === 'crm') {
       try {
-        const migrateRes = await c.env.CRM_API.fetch('https://wb-api-crm.internal/migrate', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' }
-        });
-        const migrateData: any = await migrateRes.json().catch(() => ({}));
-        console.log('✅ CRM DB schema initialized via Service Binding:', migrateData.message);
+        await db.run(sql`
+          CREATE TABLE IF NOT EXISTS \`crm_shops\` (
+            \`id\` text PRIMARY KEY NOT NULL,
+            \`name\` text NOT NULL,
+            \`slug\` text,
+            \`website\` text,
+            \`status\` text DEFAULT 'active',
+            \`created_at\` text DEFAULT (datetime('now'))
+          );
+        `);
+        await db.run(sql`
+          CREATE TABLE IF NOT EXISTS \`crm_order_sources\` (
+            \`id\` text PRIMARY KEY NOT NULL,
+            \`name\` text NOT NULL,
+            \`code\` text NOT NULL UNIQUE,
+            \`status\` text DEFAULT 'active',
+            \`created_at\` text DEFAULT (datetime('now'))
+          );
+        `);
+        await db.run(sql`
+          CREATE TABLE IF NOT EXISTS \`crm_payment_methods\` (
+            \`id\` text PRIMARY KEY NOT NULL,
+            \`name\` text NOT NULL,
+            \`code\` text NOT NULL UNIQUE,
+            \`description\` text,
+            \`status\` text DEFAULT 'active',
+            \`created_at\` text DEFAULT (datetime('now'))
+          );
+        `);
+        await db.run(sql`
+          INSERT OR IGNORE INTO \`crm_shops\` (id, name, slug, website) VALUES
+          ('shop_0', 'Gian hàng mặc định', 'default', 'default');
+        `);
+        await db.run(sql`
+          INSERT OR IGNORE INTO \`crm_order_sources\` (id, name, code) VALUES
+          ('src_1', 'Website', 'website'),
+          ('src_2', 'Facebook', 'facebook'),
+          ('src_3', 'Instagram', 'instagram'),
+          ('src_4', 'Telegram', 'telegram'),
+          ('src_5', 'TikTok', 'tiktok'),
+          ('src_6', 'Shopee', 'shopee'),
+          ('src_7', 'Lazada', 'lazada'),
+          ('src_8', 'Zalo', 'zalo'),
+          ('src_9', 'Khác', 'other');
+        `);
+        await db.run(sql`
+          INSERT OR IGNORE INTO \`crm_payment_methods\` (id, name, code) VALUES
+          ('pm_1', 'Thanh toán khi nhận hàng (COD)', 'cod'),
+          ('pm_2', 'Chuyển khoản ngân hàng', 'bank_transfer'),
+          ('pm_3', 'Tiền mặt', 'cash'),
+          ('pm_4', 'Quẹt thẻ POS', 'card_pos'),
+          ('pm_5', 'Ví điện tử Momo / VNPay', 'e_wallet');
+        `);
+        if (c.env.CRM_API) {
+          await c.env.CRM_API.fetch('https://wb-api-crm.internal/migrate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' }
+          }).catch(() => { });
+        }
+        console.log('✅ CRM DB schema initialized in D1 successfully');
       } catch (schemaErr) {
         console.error('Failed to initialize CRM schema:', schemaErr);
-        // Do not fail installation if schema is already there or fails
       }
     }
 
@@ -546,11 +605,62 @@ async function insertAppMenus(db: any, targetId: string) {
       parentId: crmMenuId,
       label: 'Products',
       icon: 'Package',
-      path: '/apps/crm/products',
+      path: '',
       appSlug: 'crm',
       position: 3,
       isSystem: false,
-      translations: '{"en":"Products","en-US":"Products","en-GB":"Products","vi":"Sản phẩm","es":"Productos","fr":"Produits","de":"Produkte","id":"Produk","th":"สินค้า","zh-CN":"产品","zh-TW":"產品","ja":"製品","ko":"제품"}'
+      translations: '{"en":"Products","en-US":"Products","en-GB":"Products","vi":"Sản phẩm","es":"Productos","fr":"Produits","de":"Produkte","id":"Produk","th":"สินค้า","zh-CN":"产品","zh-TW":"產品","ja":"製品","ko":"製品"}'
+    }).onConflictDoNothing();
+
+    // Ensure parent path is empty if previously created with /apps/crm/products
+    await db.update(wbMenus).set({ path: '' }).where(eq(wbMenus.id, 'menu_app_crm_products'));
+
+    await db.insert(wbMenus).values({
+      id: 'menu_app_crm_products_all',
+      parentId: 'menu_app_crm_products',
+      label: 'Tất cả sản phẩm',
+      icon: 'Package',
+      path: '/apps/crm/products',
+      appSlug: 'crm',
+      position: 1,
+      isSystem: false,
+      translations: '{"en":"All Products","vi":"Tất cả sản phẩm"}'
+    }).onConflictDoNothing();
+
+    await db.insert(wbMenus).values({
+      id: 'menu_app_crm_attributes',
+      parentId: 'menu_app_crm_products',
+      label: 'Thuộc tính',
+      icon: 'Tag',
+      path: '/apps/crm/attributes',
+      appSlug: 'crm',
+      position: 2,
+      isSystem: false,
+      translations: '{"en":"Attributes","vi":"Thuộc tính"}'
+    }).onConflictDoNothing();
+
+    await db.insert(wbMenus).values({
+      id: 'menu_app_crm_product_types',
+      parentId: 'menu_app_crm_products',
+      label: 'Loại sản phẩm',
+      icon: 'Layers',
+      path: '/apps/crm/product-types',
+      appSlug: 'crm',
+      position: 3,
+      isSystem: false,
+      translations: '{"en":"Product Types","vi":"Loại sản phẩm"}'
+    }).onConflictDoNothing();
+
+    await db.insert(wbMenus).values({
+      id: 'menu_app_crm_collections',
+      parentId: 'menu_app_crm_products',
+      label: 'Nhóm sản phẩm',
+      icon: 'FolderKanban',
+      path: '/apps/crm/collections',
+      appSlug: 'crm',
+      position: 4,
+      isSystem: false,
+      translations: '{"en":"Collections","vi":"Nhóm sản phẩm"}'
     }).onConflictDoNothing();
 
     await db.insert(wbMenus).values({
@@ -590,6 +700,30 @@ async function insertAppMenus(db: any, targetId: string) {
     }).onConflictDoNothing();
 
     await db.insert(wbMenus).values({
+      id: 'menu_app_crm_shops',
+      parentId: crmMenuId,
+      label: 'Shops',
+      icon: 'Store',
+      path: '/apps/crm/shops',
+      appSlug: 'crm',
+      position: 8,
+      isSystem: false,
+      translations: '{"en":"Stores","vi":"Cửa hàng"}'
+    }).onConflictDoNothing();
+
+    await db.insert(wbMenus).values({
+      id: 'menu_app_crm_order_sources',
+      parentId: crmMenuId,
+      label: 'Order Sources',
+      icon: 'Share2',
+      path: '/apps/crm/order-sources',
+      appSlug: 'crm',
+      position: 9,
+      isSystem: false,
+      translations: '{"en":"Order Sources","vi":"Nguồn đơn hàng"}'
+    }).onConflictDoNothing();
+
+    await db.insert(wbMenus).values({
       id: 'menu_app_crm_vendors',
       parentId: crmMenuId,
       label: 'Vendors',
@@ -599,6 +733,18 @@ async function insertAppMenus(db: any, targetId: string) {
       position: 7,
       isSystem: false,
       translations: '{"en":"Vendors","en-US":"Vendors","en-GB":"Vendors","vi":"Thương hiệu","es":"Marcas","fr":"Marques","de":"Marken","id":"Merek","th":"แบรนด์","zh-CN":"品牌","zh-TW":"品牌","ja":"ブランド","ko":"브랜드"}'
+    }).onConflictDoNothing();
+
+    await db.insert(wbMenus).values({
+      id: 'menu_app_crm_settings',
+      parentId: crmMenuId,
+      label: 'Settings',
+      icon: 'Settings',
+      path: '/apps/crm/settings',
+      appSlug: 'crm',
+      position: 10,
+      isSystem: false,
+      translations: '{"en":"Settings","vi":"Cài đặt"}'
     }).onConflictDoNothing();
   } else if (targetId === 'theme-manager') {
     // Thêm Root menu cho Theme Manager
@@ -744,6 +890,45 @@ async function insertAppMenus(db: any, targetId: string) {
       isCategory: false,
       translations: '{"en":"Chat","vi":"Trò chuyện"}'
     }).onConflictDoNothing();
+  } else if (targetId === 'chatbot') {
+    const chatbotMenuId = 'menu_app_chatbot_root';
+    await db.insert(wbMenus).values({
+      id: chatbotMenuId,
+      label: 'AI Chatbot',
+      icon: null,
+      path: '',
+      appSlug: 'chatbot',
+      position: 9,
+      isSystem: false,
+      isCategory: true,
+      translations: '{"en":"AI Chatbot","vi":"AI Chatbot"}'
+    }).onConflictDoNothing();
+
+    await db.insert(wbMenus).values({
+      id: 'menu_app_chatbot_bots',
+      parentId: chatbotMenuId,
+      label: 'Bots',
+      icon: 'Bot',
+      path: '/apps/chatbot/',
+      appSlug: 'chatbot',
+      position: 1,
+      isSystem: false,
+      isCategory: false,
+      translations: '{"en":"Bots","vi":"Quản lý Bots"}'
+    }).onConflictDoNothing();
+
+    await db.insert(wbMenus).values({
+      id: 'menu_app_chatbot_chat',
+      parentId: chatbotMenuId,
+      label: 'Chat Hub',
+      icon: 'MessageSquareText',
+      path: '/apps/chatbot/chat',
+      appSlug: 'chatbot',
+      position: 2,
+      isSystem: false,
+      isCategory: false,
+      translations: '{"en":"Chat Hub","vi":"Khung Chat"}'
+    }).onConflictDoNothing();
   }
 }
 
@@ -760,23 +945,25 @@ app.post('/update', async (c) => {
 
     const db = getDb(c.env.DB);
 
-    // 1. Verify the new version zip exists in R2
-    // Normalize version: strip 'v' to support standard format webbios-apps-crm-1.0.4.zip
-    const versionNorm = version.startsWith('v') ? version.substring(1) : version;
-    const zipKey = `webbios-apps/${targetId}/webbios-apps-${targetId}-${versionNorm}.zip`;
-    let zipExists = false;
-    try {
-      const r2Obj = await c.env.STORAGE.head(zipKey);
-      zipExists = r2Obj !== null;
-    } catch {
-      zipExists = false;
-    }
+    // 1. Verify the new version zip exists in R2 (only for platform instance with central STORAGE binding)
+    if (c.env.INSTANCE_TYPE === 'platform' && c.env.STORAGE) {
+      const versionNorm = version.startsWith('v') ? version.substring(1) : version;
+      const zipKey = `webbios-apps/${targetId}/webbios-app-${targetId}-${versionNorm}.zip`;
+      const altZipKey = `webbios-apps/${targetId}/webbios-apps-${targetId}-${versionNorm}.zip`;
+      let zipExists = false;
+      try {
+        const r2Obj = (await c.env.STORAGE.head(zipKey)) || (await c.env.STORAGE.head(altZipKey));
+        zipExists = r2Obj !== null;
+      } catch {
+        zipExists = false;
+      }
 
-    if (!zipExists) {
-      return c.json({
-        success: false,
-        error: `Version ${version} of app ${targetId} has not been uploaded to the repository. Expected file: ${zipKey}`
-      }, 400);
+      if (!zipExists) {
+        return c.json({
+          success: false,
+          error: `Version ${version} of app ${targetId} has not been uploaded to the repository. Expected file: ${zipKey}`
+        }, 400);
+      }
     }
 
     // 2. Update the version in installed apps DB immediately

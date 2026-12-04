@@ -483,6 +483,7 @@ const MediaPage = () => {
       {/* Header */}
       <PageHeader
         title={t('media.title')}
+        guideDocId={t('media.guideDocId')}
         description={
           <div className="flex items-center gap-2">
             {breadcrumbs.map((crumb, idx) => (

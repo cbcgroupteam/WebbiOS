@@ -7,7 +7,13 @@ export interface Env {
   CLOUDFLARE_ACCOUNT_ID: string;
   WORKER_NAME: string;
   SHOP_ID?: string;
+  // Workers AI binding (free tier, zero-latency)
+  AI?: Ai;
   // Service Bindings — App Workers
   CRM_API: Fetcher;
   PM_API?: Fetcher;
+  CHATBOT_API?: Fetcher;
+  VECTOR_INDEX: VectorizeIndex;
+  // Cloudflare Queues - Event Bus
+  EVENTS_QUEUE?: Queue;
 }

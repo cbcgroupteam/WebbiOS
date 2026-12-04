@@ -153,7 +153,10 @@
         "desc": "한도를 제거하려면 Webbi Pro로 업그레이드하세요.",
         "button": "업그레이드 요금제 살펴보기"
       }
-    }
+    },
+    "backupRestoreGuideDocId": "01KY1ECM08W46V5HJ3RVXQG3Z7",
+    "cloudflareQuotasGuideDocId": "01KY1EGNR8KQYC1ZW2EPQ3SCPS",
+    "updatesGuideDocId": "01KY1EJ87BPD80H6REQG5AG9BC"
   },
   "dashboard": {
     "accountHome": "계정 홈",
@@ -184,7 +187,8 @@
     "revenue": "수익",
     "orders": "주문",
     "customers": "고객",
-    "products": "제품"
+    "products": "제품",
+    "guideDocId": "01KY1BMRHVXAEQM8DX220HE3C0"
   },
   "products": {
     "title": "제품",
@@ -310,7 +314,10 @@
         "namePlaceholder": "예: 관리자",
         "slugPlaceholder": "e.g. admin"
       }
-    }
+    },
+    "rolesGuideDocId": "01KY1DYZDCYJFY27VGQ1ZQWMWS",
+    "permissionsGuideDocId": "01KY1E1ZE946609N7XEHZF8FQ5",
+    "menusGuideDocId": "01KY1E487HPGKGXAFH359NK1K4"
   },
   "header": {
     "askAI": "AI에게 질문",
@@ -396,7 +403,13 @@
         "inventory": "재고"
       },
       "priceMonthly": "월 ${{price}}"
-    }
+    },
+    "guideDocId": "01KY1D51NGK3FEFX8RZ69N4ZHQ",
+    "storeGuideDocId": "01KY1D758EWS5WQECAYYYZZK7F",
+    "wikiDocumentsGuideDocId": "01KWXK45FD5S0PTA7QWXFB251R",
+    "wikiFoldersGuideDocId": "01KWZYKCHQ5807QJPX64PGZ789",
+    "wikiSettingsGuideDocId": "01KW6BC1EQG0DY7X7TPSNPGPR1",
+    "chatbotGuideDocId": "01KY1DNPBCJQTRZV4EHQZ11BD3"
   },
   "users": {
     "title": "사용자 관리",
@@ -439,7 +452,8 @@
       "smtpWarning": "SMTP가 구성되지 않았습니다.",
       "smtpLink": "지금 구성",
       "confirmArchive": "보관하시겠습니까?"
-    }
+    },
+    "guideDocId": "01KY1DXBXJF8RF6397DW066ZW4"
   },
   "audit": {
     "title": "감사 로그",
@@ -461,7 +475,8 @@
       "today": "오늘",
       "last7Days": "최근 7일",
       "last30Days": "최근 30일"
-    }
+    },
+    "guideDocId": "01KY1E5FD021ESMYJXCZA68RWQ"
   },
   "settings": {
     "title": "시스템 설정",
@@ -541,7 +556,8 @@
       "upsellBanner": "대량 메일 전송이 필요하신가요?",
       "upsellDesc": "Mailer 앱을 사용하세요.",
       "exploreApps": "App Store"
-    }
+    },
+    "guideDocId": "01KY1E7WQR1741M5FQ3D332071"
   },
   "apiKeys": {
     "title": "API 키",
@@ -561,7 +577,8 @@
       "name": "이름",
       "scopes": "범위",
       "secretWarning": "비밀 코드를 복사하세요!"
-    }
+    },
+    "guideDocId": "01KY1E319TWWS5ZFTWK1D51KRP"
   },
   "account": {
     "title": "내 계정",
@@ -583,7 +600,8 @@
       "newPassword": "새 비밀번호",
       "confirmPassword": "비밀번호 확인",
       "update": "업데이트"
-    }
+    },
+    "guideDocId": "01KY1EN7TYH2DNFGDPM98QCKCE"
   },
   "login": {
     "welcomeBack": "환영합니다",
@@ -611,5 +629,14 @@
       "desc": "WebbiOS 앱 마켓플레이스에서 추가 앱을 쉽게 설치하여 기업 관리 기능을 확장하세요."
     },
     "explore": "에코시스템 탐색하기"
+  },
+  "cronJobs": {
+    "guideDocId": "01KY1E6M93Z8FEBRZ3J19N6E0M"
+  },
+  "domains": {
+    "guideDocId": "01KY1E9FEB59Y013JRS6TDYQ80"
+  },
+  "webhooks": {
+    "guideDocId": "01KY1EAKG3K6EMGQQYGDJTKG9W"
   }
 }
