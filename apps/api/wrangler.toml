@@ -12,8 +12,10 @@ ENVIRONMENT = "production"
 INSTANCE_TYPE = "platform"
 WORKER_NAME = "webbios-api"
 
-JWT_SECRET = "super-secret-key-for-now"
-CLOUDFLARE_ACCOUNT_ID = "758fa917167175fd22e07a08e402a0c0"
+# Set sensitive values via Wrangler secrets instead of committing them:
+#   wrangler secret put JWT_SECRET
+#   wrangler secret put CLOUDFLARE_API_TOKEN
+# CLOUDFLARE_ACCOUNT_ID = "YOUR_CLOUDFLARE_ACCOUNT_ID"
 
 [[r2_buckets]]
 binding = "STORAGE"

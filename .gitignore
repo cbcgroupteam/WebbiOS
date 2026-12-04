@@ -15,6 +15,9 @@ scripts/
 apps/docs/
 webbios-release/
 
-# Wrangler cache
+# Wrangler cache & tenant-specific configs
 .wrangler
 **/.wrangler/
+wrangler.*.toml
+**/wrangler.*.toml
+*.tsbuildinfo
