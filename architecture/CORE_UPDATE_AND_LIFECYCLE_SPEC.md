@@ -1,7 +1,7 @@
 # WebbiOS Core Update & Ecosystem Lifecycle Specification
 
-> **STATUS: `v1.0.0 — PENDING ACTIVATION GATE (5/5 REPO ACTIVATION MERGES)`**
-> Technical specification **`v1.0.0`** (staged baseline merged; effective only after all **5/5** repository activation PR merges and final manifest verification). Defines target independent release lifecycles for Core, Apps, and Themes, plus safe Core update and rollback architecture; does not claim current codebase compliance.
+> **STATUS: `v1.0.0 — OFFICIAL — EFFECTIVE` (Effective `05/12/2026`)**
+> Technical specification **`v1.0.0`** — officially effective Target Architecture specification. Defines target independent release lifecycles for Core, Apps, and Themes, plus safe Core update and rollback architecture; does not claim current codebase compliance.
 
 ---
 

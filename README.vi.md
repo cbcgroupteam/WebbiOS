@@ -34,8 +34,8 @@ Sau khi đánh giá nhiều giải pháp SaaS thương mại cũng như mã ngu�
 
 WebbiOS được cấu trúc dưới dạng **Monorepo** (sử dụng `pnpm` và `Turborepo`), tách biệt Core Kernel khỏi các Apps độc lập và các Theme frontend không phụ thuộc framework.
 
-> **Hiện trạng Mã nguồn (`As-Built`) và Kiến trúc Mục tiêu (`v1.0.0 — Chờ Kích hoạt`):**
-> Bộ đặc tả kỹ thuật chi tiết được lưu tại [`architecture/CORE_ARCHITECTURE.md`](architecture/CORE_ARCHITECTURE.md) (cùng [`AGENTS.md`](AGENTS.md)). Các tài liệu trong `architecture/` mô tả **Kiến trúc Mục tiêu** (`v1.0.0`, đang chờ kích hoạt đồng bộ) và **không** khẳng định toàn bộ năng lực mục tiêu đã triển khai xong trong mã nguồn hiện tại.
+> **Hiện trạng Mã nguồn (`As-Built`) và Kiến trúc Mục tiêu (`v1.0.0 — OFFICIAL — EFFECTIVE`):**
+> Bộ đặc tả kỹ thuật chi tiết được lưu tại [`architecture/CORE_ARCHITECTURE.md`](architecture/CORE_ARCHITECTURE.md) (cùng [`AGENTS.md`](AGENTS.md)). Các tài liệu trong `architecture/` mô tả **Kiến trúc Mục tiêu** (`v1.0.0`, hiệu lực từ `05/12/2026`) và **không** khẳng định toàn bộ năng lực mục tiêu đã triển khai xong trong mã nguồn hiện tại.
 
 ### Các tầng cốt lõi (`As-Built`)
 1. **Core Kernel (Tầng 1)**: Hệ thần kinh trung ương của WebbiOS.
@@ -119,7 +119,7 @@ WebbiOS được cấu trúc dưới dạng **Monorepo** (sử dụng `pnpm` và
    pnpm run dev
    ```
 
-Vui lòng xem [Tài liệu (Documentation)](https://docs.webbios.dev/docs) và bộ đặc tả kiến trúc mục tiêu tại [`architecture/`](architecture/CORE_ARCHITECTURE.md) (`v1.0.0 — Chờ kích hoạt`) để biết thêm chi tiết kỹ thuật.
+Vui lòng xem [Tài liệu (Documentation)](https://docs.webbios.dev/docs) và bộ đặc tả kiến trúc mục tiêu tại [`architecture/`](architecture/CORE_ARCHITECTURE.md) (`v1.0.0 — OFFICIAL — EFFECTIVE`) để biết thêm chi tiết kỹ thuật.
 
 ## 🤝 Đóng góp
 

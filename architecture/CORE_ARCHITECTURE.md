@@ -1,7 +1,7 @@
 # WebbiOS Core Architecture Specification
 
-> **STATUS: `v1.0.0 — PENDING ACTIVATION GATE (5/5 REPO ACTIVATION MERGES)`**
-> Core Technical Architecture **`v1.0.0`** (staged baseline merged on `main`). **Pending Activation Gate:** Becomes officially effective across the ecosystem only after independent review and completion of all **5/5** repository activation PR merges with final manifest verification. Does not claim target capabilities are already implemented in the current codebase, and does not authorize automatic deployments or breaking changes. Always distinguish **As-Built (Current Codebase)** from **Target Architecture (v1.0.0)** sections below.
+> **STATUS: `v1.0.0 — OFFICIAL — EFFECTIVE` (Effective `05/12/2026`)**
+> Core Technical Architecture **`v1.0.0`** — officially effective across the ecosystem as the **Target Architecture** specification. Does not claim target capabilities are already implemented in the current codebase, and does not authorize automatic deployments or breaking changes. Always distinguish **As-Built (Current Codebase)** from **Target Architecture (v1.0.0)** sections below.
 
 ---
 
@@ -57,17 +57,17 @@
 
 ---
 
-## 3. Core Architecture Document Map (`v1.0.0 — Pending Activation Gate`)
+## 3. Core Architecture Document Map (`v1.0.0 — OFFICIAL — EFFECTIVE`)
 
 All public technical specifications for WebbiOS Core live under `architecture/`:
 
-| Document | Scope | Target Status |
+| Document | Scope | Status |
 | :--- | :--- | :---: |
-| [`CORE_ARCHITECTURE.md`](CORE_ARCHITECTURE.md) | System overview, principles, monorepo As-Built vs Target, component boundaries | `v1.0.0 (Pending Activation)` |
-| [`APP_MANIFEST_AND_CONTRACT_SPEC.md`](APP_MANIFEST_AND_CONTRACT_SPEC.md) | 3-layer App Manifest, Signed Release Descriptor, Dependency DAG, Inter-App Service Contracts | `v1.0.0 (Pending Activation)` |
-| [`APP_RUNTIME_GATEWAY_AND_TRANSPORT.md`](APP_RUNTIME_GATEWAY_AND_TRANSPORT.md) | Installer/Reconciler, Module Federation trust boundary, Generic Gateway, `AppTransport` & Transport Profiles | `v1.0.0 (Pending Activation)` |
-| [`AUTH_RBAC_AND_DATA_ISOLATION.md`](AUTH_RBAC_AND_DATA_ISOLATION.md) | Fail-closed auth, Centralized Identity / Distributed Authorization, D1 isolation & Migration Engine | `v1.0.0 (Pending Activation)` |
-| [`CORE_UPDATE_AND_LIFECYCLE_SPEC.md`](CORE_UPDATE_AND_LIFECYCLE_SPEC.md) | Signed Core releases, compatibility preflight, independent Core/App/Theme lifecycles, rollback & recovery | `v1.0.0 (Pending Activation)` |
+| [`CORE_ARCHITECTURE.md`](CORE_ARCHITECTURE.md) | System overview, principles, monorepo As-Built vs Target, component boundaries | `v1.0.0 — OFFICIAL — EFFECTIVE` |
+| [`APP_MANIFEST_AND_CONTRACT_SPEC.md`](APP_MANIFEST_AND_CONTRACT_SPEC.md) | 3-layer App Manifest, Signed Release Descriptor, Dependency DAG, Inter-App Service Contracts | `v1.0.0 — OFFICIAL — EFFECTIVE` |
+| [`APP_RUNTIME_GATEWAY_AND_TRANSPORT.md`](APP_RUNTIME_GATEWAY_AND_TRANSPORT.md) | Installer/Reconciler, Module Federation trust boundary, Generic Gateway, `AppTransport` & Transport Profiles | `v1.0.0 — OFFICIAL — EFFECTIVE` |
+| [`AUTH_RBAC_AND_DATA_ISOLATION.md`](AUTH_RBAC_AND_DATA_ISOLATION.md) | Fail-closed auth, Centralized Identity / Distributed Authorization, D1 isolation & Migration Engine | `v1.0.0 — OFFICIAL — EFFECTIVE` |
+| [`CORE_UPDATE_AND_LIFECYCLE_SPEC.md`](CORE_UPDATE_AND_LIFECYCLE_SPEC.md) | Signed Core releases, compatibility preflight, independent Core/App/Theme lifecycles, rollback & recovery | `v1.0.0 — OFFICIAL — EFFECTIVE` |
 
 ---
 
