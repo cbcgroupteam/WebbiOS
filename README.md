@@ -34,8 +34,8 @@ Built 100% on Cloudflare's infrastructure, WebbiOS has proven itself in daily pr
 
 WebbiOS is architected as a **Monorepo** (managed by `pnpm` and `Turborepo`) separating the Core Kernel from independent Apps and framework-agnostic Themes.
 
-> **As-Built vs Target Architecture (`v1.0.0 — Pending Activation`):**
-> Detailed Core technical specifications live in [`architecture/CORE_ARCHITECTURE.md`](architecture/CORE_ARCHITECTURE.md) (plus [`AGENTS.md`](AGENTS.md)). Note that `architecture/` describes the **Target** modular architecture (`v1.0.0`, pending full multi-repository activation); items under `architecture/` are directional specifications and are **not** yet fully implemented in the current codebase.
+> **As-Built vs Target Architecture (`v1.0.0 — OFFICIAL — EFFECTIVE`):**
+> Detailed Core technical specifications live in [`architecture/CORE_ARCHITECTURE.md`](architecture/CORE_ARCHITECTURE.md) (plus [`AGENTS.md`](AGENTS.md)). Note that `architecture/` describes the **Target** modular architecture (`v1.0.0`, effective `05/12/2026`); items under `architecture/` are directional specifications and are **not** yet fully implemented in the current codebase.
 
 ### Core Layers (`As-Built` Packages)
 1. **Core Kernel (Layer 1)**: The central nervous system of WebbiOS.
@@ -119,7 +119,7 @@ Built for Cloudflare Edge with four modular pillars:
    pnpm run dev
    ```
 
-Check the [Documentation](https://docs.webbios.dev) and the target architecture specifications under [`architecture/`](architecture/CORE_ARCHITECTURE.md) (`v1.0.0 — Pending Activation`) for technical details.
+Check the [Documentation](https://docs.webbios.dev) and the target architecture specifications under [`architecture/`](architecture/CORE_ARCHITECTURE.md) (`v1.0.0 — OFFICIAL — EFFECTIVE`) for technical details.
 
 ## 🤝 Contributing
 

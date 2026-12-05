@@ -1,7 +1,7 @@
 # WebbiOS App Manifest, Dependency & Service Contract Specification
 
-> **STATUS: `v1.0.0 — PENDING ACTIVATION GATE (5/5 REPO ACTIVATION MERGES)`**
-> Technical specification **`v1.0.0`** (staged baseline merged). **Pending Activation Gate:** Becomes effective only after all **5/5** repository activation PR merges and final manifest verification. Not yet implemented in `@webbios/api`, `@webbios/cli`, or `@webbios/sdk`. Always distinguish **As-Built** behavior from **Target** contracts.
+> **STATUS: `v1.0.0 — OFFICIAL — EFFECTIVE` (Effective `05/12/2026`)**
+> Technical specification **`v1.0.0`** — officially effective Target Architecture specification. Not yet implemented in `@webbios/api`, `@webbios/cli`, or `@webbios/sdk`. Always distinguish **As-Built** behavior from **Target** contracts.
 
 ---
 

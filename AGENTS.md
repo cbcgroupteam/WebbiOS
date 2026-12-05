@@ -1,8 +1,8 @@
 # AGENTS — WebbiOS Core (`cbcgroupteam/WebbiOS`)
 
-> **STATUS: `v1.0.0 — PENDING ACTIVATION GATE (5/5 REPO ACTIVATION MERGES)`**
-> This `AGENTS.md` file (`v1.0.0`) is **PENDING ACTIVATION** and **does NOT override existing build/release workflows or repository policies until all 5/5 cross-repository activation PRs are reviewed, merged, and verified**.
-> It **does NOT authorize** unapproved code changes, infrastructure changes, deployments, migrations, or removals. Activation across the ecosystem occurs **only** after full 5/5 activation completion (never partway through a partial merge).
+> **STATUS: `v1.0.0 — OFFICIAL — EFFECTIVE` (Effective `05/12/2026`)**
+> This `AGENTS.md` file (`v1.0.0`) is **OFFICIAL — EFFECTIVE** as the repository engineering ruleset for **WebbiOS Core**.
+> Target capabilities in `architecture/` are directional specifications only and do **not** claim current codebase compliance, nor do they authorize unapproved code changes, infrastructure changes, deployments, migrations, or removals.
 
 ---
 
@@ -27,7 +27,7 @@
 - `packages/ui` (`@webbios/ui`): Shared Dashboard UI components.
 - `packages/storefront-ui` (`@webbios/storefront-ui`): Legacy storefront UI components.
 - `packages/cli` (`@webbios/cli`): Developer CLI tooling.
-- `architecture/`: Target technical architecture specifications (`v1.0.0 — Pending Activation Gate 5/5`; distinguishes As-Built codebase from Target specifications).
+- `architecture/`: Target technical architecture specifications (`v1.0.0 — OFFICIAL — EFFECTIVE`, effective `05/12/2026`; distinguishes As-Built codebase from Target specifications).
 
 ---
 
@@ -45,7 +45,7 @@
 
 ---
 
-## 4. Reference Architecture Specifications (`v1.0.0 — Pending Activation Gate`)
+## 4. Reference Architecture Specifications (`v1.0.0 — OFFICIAL — EFFECTIVE`)
 
 - [`architecture/CORE_ARCHITECTURE.md`](architecture/CORE_ARCHITECTURE.md)
 - [`architecture/APP_MANIFEST_AND_CONTRACT_SPEC.md`](architecture/APP_MANIFEST_AND_CONTRACT_SPEC.md)
