@@ -28,7 +28,7 @@
 | :--- | :--- | :--- | :--- |
 | `apps/api` | `@webbios/api` | Hono Cloudflare Worker exposing admin/public routes, Drizzle D1 access, and static Service Bindings for legacy Apps. | Evolve into Minimal Core API Kernel with Local Registry, Generic App Gateway (`/v1/apps/:slug/*`), and `AppTransport` abstraction. |
 | `apps/dashboard` | `@webbios/dashboard` | Vite + React + Tailwind admin shell hosting Module Federation remote apps (`RemoteAppLoader.tsx`) and management pages. | Retain as Universal Dashboard Host with registry-driven version-pinned first-party federation, minimal Theme Manager, and signed release update UI. |
-| `apps/storefront-engine` | `webbios-storefront-engine` | Legacy React 19 streaming edge renderer for JSON-based themes via KV cache. | **Legacy / Conditional Retirement:** Keep operational while existing websites rely on it; retire only after independent frontend migration and verified continuity. |
+| `apps/storefront-engine` | `webbios-storefront-engine` | Legacy React 19 streaming edge renderer for JSON-based themes via KV cache. | **Legacy / Conditional Retirement:** Preserve active website hosting continuity during platform transitions; retire source code only in a separate later phase after independent frontend migration, dependency audit, and verified rollback readiness. |
 | `packages/db` | `@webbios/db` | Drizzle ORM schema (`wb_*` tables: users, roles, permissions, sessions, api_keys, menus, installed_apps, settings, audit_logs, webhooks, media, etc.). | Retain as Core-owned D1 schema; extend with Local Installation Registry, Resource Registry, Operation Journal, and Release Pointer tables. |
 | `packages/sdk` | `@webbios/sdk` | TypeScript SDK, API client modules, and Hono auth/RBAC middlewares. | Harden to strict fail-closed auth and DB-independent distributed authorization helpers compatible with isolated App D1 databases. |
 | `packages/ui` | `@webbios/ui` | Shared Dashboard UI component library (Tailwind, TipTap, icons, forms). | Retain as canonical Dashboard UI kit with versioned semver compatibility. |
@@ -51,7 +51,7 @@
                          ▼                                                ▼
              [App A Worker + App A D1]  ◄──(Core Broker API)──►  [App B Worker + App B D1]
 
-[Optional External Control Plane] ──(Async Signed Releases: DEV / Preview / Stable)──► Operator-Approved Adapter
+[Optional External Control Plane] ──(Immutable Releases + Channel Promotion: DEV / Preview / Stable)──► Operator-Approved Adapter
 (Not on business request path; runtime remains 100% functional when Control Plane is offline)
 ```
 

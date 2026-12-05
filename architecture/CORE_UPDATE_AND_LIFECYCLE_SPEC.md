@@ -25,8 +25,8 @@ A foundational goal of WebbiOS is decoupling the release cadences of its four la
 
 ### 2.2. Target Core Update Pipeline (7 Stages)
 1. **Release Discovery (Read-Only):**
-   - Instance queries configured release channel (`dev` | `preview` | `stable`) or receives an operator-supplied Signed Core Release Descriptor.
-   - Release channels are strictly isolated: `dev` or `preview` artifacts must never automatically replace `stable` releases.
+   - Instance queries a signed **Channel Promotion Record (Layer 2B)** (`dev` | `preview` | `stable`) which resolves to an **Immutable Release Descriptor (Layer 2A)** without rebuilding artifacts during promotion.
+   - Release channels are strictly isolated: `dev` or `preview` promotion records must never automatically replace `stable` releases.
 2. **Authoritative Local Version Observation:**
    - Core reports its observed deployed component versions (`apiVersion`, `dashboardVersion`, `schemaVersion`, `sdkCompatVersion`) from runtime build metadata and Core D1 — never relying on hardcoded frontend fallback constants.
 3. **Compatibility & Resource Preflight:**
@@ -48,43 +48,30 @@ A foundational goal of WebbiOS is decoupling the release cadences of its four la
 
 ---
 
-## 3. App Lifecycle State Machine
+## 3. Three Independent Lifecycle State Machines
 
-```text
-[Release Discovered]
-        │  (Plan + Compatibility + Privilege Diff)
-        ▼
-    [planned] ──(Operator Approval)──► [approved]
-                                            │  (Acquire Instance Lock)
-                                            ▼
-                                      [installing]
-                                            │  (Deploy + Migrate + Register)
-                                            ▼
-                                       [verifying] ──(Readiness FAIL)──► [failed / recovery_required]
-                                            │  (Readiness PASS — Atomic Pointer Switch)
-                                            ▼
-                                        [active] ◄─────────┐
-                                         │    │            │ (Re-enable)
-                              (Disable)  │    │ (Update:   │
-                                         ▼    │  candidate │
-                                     [disabled]  verify)   │
-                                         │                 │
-                                         └─────────────────┘
-                                         │ (Uninstall — Data Retained)
-                                         ▼
-                                    [uninstalled] ──(Reinstall: Validate Retained Data)──► [verifying]
-                                         │
-                                         ▼ (Separate Explicit Owner Approval Only)
-                                      [purged]
-```
+WebbiOS strictly separates **Release**, **Installation**, and **Operation/Job** lifecycles into three independent state machines so transitions, guards, and drift reconciliation remain unambiguous:
 
-### Mandatory Lifecycle Invariants
+### 3.1. Release State Machine (Control Plane / Catalog)
+`published_immutable ──(Channel Promotion Approval)──► promoted(dev | preview | stable) ──► deprecated | revoked`
+- **Guards:** Atomic unique `(artifactType, slug, version)` creation; immutable `SHA-256` digests in Layer 2A; channel promotion updates only Layer 2B pointing to the exact same digest (no rebuild on promote); revocation blocks new installs and flags affected instances without silently wiping data.
+
+### 3.2. Installation State Machine (Per-Instance Local Registry)
+`not_installed ──(Install+Verify)──► installed_inactive ──(Activate)──► active ◄──► disabled ──(Uninstall: Retain Data)──► uninstalled ──(Separate Purge Approval Only)──► purged`
+- **Reconciliation Overlay:** Tracks `desired_release_digest` vs `observed_release_digest` and flags `drift` / `recovery_required` when runtime state diverges.
+- **Guards:** Dependency DAG + Core/SDK compatibility on install/update; readiness probe PASS before `active`; reverse-dependency check on `disable`/`uninstall`; `reinstall` from `uninstalled` validates retained D1/R2 resources before transitioning to `active`.
+
+### 3.3. Operation / Job State Machine (Per-Instance Operation Journal)
+`planned ──(Operator Approval)──► approved ──(Acquire Instance Lock + Drift Check)──► locked_executing ──► verifying ──► succeeded | failed | compensated | recovery_required`
+- **Guards:** Immutable plan bound to pre-plan state checksum; per-instance mutex lock; idempotent step journal; failure never flips `active` pointer; reconciliation inspects journal before retrying or compensating.
+
+### Mandatory Lifecycle, Anti-Downgrade & Revocation Invariants
 - **`publish ≠ install`:** Publishing a release to a catalog never mutates any instance.
 - **`install ≠ activate`:** An App becomes `active` only after passing declared readiness probes.
-- **`disable`:** Immediately blocks Gateway routing, Frontend loading, and token issuance while preserving all data and configuration.
+- **`disable`:** Core Gateway immediately blocks new routing and stops minting new tokens; already-issued stateless delegation tokens expire within their bounded short TTL (`≤ 60–120s`) or fail closed on emergency `kid`/epoch revocation. All data and configuration are retained.
 - **`uninstall`:** Removes active routes, menus, and runtime pointers while **retaining all D1/R2 data** by default.
 - **`reinstall`:** Detects retained resources, validates schema/migration journal compatibility, and resumes safely without destructive reset.
-- **`rollback`:** Reverts the active pointer to the prior verified App release version while preserving compatible data (never auto-downgrading schemas destructively).
+- **Anti-Downgrade vs Approved Rollback:** Unapproved or automatic version downgrades are **blocked fail-closed by default**. An **explicitly owner/operator-approved Rollback** is permitted only via a dedicated signed Rollback Plan that verifies: (1) target prior version is not `revoked`, (2) Core/SDK/dependency compatibility holds, (3) schema backward-compatibility (expand-contract) preserves all data written by the newer version without destructive schema downgrade, and (4) full audit logging is recorded.
 - **`purge`:** Permanently deletes retained data only under a separate explicit owner authorization.
 - **`revocation`:** Compromised releases are revoked via an explicit incident policy (blocking new installs and alerting operators for controlled disable/upgrade — never silently deleting instance data).
 
@@ -94,7 +81,6 @@ A foundational goal of WebbiOS is decoupling the release cadences of its four la
 
 1. **Minimal Theme Manager:** Core tracks Theme inventory (slug, framework, version, mapped domain, deployment reference, operational status) without embedding a visual page builder or returning mock success responses.
 2. **Independent Theme Deployment:** Themes deploy independently (e.g., Cloudflare Pages) and consume versioned Core/App APIs.
-3. **Conditional Retirement of Legacy Storefront Components:** `apps/storefront-engine`, `packages/storefront-ui`, `/v1/storefront/config`, and legacy Dashboard Theme Builder routes remain untouched until:
-   - All dependent websites are inventoried and verified;
-   - Active websites are migrated to independent frontends preserving content, URLs, SEO, assets, and rollback capability;
-   - Removal is explicitly approved and verified.
+3. **Separation of Hosting Continuity vs Legacy Source Retirement:**
+   - **Website Hosting Preservation / Migration:** Any active website currently relying on legacy storefront components must retain full content, URLs, SEO, assets, and DNS rollback continuity; migrating hosting requires explicit approval and continuity verification.
+   - **Legacy Source Code Retirement (Separate Later Phase):** Removing `apps/storefront-engine`, `packages/storefront-ui`, `/v1/storefront/config`, and legacy Dashboard Theme Builder routes from the repository occurs only in a dedicated later retirement phase after a complete dependency audit, verified non-use / migrated hosting acceptance, and explicit maintainer deletion approval.

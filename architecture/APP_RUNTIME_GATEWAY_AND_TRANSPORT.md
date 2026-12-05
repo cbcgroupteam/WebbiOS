@@ -38,24 +38,26 @@
 
 ## 3. Dynamic Frontend Loader (`@webbios/dashboard`)
 
-- **Trust Boundary Warning:** Vite Module Federation executes remote JavaScript **inside the same browser origin and DOM trust boundary as the Dashboard Host** — it is **NOT a security sandbox**.
+- **Trust Boundary Warning:** Vite Module Federation executes remote JavaScript **inside the same browser origin and DOM trust boundary as the Dashboard Host** — it is **NOT a security sandbox**. Likewise, Content Security Policy (CSP) is a defense-in-depth mitigation, **not** a JavaScript isolation sandbox.
+- **Full Bundle & Chunk Integrity Chain:** A single `remoteEntry.js` digest alone is **insufficient** because Module Federation dynamically imports secondary JS and CSS chunks at runtime.
 - **Target Controls:**
-  1. **First-Party Signed Only (Foundation/Pilot):** Only verified first-party Apps with pinned, immutable versioned asset URLs and verified digests in the Local Registry may be loaded.
-  2. **No Arbitrary Remote URLs:** The host rejects any runtime URL not registered by an approved installation record.
-  3. **Shared Dependency Compatibility:** Host and remote declare compatible versions for `react`, `react-dom`, `react-router-dom`, `@webbios/sdk`, `@webbios/ui`, and `i18next`.
-  4. **Error Boundary & Route Guarding:** Every remote mount is wrapped in a host Error Boundary so a failing App UI cannot crash the Dashboard shell. Disabled/uninstalled App routes are immediately unmounted and blocked.
+  1. **Complete Asset Integrity Manifest:** Layer 2A Signed Release Descriptor pins `SHA-256` / SRI hashes for `remoteEntry.js` **and every emitted frontend JS/CSS chunk** served from immutable, versioned URLs. Integrity is verified at publish/install time and enforced before execution.
+  2. **First-Party Signed Only (Foundation/Pilot):** Only verified first-party Apps with pinned immutable asset manifests in the Local Registry may be loaded.
+  3. **No Arbitrary Remote URLs:** The host rejects any runtime URL not registered by an approved installation record.
+  4. **Shared Dependency Compatibility:** Host and remote declare compatible versions for `react`, `react-dom`, `react-router-dom`, `@webbios/sdk`, `@webbios/ui`, and `i18next`.
+  5. **Error Boundary & Route Guarding:** Every remote mount is wrapped in a host Error Boundary so a failing App UI cannot crash the Dashboard shell. Disabled/uninstalled App routes are unmounted and blocked at the host and gateway.
 
 ---
 
 ## 4. Generic Backend API Gateway
 
-- **Uniform Route Pattern:** Core exposes a registry-driven gateway (illustrative pattern: `/v1/apps/:slug/*` for admin/authenticated APIs and an explicitly separated public allowlist `/v1/public/apps/:slug/*` for declared public endpoints).
+- **Uniform Route Pattern:** Core exposes a registry-driven gateway (illustrative pattern: `/v1/apps/:slug/*` for authenticated admin/user APIs and an explicitly separated public allowlist `/v1/public/apps/:slug/*` for declared public endpoints).
 - **Mandatory Gateway Pipeline:**
   1. Resolve `slug` in Local Installation Registry; reject (`404`/`503`) if not installed or not `active`.
-  2. Verify requested method and path against the App's declared **route exposure allowlist** (no blind wildcard forwarding of internal/admin paths).
-  3. Enforce fail-closed authentication and issue a short-lived, audience/instance/scope-bound delegation token (never forwarding raw Core signing secrets or trusting client-spoofed identity headers).
-  4. Attach `X-Correlation-Id` and forward via `AppTransport`.
-  5. Record structured, PII-redacted audit/observability telemetry.
+  2. Verify requested method and path against the App's declared **`backend.routes` (`public` vs `admin`) allowlist** (no blind wildcard forwarding of internal/admin paths).
+  3. Enforce fail-closed authentication and mint a short-lived canonical delegation token (`iss`, `aud`, `inst`, `sub`, `caller_service`, `auth_ctx`, `scope`, `iat`, `exp`, `jti`) — never forwarding raw Core signing secrets or trusting client-spoofed identity headers.
+  4. **Service-to-Service Auth on Public APIs:** Even for unauthenticated public routes (`/v1/public/apps/:slug/*`), Core Gateway **must still mint a signed service token** with `auth_ctx: "anonymous_public"`, `sub: null`, `caller_service: "core-gateway"`, and minimal explicit public scopes (e.g., `["<slug>.public.read"]`). App Workers verify this service token fail-closed (preventing direct internet bypass) and **never fabricate a user identity**.
+  5. Attach `X-Correlation-Id`, forward via `AppTransport`, and record structured PII-redacted audit telemetry.
 
 ---
 
@@ -77,19 +79,21 @@ export interface AppTransport {
 }
 ```
 
-### 5.1. Transport Comparison (`TARGET / PENDING POC`)
+### 5.1. Transport Comparison (`TARGET / PENDING POC` — Public Cloudflare Docs Retrieved `2026-12-04`)
+
+> *Note:* Platform quotas (hard limits), base included usage, and overage billing are distinct; published base tier prices do not represent total account invoices. Actual billing and Free-tier CPU headroom remain unverified pending isolated PoC execution.
 
 | Transport Option | Meets Zero Core Redeploy? | Infrastructure Profile | Status | Notes & Mandatory Controls |
 | :--- | :---: | :--- | :---: | :--- |
-| **A. Registry-Driven Authenticated HTTPS to Worker Custom Domains** | **YES** | **Free-First (`$0`) & Standard (`$5`)** | **Default Candidate (`Pending PoC`)** | Cloudflare docs confirm same-zone `fetch()` to Worker Custom Domains works without static Service Bindings (unlike Routes). Requires strict host allowlist, `redirect: 'manual'`, disabled `*.workers.dev`/preview URLs, target fail-closed auth, replay protection, and **no reliance on same-zone WAF**. |
+| **A. Registry-Driven Authenticated HTTPS to Worker Custom Domains** | **YES** | **Free-First (`$0` base) & Standard (`$5/mo` Workers Paid base + usage overages)** | **Default Candidate (`Pending PoC`)** | Cloudflare docs (`2026-12-04`) confirm same-zone `fetch()` to Worker Custom Domains works without static Service Bindings (unlike Routes), with a `100` Custom Domains/zone quota. Requires strict host allowlist, `redirect: 'manual'`, disabled `*.workers.dev`/preview URLs, target fail-closed auth, replay protection, and **no reliance on same-zone WAF**. |
 | **B. Static Service Bindings** | **NO** *(requires Core `wrangler` update & redeploy)* | Free / Standard | **Rejected as App default** | Allowed only for stable, fixed internal Core services where zero-hop binding is explicitly justified. |
-| **C. Workers for Platforms (WfP) Dynamic Dispatch** | **YES** | **Scale (Optional — paid add-on)** | **Optional Future Profile** | Useful if untrusted third-party code isolation or >100 dynamic Apps per zone becomes a hard requirement; **not** required for Foundation. |
+| **C. Workers for Platforms (WfP) Dynamic Dispatch** | **YES** | **Scale (Optional — `$25/mo` WfP component + other resource/overage charges)** | **Optional Future Profile** | Useful if untrusted third-party code isolation or >100 dynamic Apps per zone becomes a hard requirement; **not** required for Foundation. |
 
 ### 5.2. Hard Security Invariants for HTTPS Custom Domains
 1. **Exact Provisioned Host Allowlist:** Target hostname comes strictly from the Local Installation Registry (provisioned by approved installer); never constructed from untrusted request input or raw manifest URLs.
 2. **No Redirect Following:** Gateway invokes `fetch(url, { redirect: 'manual' })` to prevent open-redirect SSRF.
 3. **Disable Alternate Entrypoints:** App Workers set `workers_dev = false` and disable preview URLs so traffic cannot bypass documented custom-domain policies.
-4. **Target-Side Fail-Closed Verification:** Every App Worker independently verifies the short-lived Core delegation token (`iss`, `aud`, `inst`, `scope`, `exp`, `jti`) because same-zone calls do not evaluate target WAF rules.
+4. **Target-Side Fail-Closed Verification:** Every App Worker independently verifies the short-lived canonical delegation token (`iss`, `aud`, `inst`, `sub`, `caller_service`, `auth_ctx`, `scope`, `exp`, `jti`) — including `anonymous_public` calls on public routes — because same-zone calls do not evaluate target WAF rules.
 5. **Bounded Latency & Replay Controls:** Enforce strict per-call timeouts, bounded retries for safe reads only, and `Idempotency-Key` / `jti` replay protection for mutations.
 
 ---
@@ -98,6 +102,6 @@ export interface AppTransport {
 
 When App A calls an exported contract of App B:
 1. App A calls the Core Broker endpoint with its scoped service credential and (if acting for a user) the delegated user context.
-2. Core verifies that App A holds an approved `required` or `optional` dependency on App B's contract, confirms both Apps are `active` in the same instance, and mints a fresh short-lived token distinguishing `caller_service` (App A) from `delegated_user`.
+2. Core verifies that App A holds an approved `required` or `optional` dependency on App B's `contractId`, confirms both Apps are `active` in the same instance, and mints a fresh short-lived canonical token setting `caller_service: "<app-a-slug>"`, `auth_ctx: "user_delegated"` (with `sub: "<userId>"`) or `auth_ctx: "service_only"` (with `sub: null`), and minimal target `scope`.
 3. Core forwards the request to App B via `AppTransport`.
-4. App B verifies token signature, `aud`, `inst`, caller authorization, and domain/record-level scope before responding.
+4. App B verifies token signature, `aud`, `inst`, `caller_service`, `auth_ctx`, `scope`, and domain/record-level policy before responding.

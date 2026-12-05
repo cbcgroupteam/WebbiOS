@@ -12,43 +12,45 @@
 
 ---
 
-## 2. Three-Layer Manifest Architecture
+## 2. Three-Layer Manifest Architecture (With Separated Channel Promotion)
 
 | Layer | Artifact | Owner / Producer | Mutability | Security Rule |
 | :--- | :--- | :--- | :---: | :--- |
-| **Layer 1** | `app.manifest.json` (Source Manifest) | App Developer | Versioned in source repo | Declarative intent only. **Never** contains physical resource IDs, account IDs, secrets, arbitrary shell hooks, or untrusted privileged URLs. |
-| **Layer 2** | Signed Release Descriptor (`release.json`) | Release Publisher / Control Plane | **Immutable** per `(slug, version)` | Contains exact resolved artifact paths, `SHA-256` digests (frontend bundle, worker bundle, ordered migrations), build provenance, channel (`dev` / `preview` / `stable`), and signature. |
+| **Layer 1** | `app.manifest.json` (Source Manifest) | App Developer | Versioned in source repo | Declarative intent only across 12 standardized groups. **Never** contains physical resource IDs, account IDs, secrets, arbitrary shell hooks, or untrusted privileged URLs. |
+| **Layer 2A** | Immutable Release Descriptor (`release.json`) | Release Publisher / Control Plane | **Immutable** per `(artifactType, slug, version)` | Permanently pins exact artifact locations, `SHA-256` digests (worker bundle, ordered SQL migrations, and a **complete Frontend Asset Integrity Manifest** covering `remoteEntry.js` and **every** emitted JS/CSS chunk), build provenance, dependency lock, and cryptographic signature. **Contains no mutable channel field** so promotion never requires rebuilding artifacts. |
+| **Layer 2B** | Signed Channel Promotion Record (`channel.json`) | Control Plane / Maintainer | **Mutable pointer** per channel (`dev` \| `preview` \| `stable`) | Signed record mapping a channel name to an exact Layer 2A `releaseId` + `SHA-256` digest, promotion timestamp, and approval metadata. Promoting `dev → preview → stable` updates only Layer 2B referencing the identical immutable digest. |
 | **Layer 3** | Local Installation Record | Core Instance Local Registry (Core D1) | Managed by Installer / Reconciler | Maps logical resource names to provisioned physical resources and approved transport endpoints, plus `desired` vs `observed` state. **Never stores secrets.** |
 
 ---
 
 ## 3. Source Manifest v1 Schema Groups (`app.manifest.json`)
 
-Every compliant WebbiOS App declares 12 structured sections:
+Every compliant WebbiOS App declares 12 standardized sections with unified field names (`contractId` and `versionRange` across both `dependencies` and `exports`):
 
-1. **`schemaVersion`:** Explicit manifest contract version (e.g., `"1.0"`). Unknown major versions fail closed.
-2. **`identity`:** Unique `slug` (lowercase DNS-safe pattern `^[a-z][a-z0-9-]{1,31}$`), display `name`, SemVer `version`, `publisher`, and license metadata.
-3. **`compatibility`:** Required SemVer ranges for `@webbios/core`, `@webbios/sdk`, and `@webbios/ui`, plus required Cloudflare infrastructure profile (`free` | `standard` | `scale`).
-4. **`dependencies`:** Split into `required` and `optional`, referencing provider `slug` + exported **contract name** + SemVer contract range (never referencing another App's internal tables).
-5. **`frontend`:** Module Federation remote name, entry filename (`remoteEntry.js`), exposed modules map, Dashboard routes, and shared dependency expectations.
-6. **`backend`:** Worker entrypoint descriptor, declared `transport` capability (`https-custom-domain` | `service-binding` | `wfp-dispatch`), health/readiness path, and explicit public vs admin route exposure table.
-7. **`permissions` & `capabilities`:** Strictly namespaced permissions (`<slug>.<resource>.<action>`) and capability requirements (e.g., outbound broker calls, R2 media access).
-8. **`menus`:** Declarative Dashboard navigation items linked to route and required permission slug (UI visibility only — never a substitute for server authorization).
-9. **`resources`:** Logical resource declarations (`d1`: primary DB flag if stateful; `r2`: logical bucket/prefix role; `kv`: cache role; `queues`: optional). Stateless apps declare no D1.
-10. **`migrations`:** Ordered list of immutable migration IDs with corresponding SQL file paths (digests pinned in Layer 2).
-11. **`lifecycle`:** Readiness check contract, disable behavior, and explicit retention declaration (`uninstallDataPolicy: "retain"` mandatory by default).
-12. **`exports`:** Versioned inter-app service contracts (`contractId`, `version`, base route prefix, schema reference) that other Apps may depend upon.
+1. **`schemaVersion`:** Explicit SemVer contract version (e.g., `"1.0.0"`). Unknown major versions fail closed.
+2. **`identity`:** Unique `slug` (lowercase DNS-safe pattern `^[a-z][a-z0-9-]{1,31}$`), display `name`, SemVer `version`, `publisher`, and `license`.
+3. **`compatibility`:** Required SemVer ranges for `core`, `sdk`, and `ui`, plus `minInfraProfile` (`"free"` | `"standard"` | `"scale"`).
+4. **`dependencies`:** Split into `required` and `optional` arrays; each entry specifies provider `slug`, canonical **`contractId`**, and SemVer **`versionRange`** (never referencing another App's internal tables).
+5. **`frontend`:** Module Federation `remoteName`, `entryFile` (`"remoteEntry.js"`), `exposes` map, Dashboard `routes`, and `shared` dependency ranges.
+6. **`backend`:** `workerEntry`, declared `transportCapabilities` (`"https-custom-domain"` | `"service-binding"` | `"wfp-dispatch"`), `readinessPath`, and explicit `routes` split into `public` and `admin` allowlists.
+7. **`permissions` & `capabilities`:** Strictly namespaced `permissions` (`<slug>.<resource>.<action>`) and declared runtime `capabilities` (e.g., broker calls, R2 media).
+8. **`menus`:** Declarative Dashboard navigation items (`id`, `labelKey`, `route`, `icon`, `permissionSlug` — UI visibility only, never server authorization).
+9. **`resources`:** Logical resource declarations (`d1`, `r2`, `kv`, `queues` — **zero physical IDs**). Stateless Apps omit `d1`.
+10. **`migrations`:** `engine` (`"d1-sqlite"`) and `ordered` array of `{ id, path }` (exact `sha256` digests pinned in Layer 2A).
+11. **`lifecycle`:** `readinessPath`, `readinessTimeoutMs`, `disablePolicy`, and mandatory default `uninstallDataPolicy: "retain"`.
+12. **`exports`:** Versioned inter-app service contracts using canonical **`contractId`**, SemVer `version`, `routePrefix`, and `schemaRef`.
 
-### Illustrative Example (`DRAFT` — Not Final Schema)
+### Complete 12-Group Illustrative Example (`DRAFT` — Not Final Schema)
 
 ```json
 {
-  "schemaVersion": "1.0",
+  "schemaVersion": "1.0.0",
   "identity": {
     "slug": "sample-app",
     "name": "Sample App",
     "version": "1.0.0",
-    "publisher": "first-party"
+    "publisher": "first-party",
+    "license": "AGPL-3.0-only"
   },
   "compatibility": {
     "core": ">=3.0.0 <4.0.0",
@@ -57,25 +59,58 @@ Every compliant WebbiOS App declares 12 structured sections:
     "minInfraProfile": "free"
   },
   "dependencies": {
-    "required": [],
+    "required": [
+      { "slug": "core-directory", "contractId": "core-directory.accounts.v1", "versionRange": "^1.0.0" }
+    ],
     "optional": [
-      { "slug": "directory", "contract": "directory.contacts.v1", "range": "^1.0.0" }
+      { "slug": "notifier", "contractId": "notifier.dispatch.v1", "versionRange": "^1.0.0" }
     ]
   },
-  "resources": {
-    "d1": { "logicalName": "primary", "required": true },
-    "r2": []
+  "frontend": {
+    "remoteName": "webbiosSampleApp",
+    "entryFile": "remoteEntry.js",
+    "exposes": { "./App": "./src/App.tsx" },
+    "routes": ["/apps/sample-app/*"],
+    "shared": { "react": "^19.0.0", "@webbios/sdk": "^3.0.0", "@webbios/ui": "^3.0.0" }
+  },
+  "backend": {
+    "workerEntry": "api/dist/index.js",
+    "transportCapabilities": ["https-custom-domain"],
+    "readinessPath": "/_internal/ready",
+    "routes": {
+      "public": [{ "method": "GET", "path": "/v1/public/catalog" }],
+      "admin": [{ "method": "*", "path": "/v1/items/*" }]
+    }
   },
   "permissions": [
     { "slug": "sample-app.items.read", "description": "Read items" },
-    { "slug": "sample-app.items.write", "description": "Create or update items" }
+    { "slug": "sample-app.items.write", "description": "Create or update items" },
+    { "slug": "sample-app.public.read", "description": "Read public catalog" }
   ],
+  "capabilities": ["inter-app.broker"],
+  "menus": [
+    { "id": "sample-items", "labelKey": "sample.menu.items", "route": "/apps/sample-app", "icon": "Box", "permissionSlug": "sample-app.items.read" }
+  ],
+  "resources": {
+    "d1": { "logicalName": "primary", "required": true },
+    "r2": [],
+    "kv": [],
+    "queues": []
+  },
+  "migrations": {
+    "engine": "d1-sqlite",
+    "ordered": [
+      { "id": "0001_init_items", "path": "api/migrations/0001_init_items.sql" }
+    ]
+  },
   "lifecycle": {
     "readinessPath": "/_internal/ready",
+    "readinessTimeoutMs": 5000,
+    "disablePolicy": "block-traffic",
     "uninstallDataPolicy": "retain"
   },
   "exports": [
-    { "contract": "sample-app.items.v1", "version": "1.0.0", "routePrefix": "/v1/items" }
+    { "contractId": "sample-app.items.v1", "version": "1.0.0", "routePrefix": "/v1/items", "schemaRef": "contracts/items.v1.openapi.json" }
   ]
 }
 ```

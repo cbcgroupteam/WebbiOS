@@ -2,7 +2,7 @@
 
 > **STATUS: `DRAFT — NOT EFFECTIVE`**
 > This `AGENTS.md` file is a **DRAFT** under review and is **NOT YET EFFECTIVE**.
-> It **does NOT activate** any draft architecture specifications under `architecture/`, **does NOT override** existing build/release workflows or repository policies, and **does NOT authorize** code changes, infrastructure changes, deployments, migrations, or removals.
+> It **does NOT activate** any draft architecture specifications under `architecture/`, **does NOT override** existing build/release workflows or repository policies, and **does NOT authorize** code changes, infrastructure changes, deployments, migrations, or removals. Activation occurs **only** after full multi-repository baseline review and explicit maintainer issuance (never partway through a partial merge).
 
 ---
 
