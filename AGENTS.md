@@ -1,8 +1,8 @@
 # AGENTS — WebbiOS Core (`cbcgroupteam/WebbiOS`)
 
-> **STATUS: `DRAFT — NOT EFFECTIVE`**
-> This `AGENTS.md` file is a **DRAFT** under review and is **NOT YET EFFECTIVE**.
-> It **does NOT activate** any draft architecture specifications under `architecture/`, **does NOT override** existing build/release workflows or repository policies, and **does NOT authorize** code changes, infrastructure changes, deployments, migrations, or removals. Activation occurs **only** after full multi-repository baseline review and explicit maintainer issuance (never partway through a partial merge).
+> **STATUS: `v1.0.0 — PENDING ACTIVATION GATE (5/5 REPO ACTIVATION MERGES)`**
+> This `AGENTS.md` file (`v1.0.0`) is **PENDING ACTIVATION** and **does NOT override existing build/release workflows or repository policies until all 5/5 cross-repository activation PRs are reviewed, merged, and verified**.
+> It **does NOT authorize** unapproved code changes, infrastructure changes, deployments, migrations, or removals. Activation across the ecosystem occurs **only** after full 5/5 activation completion (never partway through a partial merge).
 
 ---
 
@@ -27,13 +27,13 @@
 - `packages/ui` (`@webbios/ui`): Shared Dashboard UI components.
 - `packages/storefront-ui` (`@webbios/storefront-ui`): Legacy storefront UI components.
 - `packages/cli` (`@webbios/cli`): Developer CLI tooling.
-- `architecture/`: Target technical architecture specifications *(currently **`DRAFT — NOT EFFECTIVE`** — consult as directional reference only once officially promulgated)*.
+- `architecture/`: Target technical architecture specifications (`v1.0.0 — Pending Activation Gate 5/5`; distinguishes As-Built codebase from Target specifications).
 
 ---
 
 ## 3. Working Guidelines for AI Agents
 
-1. **Read Before Editing:** Inspect `package.json`, `pnpm-workspace.yaml`, `turbo.json`, and target source files before proposing changes. Distinguish clearly between **As-Built** code and **Target** draft specifications.
+1. **Read Before Editing:** Inspect `package.json`, `pnpm-workspace.yaml`, `turbo.json`, and target source files before proposing changes. Distinguish clearly between **As-Built** code and **Target** architecture specifications.
 2. **Minimal, Scoped Changes:** Modify only files explicitly approved for the current task. Never run `git add .` or `git add -A` when untracked files exist; stage explicit paths only.
 3. **Preserve Critical Files:** Never delete or alter `LICENSE` (AGPLv3), `apps/dashboard/public/robots.txt`, or `apps/storefront-engine/public/robots.txt` without explicit approval.
 4. **Security & Verification:**
@@ -45,7 +45,7 @@
 
 ---
 
-## 4. Reference Architecture Specifications (`DRAFT — NOT EFFECTIVE`)
+## 4. Reference Architecture Specifications (`v1.0.0 — Pending Activation Gate`)
 
 - [`architecture/CORE_ARCHITECTURE.md`](architecture/CORE_ARCHITECTURE.md)
 - [`architecture/APP_MANIFEST_AND_CONTRACT_SPEC.md`](architecture/APP_MANIFEST_AND_CONTRACT_SPEC.md)

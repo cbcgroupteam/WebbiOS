@@ -1,7 +1,7 @@
 # WebbiOS Core Architecture Specification
 
-> **STATUS: `DRAFT — NOT EFFECTIVE`**
-> This document is an architectural **DRAFT** under review. It is **NOT EFFECTIVE**, does not describe completed production capabilities, and does not override current codebase behavior. Always distinguish **As-Built (Current Codebase)** from **Target Architecture (Proposed)** sections below.
+> **STATUS: `v1.0.0 — PENDING ACTIVATION GATE (5/5 REPO ACTIVATION MERGES)`**
+> Core Technical Architecture **`v1.0.0`** (staged baseline merged on `main`). **Pending Activation Gate:** Becomes officially effective across the ecosystem only after independent review and completion of all **5/5** repository activation PR merges with final manifest verification. Does not claim target capabilities are already implemented in the current codebase, and does not authorize automatic deployments or breaking changes. Always distinguish **As-Built (Current Codebase)** from **Target Architecture (v1.0.0)** sections below.
 
 ---
 
@@ -24,7 +24,7 @@
 
 ### 2.1. As-Built Workspace Inventory (Current Codebase)
 
-| Workspace Path | Package Name | Current Role (`As-Built`) | Target Direction (`DRAFT`) |
+| Workspace Path | Package Name | Current Role (`As-Built`) | Target Direction (`v1.0.0` — Target) |
 | :--- | :--- | :--- | :--- |
 | `apps/api` | `@webbios/api` | Hono Cloudflare Worker exposing admin/public routes, Drizzle D1 access, and static Service Bindings for legacy Apps. | Evolve into Minimal Core API Kernel with Local Registry, Generic App Gateway (`/v1/apps/:slug/*`), and `AppTransport` abstraction. |
 | `apps/dashboard` | `@webbios/dashboard` | Vite + React + Tailwind admin shell hosting Module Federation remote apps (`RemoteAppLoader.tsx`) and management pages. | Retain as Universal Dashboard Host with registry-driven version-pinned first-party federation, minimal Theme Manager, and signed release update UI. |
@@ -57,17 +57,17 @@
 
 ---
 
-## 3. Core Architecture Document Map (`DRAFT`)
+## 3. Core Architecture Document Map (`v1.0.0 — Pending Activation Gate`)
 
 All public technical specifications for WebbiOS Core live under `architecture/`:
 
 | Document | Scope | Target Status |
 | :--- | :--- | :---: |
-| [`CORE_ARCHITECTURE.md`](CORE_ARCHITECTURE.md) | System overview, principles, monorepo As-Built vs Target, component boundaries | `DRAFT` |
-| [`APP_MANIFEST_AND_CONTRACT_SPEC.md`](APP_MANIFEST_AND_CONTRACT_SPEC.md) | 3-layer App Manifest, Signed Release Descriptor, Dependency DAG, Inter-App Service Contracts | `DRAFT` |
-| [`APP_RUNTIME_GATEWAY_AND_TRANSPORT.md`](APP_RUNTIME_GATEWAY_AND_TRANSPORT.md) | Installer/Reconciler, Module Federation trust boundary, Generic Gateway, `AppTransport` & Transport Profiles | `DRAFT` |
-| [`AUTH_RBAC_AND_DATA_ISOLATION.md`](AUTH_RBAC_AND_DATA_ISOLATION.md) | Fail-closed auth, Centralized Identity / Distributed Authorization, D1 isolation & Migration Engine | `DRAFT` |
-| [`CORE_UPDATE_AND_LIFECYCLE_SPEC.md`](CORE_UPDATE_AND_LIFECYCLE_SPEC.md) | Signed Core releases, compatibility preflight, independent Core/App/Theme lifecycles, rollback & recovery | `DRAFT` |
+| [`CORE_ARCHITECTURE.md`](CORE_ARCHITECTURE.md) | System overview, principles, monorepo As-Built vs Target, component boundaries | `v1.0.0 (Pending Activation)` |
+| [`APP_MANIFEST_AND_CONTRACT_SPEC.md`](APP_MANIFEST_AND_CONTRACT_SPEC.md) | 3-layer App Manifest, Signed Release Descriptor, Dependency DAG, Inter-App Service Contracts | `v1.0.0 (Pending Activation)` |
+| [`APP_RUNTIME_GATEWAY_AND_TRANSPORT.md`](APP_RUNTIME_GATEWAY_AND_TRANSPORT.md) | Installer/Reconciler, Module Federation trust boundary, Generic Gateway, `AppTransport` & Transport Profiles | `v1.0.0 (Pending Activation)` |
+| [`AUTH_RBAC_AND_DATA_ISOLATION.md`](AUTH_RBAC_AND_DATA_ISOLATION.md) | Fail-closed auth, Centralized Identity / Distributed Authorization, D1 isolation & Migration Engine | `v1.0.0 (Pending Activation)` |
+| [`CORE_UPDATE_AND_LIFECYCLE_SPEC.md`](CORE_UPDATE_AND_LIFECYCLE_SPEC.md) | Signed Core releases, compatibility preflight, independent Core/App/Theme lifecycles, rollback & recovery | `v1.0.0 (Pending Activation)` |
 
 ---
 

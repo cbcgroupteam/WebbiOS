@@ -1,13 +1,13 @@
 # WebbiOS App Runtime, Gateway & Transport Specification
 
-> **STATUS: `DRAFT — NOT EFFECTIVE`**
-> Technical specification **DRAFT** under review. The default candidate transport (**Authenticated HTTPS to per-App Worker Custom Domains**) is marked **`TARGET / PENDING POC`** and has not yet been runtime-verified on Cloudflare Free and Paid profiles.
+> **STATUS: `v1.0.0 — PENDING ACTIVATION GATE (5/5 REPO ACTIVATION MERGES)`**
+> Technical specification **`v1.0.0`** (staged baseline merged; effective only after all **5/5** repository activation PR merges and final manifest verification). The default candidate transport (**Authenticated HTTPS to per-App Worker Custom Domains**) remains **`TARGET / PENDING POC`** and has not yet been runtime-verified on Cloudflare Free and Paid profiles.
 
 ---
 
 ## 1. As-Built vs Target Runtime Summary
 
-| Capability | As-Built (`@webbios/api` & `@webbios/dashboard`) | Target Architecture (`DRAFT`) |
+| Capability | As-Built (`@webbios/api` & `@webbios/dashboard`) | Target Architecture (`v1.0.0`) |
 | :--- | :--- | :--- |
 | **Backend Routing** | App-specific gateway routes hardcoded in `apps/api/src/index.ts` forwarding via static `[[services]]` bindings in `wrangler.toml`. | Generic registry-driven Gateway (`/v1/apps/:slug/*`) using an `AppTransport` interface — **zero Core source changes and zero Core redeploy per App**. |
 | **App Installer** | Writes `active` state early in installation flow; embeds app-specific menu/migration branches. | 3-phase **Planner → Approval → Executor/Reconciler** with immutable plans, per-instance lock, operation journal, and readiness gate before activation. |

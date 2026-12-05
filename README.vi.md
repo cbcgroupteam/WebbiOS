@@ -32,22 +32,26 @@ Sau khi đánh giá nhiều giải pháp SaaS thương mại cũng như mã ngu�
 
 ## 🏗️ Kiến trúc
 
-WebbiOS được cấu trúc dưới dạng **Monorepo** (sử dụng `pnpm` và `Turborepo`) và tuân theo thiết kế Micro-Frontend cùng với Serverless microservices.
+WebbiOS được cấu trúc dưới dạng **Monorepo** (sử dụng `pnpm` và `Turborepo`), tách biệt Core Kernel khỏi các Apps độc lập và các Theme frontend không phụ thuộc framework.
 
-### Các tầng cốt lõi (Core Layers)
+> **Hiện trạng Mã nguồn (`As-Built`) và Kiến trúc Mục tiêu (`v1.0.0 — Chờ Kích hoạt`):**
+> Bộ đặc tả kỹ thuật chi tiết được lưu tại [`architecture/CORE_ARCHITECTURE.md`](architecture/CORE_ARCHITECTURE.md) (cùng [`AGENTS.md`](AGENTS.md)). Các tài liệu trong `architecture/` mô tả **Kiến trúc Mục tiêu** (`v1.0.0`, đang chờ kích hoạt đồng bộ) và **không** khẳng định toàn bộ năng lực mục tiêu đã triển khai xong trong mã nguồn hiện tại.
+
+### Các tầng cốt lõi (`As-Built`)
 1. **Core Kernel (Tầng 1)**: Hệ thần kinh trung ương của WebbiOS.
-   - **`@webbios/api`**: Cloudflare Worker tốc độ cao, được xây dựng bằng [Hono](https://hono.dev/). Xử lý định tuyến (routing), xác thực, phân quyền (RBAC) và logic nghiệp vụ.
-   - **`@webbios/db`**: Tầng giao tiếp cơ sở dữ liệu sử dụng [Drizzle ORM](https://orm.drizzle.team/), tương tác trực tiếp với Cloudflare D1.
-2. **Web Foundation (Tầng 2)**: Hệ sinh thái UI và Ứng dụng.
-   - **`@webbios/dashboard`**: Bảng điều khiển quản trị (Dashboard) sử dụng kiến trúc Micro-Frontend, xây dựng bằng Vite, React và Tailwind CSS.
-   - **`@webbios/storefront-engine`**: Worker đảm nhiệm kết xuất (rendering) giao diện người dùng dựa trên cấu hình JSON tại edge (sử dụng tính năng Server Streaming của React 19).
-   - **`@webbios/storefront-ui`**: Thư viện component để xây dựng giao diện hiện đại, tối ưu cho chế độ tối (dark-mode).
-   - **`@webbios/ui`**: Thư viện component nội bộ dành cho Dashboard.
-3. **Application SDKs**: 
-   - **`@webbios/sdk`**: SDK TypeScript với kiểu dữ liệu chặt chẽ để tương tác với các dịch vụ lõi của WebbiOS.
+   - **`@webbios/api`**: Cloudflare Worker xây dựng bằng [Hono](https://hono.dev/), xử lý định tuyến, xác thực, phân quyền (RBAC) và các API lõi.
+   - **`@webbios/db`**: Tầng ORM sử dụng [Drizzle ORM](https://orm.drizzle.team/), tương tác với Cloudflare D1.
+2. **Dashboard, SDK & UI Dùng chung**:
+   - **`@webbios/dashboard`**: Bảng điều khiển quản trị (Dashboard Host) sử dụng kiến trúc Micro-Frontend (Vite, React, Tailwind CSS).
+   - **`@webbios/ui`**: Thư viện component dùng chung cho Dashboard.
+   - **`@webbios/sdk`**: SDK TypeScript và middlewares để tương tác với dịch vụ lõi WebbiOS.
+   - **`@webbios/cli`**: Công cụ đóng gói và dòng lệnh hỗ trợ phát triển.
+3. **Thành phần Storefront Legacy (Giữ nguyên cho các website đang hoạt động)**:
+   - **`@webbios/storefront-engine`**: Worker kết xuất storefront legacy sử dụng React 19 Server Streaming (`renderToReadableStream`) từ cấu hình JSON.
+   - **`@webbios/storefront-ui`**: Thư viện component storefront legacy *(các website công khai mới hướng tới frontend độc lập chỉ gọi API như Astro trên Cloudflare Pages; thành phần legacy được bảo toàn khi còn trang phụ thuộc)*.
 
 ### Công nghệ sử dụng
-- **Tính toán (Compute)**: Cloudflare Workers
+- **Tính toán (Compute)**: Cloudflare Workers (và Cloudflare Pages cho frontend độc lập)
 - **Cơ sở dữ liệu**: Cloudflare D1 (SQLite)
 - **Lưu trữ đối tượng (Object Storage)**: Cloudflare R2
 - **Bộ nhớ đệm (Caching)**: Cloudflare KV & Worker Cache API
@@ -56,38 +60,36 @@ WebbiOS được cấu trúc dưới dạng **Monorepo** (sử dụng `pnpm` và
 
 ## 💎 Nền tảng (The Platform)
 
-Được xây dựng từ đầu dành cho Edge. Bốn trụ cột độc lập cùng nhau tạo ra nền tảng mã nguồn mở mạnh mẽ nhất để tăng trưởng doanh nghiệp:
+Được thiết kế cho Cloudflare Edge với bốn trụ cột mô-đun:
 
-1. **The Kernel API**: Trái tim của WebbiOS. Một API gateway headless chạy trên Cloudflare Edge cùng với cơ sở dữ liệu D1 và KV Cache.
-2. **Universal Dashboard**: Bảng điều khiển của bạn. Một admin panel sẵn sàng sử dụng được tích hợp sẵn RBAC, Custom Domains và Webhooks.
-3. **Themes**: Tầng trình diễn (Presentation layer). Tải các storefront giao diện động dựa trên JSON. Tùy chỉnh mọi thứ với Theme Builder trực quan của chúng tôi.
-4. **Apps**: Động cơ mở rộng (Extensibility engine). Tiêm (Inject) các Micro-Frontends trực tiếp vào dashboard để mở rộng logic kinh doanh không giới hạn.
+1. **The Kernel API**: API gateway và Local Registry chạy trên Cloudflare Edge cùng D1 và KV Cache.
+2. **Universal Dashboard**: Bảng điều khiển quản trị với RBAC, Custom Domains, quản lý App/Theme và luồng cập nhật.
+3. **Themes (Độc lập & API-Only)**: Tầng trình diễn độc lập (như Astro trên Cloudflare Pages) giao tiếp hoàn toàn qua API, quản lý bằng Theme Manager tối giản *(thay định hướng visual Theme Builder đơn khối; storefront engine legacy chỉ giữ cho tính liên tục của trang đang chạy)*.
+4. **Apps (Mô-đun Độc lập)**: Kết hợp Micro-Frontend UI với App Worker và D1 tách biệt theo từng App (đặc tả mục tiêu tại [`architecture/APP_MANIFEST_AND_CONTRACT_SPEC.md`](architecture/APP_MANIFEST_AND_CONTRACT_SPEC.md)).
 
 ## ✨ Tính năng nổi bật
 
 ### Nền tảng Lõi & Bảo mật (Core Platform & Security)
-- **Phân quyền dựa trên vai trò (RBAC)**: Quyền hạn chi tiết. Kiểm soát những gì mỗi người dùng có thể xem và thực hiện.
-- **Tên miền tùy chỉnh & SSL (Custom Domains & SSL)**: Ánh xạ tên miền ngay lập tức với tính năng cấp phát SSL tự động.
-- **Quản lý API Keys**: Tạo và quản lý mã khóa API bảo mật cho các tích hợp hệ thống.
-- **Cập nhật OTA 1-Click**: Cập nhật Lõi (Core), Ứng dụng (Apps) và Giao diện (Themes) ngay tức thì. Ngay cả trên gói Miễn phí.
-- **Mạng lưới Biên Toàn cầu (Global Edge Network)**: Triển khai trên hơn 300 thành phố trên toàn thế giới để đạt độ trễ bằng 0.
-- **Tự động thay đổi quy mô (Auto-Scaling)**: Xử lý lưu lượng truy cập đột biến dễ dàng mà không cần can thiệp thủ công.
+- **Phân quyền dựa trên vai trò (RBAC)**: Quản lý vai trò và quyền hạn chi tiết.
+- **Tên miền tùy chỉnh & SSL (Custom Domains & SSL)**: Ánh xạ tên miền tại edge với cấp phát TLS.
+- **Quản lý API Keys**: Tạo và quản lý mã khóa API đã băm cho các tích hợp hệ thống.
+- **Luồng Cập nhật Core & App**: Giao diện quản lý cập nhật theo phiên bản *(vòng đời release bất biến có chữ ký được đặc tả mục tiêu tại [`architecture/CORE_UPDATE_AND_LIFECYCLE_SPEC.md`](architecture/CORE_UPDATE_AND_LIFECYCLE_SPEC.md))*.
+- **Mạng lưới Biên Toàn cầu (Global Edge Network)**: Triển khai trên hạ tầng edge toàn cầu của Cloudflare.
+- **Tự động mở rộng (Auto-Scaling)**: Thực thi Serverless Worker linh hoạt theo tải thực tế.
 
 ### Trải nghiệm Lập trình viên (Developer Experience)
-- **Cơ sở dữ liệu Serverless**: Sức mạnh từ Cloudflare D1. Dữ liệu quan hệ mà không cần máy chủ.
-- **Edge Native Logic**: Chạy các logic kinh doanh phức tạp trực tiếp trên Cloudflare Workers.
-- **Real-time Webhooks**: Đăng ký các sự kiện hệ thống để kích hoạt các quy trình làm việc bên ngoài.
-- **Micro-Frontends**: Tải ứng dụng động vào dashboard mà không làm phình lõi hệ thống.
-- **Bộ nhớ đệm 4 tầng (4-Tier Caching)**: Caching nâng cao tận dụng KV, Memory và Edge cache.
-- **Automated Bindings**: Kết nối với lưu trữ R2 và hàng đợi (queues) một cách dễ dàng.
+- **Cơ sở dữ liệu Serverless**: Sức mạnh từ Cloudflare D1 (SQLite).
+- **Edge Native Logic**: Chạy logic TypeScript trực tiếp trên Cloudflare Workers.
+- **Real-time Webhooks**: Đăng ký các sự kiện hệ thống cho tích hợp ngoài.
+- **Micro-Frontends**: Nạp mô-đun ứng dụng độc lập vào Dashboard Host.
+- **Bộ nhớ đệm Đa tầng**: Hỗ trợ cache qua KV, Memory và Edge Cache API.
+- **Cloudflare Bindings**: Tích hợp R2, Queues, Workers AI và Vectorize.
 
-### Thương mại & Nội dung (Commerce & Content)
-- **Universal Storefront**: Các mẫu e-commerce sẵn sàng sử dụng, được tối ưu hóa cho chuyển đổi.
-- **CMS Tích hợp (Built-in CMS)**: Quản lý nội dung, blog và các trang với trình chỉnh sửa trực quan mạnh mẽ.
-- **Tối ưu SEO (SEO Optimized)**: Render phía máy chủ (SSR) và thẻ meta động cho độ hiển thị tối đa.
-- **Sẵn sàng đa kênh (Omni-channel Ready)**: Kiến trúc headless cho phép bạn bán hàng ở mọi nơi, trên mọi thiết bị.
-- **Quản lý Ứng dụng/Giao diện (App/Theme Manager)**: Cài đặt các tính năng mới từ chợ ứng dụng chỉ với một cú nhấp chuột.
-- **Hỗ trợ đa ngôn ngữ (Global Multi-Language)**: Hệ thống quốc tế hóa (i18n) hỗ trợ toàn diện Dashboard, App Store và Settings trên hơn 11 ngôn ngữ.
+### Nội dung & Quản trị (Content & Management)
+- **Phân phối Headless API-First**: Tách biệt API cho website độc lập, ứng dụng và client bên ngoài.
+- **Quản lý Nội dung & Media Tích hợp**: Quản lý trang, tệp media và cấu hình hệ thống từ Dashboard.
+- **Quản lý Ứng dụng/Giao diện (App/Theme Manager)**: Quản lý danh mục ứng dụng và theme từ bảng điều khiển.
+- **Hỗ trợ đa ngôn ngữ (Global Multi-Language)**: Quốc tế hóa (i18n) hỗ trợ Dashboard, Apps và Settings trên hơn 11 ngôn ngữ.
 
 ## 📦 Bắt đầu
 
@@ -117,7 +119,7 @@ WebbiOS được cấu trúc dưới dạng **Monorepo** (sử dụng `pnpm` và
    pnpm run dev
    ```
 
-Vui lòng xem [Tài liệu (Documentation)](https://docs.webbios.dev/docs) để biết hướng dẫn chi tiết về cách khởi tạo cơ sở dữ liệu và triển khai lên Cloudflare.
+Vui lòng xem [Tài liệu (Documentation)](https://docs.webbios.dev/docs) và bộ đặc tả kiến trúc mục tiêu tại [`architecture/`](architecture/CORE_ARCHITECTURE.md) (`v1.0.0 — Chờ kích hoạt`) để biết thêm chi tiết kỹ thuật.
 
 ## 🤝 Đóng góp
 
