@@ -1,7 +1,7 @@
 # WebbiOS App Manifest, Dependency & Service Contract Specification
 
-> **STATUS: `DRAFT — NOT EFFECTIVE`**
-> Technical specification **DRAFT** under review. Not yet effective and not yet implemented in `@webbios/api`, `@webbios/cli`, or `@webbios/sdk`. Distinguishes **As-Built** behavior from **Target** contracts.
+> **STATUS: `v1.0.0 — PENDING ACTIVATION GATE (5/5 REPO ACTIVATION MERGES)`**
+> Technical specification **`v1.0.0`** (staged baseline merged). **Pending Activation Gate:** Becomes effective only after all **5/5** repository activation PR merges and final manifest verification. Not yet implemented in `@webbios/api`, `@webbios/cli`, or `@webbios/sdk`. Always distinguish **As-Built** behavior from **Target** contracts.
 
 ---
 
@@ -25,7 +25,7 @@
 
 ## 3. Source Manifest v1 Schema Groups (`app.manifest.json`)
 
-Every compliant WebbiOS App declares 12 standardized sections with unified field names (`contractId` and `versionRange` across both `dependencies` and `exports`):
+Every compliant WebbiOS App declares 12 standardized sections using unified contract identifiers (`contractId` + `versionRange` in `dependencies`, and `contractId` + `version` in `exports`):
 
 1. **`schemaVersion`:** Explicit SemVer contract version (e.g., `"1.0.0"`). Unknown major versions fail closed.
 2. **`identity`:** Unique `slug` (lowercase DNS-safe pattern `^[a-z][a-z0-9-]{1,31}$`), display `name`, SemVer `version`, `publisher`, and `license`.
@@ -40,7 +40,7 @@ Every compliant WebbiOS App declares 12 standardized sections with unified field
 11. **`lifecycle`:** `readinessPath`, `readinessTimeoutMs`, `disablePolicy`, and mandatory default `uninstallDataPolicy: "retain"`.
 12. **`exports`:** Versioned inter-app service contracts using canonical **`contractId`**, SemVer `version`, `routePrefix`, and `schemaRef`.
 
-### Complete 12-Group Illustrative Example (`DRAFT` — Not Final Schema)
+### Complete 12-Group Illustrative Example (`v1.0.0` — Target Schema)
 
 ```json
 {

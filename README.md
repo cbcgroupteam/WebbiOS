@@ -32,22 +32,26 @@ Built 100% on Cloudflare's infrastructure, WebbiOS has proven itself in daily pr
 
 ## 🏗️ Architecture
 
-WebbiOS is architected as a **Monorepo** (managed by `pnpm` and `Turborepo`) and follows a Micro-Frontend & Serverless microservices design pattern.
+WebbiOS is architected as a **Monorepo** (managed by `pnpm` and `Turborepo`) separating the Core Kernel from independent Apps and framework-agnostic Themes.
 
-### Core Layers
+> **As-Built vs Target Architecture (`v1.0.0 — Pending Activation`):**
+> Detailed Core technical specifications live in [`architecture/CORE_ARCHITECTURE.md`](architecture/CORE_ARCHITECTURE.md) (plus [`AGENTS.md`](AGENTS.md)). Note that `architecture/` describes the **Target** modular architecture (`v1.0.0`, pending full multi-repository activation); items under `architecture/` are directional specifications and are **not** yet fully implemented in the current codebase.
+
+### Core Layers (`As-Built` Packages)
 1. **Core Kernel (Layer 1)**: The central nervous system of WebbiOS.
-   - **`@webbios/api`**: A blazing-fast Cloudflare Worker built with [Hono](https://hono.dev/). Handles routing, authentication, RBAC, and business logic.
+   - **`@webbios/api`**: A Cloudflare Worker built with [Hono](https://hono.dev/) handling routing, authentication, RBAC, and core platform APIs.
    - **`@webbios/db`**: Database ORM layer powered by [Drizzle ORM](https://orm.drizzle.team/), interacting natively with Cloudflare D1.
-2. **Web Foundation (Layer 2)**: The UI & App ecosystem.
-   - **`@webbios/dashboard`**: A Micro-Frontend dashboard built with Vite, React, and Tailwind CSS.
-   - **`@webbios/storefront-engine`**: An edge-rendering storefront worker utilizing React 19 Server Streaming (`renderToReadableStream`) to render JSON-driven UI themes at the edge.
-   - **`@webbios/storefront-ui`**: The component library for building modern, dark-mode optimized themes.
+2. **Dashboard, SDK & Shared UI**:
+   - **`@webbios/dashboard`**: A Micro-Frontend host dashboard built with Vite, React, and Tailwind CSS.
    - **`@webbios/ui`**: Internal UI components for the dashboard.
-3. **Application SDKs**: 
-   - **`@webbios/sdk`**: Strongly typed TypeScript SDK to interact with WebbiOS core services.
+   - **`@webbios/sdk`**: Strongly typed TypeScript SDK and middlewares to interact with WebbiOS core services.
+   - **`@webbios/cli`**: Developer packaging and CLI utilities.
+3. **Legacy Storefront Components (Preserved for Active Site Continuity)**:
+   - **`@webbios/storefront-engine`**: Legacy React 19 Server Streaming edge renderer (`renderToReadableStream`) for JSON-driven themes.
+   - **`@webbios/storefront-ui`**: Legacy storefront section components *(new public sites target independent API-only frontends such as Astro on Cloudflare Pages; legacy components remain preserved while existing sites depend on them)*.
 
 ### Technologies
-- **Compute**: Cloudflare Workers
+- **Compute**: Cloudflare Workers (and Cloudflare Pages for independent frontends)
 - **Database**: Cloudflare D1 (SQLite)
 - **Object Storage**: Cloudflare R2
 - **Caching**: Cloudflare KV & Worker Cache API
@@ -56,38 +60,36 @@ WebbiOS is architected as a **Monorepo** (managed by `pnpm` and `Turborepo`) and
 
 ## 💎 The Platform
 
-Built from the ground up for the Edge. Four independent pillars that together create the most powerful open-source business growth platform:
+Built for Cloudflare Edge with four modular pillars:
 
-1. **The Kernel API**: The heart of WebbiOS. A headless API gateway running on Cloudflare Edge with D1 database and KV Cache.
-2. **Universal Dashboard**: Your control plane. A ready-to-use admin panel with RBAC, Custom Domains, and Webhooks built-in.
-3. **Themes**: The presentation layer. Load dynamic JSON-based storefronts. Customize everything with our visual Theme Builder.
-4. **Apps**: The extensibility engine. Inject Micro-Frontends directly into your dashboard to expand business logic infinitely.
+1. **The Kernel API**: Headless API gateway and Core registry running on Cloudflare Edge with D1 and KV Cache.
+2. **Universal Dashboard**: Admin host shell with RBAC, Custom Domains, App/Theme management, and update workflows.
+3. **Themes (Independent & API-Only)**: Independent presentation frontends (such as Astro on Cloudflare Pages) consuming versioned APIs, managed via a minimal Theme Manager *(replacing monolithic visual Theme Builder direction; legacy JSON storefront engine retained only for active site continuity)*.
+4. **Apps (Independent Modules)**: Micro-Frontend UI modules paired with independent App Workers and isolated D1 databases (target specification in [`architecture/APP_MANIFEST_AND_CONTRACT_SPEC.md`](architecture/APP_MANIFEST_AND_CONTRACT_SPEC.md)).
 
 ## ✨ Key Features
 
 ### Core Platform & Security
-- **Role-Based Access Control**: Granular permissions. Control what every user can see and do.
-- **Custom Domains & SSL**: Map domains instantly with automatic SSL provisioning.
-- **API Keys Management**: Securely generate and manage API keys for system integrations.
-- **1-Click OTA Updates**: Update the Core, Apps, and Themes instantly. Even on the Free tier.
-- **Global Edge Network**: Deployed across 300+ cities worldwide for zero latency.
-- **Auto-Scaling**: Handles traffic spikes effortlessly without manual intervention.
+- **Role-Based Access Control**: Granular role and permission management.
+- **Custom Domains & SSL**: Edge domain mapping with TLS provisioning.
+- **API Keys Management**: Generate and manage hashed API keys for integrations.
+- **Core & App Update Workflows**: Versioned update management UI and release metadata *(signed immutable release lifecycle target specified in [`architecture/CORE_UPDATE_AND_LIFECYCLE_SPEC.md`](architecture/CORE_UPDATE_AND_LIFECYCLE_SPEC.md))*.
+- **Global Edge Network**: Runs across Cloudflare's global edge network.
+- **Auto-Scaling**: Serverless Worker execution without manual VM scaling.
 
 ### Developer Experience
-- **Serverless Database**: Powered by Cloudflare D1. Relational data without servers.
-- **Edge Native Logic**: Run complex business logic directly on Cloudflare Workers.
-- **Real-time Webhooks**: Subscribe to system events to trigger external workflows.
-- **Micro-Frontends**: Load apps dynamically into the dashboard without bloating the core.
-- **4-Tier Caching**: Advanced caching utilizing KV, Memory, and Edge cache.
-- **Automated Bindings**: Connect to R2 storage and queues effortlessly.
+- **Serverless Database**: Powered by Cloudflare D1 (SQLite).
+- **Edge Native Logic**: Run TypeScript logic directly on Cloudflare Workers.
+- **Real-time Webhooks**: Subscribe to system events for external integrations.
+- **Micro-Frontends**: Load independent app modules into the dashboard host.
+- **Multi-Tier Caching**: Caching support utilizing KV, Memory, and Edge Cache API.
+- **Cloudflare Bindings**: Native integration with R2 storage, Queues, Workers AI, and Vectorize.
 
-### Commerce & Content
-- **Universal Storefront**: Ready-to-use e-commerce templates optimized for conversion.
-- **Built-in CMS**: Manage content, blogs, and pages with a powerful visual editor.
-- **SEO Optimized**: Server-side rendering and dynamic meta tags for maximum visibility.
-- **Omni-channel Ready**: Headless architecture lets you sell anywhere, on any device.
-- **App/Theme Manager**: Install new capabilities from the marketplace with one click.
-- **Global Multi-Language**: Comprehensive internationalization covering the Dashboard, App Store, and Settings in 11+ languages.
+### Content & Management
+- **API-First Headless Delivery**: Decoupled APIs allowing independent websites, apps, and external clients to consume backend services.
+- **Built-in Content & Media Management**: Manage pages, media assets, and system settings from the Dashboard.
+- **App/Theme Manager**: Manage installed apps and theme inventory from the control panel.
+- **Global Multi-Language**: Internationalization (i18n) covering Dashboard, Apps, and Settings across 11+ languages.
 
 ## 📦 Getting Started
 
@@ -117,7 +119,7 @@ Built from the ground up for the Edge. Four independent pillars that together cr
    pnpm run dev
    ```
 
-Check the [Documentation](https://docs.webbios.dev) for detailed guides on how to initialize the database and deploy to Cloudflare.
+Check the [Documentation](https://docs.webbios.dev) and the target architecture specifications under [`architecture/`](architecture/CORE_ARCHITECTURE.md) (`v1.0.0 — Pending Activation`) for technical details.
 
 ## 🤝 Contributing
 
