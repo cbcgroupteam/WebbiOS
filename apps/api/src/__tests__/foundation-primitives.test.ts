@@ -34,8 +34,14 @@ import {
   revokeCoreSigningKey,
 } from '../foundation/key-lifecycle';
 import {
+  MANIFEST_SCHEMA_V2,
+  areRoutesAllowlistsEqualV2,
+  parseCanonicalRoutePattern,
+  routePatternsOverlap,
   signReleaseDescriptor,
   validateAppManifestV1,
+  validateAppManifestV2,
+  validateRoutesAllowlistV2,
   verifySignedReleaseDescriptor,
 } from '../foundation/manifest-validator';
 import {
@@ -2211,4 +2217,224 @@ test('Atomic Registry Hardening: concurrent registration conflicts (same-slug & 
   const recAfterUn = await markInstallationRecoveryRequired(db, 'app-same');
   assert.equal(recAfterUn.ok, false);
   assert.equal((raw.prepare(`SELECT status FROM wb_local_installations WHERE slug = 'app-same'`).get() as any).status, 'uninstalled');
+});
+
+test('Manifest Schema v2.0.0 (DRAFT) & Registry manifestJson projection: strict fail-closed validation, overlap rejection, zero v1 auto-conversion', async () => {
+  const makeV2Manifest = (overrides: Record<string, unknown> = {}) => ({
+    ...makeSampleManifest(),
+    schemaVersion: MANIFEST_SCHEMA_V2,
+    permissions: [
+      { slug: 'sample-app.items.read', description: 'Read items' },
+      { slug: 'sample-app.items.write', description: 'Write items' },
+      { slug: 'sample-app.public.read', description: 'Public catalog read' },
+    ],
+    backend: {
+      workerEntry: 'api/dist/index.js',
+      transportCapabilities: ['https-custom-domain'],
+      readinessPath: '/_internal/ready',
+      routes: {
+        public: [
+          { method: 'GET', path: '/v1/public/catalog', requiredScopes: ['sample-app.public.read'] },
+          { method: 'HEAD', path: '/v1/public/catalog', requiredScopes: ['sample-app.public.read'] },
+        ],
+        admin: [
+          { method: 'GET', path: '/v1/items', requiredScopes: ['sample-app.items.read'] },
+          { method: 'GET', path: '/v1/items/:id', requiredScopes: ['sample-app.items.read'] },
+          { method: 'POST', path: '/v1/items', requiredScopes: ['sample-app.items.write'] },
+          { method: 'PUT', path: '/v1/items/:id', requiredScopes: ['sample-app.items.read', 'sample-app.items.write'] },
+          { method: 'DELETE', path: '/v1/items/:id', requiredScopes: ['sample-app.items.write'] },
+        ],
+      },
+    },
+    ...overrides,
+  });
+
+  // 1. Valid v2.0.0 manifest passes; v1.0.0 still passes v1 validator but is REJECTED by v2 validator (no auto-conversion)
+  const v2Valid = makeV2Manifest();
+  assert.equal(validateAppManifestV2(v2Valid).ok, true);
+  assert.equal(validateAppManifestV1(makeSampleManifest()).ok, true);
+  assert.equal(validateAppManifestV2(makeSampleManifest()).ok, false);
+  assert.equal(validateAppManifestV2(makeV2Manifest({ schemaVersion: '3.0.0' })).ok, false);
+
+  // 2. Wildcard method "*" & public mutations & lowercase methods rejected fail-closed
+  assert.equal(
+    validateAppManifestV2(
+      makeV2Manifest({
+        backend: {
+          ...v2Valid.backend,
+          routes: {
+            public: [],
+            admin: [{ method: '*', path: '/v1/items/*', requiredScopes: ['sample-app.items.read'] }],
+          },
+        },
+      })
+    ).ok,
+    false
+  );
+  assert.equal(
+    validateAppManifestV2(
+      makeV2Manifest({
+        backend: {
+          ...v2Valid.backend,
+          routes: {
+            public: [{ method: 'POST', path: '/v1/public/submit', requiredScopes: ['sample-app.public.read'] }],
+            admin: [],
+          },
+        },
+      })
+    ).ok,
+    false
+  );
+  assert.equal(
+    validateAppManifestV2(
+      makeV2Manifest({
+        backend: {
+          ...v2Valid.backend,
+          routes: {
+            public: [],
+            admin: [{ method: 'get', path: '/v1/items', requiredScopes: ['sample-app.items.read'] }],
+          },
+        },
+      })
+    ).ok,
+    false
+  );
+
+  // 3. Missing, empty, undeclared, foreign, wildcard, or non-public scopes rejected fail-closed
+  const badRouteCases = [
+    { public: [], admin: [{ method: 'GET', path: '/v1/items' }] },
+    { public: [], admin: [{ method: 'GET', path: '/v1/items', requiredScopes: [] }] },
+    { public: [], admin: [{ method: 'GET', path: '/v1/items', requiredScopes: ['sample-app.items.undeclared'] }] },
+    { public: [], admin: [{ method: 'GET', path: '/v1/items', requiredScopes: ['other-app.items.read'] }] },
+    { public: [], admin: [{ method: 'GET', path: '/v1/items', requiredScopes: ['sample-app.*'] }] },
+    { public: [{ method: 'GET', path: '/v1/public/x', requiredScopes: ['sample-app.items.read'] }], admin: [] },
+  ];
+  for (const routes of badRouteCases) {
+    assert.equal(
+      validateAppManifestV2(makeV2Manifest({ backend: { ...v2Valid.backend, routes } })).ok,
+      false,
+      `Expected bad route policy to fail closed: ${JSON.stringify(routes)}`
+    );
+  }
+
+  // 4. Canonical path grammar rejects traversal, encoded separators, trailing slashes, mid-path wildcards, duplicate params
+  const badPaths = [
+    '',
+    'v1/items',
+    '//v1/items',
+    '/v1//items',
+    '/v1/items/',
+    '/v1/../items',
+    '/v1/%2e%2e/items',
+    '/v1/%2f/items',
+    '/v1/items\\sub',
+    '/v1/items?x=1',
+    '/v1/items#frag',
+    '/v1/*/items',
+    '/v1/item*',
+    '/v1/:id/:id',
+  ];
+  for (const bp of badPaths) {
+    assert.equal(parseCanonicalRoutePattern(bp).ok, false, `Expected bad path to be rejected: ${bp}`);
+  }
+
+  // 5. Overlap detection: disjoint patterns pass, ambiguous overlapping patterns fail closed
+  const pRoot = parseCanonicalRoutePattern('/v1/items');
+  const pParam = parseCanonicalRoutePattern('/v1/items/:id');
+  const pExport = parseCanonicalRoutePattern('/v1/items/export');
+  const pWild = parseCanonicalRoutePattern('/v1/items/*');
+  assert.ok(pRoot.ok && pParam.ok && pExport.ok && pWild.ok);
+  assert.equal(routePatternsOverlap(pRoot.segments, pParam.segments), false);
+  assert.equal(routePatternsOverlap(pRoot.segments, pWild.segments), false);
+  assert.equal(routePatternsOverlap(pParam.segments, pExport.segments), true);
+  assert.equal(routePatternsOverlap(pParam.segments, pWild.segments), true);
+
+  const declaredPerms = new Set(['sample-app.items.read', 'sample-app.items.write', 'sample-app.public.read']);
+  assert.equal(
+    validateRoutesAllowlistV2(
+      {
+        public: [],
+        admin: [
+          { method: 'GET', path: '/v1/items', requiredScopes: ['sample-app.items.read'] },
+          { method: 'GET', path: '/v1/items/*', requiredScopes: ['sample-app.items.read'] },
+        ],
+      },
+      { slug: 'sample-app', declaredPermissions: declaredPerms }
+    ).ok,
+    true
+  );
+  assert.equal(
+    validateRoutesAllowlistV2(
+      {
+        public: [],
+        admin: [
+          { method: 'GET', path: '/v1/items/:id', requiredScopes: ['sample-app.items.read'] },
+          { method: 'GET', path: '/v1/items/export', requiredScopes: ['sample-app.items.write'] },
+        ],
+      },
+      { slug: 'sample-app', declaredPermissions: declaredPerms }
+    ).ok,
+    false
+  );
+  assert.equal(
+    validateRoutesAllowlistV2(
+      {
+        public: [],
+        admin: [
+          { method: 'GET', path: '/v1/items/:id', requiredScopes: ['sample-app.items.read'] },
+          { method: 'GET', path: '/v1/items/*', requiredScopes: ['sample-app.items.read'] },
+        ],
+      },
+      { slug: 'sample-app', declaredPermissions: declaredPerms }
+    ).ok,
+    false
+  );
+
+  // 6. Order-insensitive route allowlist equality detects policy drift
+  const routesA = v2Valid.backend.routes;
+  const routesReordered = {
+    public: [...routesA.public].reverse(),
+    admin: [...routesA.admin].reverse(),
+  };
+  assert.equal(areRoutesAllowlistsEqualV2(routesA, routesReordered), true);
+  const routesDrifted = {
+    public: routesA.public,
+    admin: routesA.admin.slice(0, -1),
+  };
+  assert.equal(areRoutesAllowlistsEqualV2(routesA, routesDrifted), false);
+
+  // 7. resolveActiveRouteTarget projects manifestJson in the same atomic JOIN and fails closed on empty manifest_json
+  const { db, raw } = createIsolatedSqliteD1();
+  const publisherKp = await generateEs256KeyPair();
+  const adapterKp = await generateEs256KeyPair();
+  const digest = '9'.repeat(64);
+  const instanceId = 'inst-v2-01';
+  await stageAndProvisionApp({ db, digest, instanceId, publisherKp, adapterKp });
+  const act = await activateLocalInstallation(db, {
+    slug: 'sample-app',
+    expectedInstanceId: instanceId,
+    observedVersion: '1.0.0',
+    observedDigest: digest,
+    expectedRevocationEpoch: 1,
+  });
+  assert.equal(act.ok, true);
+
+  const resolved = await resolveActiveRouteTarget(db, {
+    slug: 'sample-app',
+    expectedInstanceId: instanceId,
+    allowedZoneSuffix: 'example.com',
+  });
+  assert.ok(resolved);
+  assert.equal(typeof resolved.manifestJson, 'string');
+  assert.equal(JSON.parse(resolved.manifestJson).identity.slug, 'sample-app');
+
+  raw.prepare(`UPDATE wb_local_installations SET manifest_json = '' WHERE slug = 'sample-app'`).run();
+  assert.equal(
+    await resolveActiveRouteTarget(db, {
+      slug: 'sample-app',
+      expectedInstanceId: instanceId,
+      allowedZoneSuffix: 'example.com',
+    }),
+    null
+  );
 });

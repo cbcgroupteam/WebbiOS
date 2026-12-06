@@ -18,11 +18,27 @@ import {
 } from './delegation-jwt';
 
 export const RELEASE_DESCRIPTOR_TYP = 'wb-release-descriptor+jwt';
+export const MANIFEST_SCHEMA_V1 = '1.0.0' as const;
+export const MANIFEST_SCHEMA_V2 = '2.0.0' as const;
+
+export const GATEWAY_ADMIN_HTTP_METHODS = ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'] as const;
+export type GatewayAdminHttpMethod = (typeof GATEWAY_ADMIN_HTTP_METHODS)[number];
+
+export const GATEWAY_PUBLIC_HTTP_METHODS = ['GET', 'HEAD'] as const;
+export type GatewayPublicHttpMethod = (typeof GATEWAY_PUBLIC_HTTP_METHODS)[number];
+
+const ADMIN_METHOD_SET = new Set<string>(GATEWAY_ADMIN_HTTP_METHODS);
+const PUBLIC_METHOD_SET = new Set<string>(GATEWAY_PUBLIC_HTTP_METHODS);
 
 const SLUG_RE = /^[a-z][a-z0-9-]{1,31}$/;
+const SCOPE_TOKEN_RE = /^[a-z][a-z0-9-]{1,31}\.[a-z0-9._-]{1,96}$/;
 const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
 const HEX32_ID_RE = /\b[0-9a-f]{32}\b/i;
+const CONTROL_OR_WHITESPACE_RE = /[\s\u0000-\u001f\u007f]/;
+const ENCODED_PATH_AMBIGUITY_RE = /%(?:2f|5c|2e|00)/i;
+const LITERAL_SEGMENT_RE = /^[a-zA-Z0-9._-]+$/;
+const PARAM_SEGMENT_RE = /^:([a-zA-Z][a-zA-Z0-9_]{0,31})$/;
 
 const FORBIDDEN_MANIFEST_KEYS = new Set([
   'accountId',
@@ -116,6 +132,49 @@ export interface AppManifestV1 {
     schemaRef: string;
   }>;
 }
+
+export interface ManifestRoutePolicyV2 {
+  method: GatewayAdminHttpMethod;
+  path: string;
+  requiredScopes: string[];
+}
+
+export interface ManifestPublicRoutePolicyV2 {
+  method: GatewayPublicHttpMethod;
+  path: string;
+  requiredScopes: string[];
+}
+
+export interface ManifestRoutesAllowlistV2 {
+  public: ManifestPublicRoutePolicyV2[];
+  admin: ManifestRoutePolicyV2[];
+}
+
+export interface AppManifestV2 {
+  schemaVersion: '2.0.0';
+  identity: AppManifestV1['identity'];
+  compatibility: AppManifestV1['compatibility'];
+  dependencies: AppManifestV1['dependencies'];
+  frontend?: AppManifestV1['frontend'];
+  backend?: {
+    workerEntry: string;
+    transportCapabilities: Array<'https-custom-domain' | 'service-binding' | 'wfp-dispatch'>;
+    readinessPath: string;
+    routes: ManifestRoutesAllowlistV2;
+  };
+  permissions: AppManifestV1['permissions'];
+  capabilities: AppManifestV1['capabilities'];
+  menus: AppManifestV1['menus'];
+  resources: AppManifestV1['resources'];
+  migrations: AppManifestV1['migrations'];
+  lifecycle: AppManifestV1['lifecycle'];
+  exports: AppManifestV1['exports'];
+}
+
+export type ParsedRoutePatternSegment =
+  | { kind: 'literal'; value: string }
+  | { kind: 'param'; name: string }
+  | { kind: 'wildcard' };
 
 export interface ReleaseDescriptorPayload {
   schemaVersion: '1.0.0';
@@ -236,6 +295,379 @@ export function validateAppManifestV1(
     return { ok: false, errors };
   }
   return { ok: true, manifest: m as AppManifestV1 };
+}
+
+/**
+ * Unified canonical route pattern grammar shared across Manifest v2.0.0 validator,
+ * Gateway route matcher, and forwarding layer.
+ */
+export function parseCanonicalRoutePattern(
+  rawPath: unknown
+):
+  | { ok: true; canonicalPath: string; segments: readonly ParsedRoutePatternSegment[] }
+  | { ok: false; code: string; error: string } {
+  if (typeof rawPath !== 'string' || !rawPath) {
+    return { ok: false, code: 'INVALID_ROUTE_PATH', error: 'Route path must be a non-empty string' };
+  }
+  if (CONTROL_OR_WHITESPACE_RE.test(rawPath)) {
+    return { ok: false, code: 'INVALID_ROUTE_PATH', error: 'Route path must not contain whitespace or control characters' };
+  }
+  if (rawPath.includes('?') || rawPath.includes('#') || rawPath.includes('\\')) {
+    return { ok: false, code: 'AMBIGUOUS_ROUTE_PATH', error: 'Route path must not contain query, fragment, or backslash' };
+  }
+  if (!rawPath.startsWith('/') || rawPath.startsWith('//')) {
+    return { ok: false, code: 'INVALID_ROUTE_PATH', error: 'Route path must start with a single "/"' };
+  }
+  if (rawPath.includes('//') || ENCODED_PATH_AMBIGUITY_RE.test(rawPath)) {
+    return { ok: false, code: 'AMBIGUOUS_ROUTE_PATH', error: 'Route path contains double slashes or encoded delimiters/dots' };
+  }
+  if (rawPath.length > 1 && rawPath.endsWith('/')) {
+    return { ok: false, code: 'AMBIGUOUS_ROUTE_PATH', error: 'Route path must not have a trailing slash (except "/")' };
+  }
+
+  if (rawPath === '/') {
+    return { ok: true, canonicalPath: '/', segments: Object.freeze([]) };
+  }
+
+  const rawSegments = rawPath.slice(1).split('/');
+  const segments: ParsedRoutePatternSegment[] = [];
+  const seenParams = new Set<string>();
+
+  for (let i = 0; i < rawSegments.length; i++) {
+    const seg = rawSegments[i];
+    if (!seg || seg === '.' || seg === '..') {
+      return { ok: false, code: 'AMBIGUOUS_ROUTE_PATH', error: `Route path contains forbidden segment "${seg}"` };
+    }
+    if (seg === '*') {
+      if (i !== rawSegments.length - 1) {
+        return { ok: false, code: 'AMBIGUOUS_ROUTE_PATH', error: 'Wildcard "*" is permitted only as the final path segment' };
+      }
+      segments.push({ kind: 'wildcard' });
+      continue;
+    }
+    if (seg.includes('*')) {
+      return { ok: false, code: 'AMBIGUOUS_ROUTE_PATH', error: `Partial wildcard segment "${seg}" is forbidden` };
+    }
+    if (seg.startsWith(':')) {
+      const m = PARAM_SEGMENT_RE.exec(seg);
+      if (!m) {
+        return { ok: false, code: 'INVALID_ROUTE_PATH', error: `Invalid route parameter segment "${seg}"` };
+      }
+      const paramName = m[1];
+      if (seenParams.has(paramName)) {
+        return { ok: false, code: 'AMBIGUOUS_ROUTE_PATH', error: `Duplicate route parameter ":${paramName}" in path` };
+      }
+      seenParams.add(paramName);
+      segments.push({ kind: 'param', name: paramName });
+      continue;
+    }
+    if (seg.includes(':') || !LITERAL_SEGMENT_RE.test(seg)) {
+      return { ok: false, code: 'INVALID_ROUTE_PATH', error: `Invalid literal path segment "${seg}"` };
+    }
+    segments.push({ kind: 'literal', value: seg });
+  }
+
+  return { ok: true, canonicalPath: rawPath, segments: Object.freeze(segments) };
+}
+
+/**
+ * Deterministic overlap detection between two canonical route patterns of the same (group, method).
+ * Returns true iff there exists at least one concrete pathname matched by both patterns.
+ * Terminal wildcard `/*` matches one or more concrete segments (so `/v1/items` and `/v1/items/*` are disjoint).
+ */
+export function routePatternsOverlap(
+  a: readonly ParsedRoutePatternSegment[],
+  b: readonly ParsedRoutePatternSegment[]
+): boolean {
+  const maxLen = Math.max(a.length, b.length);
+  for (let i = 0; i <= maxLen; i++) {
+    const segA = i < a.length ? a[i] : undefined;
+    const segB = i < b.length ? b[i] : undefined;
+
+    if (!segA && !segB) {
+      return true;
+    }
+    if (segA?.kind === 'wildcard') {
+      return i < b.length;
+    }
+    if (segB?.kind === 'wildcard') {
+      return i < a.length;
+    }
+    if (!segA || !segB) {
+      return false;
+    }
+    if (segA.kind === 'literal' && segB.kind === 'literal' && segA.value !== segB.value) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function validateRoutesAllowlistV2(
+  routesInput: unknown,
+  opts: { slug: string; declaredPermissions: ReadonlySet<string> }
+): { ok: true; routes: ManifestRoutesAllowlistV2 } | { ok: false; errors: string[] } {
+  const errors: string[] = [];
+  if (!SLUG_RE.test(opts.slug)) {
+    return { ok: false, errors: [`Invalid app slug "${opts.slug}"`] };
+  }
+  if (!routesInput || typeof routesInput !== 'object' || Array.isArray(routesInput)) {
+    return { ok: false, errors: ['routes allowlist must be an object with "public" and "admin" arrays'] };
+  }
+
+  const raw = routesInput as Record<string, unknown>;
+  if (!Array.isArray(raw.public) || !Array.isArray(raw.admin)) {
+    return { ok: false, errors: ['routes.public and routes.admin must both be arrays'] };
+  }
+
+  const validateGroup = <M extends string>(
+    groupName: 'public' | 'admin',
+    entries: unknown[],
+    allowedMethods: ReadonlySet<string>
+  ): Array<{ method: M; path: string; requiredScopes: string[] }> => {
+    const normalized: Array<{ method: M; path: string; requiredScopes: string[] }> = [];
+    const patternsByMethod = new Map<string, Array<{ path: string; segments: readonly ParsedRoutePatternSegment[] }>>();
+    const requiredPrefix = groupName === 'public' ? `${opts.slug}.public.` : `${opts.slug}.`;
+
+    entries.forEach((entry, idx) => {
+      const label = `routes.${groupName}[${idx}]`;
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        errors.push(`${label} must be an object`);
+        return;
+      }
+      const rec = entry as Record<string, unknown>;
+      const rawMethod = rec.method;
+      if (typeof rawMethod !== 'string' || rawMethod === '*' || !allowedMethods.has(rawMethod)) {
+        errors.push(`${label}.method "${String(rawMethod)}" must be an explicit uppercase HTTP method allowed for ${groupName} routes`);
+        return;
+      }
+      const method = rawMethod;
+
+      const pathRes = parseCanonicalRoutePattern(rec.path);
+      if (!pathRes.ok) {
+        errors.push(`${label}.path: ${(pathRes as { ok: false; error: string }).error}`);
+        return;
+      }
+      const parsedPath = pathRes as { ok: true; canonicalPath: string; segments: readonly ParsedRoutePatternSegment[] };
+
+      if (!Array.isArray(rec.requiredScopes) || rec.requiredScopes.length === 0) {
+        errors.push(`${label}.requiredScopes must be a non-empty array of explicit scopes`);
+        return;
+      }
+      const scopes: string[] = [];
+      for (const s of rec.requiredScopes) {
+        if (typeof s !== 'string' || !SCOPE_TOKEN_RE.test(s) || s.includes('*')) {
+          errors.push(`${label}.requiredScopes contains invalid or wildcard scope "${String(s)}"`);
+          continue;
+        }
+        if (!s.startsWith(requiredPrefix)) {
+          errors.push(`${label}.requiredScopes scope "${s}" must be namespaced under "${requiredPrefix}"`);
+          continue;
+        }
+        if (!opts.declaredPermissions.has(s)) {
+          errors.push(`${label}.requiredScopes scope "${s}" is not declared in manifest.permissions`);
+          continue;
+        }
+        if (!scopes.includes(s)) {
+          scopes.push(s);
+        }
+      }
+      if (scopes.length === 0) {
+        return;
+      }
+
+      const existing = patternsByMethod.get(method) ?? [];
+      for (const prev of existing) {
+        if (routePatternsOverlap(prev.segments, parsedPath.segments)) {
+          errors.push(
+            `${label} (${method} ${parsedPath.canonicalPath}) overlaps ambiguously with existing route (${method} ${prev.path})`
+          );
+          return;
+        }
+      }
+      existing.push({ path: parsedPath.canonicalPath, segments: parsedPath.segments });
+      patternsByMethod.set(method, existing);
+
+      normalized.push({
+        method: method as M,
+        path: parsedPath.canonicalPath,
+        requiredScopes: scopes,
+      });
+    });
+
+    return normalized;
+  };
+
+  const publicRoutes = validateGroup<GatewayPublicHttpMethod>('public', raw.public, PUBLIC_METHOD_SET);
+  const adminRoutes = validateGroup<GatewayAdminHttpMethod>('admin', raw.admin, ADMIN_METHOD_SET);
+
+  if (errors.length > 0) {
+    return { ok: false, errors };
+  }
+  return {
+    ok: true,
+    routes: {
+      public: publicRoutes,
+      admin: adminRoutes,
+    },
+  };
+}
+
+function canonicalRouteRuleSignature(rule: { method: string; path: string; requiredScopes: readonly string[] }): string {
+  const sortedScopes = [...rule.requiredScopes].sort();
+  return `${rule.method} ${rule.path} [${sortedScopes.join(',')}]`;
+}
+
+export function areRoutesAllowlistsEqualV2(a: ManifestRoutesAllowlistV2, b: ManifestRoutesAllowlistV2): boolean {
+  if (a.public.length !== b.public.length || a.admin.length !== b.admin.length) {
+    return false;
+  }
+  const pubA = a.public.map(canonicalRouteRuleSignature).sort();
+  const pubB = b.public.map(canonicalRouteRuleSignature).sort();
+  for (let i = 0; i < pubA.length; i++) {
+    if (pubA[i] !== pubB[i]) return false;
+  }
+  const admA = a.admin.map(canonicalRouteRuleSignature).sort();
+  const admB = b.admin.map(canonicalRouteRuleSignature).sort();
+  for (let i = 0; i < admA.length; i++) {
+    if (admA[i] !== admB[i]) return false;
+  }
+  return true;
+}
+
+/**
+ * Fail-closed validator for Proposed Breaking Source Manifest Schema v2.0.0 (DRAFT).
+ * Explicitly rejects v1.0.0 and unknown schemaVersions (never auto-converts v1 -> v2 or infers scopes).
+ */
+export function validateAppManifestV2(
+  input: unknown
+): { ok: true; manifest: AppManifestV2 } | { ok: false; errors: string[] } {
+  const errors: string[] = [];
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    return { ok: false, errors: ['Manifest must be a JSON object'] };
+  }
+
+  scanForForbiddenFields(input, '$', errors);
+  const m = input as Record<string, any>;
+
+  if (m.schemaVersion !== MANIFEST_SCHEMA_V2) {
+    errors.push(
+      `Unsupported schemaVersion "${String(m.schemaVersion ?? '')}" (Manifest Schema v2.0.0 requires "2.0.0"; v1.0.0 is ineligible for Generic Gateway v2)`
+    );
+  }
+
+  const slug = m.identity?.slug;
+  if (typeof slug !== 'string' || !SLUG_RE.test(slug)) {
+    errors.push('identity.slug must match ^[a-z][a-z0-9-]{1,31}$');
+  }
+  if (typeof m.identity?.name !== 'string' || !m.identity.name.trim()) {
+    errors.push('identity.name is required');
+  }
+  if (typeof m.identity?.version !== 'string' || !SEMVER_RE.test(m.identity.version)) {
+    errors.push('identity.version must be valid SemVer 2.0.0');
+  }
+  if (typeof m.identity?.publisher !== 'string' || !m.identity.publisher.trim()) {
+    errors.push('identity.publisher is required');
+  }
+  if (typeof m.identity?.license !== 'string' || !m.identity.license.trim()) {
+    errors.push('identity.license is required');
+  }
+
+  const profile = m.compatibility?.minInfraProfile;
+  if (profile !== 'free' && profile !== 'standard' && profile !== 'scale') {
+    errors.push('compatibility.minInfraProfile must be "free", "standard", or "scale"');
+  }
+  if (!m.compatibility?.core || !m.compatibility?.sdk || !m.compatibility?.ui) {
+    errors.push('compatibility must declare core, sdk, and ui SemVer ranges');
+  }
+
+  if (!m.dependencies || !Array.isArray(m.dependencies.required) || !Array.isArray(m.dependencies.optional)) {
+    errors.push('dependencies.required and dependencies.optional must be arrays');
+  } else {
+    for (const dep of [...m.dependencies.required, ...m.dependencies.optional]) {
+      if (!dep || typeof dep.slug !== 'string' || !SLUG_RE.test(dep.slug) || !dep.contractId || !dep.versionRange) {
+        errors.push('Each dependency must declare valid slug, contractId, and versionRange');
+      }
+    }
+  }
+
+  const declaredPermissions = new Set<string>();
+  if (!Array.isArray(m.permissions)) {
+    errors.push('permissions must be an array');
+  } else if (typeof slug === 'string' && SLUG_RE.test(slug)) {
+    for (const p of m.permissions) {
+      if (
+        !p ||
+        typeof p.slug !== 'string' ||
+        !SCOPE_TOKEN_RE.test(p.slug) ||
+        !p.slug.startsWith(`${slug}.`) ||
+        p.slug.includes('*')
+      ) {
+        errors.push(`Permission "${String(p?.slug)}" must be valid and namespaced under "${slug}." without wildcards`);
+      } else if (declaredPermissions.has(p.slug)) {
+        errors.push(`Duplicate permission slug "${p.slug}"`);
+      } else {
+        declaredPermissions.add(p.slug);
+      }
+    }
+  }
+
+  if (m.backend !== undefined) {
+    if (!m.backend || typeof m.backend !== 'object' || Array.isArray(m.backend)) {
+      errors.push('backend must be an object when declared');
+    } else {
+      if (typeof m.backend.workerEntry !== 'string' || !m.backend.workerEntry.trim()) {
+        errors.push('backend.workerEntry is required');
+      }
+      if (!Array.isArray(m.backend.transportCapabilities) || m.backend.transportCapabilities.length === 0) {
+        errors.push('backend.transportCapabilities must be a non-empty array');
+      } else {
+        const validCaps = new Set(['https-custom-domain', 'service-binding', 'wfp-dispatch']);
+        for (const cap of m.backend.transportCapabilities) {
+          if (typeof cap !== 'string' || !validCaps.has(cap)) {
+            errors.push(`Unsupported backend.transportCapabilities entry "${String(cap)}"`);
+          }
+        }
+      }
+      if (typeof m.backend.readinessPath !== 'string' || !m.backend.readinessPath.startsWith('/')) {
+        errors.push('backend.readinessPath must start with "/"');
+      }
+      if (typeof slug === 'string' && SLUG_RE.test(slug)) {
+        const routesRes = validateRoutesAllowlistV2(m.backend.routes, { slug, declaredPermissions });
+        if (!routesRes.ok) {
+          errors.push(...(routesRes as { ok: false; errors: string[] }).errors);
+        }
+      }
+    }
+  }
+
+  if (!Array.isArray(m.capabilities)) {
+    errors.push('capabilities must be an array');
+  }
+  if (!Array.isArray(m.menus)) {
+    errors.push('menus must be an array');
+  }
+  if (!m.resources || typeof m.resources !== 'object') {
+    errors.push('resources object is required');
+  }
+  if (!m.migrations || m.migrations.engine !== 'd1-sqlite' || !Array.isArray(m.migrations.ordered)) {
+    errors.push('migrations must declare engine "d1-sqlite" and ordered array');
+  }
+
+  if (!m.lifecycle || m.lifecycle.uninstallDataPolicy !== 'retain' || m.lifecycle.disablePolicy !== 'block-traffic') {
+    errors.push('lifecycle must declare disablePolicy="block-traffic" and uninstallDataPolicy="retain"');
+  }
+  if (typeof m.lifecycle?.readinessPath !== 'string' || !m.lifecycle.readinessPath.startsWith('/')) {
+    errors.push('lifecycle.readinessPath must start with "/"');
+  }
+  if (!Array.isArray(m.exports)) {
+    errors.push('exports must be an array');
+  }
+
+  if (errors.length > 0) {
+    return { ok: false, errors };
+  }
+  return { ok: true, manifest: m as AppManifestV2 };
 }
 
 export async function signReleaseDescriptor(
