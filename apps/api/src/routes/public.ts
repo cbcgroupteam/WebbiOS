@@ -58,6 +58,24 @@ export function isExplicitlyPublicMedia(
   })
 }
 
+/**
+ * F-R5-04 PA-B strict public media authorization:
+ * Requires BOTH explicit `visibility === 'public'` on the authoritative `wb_media` row
+ * AND matching the existing explicit public asset policy (`Public/` folder or `site.logo` / `site.favicon`).
+ * Denies `'private'`, `null`, missing, or any unknown visibility value fail-closed (zero fallback).
+ */
+export function isAuthorizedPublicMediaRecord(
+  media: { visibility?: unknown } | null | undefined,
+  folder: string,
+  objectKey: string,
+  publicSettingValues: string[]
+): boolean {
+  if (!media || media.visibility !== 'public') {
+    return false
+  }
+  return isExplicitlyPublicMedia(folder, objectKey, publicSettingValues)
+}
+
 export function isValidPublicMediaKey(folder: string, file: string): boolean {
   if (!/^[a-zA-Z0-9_-]{1,64}$/.test(folder)) return false
   if (RESERVED_PUBLIC_FOLDERS.has(folder.toLowerCase())) return false
@@ -187,7 +205,7 @@ publicApp.get('/wiki-data', async (c) => {
 
     // 5. Fetch current document and its translations
     let currentDocument = null;
-    let documentTranslations = [];
+    let documentTranslations: Record<string, unknown>[] = [];
     
     if (currentSlug) {
       currentDocument = await c.env.DB.prepare(
@@ -219,36 +237,61 @@ publicApp.get('/wiki-data', async (c) => {
   }
 });
 
-// Serve ONLY explicitly public-authorized media files from R2 (deny-by-default for unconfirmed wb_media records)
+// Serve ONLY strictly public-authorized media files from R2 (F-R5-04 PA-B: visibility === 'public' AND explicit public asset policy)
 publicApp.get('/:folder/:file', async (c) => {
   const folder = c.req.param('folder')
   const file = c.req.param('file')
 
   if (!isValidPublicMediaKey(folder, file)) {
-    return c.text('Forbidden', 403)
+    return new Response('Forbidden', {
+      status: 403,
+      headers: {
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    })
   }
 
   const objectKey = `${folder}/${file}`
 
   try {
-    // 1. Verify the requested key is an existing non-folder record in wb_media
+    // 1. Verify the requested key is an existing non-folder record in wb_media (including authoritative visibility)
     const db = getDb(c.env.DB)
     const mediaRows = await db
       .select({
         id: wbMedia.id,
         filename: wbMedia.filename,
         mimeType: wbMedia.mimeType,
+        visibility: wbMedia.visibility,
       })
       .from(wbMedia)
       .where(and(eq(wbMedia.r2Key, objectKey), ne(wbMedia.mimeType, 'folder')))
       .limit(1)
 
     if (mediaRows.length === 0) {
-      return c.text('Not Found', 404)
+      return new Response('Not Found', {
+        status: 404,
+        headers: {
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        },
+      })
     }
 
-    // 2. Deny-by-default authorization: wb_media has no visibility column yet, so only serve
-    //    files in the explicit Public/ folder or explicitly referenced by public site settings.
+    const media = mediaRows[0]
+
+    // 2. F-R5-04 PA-B strict fail-closed visibility check (zero fallback for missing/null/unknown/private)
+    if (media.visibility !== 'public') {
+      return new Response('Forbidden', {
+        status: 403,
+        headers: {
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        },
+      })
+    }
+
+    // 3. Preserve existing explicit public asset policy (AND condition — never widens public policy)
     const settingRows = await db
       .select({ value: wbSettings.value })
       .from(wbSettings)
@@ -258,15 +301,26 @@ publicApp.get('/:folder/:file', async (c) => {
       .map((r) => (typeof r.value === 'string' ? r.value : ''))
       .filter(Boolean)
 
-    if (!isExplicitlyPublicMedia(folder, objectKey, publicSettingValues)) {
-      return c.text('Forbidden', 403)
+    if (!isAuthorizedPublicMediaRecord(media, folder, objectKey, publicSettingValues)) {
+      return new Response('Forbidden', {
+        status: 403,
+        headers: {
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        },
+      })
     }
 
-    const media = mediaRows[0]
     const object = await c.env.STORAGE.get(objectKey)
 
     if (object === null) {
-      return c.text('Not Found', 404)
+      return new Response('Not Found', {
+        status: 404,
+        headers: {
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        },
+      })
     }
 
     const headers = new Headers()
@@ -284,12 +338,19 @@ publicApp.get('/:folder/:file', async (c) => {
       headers.set('Content-Type', effectiveMime)
     }
 
-    // Short revocable cache window instead of 1-year immutable caching
-    headers.set('Cache-Control', 'public, max-age=300, must-revalidate')
+    // Mutable public media MUST use no-store (never claim retroactive revocation of external caches/copies)
+    headers.set('Cache-Control', 'no-store')
+    headers.set('Pragma', 'no-cache')
 
     return new Response(object.body, { headers })
   } catch {
-    return c.text('Error retrieving file', 500)
+    return new Response('Error retrieving file', {
+      status: 500,
+      headers: {
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    })
   }
 })
 
