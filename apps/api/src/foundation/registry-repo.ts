@@ -101,6 +101,15 @@ const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
 const DNS_HOSTNAME_RE = /^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 const IPV4_RE = /^\d{1,3}(\.\d{1,3}){3}$/;
 
+function isValidIsoTimestamp(value: string): boolean {
+  return typeof value === 'string' && value.trim().length > 0 && Number.isFinite(Date.parse(value));
+}
+
+function isSqliteConstraintError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /SQLITE_CONSTRAINT|UNIQUE constraint failed|PRIMARY KEY constraint failed|CHECK constraint failed/i.test(msg);
+}
+
 export function isValidProvisionedOriginHost(
   host: string,
   allowedZoneSuffix?: string
@@ -257,8 +266,14 @@ export async function verifyOperatorAdapterPlan(params: {
  * 1. Signed Layer 2A Release Descriptor
  * 2. Signed Operator-Approved Deployment Adapter Plan bound to exact slug, instanceId, host, worker,
  *    releaseDigest, and current installation revocation_epoch
- * 3. Active/staged lifecycle eligibility in wb_local_installations (NEVER uninstalled/recovery_required)
- * 4. Anti-resurrection guard: stale or previously revoked adapter plans cannot revive revoked mappings
+ * 3. Atomic SQLite/D1 guarded INSERT ... SELECT ... ON CONFLICT DO UPDATE enforcing ALL database
+ *    invariants inside the write statement itself (no pre-read reliance):
+ *    - Active/staged lifecycle eligibility in wb_local_installations (NEVER uninstalled/recovery_required)
+ *    - Exact desired_version, desired_digest, and revocation_epoch match
+ *    - Instance binding & cross-slug origin_host ownership non-conflict
+ *    - Anti-resurrection guard on revoked rows (new adapter_plan_id AND approvedAt > revoked_at)
+ *    - Concurrent registration conflict guard (cannot silently clobber an active host for the same release)
+ * 4. Affected-row verification (changes === 1) + post-write fail-closed consistency read.
  *
  * NOTE: Makes zero live Cloudflare calls; live DNS/Worker provisioning remains NOT_VERIFIED here.
  */
@@ -317,122 +332,265 @@ export async function registerTrustedProvisionedHost(
     return { ok: false, code: 'DIGEST_BINDING_MISMATCH', error: 'Adapter plan releaseDigest does not match signed release descriptor' };
   }
 
-  // Lifecycle & epoch binding guard: prevents stale signed plans from creating/reviving hosts outside valid lifecycle
-  const installation = (await db
-    .prepare(
-      `SELECT slug, status, desired_version, desired_digest, revocation_epoch
-       FROM wb_local_installations
-       WHERE slug = ?1
-       LIMIT 1`
-    )
-    .bind(plan.slug)
-    .first()) as Pick<
-    LocalInstallationRecord,
-    'slug' | 'status' | 'desired_version' | 'desired_digest' | 'revocation_epoch'
-  > | null;
-
-  if (!installation) {
-    return {
-      ok: false,
-      code: 'INSTALLATION_NOT_FOUND',
-      error: `Cannot register provisioned host without staged local installation for "${plan.slug}"`,
-    };
-  }
-  if (!HOST_REGISTRABLE_STATUSES.has(installation.status)) {
-    return {
-      ok: false,
-      code: 'INVALID_LIFECYCLE_STATE',
-      error: `Cannot register or revive provisioned host while installation is "${installation.status}"`,
-    };
-  }
-  if (installation.desired_version !== descriptor.version || installation.desired_digest !== descriptor.bundleSha256) {
-    return {
-      ok: false,
-      code: 'INSTALLATION_RELEASE_MISMATCH',
-      error: 'Signed descriptor version/digest does not match installation desired release',
-    };
-  }
-  if (plan.installationEpoch !== installation.revocation_epoch) {
-    return {
-      ok: false,
-      code: 'STALE_PLAN_EPOCH',
-      error: `Adapter plan epoch (${plan.installationEpoch}) does not match current installation revocation_epoch (${installation.revocation_epoch})`,
-    };
+  const nowIso = params.nowIso ?? new Date().toISOString();
+  if (!isValidIsoTimestamp(nowIso)) {
+    return { ok: false, code: 'INVALID_TIMESTAMP', error: 'nowIso must be a valid ISO-8601 timestamp' };
   }
 
-  // Anti-resurrection check against existing revoked host mapping or host collision
-  const existingHost = (await db
-    .prepare(`SELECT * FROM wb_provisioned_hosts WHERE slug = ?1 LIMIT 1`)
-    .bind(plan.slug)
-    .first()) as ProvisionedHostRecord | null;
+  // Single atomic guarded write: ALL lifecycle, epoch, release, instance, ownership,
+  // anti-resurrection (revoked_at & planId), and concurrent-registration invariants are
+  // evaluated inside SQLite's write lock with ZERO reliance on pre-reads.
+  let changes = 0;
+  try {
+    const writeRes = await db
+      .prepare(
+        `INSERT INTO wb_provisioned_hosts
+          (origin_host, slug, instance_id, worker_script_id, release_digest, descriptor_kid, adapter_plan_id, status, provisioned_at, revoked_at)
+         SELECT
+          ?1, ?2, ?3, ?4, ?5, ?6, ?7, 'provisioned', ?8, NULL
+         FROM wb_local_installations i
+         WHERE i.slug = ?2
+           AND i.status IN ('installed_inactive', 'disabled', 'active')
+           AND i.desired_version = ?9
+           AND i.desired_digest = ?5
+           AND i.revocation_epoch = ?10
+           AND NOT EXISTS (
+             SELECT 1 FROM wb_provisioned_hosts o
+             WHERE o.origin_host = ?1
+               AND o.slug != ?2
+           )
+         ON CONFLICT(origin_host) DO UPDATE SET
+          instance_id = excluded.instance_id,
+          worker_script_id = excluded.worker_script_id,
+          release_digest = excluded.release_digest,
+          descriptor_kid = excluded.descriptor_kid,
+          adapter_plan_id = excluded.adapter_plan_id,
+          status = 'provisioned',
+          provisioned_at = excluded.provisioned_at,
+          revoked_at = NULL
+         WHERE wb_provisioned_hosts.slug = excluded.slug
+           AND wb_provisioned_hosts.instance_id = excluded.instance_id
+           AND (
+             (
+               wb_provisioned_hosts.status = 'revoked'
+               AND wb_provisioned_hosts.adapter_plan_id != excluded.adapter_plan_id
+               AND wb_provisioned_hosts.revoked_at IS NOT NULL
+               AND unixepoch(wb_provisioned_hosts.revoked_at, 'subsec') IS NOT NULL
+               AND ?11 > unixepoch(wb_provisioned_hosts.revoked_at, 'subsec')
+             )
+             OR (
+               wb_provisioned_hosts.status = 'provisioned'
+               AND wb_provisioned_hosts.release_digest != excluded.release_digest
+               AND wb_provisioned_hosts.adapter_plan_id != excluded.adapter_plan_id
+             )
+           )
+         ON CONFLICT(slug) DO UPDATE SET
+          origin_host = excluded.origin_host,
+          instance_id = excluded.instance_id,
+          worker_script_id = excluded.worker_script_id,
+          release_digest = excluded.release_digest,
+          descriptor_kid = excluded.descriptor_kid,
+          adapter_plan_id = excluded.adapter_plan_id,
+          status = 'provisioned',
+          provisioned_at = excluded.provisioned_at,
+          revoked_at = NULL
+         WHERE wb_provisioned_hosts.instance_id = excluded.instance_id
+           AND (
+             (
+               wb_provisioned_hosts.status = 'revoked'
+               AND wb_provisioned_hosts.adapter_plan_id != excluded.adapter_plan_id
+               AND wb_provisioned_hosts.revoked_at IS NOT NULL
+               AND unixepoch(wb_provisioned_hosts.revoked_at, 'subsec') IS NOT NULL
+               AND ?11 > unixepoch(wb_provisioned_hosts.revoked_at, 'subsec')
+             )
+             OR (
+               wb_provisioned_hosts.status = 'provisioned'
+               AND wb_provisioned_hosts.release_digest != excluded.release_digest
+               AND wb_provisioned_hosts.adapter_plan_id != excluded.adapter_plan_id
+             )
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM wb_provisioned_hosts o
+             WHERE o.origin_host = excluded.origin_host
+               AND o.slug != wb_provisioned_hosts.slug
+           )`
+      )
+      .bind(
+        plan.originHost,
+        plan.slug,
+        plan.instanceId,
+        plan.workerScriptId,
+        plan.releaseDigest,
+        verifiedDesc.kid,
+        plan.planId,
+        nowIso,
+        descriptor.version,
+        plan.installationEpoch,
+        plan.approvedAt
+      )
+      .run();
+    changes = Number(writeRes.meta?.changes ?? 0);
+  } catch (err) {
+    if (!isSqliteConstraintError(err)) {
+      throw err;
+    }
+    changes = 0;
+  }
 
-  if (existingHost && existingHost.status === 'revoked') {
-    if (existingHost.adapter_plan_id === plan.planId) {
+  if (changes !== 1) {
+    // Post-rejection read-only diagnosis (fail-closed: NEVER returns ok: true)
+    const installation = (await db
+      .prepare(
+        `SELECT slug, status, desired_version, desired_digest, revocation_epoch
+         FROM wb_local_installations
+         WHERE slug = ?1
+         LIMIT 1`
+      )
+      .bind(plan.slug)
+      .first()) as Pick<
+      LocalInstallationRecord,
+      'slug' | 'status' | 'desired_version' | 'desired_digest' | 'revocation_epoch'
+    > | null;
+
+    if (!installation) {
       return {
         ok: false,
-        code: 'STALE_REVOKED_PLAN_REPLAY',
-        error: `Refusing to revive revoked host mapping with previously revoked plan "${plan.planId}"`,
+        code: 'INSTALLATION_NOT_FOUND',
+        error: `Cannot register provisioned host without staged local installation for "${plan.slug}"`,
       };
     }
-    if (existingHost.revoked_at) {
-      const revokedMs = Date.parse(existingHost.revoked_at);
-      if (Number.isFinite(revokedMs) && plan.approvedAt * 1000 <= revokedMs) {
+    if (!HOST_REGISTRABLE_STATUSES.has(installation.status)) {
+      return {
+        ok: false,
+        code: 'INVALID_LIFECYCLE_STATE',
+        error: `Cannot register or revive provisioned host while installation is "${installation.status}"`,
+      };
+    }
+    if (installation.desired_version !== descriptor.version || installation.desired_digest !== descriptor.bundleSha256) {
+      return {
+        ok: false,
+        code: 'INSTALLATION_RELEASE_MISMATCH',
+        error: 'Signed descriptor version/digest does not match installation desired release',
+      };
+    }
+    if (plan.installationEpoch !== installation.revocation_epoch) {
+      return {
+        ok: false,
+        code: 'STALE_PLAN_EPOCH',
+        error: `Adapter plan epoch (${plan.installationEpoch}) does not match current installation revocation_epoch (${installation.revocation_epoch})`,
+      };
+    }
+
+    const hostOwner = (await db
+      .prepare(`SELECT slug FROM wb_provisioned_hosts WHERE origin_host = ?1 LIMIT 1`)
+      .bind(plan.originHost)
+      .first()) as { slug: string } | null;
+
+    if (hostOwner && hostOwner.slug !== plan.slug) {
+      return {
+        ok: false,
+        code: 'ORIGIN_HOST_CONFLICT',
+        error: `originHost "${plan.originHost}" is already bound to another app`,
+      };
+    }
+
+    const existingHost = (await db
+      .prepare(`SELECT * FROM wb_provisioned_hosts WHERE slug = ?1 LIMIT 1`)
+      .bind(plan.slug)
+      .first()) as ProvisionedHostRecord | null;
+
+    if (existingHost) {
+      if (existingHost.instance_id !== plan.instanceId) {
         return {
           ok: false,
-          code: 'STALE_PLAN_PRE_REVOCATION',
-          error: 'Refusing to revive host mapping with an adapter plan approved at or before host revocation',
+          code: 'INSTANCE_BINDING_MISMATCH',
+          error: 'Existing host mapping belongs to a different instanceId',
+        };
+      }
+      if (existingHost.status === 'revoked') {
+        if (existingHost.adapter_plan_id === plan.planId) {
+          return {
+            ok: false,
+            code: 'STALE_REVOKED_PLAN_REPLAY',
+            error: `Refusing to revive revoked host mapping with previously revoked plan "${plan.planId}"`,
+          };
+        }
+        const revokedMs = existingHost.revoked_at ? Date.parse(existingHost.revoked_at) : Number.NaN;
+        if (!existingHost.revoked_at || !Number.isFinite(revokedMs) || plan.approvedAt * 1000 <= revokedMs) {
+          return {
+            ok: false,
+            code: 'STALE_PLAN_PRE_REVOCATION',
+            error: 'Refusing to revive host mapping with an adapter plan approved at or before host revocation',
+          };
+        }
+      }
+      if (existingHost.status === 'provisioned') {
+        return {
+          ok: false,
+          code: 'CONCURRENT_REGISTRATION_CONFLICT',
+          error: 'Refusing to overwrite an active provisioned host mapping for the same release or plan without prior revocation',
         };
       }
     }
-  }
 
-  const hostOwner = (await db
-    .prepare(`SELECT slug FROM wb_provisioned_hosts WHERE origin_host = ?1 LIMIT 1`)
-    .bind(plan.originHost)
-    .first()) as { slug: string } | null;
-
-  if (hostOwner && hostOwner.slug !== plan.slug) {
     return {
       ok: false,
-      code: 'ORIGIN_HOST_CONFLICT',
-      error: `originHost "${plan.originHost}" is already bound to another app`,
+      code: 'REGISTRATION_CONFLICT',
+      error: 'Atomic host registration guard rejected write due to concurrent state mutation',
     };
   }
 
-  const nowIso = params.nowIso ?? new Date().toISOString();
-
-  await db
+  // Post-write fail-closed verification against both host & installation tables
+  const saved = (await db
     .prepare(
-      `INSERT INTO wb_provisioned_hosts
-        (origin_host, slug, instance_id, worker_script_id, release_digest, descriptor_kid, adapter_plan_id, status, provisioned_at, revoked_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'provisioned', ?8, NULL)
-       ON CONFLICT(slug) DO UPDATE SET
-        origin_host = excluded.origin_host,
-        instance_id = excluded.instance_id,
-        worker_script_id = excluded.worker_script_id,
-        release_digest = excluded.release_digest,
-        descriptor_kid = excluded.descriptor_kid,
-        adapter_plan_id = excluded.adapter_plan_id,
-        status = 'provisioned',
-        provisioned_at = excluded.provisioned_at,
-        revoked_at = NULL`
+      `SELECT
+         h.origin_host,
+         h.slug,
+         h.instance_id,
+         h.worker_script_id,
+         h.release_digest,
+         h.descriptor_kid,
+         h.adapter_plan_id,
+         h.status,
+         h.provisioned_at,
+         h.revoked_at
+       FROM wb_provisioned_hosts h
+       INNER JOIN wb_local_installations i ON i.slug = h.slug
+       WHERE h.slug = ?1
+         AND h.origin_host = ?2
+         AND h.instance_id = ?3
+         AND h.worker_script_id = ?4
+         AND h.release_digest = ?5
+         AND h.descriptor_kid = ?6
+         AND h.adapter_plan_id = ?7
+         AND h.status = 'provisioned'
+         AND h.revoked_at IS NULL
+         AND i.status IN ('installed_inactive', 'disabled', 'active')
+         AND i.desired_version = ?8
+         AND i.desired_digest = ?5
+         AND i.revocation_epoch = ?9
+       LIMIT 1`
     )
     .bind(
-      plan.originHost,
       plan.slug,
+      plan.originHost,
       plan.instanceId,
       plan.workerScriptId,
       plan.releaseDigest,
       verifiedDesc.kid,
       plan.planId,
-      nowIso
+      descriptor.version,
+      plan.installationEpoch
     )
-    .run();
+    .first()) as ProvisionedHostRecord | null;
 
-  const saved = (await db
-    .prepare(`SELECT * FROM wb_provisioned_hosts WHERE slug = ?1 LIMIT 1`)
-    .bind(plan.slug)
-    .first()) as ProvisionedHostRecord;
+  if (!saved) {
+    return {
+      ok: false,
+      code: 'POST_WRITE_VERIFICATION_FAILED',
+      error: 'Host registration post-write consistency verification failed due to concurrent state change',
+    };
+  }
 
   return {
     ok: true,
@@ -452,22 +610,25 @@ export async function revokeProvisionedHost(
   if (!SLUG_RE.test(params.slug)) {
     return { ok: false, error: `Invalid app slug: ${params.slug}` };
   }
-  const existing = (await db
-    .prepare(`SELECT slug FROM wb_local_installations WHERE slug = ?1 LIMIT 1`)
-    .bind(params.slug)
-    .first()) as { slug: string } | null;
-
-  if (!existing) {
-    return { ok: false, error: `Installation not found: ${params.slug}` };
+  const nowIso = params.nowIso ?? new Date().toISOString();
+  if (!isValidIsoTimestamp(nowIso)) {
+    return { ok: false, error: 'nowIso must be a valid ISO-8601 timestamp' };
   }
 
-  const nowIso = params.nowIso ?? new Date().toISOString();
-  await db.batch([
+  const batchRes = await db.batch([
     db
       .prepare(
         `UPDATE wb_provisioned_hosts
-         SET status = 'revoked', revoked_at = COALESCE(revoked_at, ?1)
-         WHERE slug = ?2`
+         SET status = 'revoked',
+             revoked_at = CASE
+               WHEN revoked_at IS NULL
+                 OR unixepoch(revoked_at, 'subsec') IS NULL
+                 OR unixepoch(?1, 'subsec') > unixepoch(revoked_at, 'subsec')
+               THEN ?1
+               ELSE revoked_at
+             END
+         WHERE slug = ?2
+           AND EXISTS (SELECT 1 FROM wb_local_installations WHERE slug = ?2)`
       )
       .bind(nowIso, params.slug),
     db
@@ -481,10 +642,18 @@ export async function revokeProvisionedHost(
       .bind(nowIso, params.slug),
   ]);
 
+  if (Number(batchRes[1]?.meta?.changes ?? 0) !== 1) {
+    return { ok: false, error: `Installation not found: ${params.slug}` };
+  }
+
   const row = (await db
     .prepare(`SELECT revocation_epoch FROM wb_local_installations WHERE slug = ?1 LIMIT 1`)
     .bind(params.slug)
-    .first()) as { revocation_epoch: number };
+    .first()) as { revocation_epoch: number } | null;
+
+  if (!row) {
+    return { ok: false, error: `Installation not found after revocation: ${params.slug}` };
+  }
 
   return { ok: true, revocationEpoch: row.revocation_epoch };
 }
@@ -507,15 +676,19 @@ export async function createOrStageLocalInstallation(
     throw new Error(`Invalid app slug: ${params.slug}`);
   }
   const nowIso = params.nowIso ?? new Date().toISOString();
-  const existing = (await db
-    .prepare(`SELECT slug, status, revocation_epoch FROM wb_local_installations WHERE slug = ?1 LIMIT 1`)
-    .bind(params.slug)
-    .first()) as { slug: string; status: InstallationStatus; revocation_epoch: number } | null;
+  if (!isValidIsoTimestamp(nowIso)) {
+    throw new Error('nowIso must be a valid ISO-8601 timestamp');
+  }
 
-  if (!existing) {
-    await db
+  // Single atomic D1 batch eliminates pre-read TOCTOU:
+  // 1. Fresh install if no tombstone exists (INSERT OR IGNORE, epoch = 1)
+  // 2. Reinstall if tombstone is `uninstalled` (clears observed_*, strictly increments revocation_epoch)
+  // 3. Stage update if installation is in active/disabled/installed_inactive (preserves revocation_epoch)
+  // Fails closed if installation is `recovery_required` (total changes = 0).
+  const batchRes = await db.batch([
+    db
       .prepare(
-        `INSERT INTO wb_local_installations
+        `INSERT OR IGNORE INTO wb_local_installations
           (slug, release_id, desired_version, desired_digest, status, revocation_epoch, manifest_json, routes_allowlist_json, dependencies_json, asset_integrity_json, created_at, updated_at)
          VALUES (?1, ?2, ?3, ?4, 'installed_inactive', 1, ?5, ?6, ?7, ?8, ?9, ?9)`
       )
@@ -529,12 +702,8 @@ export async function createOrStageLocalInstallation(
         params.dependenciesJson,
         params.assetIntegrityJson,
         nowIso
-      )
-      .run();
-  } else if (existing.status === 'uninstalled') {
-    // Reinstall: preserve tombstone and strictly increment revocation_epoch so pre-uninstall tokens remain invalid
-    const nextEpoch = existing.revocation_epoch + 1;
-    await db
+      ),
+    db
       .prepare(
         `UPDATE wb_local_installations
          SET release_id = ?1,
@@ -543,42 +712,13 @@ export async function createOrStageLocalInstallation(
              observed_version = NULL,
              observed_digest = NULL,
              status = 'installed_inactive',
-             revocation_epoch = ?4,
-             manifest_json = ?5,
-             routes_allowlist_json = ?6,
-             dependencies_json = ?7,
-             asset_integrity_json = ?8,
-             updated_at = ?9
-         WHERE slug = ?10 AND revocation_epoch = ?11 AND revocation_epoch < ?4`
-      )
-      .bind(
-        params.releaseId,
-        params.version,
-        params.digest,
-        nextEpoch,
-        params.manifestJson,
-        params.routesAllowlistJson,
-        params.dependenciesJson,
-        params.assetIntegrityJson,
-        nowIso,
-        params.slug,
-        existing.revocation_epoch
-      )
-      .run();
-  } else {
-    // Stage update on active/disabled/installed_inactive WITHOUT resetting revocation_epoch
-    await db
-      .prepare(
-        `UPDATE wb_local_installations
-         SET release_id = ?1,
-             desired_version = ?2,
-             desired_digest = ?3,
+             revocation_epoch = revocation_epoch + 1,
              manifest_json = ?4,
              routes_allowlist_json = ?5,
              dependencies_json = ?6,
              asset_integrity_json = ?7,
              updated_at = ?8
-         WHERE slug = ?9`
+         WHERE slug = ?9 AND status = 'uninstalled'`
       )
       .bind(
         params.releaseId,
@@ -590,14 +730,51 @@ export async function createOrStageLocalInstallation(
         params.assetIntegrityJson,
         nowIso,
         params.slug
+      ),
+    db
+      .prepare(
+        `UPDATE wb_local_installations
+         SET release_id = ?1,
+             desired_version = ?2,
+             desired_digest = ?3,
+             manifest_json = ?4,
+             routes_allowlist_json = ?5,
+             dependencies_json = ?6,
+             asset_integrity_json = ?7,
+             updated_at = ?8
+         WHERE slug = ?9 AND status IN ('installed_inactive', 'disabled', 'active')`
       )
-      .run();
+      .bind(
+        params.releaseId,
+        params.version,
+        params.digest,
+        params.manifestJson,
+        params.routesAllowlistJson,
+        params.dependenciesJson,
+        params.assetIntegrityJson,
+        nowIso,
+        params.slug
+      ),
+  ]);
+
+  const totalChanges =
+    Number(batchRes[0]?.meta?.changes ?? 0) +
+    Number(batchRes[1]?.meta?.changes ?? 0) +
+    Number(batchRes[2]?.meta?.changes ?? 0);
+
+  if (totalChanges === 0) {
+    throw new Error(`Cannot stage installation "${params.slug}" in its current lifecycle state (e.g. recovery_required)`);
   }
 
-  return (await db
+  const record = (await db
     .prepare(`SELECT * FROM wb_local_installations WHERE slug = ?1 LIMIT 1`)
     .bind(params.slug)
-    .first()) as LocalInstallationRecord;
+    .first()) as LocalInstallationRecord | null;
+
+  if (!record) {
+    throw new Error(`Installation not found after staging: ${params.slug}`);
+  }
+  return record;
 }
 
 export async function markInstallationRecoveryRequired(
@@ -605,18 +782,24 @@ export async function markInstallationRecoveryRequired(
   slug: string,
   nowIso: string = new Date().toISOString()
 ): Promise<{ ok: boolean; error?: string }> {
+  if (!SLUG_RE.test(slug)) {
+    return { ok: false, error: `Invalid app slug: ${slug}` };
+  }
+  if (!isValidIsoTimestamp(nowIso)) {
+    return { ok: false, error: 'nowIso must be a valid ISO-8601 timestamp' };
+  }
   const res = await db
     .prepare(
       `UPDATE wb_local_installations
        SET status = 'recovery_required',
            revocation_epoch = revocation_epoch + 1,
            updated_at = ?1
-       WHERE slug = ?2`
+       WHERE slug = ?2 AND status != 'uninstalled'`
     )
     .bind(nowIso, slug)
     .run();
-  if (!res.meta?.changes) {
-    return { ok: false, error: `Installation not found: ${slug}` };
+  if (Number(res.meta?.changes ?? 0) !== 1) {
+    return { ok: false, error: `Installation not found or already uninstalled: ${slug}` };
   }
   return { ok: true };
 }
@@ -670,6 +853,9 @@ export async function activateLocalInstallation(
   }
 
   const nowIso = params.nowIso ?? new Date().toISOString();
+  if (!isValidIsoTimestamp(nowIso)) {
+    return { ok: false, code: 'INVALID_TIMESTAMP', error: 'nowIso must be a valid ISO-8601 timestamp' };
+  }
   const statusFilter = params.expectedCurrentStatus ?? null;
 
   const res = await db
@@ -753,19 +939,34 @@ export async function activateLocalInstallation(
     };
   }
 
-  // Post-update fail-closed verification
+  // Post-update fail-closed verification (ensures both installation & trusted provisioned host remain consistent)
   const record = (await db
-    .prepare(`SELECT * FROM wb_local_installations WHERE slug = ?1 LIMIT 1`)
-    .bind(params.slug)
+    .prepare(
+      `SELECT i.*
+       FROM wb_local_installations i
+       INNER JOIN wb_provisioned_hosts h ON h.slug = i.slug
+       WHERE i.slug = ?1
+         AND i.status = 'active'
+         AND i.desired_version = ?2
+         AND i.desired_digest = ?3
+         AND i.observed_version = ?2
+         AND i.observed_digest = ?3
+         AND i.revocation_epoch = ?4
+         AND h.status = 'provisioned'
+         AND h.instance_id = ?5
+         AND h.release_digest = ?3
+       LIMIT 1`
+    )
+    .bind(
+      params.slug,
+      params.observedVersion,
+      params.observedDigest,
+      params.expectedRevocationEpoch,
+      params.expectedInstanceId
+    )
     .first()) as LocalInstallationRecord | null;
 
-  if (
-    !record ||
-    record.status !== 'active' ||
-    record.observed_version !== params.observedVersion ||
-    record.observed_digest !== params.observedDigest ||
-    record.revocation_epoch !== params.expectedRevocationEpoch
-  ) {
+  if (!record) {
     return {
       ok: false,
       code: 'POST_UPDATE_VERIFICATION_FAILED',
@@ -801,6 +1002,13 @@ export async function bumpRevocationEpoch(
   }
 
   const nowIso = params.nowIso ?? new Date().toISOString();
+  if (!isValidIsoTimestamp(nowIso)) {
+    return {
+      ok: false,
+      code: 'EPOCH_CONFLICT',
+      error: 'nowIso must be a valid ISO-8601 timestamp',
+    };
+  }
   const res = await db
     .prepare(
       `UPDATE wb_local_installations
@@ -810,7 +1018,7 @@ export async function bumpRevocationEpoch(
     .bind(params.nextEpoch, nowIso, params.slug, params.expectedCurrentEpoch)
     .run();
 
-  if (!res.meta?.changes) {
+  if (Number(res.meta?.changes ?? 0) !== 1) {
     return {
       ok: false,
       code: 'EPOCH_CONFLICT',
@@ -826,6 +1034,12 @@ export async function disableLocalInstallation(
   slug: string,
   nowIso: string = new Date().toISOString()
 ): Promise<{ ok: true; revocationEpoch: number } | { ok: false; error: string }> {
+  if (!SLUG_RE.test(slug)) {
+    return { ok: false, error: `Invalid app slug: ${slug}` };
+  }
+  if (!isValidIsoTimestamp(nowIso)) {
+    return { ok: false, error: 'nowIso must be a valid ISO-8601 timestamp' };
+  }
   const res = await db
     .prepare(
       `UPDATE wb_local_installations
@@ -837,35 +1051,36 @@ export async function disableLocalInstallation(
     .bind(nowIso, slug)
     .run();
 
-  if (!res.meta?.changes) {
+  if (Number(res.meta?.changes ?? 0) !== 1) {
     return { ok: false, error: `Installation not found or cannot be disabled: ${slug}` };
   }
   const row = (await db
     .prepare(`SELECT revocation_epoch FROM wb_local_installations WHERE slug = ?1 LIMIT 1`)
     .bind(slug)
-    .first()) as { revocation_epoch: number };
+    .first()) as { revocation_epoch: number } | null;
+  if (!row) {
+    return { ok: false, error: `Installation not found after disable: ${slug}` };
+  }
   return { ok: true, revocationEpoch: row.revocation_epoch };
 }
 
 /**
  * Non-destructive uninstall: preserves installation tombstone (never DELETEs row),
- * increments revocation_epoch, revokes active host routing, and marks resources as `retained`.
+ * atomically increments revocation_epoch, revokes active host routing, and marks resources as `retained`.
  */
 export async function uninstallLocalInstallationRetainData(
   db: D1Database,
   slug: string,
   nowIso: string = new Date().toISOString()
 ): Promise<{ ok: true; revocationEpoch: number; dataRetained: true } | { ok: false; error: string }> {
-  const existing = (await db
-    .prepare(`SELECT slug FROM wb_local_installations WHERE slug = ?1 LIMIT 1`)
-    .bind(slug)
-    .first()) as { slug: string } | null;
-
-  if (!existing) {
-    return { ok: false, error: `Installation not found: ${slug}` };
+  if (!SLUG_RE.test(slug)) {
+    return { ok: false, error: `Invalid app slug: ${slug}` };
+  }
+  if (!isValidIsoTimestamp(nowIso)) {
+    return { ok: false, error: 'nowIso must be a valid ISO-8601 timestamp' };
   }
 
-  await db.batch([
+  const batchRes = await db.batch([
     db
       .prepare(
         `UPDATE wb_local_installations
@@ -878,23 +1093,40 @@ export async function uninstallLocalInstallationRetainData(
     db
       .prepare(
         `UPDATE wb_provisioned_hosts
-         SET status = 'revoked', revoked_at = COALESCE(revoked_at, ?1)
-         WHERE slug = ?2`
+         SET status = 'revoked',
+             revoked_at = CASE
+               WHEN revoked_at IS NULL
+                 OR unixepoch(revoked_at, 'subsec') IS NULL
+                 OR unixepoch(?1, 'subsec') > unixepoch(revoked_at, 'subsec')
+               THEN ?1
+               ELSE revoked_at
+             END
+         WHERE slug = ?2
+           AND EXISTS (SELECT 1 FROM wb_local_installations WHERE slug = ?2)`
       )
       .bind(nowIso, slug),
     db
       .prepare(
         `UPDATE wb_local_resources
          SET status = 'retained', updated_at = ?1
-         WHERE slug = ?2 AND status = 'active'`
+         WHERE slug = ?2 AND status = 'active'
+           AND EXISTS (SELECT 1 FROM wb_local_installations WHERE slug = ?2)`
       )
       .bind(nowIso, slug),
   ]);
 
+  if (Number(batchRes[0]?.meta?.changes ?? 0) !== 1) {
+    return { ok: false, error: `Installation not found: ${slug}` };
+  }
+
   const row = (await db
     .prepare(`SELECT revocation_epoch FROM wb_local_installations WHERE slug = ?1 LIMIT 1`)
     .bind(slug)
-    .first()) as { revocation_epoch: number };
+    .first()) as { revocation_epoch: number } | null;
+
+  if (!row) {
+    return { ok: false, error: `Installation not found after uninstall: ${slug}` };
+  }
 
   return { ok: true, revocationEpoch: row.revocation_epoch, dataRetained: true };
 }

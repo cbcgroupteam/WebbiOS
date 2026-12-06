@@ -1464,3 +1464,751 @@ test('Broker Assertion Method Allowlist, Canonical Request Target (Path + Query)
   assert.equal(missingBodyRes.ok, false);
   if (!missingBodyRes.ok) assert.equal(missingBodyRes.code, 'MISSING_BODY_HASH');
 });
+
+/**
+ * Deterministic interleaving wrapper for D1Database in tests:
+ * invokes `onBefore` ONCE immediately before the matching SQL statement runs (`run`, `first`, or `batch`),
+ * proving that invariants are enforced atomically inside SQLite rather than by pre-reads.
+ */
+function withDeterministicInterleave(
+  db: D1Database,
+  options: {
+    matchSql?: RegExp;
+    phase: 'run' | 'first' | 'batch';
+    onBefore: () => Promise<void>;
+  }
+): { db: D1Database; getTriggeredCount: () => number } {
+  let triggered = 0;
+  const wrapped = {
+    prepare(query: string) {
+      const inner = db.prepare(query);
+      let bound: any = inner;
+      const proxy: any = {
+        bind(...args: unknown[]) {
+          bound = inner.bind(...args);
+          return proxy;
+        },
+        async first() {
+          if (
+            options.phase === 'first' &&
+            triggered === 0 &&
+            (!options.matchSql || options.matchSql.test(query))
+          ) {
+            triggered += 1;
+            await options.onBefore();
+          }
+          return bound.first();
+        },
+        async all() {
+          return bound.all();
+        },
+        async run() {
+          if (
+            options.phase === 'run' &&
+            triggered === 0 &&
+            (!options.matchSql || options.matchSql.test(query))
+          ) {
+            triggered += 1;
+            await options.onBefore();
+          }
+          return bound.run();
+        },
+        _execSync() {
+          return bound._execSync();
+        },
+      };
+      return proxy;
+    },
+    async batch(stmts: any[]) {
+      if (options.phase === 'batch' && triggered === 0) {
+        triggered += 1;
+        await options.onBefore();
+      }
+      return db.batch(stmts);
+    },
+    async exec(sqlText: string) {
+      return db.exec(sqlText);
+    },
+  } as unknown as D1Database;
+
+  return { db: wrapped, getTriggeredCount: () => triggered };
+}
+
+test('Atomic Registry Hardening: interleaved register vs revoke/uninstall/stale epoch/release/state & valid post-revocation plan', async () => {
+  const { db, raw } = createIsolatedSqliteD1();
+  const publisherKp = await generateEs256KeyPair();
+  const adapterKp = await generateEs256KeyPair();
+  const digestV1 = 'a'.repeat(64);
+  const digestV2 = 'b'.repeat(64);
+  const digestV3 = 'c'.repeat(64);
+  const instanceId = 'inst-atomic-01';
+
+  const makeSignedPair = async (opts: {
+    slug?: string;
+    version: string;
+    digest: string;
+    originHost: string;
+    planId: string;
+    installationEpoch: number;
+    approvedAt: number;
+  }) => {
+    const slug = opts.slug ?? 'sample-app';
+    const descJwt = await signReleaseDescriptor(
+      {
+        schemaVersion: '1.0.0',
+        releaseId: `rel_${slug}_${opts.version}`,
+        artifactType: 'app',
+        slug,
+        version: opts.version,
+        bundleSha256: opts.digest,
+        migrationsDigests: [{ id: '0001_init', sha256: opts.digest }],
+        assetIntegrityManifest: { 'remoteEntry.js': 'sha256-test' },
+        issuedAt: opts.approvedAt,
+        publisher: 'first-party',
+      },
+      'pub-k1',
+      publisherKp.privateKey
+    );
+    const planJwt = await signOperatorAdapterPlan(
+      {
+        schemaVersion: '1.0.0',
+        planId: opts.planId,
+        slug,
+        instanceId,
+        originHost: opts.originHost,
+        workerScriptId: `wb-app-${slug}`,
+        releaseDigest: opts.digest,
+        installationEpoch: opts.installationEpoch,
+        workersDevDisabled: true,
+        previewUrlsDisabled: true,
+        approvedBy: 'owner-1',
+        approvedAt: opts.approvedAt,
+      },
+      'adapter-k1',
+      adapterKp.privateKey
+    );
+    return { descJwt, planJwt };
+  };
+
+  // Baseline: stage, provision, and activate v1 at epoch 1
+  const { staged: s1 } = await stageAndProvisionApp({
+    db,
+    version: '1.0.0',
+    digest: digestV1,
+    instanceId,
+    originHost: 'app-sample-v1.example.com',
+    planId: 'plan_v1_init',
+    approvedAt: 1765010000,
+    publisherKp,
+    adapterKp,
+  });
+  assert.equal(s1.revocation_epoch, 1);
+  const act1 = await activateLocalInstallation(db, {
+    slug: 'sample-app',
+    expectedInstanceId: instanceId,
+    observedVersion: '1.0.0',
+    observedDigest: digestV1,
+    expectedRevocationEpoch: 1,
+  });
+  assert.equal(act1.ok, true);
+
+  // Stage v2 while active (epoch stays 1); prepare valid dual-signed v2 registration for epoch 1
+  await createOrStageLocalInstallation(db, {
+    slug: 'sample-app',
+    releaseId: 'rel_v2',
+    version: '2.0.0',
+    digest: digestV2,
+    manifestJson: JSON.stringify(makeSampleManifest()),
+    routesAllowlistJson: '{"public":[],"admin":[]}',
+    dependenciesJson: '{"required":[],"optional":[]}',
+    assetIntegrityJson: '{}',
+  });
+  const pairV2Epoch1 = await makeSignedPair({
+    version: '2.0.0',
+    digest: digestV2,
+    originHost: 'app-sample-v2.example.com',
+    planId: 'plan_v2_race_revoke',
+    installationEpoch: 1,
+    approvedAt: 1765010100,
+  });
+
+  // 1. Interleave REVOKE strictly between cryptographic prechecks and atomic INSERT/UPSERT
+  const rev1Iso = '2025-12-06T08:40:00.500Z';
+  const hookRevoke = withDeterministicInterleave(db, {
+    matchSql: /INSERT INTO wb_provisioned_hosts/i,
+    phase: 'run',
+    onBefore: async () => {
+      const r = await revokeProvisionedHost(db, { slug: 'sample-app', nowIso: rev1Iso });
+      assert.equal(r.ok, true);
+    },
+  });
+  const raceRevokeRes = await registerTrustedProvisionedHost(hookRevoke.db, {
+    signedDescriptorJwt: pairV2Epoch1.descJwt,
+    signedAdapterPlanJwt: pairV2Epoch1.planJwt,
+    expectedInstanceId: instanceId,
+    allowedZoneSuffix: 'example.com',
+    resolvePublisherKey: async (kid) => (kid === 'pub-k1' ? publisherKp.publicJwk : null),
+    resolveAdapterKey: async (kid) => (kid === 'adapter-k1' ? adapterKp.publicJwk : null),
+  });
+  assert.equal(hookRevoke.getTriggeredCount(), 1);
+  assert.equal(raceRevokeRes.ok, false);
+  if (!raceRevokeRes.ok) assert.equal(raceRevokeRes.code, 'STALE_PLAN_EPOCH');
+  // Verify persisted state & route resolution (revoked host NOT resurrected!)
+  const hostAfterRevokeRace = raw.prepare(`SELECT * FROM wb_provisioned_hosts WHERE slug = 'sample-app'`).get() as any;
+  assert.equal(hostAfterRevokeRace.status, 'revoked');
+  assert.equal(hostAfterRevokeRace.revoked_at, rev1Iso);
+  assert.equal(hostAfterRevokeRace.adapter_plan_id, 'plan_v1_init');
+  const instAfterRevokeRace = raw.prepare(`SELECT status, revocation_epoch FROM wb_local_installations WHERE slug = 'sample-app'`).get() as any;
+  assert.equal(instAfterRevokeRace.status, 'disabled');
+  assert.equal(instAfterRevokeRace.revocation_epoch, 2);
+  assert.equal(await resolveActiveRouteTarget(db, { slug: 'sample-app', expectedInstanceId: instanceId }), null);
+
+  // 2. Interleave UNINSTALL strictly between prechecks and atomic write (epoch 2 plan races uninstall -> epoch 3)
+  const rev1Sec = Math.floor(Date.parse(rev1Iso) / 1000);
+  const pairV2Epoch2 = await makeSignedPair({
+    version: '2.0.0',
+    digest: digestV2,
+    originHost: 'app-sample-v2.example.com',
+    planId: 'plan_v2_race_uninstall',
+    installationEpoch: 2,
+    approvedAt: rev1Sec + 20,
+  });
+  const unIso = '2025-12-06T08:45:00.000Z';
+  const hookUninstall = withDeterministicInterleave(db, {
+    matchSql: /INSERT INTO wb_provisioned_hosts/i,
+    phase: 'run',
+    onBefore: async () => {
+      const u = await uninstallLocalInstallationRetainData(db, 'sample-app', unIso);
+      assert.equal(u.ok, true);
+    },
+  });
+  const raceUninstallRes = await registerTrustedProvisionedHost(hookUninstall.db, {
+    signedDescriptorJwt: pairV2Epoch2.descJwt,
+    signedAdapterPlanJwt: pairV2Epoch2.planJwt,
+    expectedInstanceId: instanceId,
+    allowedZoneSuffix: 'example.com',
+    resolvePublisherKey: async (kid) => (kid === 'pub-k1' ? publisherKp.publicJwk : null),
+    resolveAdapterKey: async (kid) => (kid === 'adapter-k1' ? adapterKp.publicJwk : null),
+  });
+  assert.equal(hookUninstall.getTriggeredCount(), 1);
+  assert.equal(raceUninstallRes.ok, false);
+  if (!raceUninstallRes.ok) assert.equal(raceUninstallRes.code, 'INVALID_LIFECYCLE_STATE');
+  const hostAfterUnRace = raw.prepare(`SELECT status, adapter_plan_id, revoked_at FROM wb_provisioned_hosts WHERE slug = 'sample-app'`).get() as any;
+  assert.equal(hostAfterUnRace.status, 'revoked');
+  assert.equal(hostAfterUnRace.adapter_plan_id, 'plan_v1_init');
+  assert.equal(hostAfterUnRace.revoked_at, unIso);
+  const instAfterUnRace = raw.prepare(`SELECT status, revocation_epoch FROM wb_local_installations WHERE slug = 'sample-app'`).get() as any;
+  assert.equal(instAfterUnRace.status, 'uninstalled');
+  assert.equal(instAfterUnRace.revocation_epoch, 3);
+  assert.equal(await resolveActiveRouteTarget(db, { slug: 'sample-app', expectedInstanceId: instanceId }), null);
+
+  // 3. Reinstall (uninstalled -> installed_inactive, epoch 3 -> 4), then interleave STALE EPOCH bump (4 -> 5)
+  const reinstalled = await createOrStageLocalInstallation(db, {
+    slug: 'sample-app',
+    releaseId: 'rel_v2',
+    version: '2.0.0',
+    digest: digestV2,
+    manifestJson: JSON.stringify(makeSampleManifest()),
+    routesAllowlistJson: '{"public":[],"admin":[]}',
+    dependenciesJson: '{"required":[],"optional":[]}',
+    assetIntegrityJson: '{}',
+  });
+  assert.equal(reinstalled.status, 'installed_inactive');
+  assert.equal(reinstalled.revocation_epoch, 4);
+  assert.equal(reinstalled.observed_digest, null);
+
+  const unSec = Math.floor(Date.parse(unIso) / 1000);
+  const pairV2Epoch4 = await makeSignedPair({
+    version: '2.0.0',
+    digest: digestV2,
+    originHost: 'app-sample-v2.example.com',
+    planId: 'plan_v2_race_epoch',
+    installationEpoch: 4,
+    approvedAt: unSec + 30,
+  });
+  const hookEpoch = withDeterministicInterleave(db, {
+    matchSql: /INSERT INTO wb_provisioned_hosts/i,
+    phase: 'run',
+    onBefore: async () => {
+      const b = await bumpRevocationEpoch(db, { slug: 'sample-app', expectedCurrentEpoch: 4, nextEpoch: 5 });
+      assert.equal(b.ok, true);
+    },
+  });
+  const raceEpochRes = await registerTrustedProvisionedHost(hookEpoch.db, {
+    signedDescriptorJwt: pairV2Epoch4.descJwt,
+    signedAdapterPlanJwt: pairV2Epoch4.planJwt,
+    expectedInstanceId: instanceId,
+    allowedZoneSuffix: 'example.com',
+    resolvePublisherKey: async (kid) => (kid === 'pub-k1' ? publisherKp.publicJwk : null),
+    resolveAdapterKey: async (kid) => (kid === 'adapter-k1' ? adapterKp.publicJwk : null),
+  });
+  assert.equal(hookEpoch.getTriggeredCount(), 1);
+  assert.equal(raceEpochRes.ok, false);
+  if (!raceEpochRes.ok) assert.equal(raceEpochRes.code, 'STALE_PLAN_EPOCH');
+  assert.equal((raw.prepare(`SELECT status FROM wb_provisioned_hosts WHERE slug = 'sample-app'`).get() as any).status, 'revoked');
+  assert.equal(await resolveActiveRouteTarget(db, { slug: 'sample-app', expectedInstanceId: instanceId }), null);
+
+  // 4. Interleave STALE RELEASE (stage v3 right before v2 write at epoch 5)
+  const pairV2Epoch5 = await makeSignedPair({
+    version: '2.0.0',
+    digest: digestV2,
+    originHost: 'app-sample-v2.example.com',
+    planId: 'plan_v2_race_release',
+    installationEpoch: 5,
+    approvedAt: unSec + 40,
+  });
+  const hookRelease = withDeterministicInterleave(db, {
+    matchSql: /INSERT INTO wb_provisioned_hosts/i,
+    phase: 'run',
+    onBefore: async () => {
+      await createOrStageLocalInstallation(db, {
+        slug: 'sample-app',
+        releaseId: 'rel_v3',
+        version: '3.0.0',
+        digest: digestV3,
+        manifestJson: JSON.stringify(makeSampleManifest()),
+        routesAllowlistJson: '{"public":[],"admin":[]}',
+        dependenciesJson: '{"required":[],"optional":[]}',
+        assetIntegrityJson: '{}',
+      });
+    },
+  });
+  const raceReleaseRes = await registerTrustedProvisionedHost(hookRelease.db, {
+    signedDescriptorJwt: pairV2Epoch5.descJwt,
+    signedAdapterPlanJwt: pairV2Epoch5.planJwt,
+    expectedInstanceId: instanceId,
+    allowedZoneSuffix: 'example.com',
+    resolvePublisherKey: async (kid) => (kid === 'pub-k1' ? publisherKp.publicJwk : null),
+    resolveAdapterKey: async (kid) => (kid === 'adapter-k1' ? adapterKp.publicJwk : null),
+  });
+  assert.equal(hookRelease.getTriggeredCount(), 1);
+  assert.equal(raceReleaseRes.ok, false);
+  if (!raceReleaseRes.ok) assert.equal(raceReleaseRes.code, 'INSTALLATION_RELEASE_MISMATCH');
+  assert.equal((raw.prepare(`SELECT status FROM wb_provisioned_hosts WHERE slug = 'sample-app'`).get() as any).status, 'revoked');
+  assert.equal(await resolveActiveRouteTarget(db, { slug: 'sample-app', expectedInstanceId: instanceId }), null);
+
+  // 5. Interleave RECOVERY_REQUIRED state right before v3 write at epoch 5
+  const pairV3Epoch5 = await makeSignedPair({
+    version: '3.0.0',
+    digest: digestV3,
+    originHost: 'app-sample-v3.example.com',
+    planId: 'plan_v3_race_recovery',
+    installationEpoch: 5,
+    approvedAt: unSec + 50,
+  });
+  const hookRecovery = withDeterministicInterleave(db, {
+    matchSql: /INSERT INTO wb_provisioned_hosts/i,
+    phase: 'run',
+    onBefore: async () => {
+      const m = await markInstallationRecoveryRequired(db, 'sample-app');
+      assert.equal(m.ok, true);
+    },
+  });
+  const raceRecoveryRes = await registerTrustedProvisionedHost(hookRecovery.db, {
+    signedDescriptorJwt: pairV3Epoch5.descJwt,
+    signedAdapterPlanJwt: pairV3Epoch5.planJwt,
+    expectedInstanceId: instanceId,
+    allowedZoneSuffix: 'example.com',
+    resolvePublisherKey: async (kid) => (kid === 'pub-k1' ? publisherKp.publicJwk : null),
+    resolveAdapterKey: async (kid) => (kid === 'adapter-k1' ? adapterKp.publicJwk : null),
+  });
+  assert.equal(hookRecovery.getTriggeredCount(), 1);
+  assert.equal(raceRecoveryRes.ok, false);
+  if (!raceRecoveryRes.ok) assert.equal(raceRecoveryRes.code, 'INVALID_LIFECYCLE_STATE');
+  assert.equal((raw.prepare(`SELECT status, revocation_epoch FROM wb_local_installations WHERE slug = 'sample-app'`).get() as any).status, 'recovery_required');
+  assert.equal((raw.prepare(`SELECT status FROM wb_provisioned_hosts WHERE slug = 'sample-app'`).get() as any).status, 'revoked');
+  assert.equal(await resolveActiveRouteTarget(db, { slug: 'sample-app', expectedInstanceId: instanceId }), null);
+
+  // 6. Clean recovery lifecycle (uninstall -> reinstall epoch 8), reject pre-revocation timestamp, then accept VALID new signed plan after revocation!
+  const rev2Iso = '2025-12-06T09:00:00.500Z';
+  const un2 = await uninstallLocalInstallationRetainData(db, 'sample-app', rev2Iso);
+  assert.equal(un2.ok, true);
+  const restaged = await createOrStageLocalInstallation(db, {
+    slug: 'sample-app',
+    releaseId: 'rel_v3',
+    version: '3.0.0',
+    digest: digestV3,
+    manifestJson: JSON.stringify(makeSampleManifest()),
+    routesAllowlistJson: '{"public":[],"admin":[]}',
+    dependenciesJson: '{"required":[],"optional":[]}',
+    assetIntegrityJson: '{}',
+  });
+  assert.equal(restaged.status, 'installed_inactive');
+  const freshEpoch = restaged.revocation_epoch;
+  assert.ok(freshEpoch >= 8);
+
+  // Subsecond pre-revocation plan (same second, 500ms before rev2Iso) at matching freshEpoch MUST fail closed atomically
+  const rev2Sec = Math.floor(Date.parse(rev2Iso) / 1000);
+  const preRevokePair = await makeSignedPair({
+    version: '3.0.0',
+    digest: digestV3,
+    originHost: 'app-sample-v1.example.com', // same originHost as revoked row
+    planId: 'plan_v3_pre_revoke_subsec',
+    installationEpoch: freshEpoch,
+    approvedAt: rev2Sec,
+  });
+  const preRevokeRes = await registerTrustedProvisionedHost(db, {
+    signedDescriptorJwt: preRevokePair.descJwt,
+    signedAdapterPlanJwt: preRevokePair.planJwt,
+    expectedInstanceId: instanceId,
+    allowedZoneSuffix: 'example.com',
+    resolvePublisherKey: async (kid) => (kid === 'pub-k1' ? publisherKp.publicJwk : null),
+    resolveAdapterKey: async (kid) => (kid === 'adapter-k1' ? adapterKp.publicJwk : null),
+  });
+  assert.equal(preRevokeRes.ok, false);
+  if (!preRevokeRes.ok) assert.equal(preRevokeRes.code, 'STALE_PLAN_PRE_REVOCATION');
+  assert.equal((raw.prepare(`SELECT status FROM wb_provisioned_hosts WHERE slug = 'sample-app'`).get() as any).status, 'revoked');
+  assert.equal(await resolveActiveRouteTarget(db, { slug: 'sample-app', expectedInstanceId: instanceId }), null);
+
+  // Valid NEW signed plan after revocation (approvedAt > rev2Iso, new planId, matching freshEpoch) succeeds atomically!
+  const validPostRevokePair = await makeSignedPair({
+    version: '3.0.0',
+    digest: digestV3,
+    originHost: 'app-sample-v1.example.com', // exercises ON CONFLICT(origin_host) revival path
+    planId: 'plan_v3_valid_post_revoke',
+    installationEpoch: freshEpoch,
+    approvedAt: rev2Sec + 5,
+  });
+  const validPostRevokeRes = await registerTrustedProvisionedHost(db, {
+    signedDescriptorJwt: validPostRevokePair.descJwt,
+    signedAdapterPlanJwt: validPostRevokePair.planJwt,
+    expectedInstanceId: instanceId,
+    allowedZoneSuffix: 'example.com',
+    resolvePublisherKey: async (kid) => (kid === 'pub-k1' ? publisherKp.publicJwk : null),
+    resolveAdapterKey: async (kid) => (kid === 'adapter-k1' ? adapterKp.publicJwk : null),
+  });
+  assert.equal(validPostRevokeRes.ok, true);
+  if (validPostRevokeRes.ok) {
+    assert.equal(validPostRevokeRes.host.status, 'provisioned');
+    assert.equal(validPostRevokeRes.host.revoked_at, null);
+    assert.equal(validPostRevokeRes.host.release_digest, digestV3);
+    assert.equal(validPostRevokeRes.host.adapter_plan_id, 'plan_v3_valid_post_revoke');
+    assert.equal(validPostRevokeRes.liveProvisionVerification, 'NOT_VERIFIED');
+  }
+  // Persisted host is provisioned, but route MUST remain null until installation is activated!
+  assert.equal(await resolveActiveRouteTarget(db, { slug: 'sample-app', expectedInstanceId: instanceId }), null);
+
+  // Activate at freshEpoch -> route resolves cleanly with observedDigest === digestV3
+  const actV3 = await activateLocalInstallation(db, {
+    slug: 'sample-app',
+    expectedInstanceId: instanceId,
+    observedVersion: '3.0.0',
+    observedDigest: digestV3,
+    expectedRevocationEpoch: freshEpoch,
+    expectedCurrentStatus: 'installed_inactive',
+  });
+  assert.equal(actV3.ok, true);
+  const resolved = await resolveActiveRouteTarget(db, {
+    slug: 'sample-app',
+    expectedInstanceId: instanceId,
+    allowedZoneSuffix: 'example.com',
+  });
+  assert.ok(resolved);
+  assert.equal(resolved.originHost, 'app-sample-v1.example.com');
+  assert.equal(resolved.observedVersion, '3.0.0');
+  assert.equal(resolved.observedDigest, digestV3);
+  assert.equal(resolved.revocationEpoch, freshEpoch);
+});
+
+test('Atomic Registry Hardening: concurrent registration conflicts (same-slug & cross-slug), post-write race & stage CAS', async () => {
+  const { db, raw } = createIsolatedSqliteD1();
+  const publisherKp = await generateEs256KeyPair();
+  const adapterKp = await generateEs256KeyPair();
+  const instanceId = 'inst-race-02';
+  const digestA = '5'.repeat(64);
+  const digestB = '6'.repeat(64);
+  const digestC = '7'.repeat(64);
+
+  const signAppPair = async (opts: {
+    slug: string;
+    version: string;
+    digest: string;
+    originHost: string;
+    planId: string;
+    installationEpoch: number;
+    approvedAt: number;
+  }) => {
+    const descJwt = await signReleaseDescriptor(
+      {
+        schemaVersion: '1.0.0',
+        releaseId: `rel_${opts.slug}_${opts.version}`,
+        artifactType: 'app',
+        slug: opts.slug,
+        version: opts.version,
+        bundleSha256: opts.digest,
+        migrationsDigests: [{ id: '0001_init', sha256: opts.digest }],
+        assetIntegrityManifest: { 'remoteEntry.js': 'sha256-test' },
+        issuedAt: opts.approvedAt,
+        publisher: 'first-party',
+      },
+      'pub-k1',
+      publisherKp.privateKey
+    );
+    const planJwt = await signOperatorAdapterPlan(
+      {
+        schemaVersion: '1.0.0',
+        planId: opts.planId,
+        slug: opts.slug,
+        instanceId,
+        originHost: opts.originHost,
+        workerScriptId: `wb-app-${opts.slug}`,
+        releaseDigest: opts.digest,
+        installationEpoch: opts.installationEpoch,
+        workersDevDisabled: true,
+        previewUrlsDisabled: true,
+        approvedBy: 'owner-1',
+        approvedAt: opts.approvedAt,
+      },
+      'adapter-k1',
+      adapterKp.privateKey
+    );
+    return { descJwt, planJwt };
+  };
+
+  // 1. Same-slug concurrent registration conflict: Caller A and Caller B race for the same staged release of app-same
+  await createOrStageLocalInstallation(db, {
+    slug: 'app-same',
+    releaseId: 'rel_1',
+    version: '1.0.0',
+    digest: digestA,
+    manifestJson: JSON.stringify(makeSampleManifest()),
+    routesAllowlistJson: '{"public":[],"admin":[]}',
+    dependenciesJson: '{"required":[],"optional":[]}',
+    assetIntegrityJson: '{}',
+  });
+  const callerAPair = await signAppPair({
+    slug: 'app-same',
+    version: '1.0.0',
+    digest: digestA,
+    originHost: 'app-same-a.example.com',
+    planId: 'plan_same_a',
+    installationEpoch: 1,
+    approvedAt: 1765020000,
+  });
+  const callerBPair = await signAppPair({
+    slug: 'app-same',
+    version: '1.0.0',
+    digest: digestA,
+    originHost: 'app-same-b.example.com',
+    planId: 'plan_same_b',
+    installationEpoch: 1,
+    approvedAt: 1765020005,
+  });
+
+  let callerBResult: Awaited<ReturnType<typeof registerTrustedProvisionedHost>> | null = null;
+  const hookSameSlug = withDeterministicInterleave(db, {
+    matchSql: /INSERT INTO wb_provisioned_hosts/i,
+    phase: 'run',
+    onBefore: async () => {
+      callerBResult = await registerTrustedProvisionedHost(db, {
+        signedDescriptorJwt: callerBPair.descJwt,
+        signedAdapterPlanJwt: callerBPair.planJwt,
+        expectedInstanceId: instanceId,
+        allowedZoneSuffix: 'example.com',
+        resolvePublisherKey: async (kid) => (kid === 'pub-k1' ? publisherKp.publicJwk : null),
+        resolveAdapterKey: async (kid) => (kid === 'adapter-k1' ? adapterKp.publicJwk : null),
+      });
+    },
+  });
+
+  const callerAResult = await registerTrustedProvisionedHost(hookSameSlug.db, {
+    signedDescriptorJwt: callerAPair.descJwt,
+    signedAdapterPlanJwt: callerAPair.planJwt,
+    expectedInstanceId: instanceId,
+    allowedZoneSuffix: 'example.com',
+    resolvePublisherKey: async (kid) => (kid === 'pub-k1' ? publisherKp.publicJwk : null),
+    resolveAdapterKey: async (kid) => (kid === 'adapter-k1' ? adapterKp.publicJwk : null),
+  });
+
+  assert.equal(hookSameSlug.getTriggeredCount(), 1);
+  assert.ok(callerBResult && callerBResult.ok === true);
+  assert.equal(callerAResult.ok, false);
+  if (!callerAResult.ok) assert.equal(callerAResult.code, 'CONCURRENT_REGISTRATION_CONFLICT');
+  // Persisted row MUST remain Winner B (NOT clobbered by Loser A)
+  const persistedSame = raw.prepare(`SELECT origin_host, adapter_plan_id, status FROM wb_provisioned_hosts WHERE slug = 'app-same'`).get() as any;
+  assert.equal(persistedSame.origin_host, 'app-same-b.example.com');
+  assert.equal(persistedSame.adapter_plan_id, 'plan_same_b');
+  assert.equal(persistedSame.status, 'provisioned');
+
+  const actSame = await activateLocalInstallation(db, {
+    slug: 'app-same',
+    expectedInstanceId: instanceId,
+    observedVersion: '1.0.0',
+    observedDigest: digestA,
+    expectedRevocationEpoch: 1,
+  });
+  assert.equal(actSame.ok, true);
+  const routeSame = await resolveActiveRouteTarget(db, {
+    slug: 'app-same',
+    expectedInstanceId: instanceId,
+    allowedZoneSuffix: 'example.com',
+  });
+  assert.ok(routeSame);
+  assert.equal(routeSame.originHost, 'app-same-b.example.com');
+
+  // 2. Cross-slug origin_host ownership race: app-beta commits shared-domain.example.com right before app-alpha's write
+  await createOrStageLocalInstallation(db, {
+    slug: 'app-alpha',
+    releaseId: 'rel_a',
+    version: '1.0.0',
+    digest: digestA,
+    manifestJson: JSON.stringify(makeSampleManifest()),
+    routesAllowlistJson: '{"public":[],"admin":[]}',
+    dependenciesJson: '{"required":[],"optional":[]}',
+    assetIntegrityJson: '{}',
+  });
+  await createOrStageLocalInstallation(db, {
+    slug: 'app-beta',
+    releaseId: 'rel_b',
+    version: '1.0.0',
+    digest: digestB,
+    manifestJson: JSON.stringify(makeSampleManifest()),
+    routesAllowlistJson: '{"public":[],"admin":[]}',
+    dependenciesJson: '{"required":[],"optional":[]}',
+    assetIntegrityJson: '{}',
+  });
+  const alphaPair = await signAppPair({
+    slug: 'app-alpha',
+    version: '1.0.0',
+    digest: digestA,
+    originHost: 'shared-domain.example.com',
+    planId: 'plan_alpha_shared',
+    installationEpoch: 1,
+    approvedAt: 1765020100,
+  });
+  const betaPair = await signAppPair({
+    slug: 'app-beta',
+    version: '1.0.0',
+    digest: digestB,
+    originHost: 'shared-domain.example.com',
+    planId: 'plan_beta_shared',
+    installationEpoch: 1,
+    approvedAt: 1765020101,
+  });
+
+  let betaRes: Awaited<ReturnType<typeof registerTrustedProvisionedHost>> | null = null;
+  const hookCrossSlug = withDeterministicInterleave(db, {
+    matchSql: /INSERT INTO wb_provisioned_hosts/i,
+    phase: 'run',
+    onBefore: async () => {
+      betaRes = await registerTrustedProvisionedHost(db, {
+        signedDescriptorJwt: betaPair.descJwt,
+        signedAdapterPlanJwt: betaPair.planJwt,
+        expectedInstanceId: instanceId,
+        allowedZoneSuffix: 'example.com',
+        resolvePublisherKey: async (kid) => (kid === 'pub-k1' ? publisherKp.publicJwk : null),
+        resolveAdapterKey: async (kid) => (kid === 'adapter-k1' ? adapterKp.publicJwk : null),
+      });
+    },
+  });
+  const alphaRes = await registerTrustedProvisionedHost(hookCrossSlug.db, {
+    signedDescriptorJwt: alphaPair.descJwt,
+    signedAdapterPlanJwt: alphaPair.planJwt,
+    expectedInstanceId: instanceId,
+    allowedZoneSuffix: 'example.com',
+    resolvePublisherKey: async (kid) => (kid === 'pub-k1' ? publisherKp.publicJwk : null),
+    resolveAdapterKey: async (kid) => (kid === 'adapter-k1' ? adapterKp.publicJwk : null),
+  });
+  assert.equal(hookCrossSlug.getTriggeredCount(), 1);
+  assert.ok(betaRes && betaRes.ok === true);
+  assert.equal(alphaRes.ok, false);
+  if (!alphaRes.ok) assert.equal(alphaRes.code, 'ORIGIN_HOST_CONFLICT');
+  const sharedOwner = raw.prepare(`SELECT slug, adapter_plan_id FROM wb_provisioned_hosts WHERE origin_host = 'shared-domain.example.com'`).get() as any;
+  assert.equal(sharedOwner.slug, 'app-beta');
+  assert.equal(sharedOwner.adapter_plan_id, 'plan_beta_shared');
+  assert.equal(raw.prepare(`SELECT * FROM wb_provisioned_hosts WHERE slug = 'app-alpha'`).get() ?? null, null);
+  assert.equal(await resolveActiveRouteTarget(db, { slug: 'app-alpha', expectedInstanceId: instanceId }), null);
+
+  // 3. Post-write race: revoke fires right before post-write verification SELECT -> fails closed (never returns false ok: true)
+  await createOrStageLocalInstallation(db, {
+    slug: 'app-gamma',
+    releaseId: 'rel_g',
+    version: '1.0.0',
+    digest: digestC,
+    manifestJson: JSON.stringify(makeSampleManifest()),
+    routesAllowlistJson: '{"public":[],"admin":[]}',
+    dependenciesJson: '{"required":[],"optional":[]}',
+    assetIntegrityJson: '{}',
+  });
+  const gammaPair = await signAppPair({
+    slug: 'app-gamma',
+    version: '1.0.0',
+    digest: digestC,
+    originHost: 'app-gamma.example.com',
+    planId: 'plan_gamma_post_race',
+    installationEpoch: 1,
+    approvedAt: 1765020200,
+  });
+  const hookPostRead = withDeterministicInterleave(db, {
+    matchSql: /FROM wb_provisioned_hosts h\s+INNER JOIN wb_local_installations i/i,
+    phase: 'first',
+    onBefore: async () => {
+      const r = await revokeProvisionedHost(db, { slug: 'app-gamma', nowIso: '2025-12-06T10:00:00.000Z' });
+      assert.equal(r.ok, true);
+    },
+  });
+  const gammaRes = await registerTrustedProvisionedHost(hookPostRead.db, {
+    signedDescriptorJwt: gammaPair.descJwt,
+    signedAdapterPlanJwt: gammaPair.planJwt,
+    expectedInstanceId: instanceId,
+    allowedZoneSuffix: 'example.com',
+    resolvePublisherKey: async (kid) => (kid === 'pub-k1' ? publisherKp.publicJwk : null),
+    resolveAdapterKey: async (kid) => (kid === 'adapter-k1' ? adapterKp.publicJwk : null),
+  });
+  assert.equal(hookPostRead.getTriggeredCount(), 1);
+  assert.equal(gammaRes.ok, false);
+  if (!gammaRes.ok) assert.equal(gammaRes.code, 'POST_WRITE_VERIFICATION_FAILED');
+  assert.equal((raw.prepare(`SELECT status FROM wb_provisioned_hosts WHERE slug = 'app-gamma'`).get() as any).status, 'revoked');
+  assert.equal(await resolveActiveRouteTarget(db, { slug: 'app-gamma', expectedInstanceId: instanceId }), null);
+
+  // 4. Related CAS audit in createOrStageLocalInstallation & markInstallationRecoveryRequired:
+  //    a) Interleaving uninstall right before createOrStageLocalInstallation on active app-same atomically runs reinstall path (bumps epoch, clears observed_*)
+  const hookStageVsUninstall = withDeterministicInterleave(db, {
+    phase: 'batch',
+    onBefore: async () => {
+      const u = await uninstallLocalInstallationRetainData(db, 'app-same', '2025-12-06T10:05:00.000Z');
+      assert.equal(u.ok, true);
+    },
+  });
+  const stagedAfterInterleavedUninstall = await createOrStageLocalInstallation(hookStageVsUninstall.db, {
+    slug: 'app-same',
+    releaseId: 'rel_2',
+    version: '2.0.0',
+    digest: digestB,
+    manifestJson: JSON.stringify(makeSampleManifest()),
+    routesAllowlistJson: '{"public":[],"admin":[]}',
+    dependenciesJson: '{"required":[],"optional":[]}',
+    assetIntegrityJson: '{}',
+  });
+  assert.equal(hookStageVsUninstall.getTriggeredCount(), 1);
+  assert.equal(stagedAfterInterleavedUninstall.status, 'installed_inactive');
+  assert.equal(stagedAfterInterleavedUninstall.revocation_epoch, 3); // 1 -> 2 (uninstall) -> 3 (reinstall)
+  assert.equal(stagedAfterInterleavedUninstall.observed_version, null);
+  assert.equal(stagedAfterInterleavedUninstall.observed_digest, null);
+  assert.equal(await resolveActiveRouteTarget(db, { slug: 'app-same', expectedInstanceId: instanceId }), null);
+
+  //    b) Staging over recovery_required MUST fail closed
+  const recRes = await markInstallationRecoveryRequired(db, 'app-same');
+  assert.equal(recRes.ok, true);
+  await assert.rejects(
+    () =>
+      createOrStageLocalInstallation(db, {
+        slug: 'app-same',
+        releaseId: 'rel_3',
+        version: '3.0.0',
+        digest: digestC,
+        manifestJson: JSON.stringify(makeSampleManifest()),
+        routesAllowlistJson: '{"public":[],"admin":[]}',
+        dependenciesJson: '{"required":[],"optional":[]}',
+        assetIntegrityJson: '{}',
+      }),
+    /Cannot stage installation/
+  );
+
+  //    c) markInstallationRecoveryRequired MUST NOT mutate an uninstalled tombstone
+  const unSame = await uninstallLocalInstallationRetainData(db, 'app-same', '2025-12-06T10:10:00.000Z');
+  assert.equal(unSame.ok, true);
+  const recAfterUn = await markInstallationRecoveryRequired(db, 'app-same');
+  assert.equal(recAfterUn.ok, false);
+  assert.equal((raw.prepare(`SELECT status FROM wb_local_installations WHERE slug = 'app-same'`).get() as any).status, 'uninstalled');
+});
