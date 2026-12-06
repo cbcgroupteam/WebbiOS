@@ -1149,6 +1149,7 @@ export async function resolveActiveRouteTarget(
   observedVersion: string;
   observedDigest: string;
   revocationEpoch: number;
+  manifestJson: string;
   routesAllowlistJson: string;
   dependenciesJson: string;
 } | null> {
@@ -1166,6 +1167,7 @@ export async function resolveActiveRouteTarget(
          i.observed_version AS observedVersion,
          i.observed_digest AS observedDigest,
          i.revocation_epoch AS revocationEpoch,
+         i.manifest_json AS manifestJson,
          i.routes_allowlist_json AS routesAllowlistJson,
          i.dependencies_json AS dependenciesJson
        FROM wb_local_installations i
@@ -1191,11 +1193,13 @@ export async function resolveActiveRouteTarget(
     observedVersion: string;
     observedDigest: string;
     revocationEpoch: number;
+    manifestJson: string;
     routesAllowlistJson: string;
     dependenciesJson: string;
   } | null;
 
   if (!row) return null;
+  if (!row.manifestJson?.trim() || !row.routesAllowlistJson?.trim()) return null;
   const hostCheck = isValidProvisionedOriginHost(row.originHost, params.allowedZoneSuffix);
   if (!hostCheck.ok) return null;
 

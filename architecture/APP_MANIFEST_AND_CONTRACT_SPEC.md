@@ -146,3 +146,84 @@ Before any package is accepted into a release registry or installation plan, val
 - **Idempotent Mutations:** Every state-changing inter-app command must require and enforce an `Idempotency-Key` header.
 - **Explicit Event/Outbox Usage:** Asynchronous queues or outbox patterns are introduced only where business workflows require decoupling; distributed cross-D1 ACID transactions are **not** assumed.
 - **Contract Testing & Compatibility:** Non-breaking additions stay within the same major contract version (`v1`); breaking changes require a new major version (`v2`) and explicit migration planning.
+
+---
+
+## 7. Proposed Breaking Contract Amendment — Source Manifest Schema `v2.0.0` (`DRAFT — NOT OFFICIAL`)
+
+> **DRAFT STATUS — NOT OFFICIAL:** This section specifies **Proposed Source Manifest Schema `v2.0.0` (`DRAFT`)** for Generic App Gateway (`WP-P2-02A`). It is a **breaking contract** (NOT a backward-compatible patch to `v1.0.0`) and is **not yet ratified as `OFFICIAL`**.
+> - **`v1.0.0` (`Sections 1–6` above) remains the current `OFFICIAL — EFFECTIVE` specification** for historical/pre-gateway baseline artifacts.
+> - **No Implicit Migration or Scope Inference:** Core and validators must **never** auto-convert `v1.0.0` manifests to `v2.0.0`, must **never** infer missing route scopes, and must **never** mutate already-signed Release Descriptors or legacy records.
+> - **Gateway v2 Eligibility (Fail-Closed):** Installations carrying `schemaVersion: "1.0.0"` or any unknown `schemaVersion` are **ineligible for Generic Gateway v2** and **fail closed** at the Generic Gateway boundary. Legacy routes outside Generic Gateway (`/v1/admin/crm/*`, `/v1/public/wiki-*`, `/v1/public/settings`, `/v1/admin/*`) remain unaffected.
+> - **Unchanged Adjacent Contracts:** Layer 2A Signed Release Descriptor (`wb-release-descriptor+jwt`, `schemaVersion: "1.0.0"`) and Canonical Foundation Delegation JWT (`wb-delegation+jwt` — `iss`, `aud`, `inst`, `caller_service`, `auth_ctx`, `sub`, `scope`, `epoch`, `iat`, `exp`, `jti`) remain **unchanged**.
+
+### 7.1. Normative Route Policy Schema (`backend.routes` & `routes_allowlist_json`)
+
+In `schemaVersion: "2.0.0"`, `backend.routes` and the synced Local Registry column `wb_local_installations.routes_allowlist_json` replace untyped/wildcard route entries with strict, explicit route authorization entries:
+
+```ts
+type GatewayAdminHttpMethod = 'GET' | 'HEAD' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+type GatewayPublicHttpMethod = 'GET' | 'HEAD';
+
+interface ManifestRoutePolicyV2 {
+  method: GatewayAdminHttpMethod;   // Explicit HTTP method ONLY; "*" is FORBIDDEN
+  path: string;                     // Canonical origin-form route pattern
+  requiredScopes: string[];         // Non-empty explicit scopes declared in manifest.permissions[].slug
+}
+
+interface ManifestPublicRoutePolicyV2 {
+  method: GatewayPublicHttpMethod;  // Strictly GET or HEAD ONLY (no public mutations)
+  path: string;                     // Canonical origin-form route pattern
+  requiredScopes: string[];         // Non-empty explicit <slug>.public.* scopes in manifest.permissions[].slug
+}
+```
+
+### 7.2. Fail-Closed Validation & Runtime Matching Rules (`v2.0.0 DRAFT`)
+
+1. **Explicit HTTP Method Allowlist (No Wildcard Method, No Implicit `HEAD` Fallback):**
+   - `admin` routes allow only `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`.
+   - `public` routes allow only `GET` and `HEAD` (mutations on `/v1/public/apps/:slug/*` are forbidden fail-closed).
+   - Wildcard `"method": "*"` is **rejected fail-closed** in both validator and runtime Gateway.
+   - `HEAD` is **not** implicitly satisfied by a `GET` rule; an App must declare `HEAD` explicitly if it serves `HEAD`.
+2. **Mandatory Non-Empty `requiredScopes` Bound to `manifest.permissions`:**
+   - Every route entry must declare `requiredScopes` with `length >= 1` unique, non-wildcard tokens matching `^[a-z][a-z0-9-]{1,31}\.[a-z0-9._-]{1,96}$`.
+   - Every scope in `requiredScopes` must exist in `manifest.permissions[].slug` and belong to the App's own `<slug>.` namespace.
+   - Every scope in `routes.public[].requiredScopes` must start with `<slug>.public.` (never admin/write scopes), aligning directly with `createAnonymousPublicPrincipal()` in the Foundation JWT Contract.
+3. **Unified Canonical Path Pattern Grammar (Shared by Validator, Matcher & Forwarding):**
+   - Must start with a single `/` (origin-form); no whitespace/control chars, `//`, `\`, `?`, `#`, `.` / `..` segments, or percent-encoded delimiters/dots (`%2e`, `%2f`, `%5c`, `%00`); no trailing `/` except exact `"/"`.
+   - Each segment must be either:
+     - a literal segment (`^[a-zA-Z0-9._-]+$`, never `.` or `..`),
+     - a single-segment named parameter `:<name>` (`^:[a-zA-Z][a-zA-Z0-9_]{0,31}$`), or
+     - a terminal multi-segment wildcard `*` permitted **only** as the final segment (`/*`, matching one or more concrete segments; e.g., `/v1/items` and `/v1/items/*` are disjoint).
+4. **Overlapping / Ambiguous Route Rejection:**
+   - Within the same `(group: public | admin, method)`, any two patterns capable of matching the same concrete request pathname (e.g., `/v1/items/:id` vs `/v1/items/export`, `/v1/items/:id` vs `/v1/items/*`, or duplicate routes) must be **rejected fail-closed** so route authorization is deterministic and unambiguous.
+5. **All-Required-Scopes & Least-Privilege Delegation:**
+   - On authenticated `/v1/apps/:slug/*`, Core computes the caller's authoritative effective scopes intersected with `manifest.permissions[].slug` (`owner` receives explicit declared non-wildcard manifest permissions only; API keys never expand `*` wildcards).
+   - Authorization succeeds **only** if **every** scope in `matchedRoute.requiredScopes` is present in the caller's effective scopes (a merely non-empty caller scope set is **insufficient**).
+   - Core mints the short-lived ES256 Delegation JWT (`TTL` default `45s`, max `60s`) with `scope = matchedRoute.requiredScopes` (least privilege), `iss` bound to Core Instance, `aud` set to the exact provisioned hostname from `wb_provisioned_hosts`, carried in `X-WebbiOS-Delegation`.
+6. **Registry Consistency Check:**
+   - At runtime, Gateway reads `manifest_json` and `routes_allowlist_json` together with `observed_version`, `observed_digest`, `revocation_epoch`, and `origin_host` from the single atomic active-route JOIN. Any missing/malformed manifest, `schemaVersion !== "2.0.0"`, mismatch against `slug`/`observed_version`, or drift between `manifest_json.backend.routes` and `routes_allowlist_json` fails closed.
+
+### 7.3. Illustrative `backend.routes` Snippet (`v2.0.0 — DRAFT`)
+
+```json
+{
+  "schemaVersion": "2.0.0",
+  "backend": {
+    "workerEntry": "api/dist/index.js",
+    "transportCapabilities": ["https-custom-domain"],
+    "readinessPath": "/_internal/ready",
+    "routes": {
+      "public": [
+        { "method": "GET", "path": "/v1/public/catalog", "requiredScopes": ["sample-app.public.read"] }
+      ],
+      "admin": [
+        { "method": "GET", "path": "/v1/items", "requiredScopes": ["sample-app.items.read"] },
+        { "method": "GET", "path": "/v1/items/:id", "requiredScopes": ["sample-app.items.read"] },
+        { "method": "POST", "path": "/v1/items", "requiredScopes": ["sample-app.items.write"] },
+        { "method": "DELETE", "path": "/v1/items/:id", "requiredScopes": ["sample-app.items.write"] }
+      ]
+    }
+  }
+}
+```
