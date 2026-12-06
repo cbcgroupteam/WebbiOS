@@ -4,8 +4,8 @@
     <source media="(prefers-color-scheme: light)" srcset="./.github/assets/logo-light.png">
     <img alt="WebbiOS Logo" src="./.github/assets/logo-light.png" height="80" style="margin-bottom: 20px;">
   </picture>
-  <p><strong>WebbiOS | Open-Source Development Platform on Cloudflare</strong></p>
-  <p>A complete, ready-to-use platform for building websites, applications, and internal management systems on Cloudflare's edge network. Built by CBC GROUP, shared with the community.</p>
+  <p><strong>WebbiOS | Next-Gen Business Growth Platform</strong></p>
+  <p>Build websites, apps, and business systems with a modular, Cloudflare-native platform. Open-source Core, full ownership, and Free-first by design.</p>
 
   *Read this in other languages: [Tiếng Việt](README.vi.md).*
 
@@ -20,35 +20,34 @@
 
 ## 🚀 Overview
 
-**WebbiOS is a complete, production-ready development platform built and operated internally at CBC GROUP.**
+**WebbiOS** is a **Next-Gen Business Growth Platform** created by **CBC GROUP** — a Free-first, Cloudflare-native, modular development platform for building websites, apps, CRM, ERP, and internal business systems with full ownership of your source code and data.
 
-Born from real-world engineering and infrastructure needs at CBC GROUP, WebbiOS was developed to power our entire internal and product ecosystem — from our corporate website (`cbcgroup.vn`) and e-commerce storefront (`coolmom.vn`), to mobile app backends, internal CRMs, marketing automation, and complex ERP systems. From day one, our engineering standards were strict: maximum performance, effortless scalability, strong security, and full ownership of both source code and data — all while keeping infrastructure costs as close to zero as possible.
+This repository hosts **WebbiOS Core** (`cbcgroupteam/WebbiOS`), the open-source (**AGPLv3**) kernel and shared platform foundation. WebbiOS Core is evolving incrementally from its current **As-Built** codebase toward the modular **Target Architecture** documented under [`architecture/`](architecture/CORE_ARCHITECTURE.md).
 
-After evaluating numerous commercial SaaS products and open-source alternatives, we found a persistent gap: capable solutions were prohibitively expensive, while affordable options lacked flexibility and scalability. Discovering Cloudflare's serverless edge ecosystem (Workers, D1, R2, KV, Queues, AI, and Cache API) gave us the ideal foundation to solve these challenges cleanly and sustainably.
+> **Open-Source Boundary:** **WebbiOS Core** is open source under **AGPLv3**. Independent Apps, Themes, and external ecosystem modules may use separate licenses.
 
-Built 100% on Cloudflare's infrastructure, WebbiOS has proven itself in daily production at CBC GROUP — removing the burden of server operations, optimizing costs, and letting our engineering team focus completely on building great products and serving customers.
+## 🏗️ Architecture (`As-Built` vs `Target`)
 
-**Today, WebbiOS is a complete codebase that anyone can freely clone, deploy, and use right away.** We are open-sourcing WebbiOS to give back to the developer community, spread positive values, and invite developers everywhere to join us in building and refining an optimal open-source platform on Cloudflare.
+WebbiOS Core is organized as a **Monorepo** (`pnpm` + `Turborepo`) separating Core platform primitives from independent Apps and framework-agnostic Themes.
 
-## 🏗️ Architecture
+> **Target Architecture Specifications (`v1.1.0` Baseline):**
+> Public technical specifications live in [`architecture/`](architecture/CORE_ARCHITECTURE.md) and [`AGENTS.md`](AGENTS.md). Individual documents carry their own effective revisions:
+> - **`v1.1.0`:** [`CORE_ARCHITECTURE.md`](architecture/CORE_ARCHITECTURE.md), [`APP_RUNTIME_GATEWAY_AND_TRANSPORT.md`](architecture/APP_RUNTIME_GATEWAY_AND_TRANSPORT.md), [`CORE_UPDATE_AND_LIFECYCLE_SPEC.md`](architecture/CORE_UPDATE_AND_LIFECYCLE_SPEC.md)
+> - **`v1.0.0`:** [`APP_MANIFEST_AND_CONTRACT_SPEC.md`](architecture/APP_MANIFEST_AND_CONTRACT_SPEC.md), [`AUTH_RBAC_AND_DATA_ISOLATION.md`](architecture/AUTH_RBAC_AND_DATA_ISOLATION.md), [`AGENTS.md`](AGENTS.md)
+>
+> Specifications in `architecture/` define the **Target** modular architecture and do **not** claim current codebase compliance or production readiness.
 
-WebbiOS is architected as a **Monorepo** (managed by `pnpm` and `Turborepo`) separating the Core Kernel from independent Apps and framework-agnostic Themes.
-
-> **As-Built vs Target Architecture (`v1.0.0 — OFFICIAL — EFFECTIVE`):**
-> Detailed Core technical specifications live in [`architecture/CORE_ARCHITECTURE.md`](architecture/CORE_ARCHITECTURE.md) (plus [`AGENTS.md`](AGENTS.md)). Note that `architecture/` describes the **Target** modular architecture (`v1.0.0`, effective `05/12/2026`); items under `architecture/` are directional specifications and are **not** yet fully implemented in the current codebase.
-
-### Core Layers (`As-Built` Packages)
-1. **Core Kernel (Layer 1)**: The central nervous system of WebbiOS.
-   - **`@webbios/api`**: A Cloudflare Worker built with [Hono](https://hono.dev/) handling routing, authentication, RBAC, and core platform APIs.
-   - **`@webbios/db`**: Database ORM layer powered by [Drizzle ORM](https://orm.drizzle.team/), interacting natively with Cloudflare D1.
-2. **Dashboard, SDK & Shared UI**:
-   - **`@webbios/dashboard`**: A Micro-Frontend host dashboard built with Vite, React, and Tailwind CSS.
-   - **`@webbios/ui`**: Internal UI components for the dashboard.
-   - **`@webbios/sdk`**: Strongly typed TypeScript SDK and middlewares to interact with WebbiOS core services.
-   - **`@webbios/cli`**: Developer packaging and CLI utilities.
-3. **Legacy Storefront Components (Preserved for Active Site Continuity)**:
-   - **`@webbios/storefront-engine`**: Legacy React 19 Server Streaming edge renderer (`renderToReadableStream`) for JSON-driven themes.
-   - **`@webbios/storefront-ui`**: Legacy storefront section components *(new public sites target independent API-only frontends such as Astro on Cloudflare Pages; legacy components remain preserved while existing sites depend on them)*.
+### Core Packages (`As-Built`)
+1. **Core Kernel**:
+   - **`@webbios/api`** (`apps/api`): Cloudflare Worker built with [Hono](https://hono.dev/) for core routing, authentication, RBAC, and platform APIs.
+   - **`@webbios/db`** (`packages/db`): Database schema and ORM layer powered by [Drizzle ORM](https://orm.drizzle.team/) for Cloudflare D1.
+2. **Dashboard, SDK & Shared Tooling**:
+   - **`@webbios/dashboard`** (`apps/dashboard`): Micro-Frontend host admin shell built with Vite, React, and Tailwind CSS.
+   - **`@webbios/ui`** (`packages/ui`): Shared UI components for the Dashboard.
+   - **`@webbios/sdk`** (`packages/sdk`): TypeScript SDK and middlewares for interacting with WebbiOS Core services.
+   - **`@webbios/cli`** (`packages/cli`): Developer CLI and packaging utilities.
+3. **Legacy Storefront Packages (Preserved for Active Site Continuity)**:
+   - **`webbios-storefront-engine`** (`apps/storefront-engine`) & **`@webbios/storefront-ui`** (`packages/storefront-ui`): Legacy React Server Streaming storefront packages retained while dependent sites migrate to independent, framework-agnostic frontends.
 
 ### Technologies
 - **Compute**: Cloudflare Workers (and Cloudflare Pages for independent frontends)
@@ -58,52 +57,37 @@ WebbiOS is architected as a **Monorepo** (managed by `pnpm` and `Turborepo`) sep
 - **Frameworks**: React 19, Vite, Hono, Tailwind CSS
 - **Tooling**: TypeScript, pnpm, Turborepo
 
-## 💎 The Platform
+## 💎 Four Product Pillars
 
-Built for Cloudflare Edge with four modular pillars:
+WebbiOS is structured around four independent pillars:
 
-1. **The Kernel API**: Headless API gateway and Core registry running on Cloudflare Edge with D1 and KV Cache.
-2. **Universal Dashboard**: Admin host shell with RBAC, Custom Domains, App/Theme management, and update workflows.
-3. **Themes (Independent & API-Only)**: Independent presentation frontends (such as Astro on Cloudflare Pages) consuming versioned APIs, managed via a minimal Theme Manager *(replacing monolithic visual Theme Builder direction; legacy JSON storefront engine retained only for active site continuity)*.
-4. **Apps (Independent Modules)**: Micro-Frontend UI modules paired with independent App Workers and isolated D1 databases (target specification in [`architecture/APP_MANIFEST_AND_CONTRACT_SPEC.md`](architecture/APP_MANIFEST_AND_CONTRACT_SPEC.md)).
+1. **The Kernel API** — *One API. Every capability.* A single API entry point per instance providing fail-closed authentication, RBAC, local registry, and capability-scoped routing to installed and authorized Apps *(target architecture)*.
+2. **Universal Dashboard** — *One dashboard. Complete control.* Centralized admin host shell for Identity/RBAC, File Manager, App Manager, Theme Manager, and Core Update *(target scope)*.
+3. **Themes** — *Complete frontend freedom.* Build with your preferred framework, deploy independently (e.g., Cloudflare Pages), and connect to WebbiOS through a unified API.
+4. **Apps** — *Extend without limits to your imagination.* Independent business modules pairing isolated App Workers, Micro-Frontends, and dedicated D1 databases when stateful *(target specification in [`architecture/APP_MANIFEST_AND_CONTRACT_SPEC.md`](architecture/APP_MANIFEST_AND_CONTRACT_SPEC.md))*.
 
-## ✨ Key Features
+## ✨ Architectural Principles & Capabilities
 
-### Core Platform & Security
-- **Role-Based Access Control**: Granular role and permission management.
-- **Custom Domains & SSL**: Edge domain mapping with TLS provisioning.
-- **API Keys Management**: Generate and manage hashed API keys for integrations.
-- **Core & App Update Workflows**: Versioned update management UI and release metadata *(signed immutable release lifecycle target specified in [`architecture/CORE_UPDATE_AND_LIFECYCLE_SPEC.md`](architecture/CORE_UPDATE_AND_LIFECYCLE_SPEC.md))*.
-- **Global Edge Network**: Runs across Cloudflare's global edge network.
-- **Auto-Scaling**: Serverless Worker execution without manual VM scaling.
+- **Open Source (Core)** — *Own your platform. Own your data.* WebbiOS Core is open source under AGPLv3.
+- **Edge Native** — *Built for the Cloudflare Edge.* Designed for Cloudflare Workers, D1, R2, KV, and Pages.
+- **Free-first** — *Start lean. Scale as you grow.* Designed to run well on Cloudflare Free and scale predictably to Workers Paid according to Cloudflare's published limits and pricing.
+- **Extend Everything** — *Build beyond the Core.* Keep domain business logic in independent Apps without modifying Core.
+- **Security & Data Isolation (Target)** — Fail-closed authentication, deny-by-default RBAC, and strict per-App D1 data ownership ([`architecture/AUTH_RBAC_AND_DATA_ISOLATION.md`](architecture/AUTH_RBAC_AND_DATA_ISOLATION.md)).
+- **Version Integrity (Target)** — SemVer 2.0.0 with immutable release descriptors and controlled update lifecycles ([`architecture/CORE_UPDATE_AND_LIFECYCLE_SPEC.md`](architecture/CORE_UPDATE_AND_LIFECYCLE_SPEC.md)).
 
-### Developer Experience
-- **Serverless Database**: Powered by Cloudflare D1 (SQLite).
-- **Edge Native Logic**: Run TypeScript logic directly on Cloudflare Workers.
-- **Real-time Webhooks**: Subscribe to system events for external integrations.
-- **Micro-Frontends**: Load independent app modules into the dashboard host.
-- **Multi-Tier Caching**: Caching support utilizing KV, Memory, and Edge Cache API.
-- **Cloudflare Bindings**: Native integration with R2 storage, Queues, Workers AI, and Vectorize.
-
-### Content & Management
-- **API-First Headless Delivery**: Decoupled APIs allowing independent websites, apps, and external clients to consume backend services.
-- **Built-in Content & Media Management**: Manage pages, media assets, and system settings from the Dashboard.
-- **App/Theme Manager**: Manage installed apps and theme inventory from the control panel.
-- **Global Multi-Language**: Internationalization (i18n) covering Dashboard, Apps, and Settings across 11+ languages.
-
-## 📦 Getting Started
+## 📦 Getting Started (Local Development)
 
 ### Prerequisites
-- Node.js (v20+)
-- pnpm (v9+)
-- A Cloudflare account
+- Node.js (`v20+`)
+- pnpm (`v9+`)
+- A Cloudflare account (for local Wrangler / Cloudflare development)
 
-### Installation
+### Local Setup
 
 1. **Clone the repository:**
    ```bash
-   git clone https://github.com/cbcgroupteam/webbios.git
-   cd webbios
+   git clone https://github.com/cbcgroupteam/WebbiOS.git
+   cd WebbiOS
    ```
 
 2. **Install dependencies:**
@@ -111,19 +95,19 @@ Built for Cloudflare Edge with four modular pillars:
    pnpm install
    ```
 
-3. **Configure Environment:**
-   Copy `.env.example` to `.env.dev` and fill in your Cloudflare credentials.
+3. **Configure environment:**
+   Copy `.env.example` to `.env.dev` and configure the required local variables.
 
-4. **Run Locally:**
+4. **Start local development:**
    ```bash
    pnpm run dev
    ```
 
-Check the [Documentation](https://docs.webbios.dev) and the target architecture specifications under [`architecture/`](architecture/CORE_ARCHITECTURE.md) (`v1.0.0 — OFFICIAL — EFFECTIVE`) for technical details.
+See the [Documentation](https://docs.webbios.dev/) and the public target architecture specifications under [`architecture/`](architecture/CORE_ARCHITECTURE.md) for technical details.
 
 ## 🤝 Contributing
 
-We welcome contributions from the community! Whether you want to fix a bug, improve documentation, or build a new feature, please check our [GitHub Issues](https://github.com/cbcgroupteam/webbios/issues) or create a Pull Request.
+We welcome contributions from the community! Feel free to open an issue on [GitHub Issues](https://github.com/cbcgroupteam/WebbiOS/issues) or submit a Pull Request.
 
 1. Fork the repository
 2. Create a new branch (`git checkout -b feature/amazing-feature`)
@@ -133,4 +117,4 @@ We welcome contributions from the community! Whether you want to fix a bug, impr
 
 ## 📄 License
 
-WebbiOS is open-source software licensed under the **AGPLv3**. See the `LICENSE` file for more details.
+**WebbiOS Core** (`cbcgroupteam/WebbiOS`) is open-source software licensed under the **AGPLv3**. See the [`LICENSE`](LICENSE) file for full details.
