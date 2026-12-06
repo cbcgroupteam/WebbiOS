@@ -16,6 +16,7 @@ type Bindings = {
   GATEWAY_ALLOWED_ZONE_SUFFIX?: string
   GATEWAY_REQUEST_TIMEOUT_MS?: string
   PRIVATE_STORAGE?: R2Bucket
+  RELEASE_PUBLISHER_JWKS_JSON?: string
 }
 
 const DEFAULT_ALLOWED_ORIGINS = [
@@ -101,6 +102,7 @@ import backupApp from './routes/admin/backup'
 import cloudflareApp from './routes/admin/cloudflare'
 import aiApp from './routes/admin/ai'
 import chatbotApp from './routes/admin/chatbot'
+import themesApp from './routes/admin/themes'
 
 import gatewayApp from './routes/gateway'
 import brokerApp from './routes/broker'
@@ -130,6 +132,7 @@ app.route('/v1/admin/backup', backupApp)
 app.route('/v1/admin/cloudflare', cloudflareApp)
 app.route('/v1/admin/ai', aiApp)
 app.route('/v1/admin/chatbot', chatbotApp)
+app.route('/v1/admin/themes', themesApp)
 
 // Gateway: Forward CRM requests to CRM Worker via Service Binding (authenticated + RBAC)
 app.all('/v1/admin/crm/*', authMiddleware, checkPermission('apps:view'), async (c) => {

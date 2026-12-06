@@ -27,11 +27,28 @@ import aiApp, {
 import botsApp, { MAX_BOT_ALLOWED_ROLES, MAX_BOT_BODY_BYTES } from '../routes/admin/chatbot/bots';
 import chatApp, { MAX_CHAT_BODY_BYTES } from '../routes/admin/chatbot/chat';
 import knowledgeApp, { MAX_KNOWLEDGE_BODY_BYTES } from '../routes/admin/chatbot/knowledge';
+import workerEntry from '../index';
+import themesApp, {
+  THEME_MAX_JSON_BYTES,
+  createThemesApp,
+  resolvePublisherKeyFromEnvJson,
+} from '../routes/admin/themes';
+import {
+  generateEs256KeyPair,
+  signEs256CompactJwt,
+} from '../foundation/delegation-jwt';
+import {
+  RELEASE_DESCRIPTOR_TYP,
+  ReleaseDescriptorPayload,
+  signReleaseDescriptor,
+} from '../foundation/manifest-validator';
+import { sha256Hex } from '../utils/crypto';
 
 const MIGRATION_0009_PATH = path.resolve(process.cwd(), 'apps/api/migrations/0009_ai_providers.sql');
 const MIGRATION_0010_PATH = path.resolve(process.cwd(), 'apps/api/migrations/0010_chatbot_schema.sql');
 const MIGRATION_0014_PATH = path.resolve(process.cwd(), 'apps/api/migrations/0014_groovy_skin.sql');
 const MIGRATION_0017_PATH = path.resolve(process.cwd(), 'apps/api/migrations/0017_foundation_registry.sql');
+const MIGRATION_0019_PATH = path.resolve(process.cwd(), 'apps/api/migrations/0019_theme_activation.sql');
 const TEST_JWT_SECRET = 'test-only-media-hardening-secret-32-chars';
 
 // Minimal valid magic-byte payloads
@@ -3120,5 +3137,1161 @@ test('R13-A1 (F-R13-05): preserves optional empty string compatibility for visit
     assert.equal(realNetworkCalls, 0, 'Isolated F-R13-05 tests must make zero real network calls');
   } finally {
     globalThis.fetch = origFetch;
+  }
+});
+
+// ============================================================================
+// Batch C Helpers (Minimal Theme Manager & Migration 0019)
+// ============================================================================
+async function setupThemeFixture(opts: {
+  applyMigration0019?: boolean;
+  publisherJwksJson?: string;
+  onBeforeBatch?: () => Promise<void>;
+  onBeforeActivateRun?: (query: string) => Promise<void>;
+} = {}) {
+  const { db: baseDb, raw } = createMediaTestSqliteD1();
+  if (opts.applyMigration0019 !== false) {
+    raw.exec(fs.readFileSync(MIGRATION_0019_PATH, 'utf8'));
+  }
+
+  raw.exec(`
+    INSERT INTO wb_roles (id, name, slug, is_system) VALUES
+      ('role-owner', 'Owner', 'owner', 1),
+      ('role-manager', 'App Manager', 'app_manager', 0),
+      ('role-viewer', 'App Viewer', 'app_viewer', 0),
+      ('role-none', 'No Perms', 'no_perms', 0);
+    INSERT INTO wb_users (id, email, password_hash, name, role_id, status) VALUES
+      ('usr-owner', 'owner@example.com', 'hash', 'Owner', 'role-owner', 'active'),
+      ('usr-manager', 'manager@example.com', 'hash', 'Manager', 'role-manager', 'active'),
+      ('usr-viewer', 'viewer@example.com', 'hash', 'Viewer', 'role-viewer', 'active'),
+      ('usr-none', 'none@example.com', 'hash', 'NoPerms', 'role-none', 'active');
+    INSERT INTO wb_permissions (id, slug, name, module) VALUES
+      ('perm-apps-view', 'apps:view', 'Apps View', 'apps'),
+      ('perm-apps-manage', 'apps:manage', 'Apps Manage', 'apps');
+    INSERT INTO wb_role_permissions (role_id, permission_id) VALUES
+      ('role-viewer', 'perm-apps-view'),
+      ('role-manager', 'perm-apps-view'),
+      ('role-manager', 'perm-apps-manage');
+    INSERT INTO wb_sessions (id, user_id, token_hash, expires_at) VALUES
+      ('sid-owner', 'usr-owner', 'tok-owner', '2099-01-01T00:00:00.000Z'),
+      ('sid-manager', 'usr-manager', 'tok-manager', '2099-01-01T00:00:00.000Z'),
+      ('sid-viewer', 'usr-viewer', 'tok-viewer', '2099-01-01T00:00:00.000Z'),
+      ('sid-none', 'usr-none', 'tok-none', '2099-01-01T00:00:00.000Z');
+  `);
+
+  const apiKeyViewOnly = 'wb_sk_theme_view_only_test_key_001';
+  const apiKeyManage = 'wb_sk_theme_manage_test_key_002';
+  const viewHash = await sha256Hex(apiKeyViewOnly);
+  const manageHash = await sha256Hex(apiKeyManage);
+
+  raw
+    .prepare(
+      `INSERT INTO wb_api_keys (id, name, key_prefix, secret_hash, scopes, status, expires_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, 'active', '2099-01-01T00:00:00.000Z')`
+    )
+    .run('key-view', 'View Key', 'wb_sk_tv', viewHash, JSON.stringify(['apps:view']));
+  raw
+    .prepare(
+      `INSERT INTO wb_api_keys (id, name, key_prefix, secret_hash, scopes, status, expires_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, 'active', '2099-01-01T00:00:00.000Z')`
+    )
+    .run('key-manage', 'Manage Key', 'wb_sk_tm', manageHash, JSON.stringify(['apps:view', 'apps:manage']));
+
+  // Wrap baseDb to support deterministic async barriers for true concurrency tests
+  const db: D1Database = {
+    prepare(query: string) {
+      const inner = baseDb.prepare(query);
+      const wrapped: any = {
+        bind(...args: unknown[]) {
+          inner.bind(...args);
+          return wrapped;
+        },
+        first: () => inner.first(),
+        all: () => inner.all(),
+        raw: () => inner.raw(),
+        async run() {
+          if (opts.onBeforeActivateRun && /UPDATE wb_themes/i.test(query)) {
+            await opts.onBeforeActivateRun(query);
+          }
+          return inner.run();
+        },
+        _execSync: () => (inner as any)._execSync(),
+      };
+      return wrapped;
+    },
+    async batch(stmts: any[]) {
+      if (opts.onBeforeBatch) {
+        await opts.onBeforeBatch();
+      }
+      return baseDb.batch(stmts);
+    },
+    exec: (sqlText: string) => baseDb.exec(sqlText),
+  } as unknown as D1Database;
+
+  const makeJwt = async (sub: string, sid: string, role: string) =>
+    sign({ sub, sid, role, exp: Math.floor(Date.now() / 1000) + 3600 }, TEST_JWT_SECRET, 'HS256');
+
+  const env = {
+    DB: db,
+    JWT_SECRET: TEST_JWT_SECRET,
+    RELEASE_PUBLISHER_JWKS_JSON: opts.publisherJwksJson,
+  } as any;
+
+  return {
+    db,
+    raw,
+    env,
+    makeJwt,
+    apiKeyViewOnly,
+    apiKeyManage,
+  };
+}
+
+function makeThemeDescriptorPayload(overrides: Partial<ReleaseDescriptorPayload> = {}): ReleaseDescriptorPayload {
+  return {
+    schemaVersion: '1.0.0',
+    releaseId: 'rel-theme-001',
+    artifactType: 'theme',
+    slug: 'corporate01',
+    version: '1.2.0',
+    bundleSha256: 'a'.repeat(64),
+    migrationsDigests: [],
+    assetIntegrityManifest: { 'assets/app.js': 'sha256-abc123' },
+    issuedAt: Math.floor(Date.now() / 1000),
+    publisher: 'first-party',
+    ...overrides,
+  };
+}
+
+// ============================================================================
+// Suite 12: R14 Batch C — Migration 0019 Additive Safety, Preflight Fail-Closed & DB Invariants
+// ============================================================================
+test('R14 Batch C (Migration 0019): additive-only (0 DROP/DELETE), preflights existing duplicates & non-canonical rows fail-closed without destructive cleanup, and enforces canonical active slot uniqueness', () => {
+  const sql19 = fs.readFileSync(MIGRATION_0019_PATH, 'utf8');
+  assert.equal(/\bDROP\s+(TABLE|INDEX|TRIGGER|VIEW|COLUMN)\b/i.test(sql19), false, 'Migration 0019 must have 0 DROP statements');
+  assert.equal(/\bDELETE\s+FROM\b/i.test(sql19), false, 'Migration 0019 must perform zero destructive DELETE cleanup');
+
+  const apply0019Transactionally = (raw: DatabaseSync) => {
+    raw.exec('BEGIN IMMEDIATE');
+    try {
+      raw.exec(sql19);
+      raw.exec('COMMIT');
+    } catch (err) {
+      raw.exec('ROLLBACK');
+      throw err;
+    }
+  };
+
+  // 1. Pre-existing duplicate ACTIVE themes on the same canonical domain -> fails closed, 0 rows mutated/deleted
+  {
+    const { raw } = createMediaTestSqliteD1();
+    raw.exec(`
+      INSERT INTO wb_themes (slug, name, framework, version, mapped_domain, status) VALUES
+        ('theme-a', 'Theme A', 'astro', '1.0.0', 'shop.example.com', 'active'),
+        ('theme-b', 'Theme B', 'astro', '1.1.0', 'shop.example.com', 'active');
+    `);
+    assert.throws(() => apply0019Transactionally(raw), /UNIQUE constraint failed/i);
+    const rows = raw.prepare(`SELECT slug, status, mapped_domain FROM wb_themes ORDER BY slug`).all() as any[];
+    assert.equal(rows.length, 2, 'Failed migration preflight must NEVER delete existing rows');
+    assert.deepEqual(
+      rows.map((r) => [r.slug, r.status]),
+      [
+        ['theme-a', 'active'],
+        ['theme-b', 'active'],
+      ],
+      'Failed migration preflight must preserve existing rows untouched'
+    );
+  }
+
+  // 2. Pre-existing duplicate ACTIVE themes on the default slot (mapped_domain IS NULL) -> fails closed, 0 cleanup
+  {
+    const { raw } = createMediaTestSqliteD1();
+    raw.exec(`
+      INSERT INTO wb_themes (slug, name, framework, version, mapped_domain, status) VALUES
+        ('default-a', 'Default A', 'astro', '1.0.0', NULL, 'active'),
+        ('default-b', 'Default B', 'astro', '2.0.0', NULL, 'active');
+    `);
+    assert.throws(() => apply0019Transactionally(raw), /UNIQUE constraint failed/i);
+    const countActive = (raw.prepare(`SELECT COUNT(*) AS cnt FROM wb_themes WHERE status = 'active'`).get() as any).cnt;
+    assert.equal(countActive, 2, 'Both existing default-slot active rows must be preserved on fail-closed abort');
+  }
+
+  // 3. Pre-existing non-canonical rows (uppercase domain, empty string domain, trailing dot, bad slug) -> fails closed, 0 mutations
+  for (const dirty of [
+    { slug: 'dirty-dom', mapped_domain: 'Shop.Example.COM' },
+    { slug: 'empty-dom', mapped_domain: '' },
+    { slug: 'trail-dom', mapped_domain: 'shop.example.com.' },
+    { slug: 'scheme-dom', mapped_domain: 'https://shop.example.com' },
+    { slug: 'BadSlug', mapped_domain: 'shop.example.com' },
+    { slug: 'core', mapped_domain: null },
+  ]) {
+    const { raw } = createMediaTestSqliteD1();
+    raw
+      .prepare(`INSERT INTO wb_themes (slug, name, framework, version, mapped_domain, status) VALUES (?1, 'Dirty', 'astro', '1.0.0', ?2, 'inactive')`)
+      .run(dirty.slug, dirty.mapped_domain);
+    assert.throws(() => apply0019Transactionally(raw), /ERR_WB_THEMES_NONCANONICAL_ROW/);
+    const row = raw.prepare(`SELECT slug, mapped_domain, status FROM wb_themes WHERE slug = ?1`).get(dirty.slug) as any;
+    assert.equal(row.mapped_domain, dirty.mapped_domain, 'Non-canonical preflight must NOT mutate existing row');
+  }
+
+  // 4. Clean canonical table (active on domain A, inactive on domain A, active on default slot, active on domain B) -> succeeds & enforces ongoing DB invariants
+  {
+    const { raw } = createMediaTestSqliteD1();
+    raw.exec(`
+      INSERT INTO wb_themes (slug, name, framework, version, mapped_domain, status) VALUES
+        ('shop-v1', 'Shop v1', 'astro', '1.0.0', 'shop.example.com', 'active'),
+        ('shop-v2', 'Shop v2', 'astro', '2.0.0', 'shop.example.com', 'inactive'),
+        ('def-v1', 'Default v1', 'astro', '1.0.0', NULL, 'active'),
+        ('blog-v1', 'Blog v1', 'nextjs', '1.0.0', 'blog.example.com', 'active');
+    `);
+    apply0019Transactionally(raw);
+
+    // Direct SQL attempt to activate second theme on same domain fails at DB level
+    assert.throws(
+      () => raw.exec(`UPDATE wb_themes SET status = 'active' WHERE slug = 'shop-v2'`),
+      /UNIQUE constraint failed/i
+    );
+    // Direct SQL attempt to insert second active default-slot theme fails at DB level
+    assert.throws(
+      () =>
+        raw.exec(
+          `INSERT INTO wb_themes (slug, name, framework, version, mapped_domain, status) VALUES ('def-v2', 'Def 2', 'astro', '2.0.0', NULL, 'active')`
+        ),
+      /UNIQUE constraint failed/i
+    );
+    // Direct SQL attempt to insert non-canonical domain or reserved slug fails trigger
+    assert.throws(
+      () =>
+        raw.exec(
+          `INSERT INTO wb_themes (slug, name, framework, version, mapped_domain, status) VALUES ('bad-case', 'Bad', 'astro', '1.0.0', 'Shop.Example.com', 'inactive')`
+        ),
+      /ERR_WB_THEMES_NONCANONICAL_ROW/
+    );
+    assert.throws(
+      () =>
+        raw.exec(
+          `INSERT INTO wb_themes (slug, name, framework, version, mapped_domain, status) VALUES ('ip-dom', 'Bad', 'astro', '1.0.0', '127.0.0.1', 'inactive')`
+        ),
+      /ERR_WB_THEMES_NONCANONICAL_ROW/
+    );
+    assert.throws(
+      () =>
+        raw.exec(
+          `INSERT INTO wb_themes (slug, name, framework, version, mapped_domain, status) VALUES ('admin', 'Reserved', 'astro', '1.0.0', NULL, 'inactive')`
+        ),
+      /ERR_WB_THEMES_NONCANONICAL_ROW/
+    );
+  }
+});
+
+// ============================================================================
+// Suite 13: R14 Batch C — Minimal Theme Manager Auth, RBAC, Bounded Validation, No Fetch & Audit Trail
+// ============================================================================
+test('R14 Batch C (Themes API): enforces fail-closed auth & least-privilege apps:view/apps:manage RBAC, bounded JSON/depth guard, canonical validation, mounted index route, zero arbitrary fetch, and audit logs', async () => {
+  const origFetch = globalThis.fetch;
+  let realNetworkCalls = 0;
+  globalThis.fetch = (async () => {
+    realNetworkCalls += 1;
+    throw new Error('UNEXPECTED_EXTERNAL_NETWORK_CALL');
+  }) as typeof fetch;
+
+  try {
+    const fix = await setupThemeFixture();
+    const ownerJwt = await fix.makeJwt('usr-owner', 'sid-owner', 'owner');
+    const managerJwt = await fix.makeJwt('usr-manager', 'sid-manager', 'app_manager');
+    const viewerJwt = await fix.makeJwt('usr-viewer', 'sid-viewer', 'app_viewer');
+    const noPermsJwt = await fix.makeJwt('usr-none', 'sid-none', 'no_perms');
+
+    // 1. Anonymous access strictly rejected (401) across ALL 5 operations + mounted workerEntry /v1/admin/themes
+    for (const [method, urlPath] of [
+      ['GET', '/'],
+      ['GET', '/corporate01'],
+      ['POST', '/'],
+      ['POST', '/corporate01/activate'],
+      ['POST', '/corporate01/deactivate'],
+    ] as const) {
+      const res = await themesApp.fetch(new Request(`https://api.example.com${urlPath}`, { method }), fix.env);
+      assert.equal(res.status, 401, `Anonymous ${method} ${urlPath} must return 401`);
+    }
+
+    const mountedUnauth = await workerEntry.fetch(
+      new Request('https://api.example.com/v1/admin/themes', { method: 'GET' }),
+      fix.env,
+      {} as ExecutionContext
+    );
+    assert.equal(mountedUnauth.status, 401, 'Mounted /v1/admin/themes must fail closed 401 without auth');
+
+    // 2. RBAC least privilege: noPerms -> 403; apps:view -> read OK / write 403; API key scopes enforced
+    const noPermList = await themesApp.fetch(
+      new Request('https://api.example.com/', { headers: { Authorization: `Bearer ${noPermsJwt}` } }),
+      fix.env
+    );
+    assert.equal(noPermList.status, 403);
+
+    const viewerList = await themesApp.fetch(
+      new Request('https://api.example.com/', { headers: { Authorization: `Bearer ${viewerJwt}` } }),
+      fix.env
+    );
+    assert.equal(viewerList.status, 200);
+    assert.equal(viewerList.headers.get('cache-control'), 'private, no-store');
+    assert.equal(viewerList.headers.get('x-content-type-options'), 'nosniff');
+
+    const viewerRegister = await themesApp.fetch(
+      new Request('https://api.example.com/', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${viewerJwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ slug: 'corporate01', name: 'Corp', framework: 'astro', version: '1.0.0' }),
+      }),
+      fix.env
+    );
+    assert.equal(viewerRegister.status, 403, 'apps:view-only user must NOT register themes');
+
+    const apiKeyViewRegister = await themesApp.fetch(
+      new Request('https://api.example.com/', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${fix.apiKeyViewOnly}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ slug: 'corporate01', name: 'Corp', framework: 'astro', version: '1.0.0' }),
+      }),
+      fix.env
+    );
+    assert.equal(apiKeyViewRegister.status, 403, 'API key without apps:manage must return 403');
+
+    // 3. Valid registration via apps:manage user -> strictly status='inactive', deploymentVerification='NOT_VERIFIED', liveRoutingChanged=false
+    const regRes = await themesApp.fetch(
+      new Request('https://api.example.com/', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${managerJwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          slug: 'corporate01',
+          name: 'Corporate Storefront',
+          framework: 'astro',
+          version: '1.2.0',
+          mappedDomain: 'shop.example.com',
+          deploymentRef: 'cf-pages:corporate01/dep-01',
+        }),
+      }),
+      fix.env
+    );
+    assert.equal(regRes.status, 201);
+    assert.equal(regRes.headers.get('cache-control'), 'private, no-store');
+    const regJson = (await regRes.json()) as any;
+    assert.equal(regJson.success, true);
+    assert.equal(regJson.data.status, 'inactive');
+    assert.equal(regJson.data.slot, 'domain');
+    assert.equal(regJson.data.mappedDomain, 'shop.example.com');
+    assert.equal(regJson.data.deploymentRef, 'cf-pages:corporate01/dep-01');
+    assert.equal(regJson.data.deploymentVerification, 'NOT_VERIFIED');
+    assert.equal(regJson.descriptorVerification.verified, false);
+    assert.equal(regJson.descriptorVerification.status, 'NOT_PROVIDED');
+    assert.equal(regJson.liveRoutingChanged, false);
+
+    // Mounted workerEntry GET /v1/admin/themes/:slug returns the registered theme cleanly
+    const mountedGet = await workerEntry.fetch(
+      new Request('https://api.example.com/v1/admin/themes/corporate01', {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${viewerJwt}` },
+      }),
+      fix.env,
+      {} as ExecutionContext
+    );
+    assert.equal(mountedGet.status, 200);
+    assert.equal(((await mountedGet.json()) as any).data.slug, 'corporate01');
+
+    // Viewer cannot activate/deactivate
+    const viewerActivate = await themesApp.fetch(
+      new Request('https://api.example.com/corporate01/activate', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${viewerJwt}` },
+      }),
+      fix.env
+    );
+    assert.equal(viewerActivate.status, 403);
+
+    // 4. Duplicate slug registration -> 409 THEME_ALREADY_EXISTS (preserves original record untouched)
+    const dupRes = await themesApp.fetch(
+      new Request('https://api.example.com/', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${managerJwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          slug: 'corporate01',
+          name: 'Overwrite Attempt',
+          framework: 'nextjs',
+          version: '9.9.9',
+        }),
+      }),
+      fix.env
+    );
+    assert.equal(dupRes.status, 409);
+    assert.equal(((await dupRes.json()) as any).error_code, 'THEME_ALREADY_EXISTS');
+    assert.equal(
+      (fix.raw.prepare(`SELECT version FROM wb_themes WHERE slug = 'corporate01'`).get() as any).version,
+      '1.2.0'
+    );
+
+    // 5. Reject unknown/forbidden keys, non-canonical slugs/domains, invalid SemVer/framework, URLs & raw credentials in deploymentRef
+    const invalidPayloads: Array<Record<string, unknown>> = [
+      // Attempt to bypass inactive default or smuggle credentials/public keys
+      { slug: 't-status', name: 'A', framework: 'astro', version: '1.0.0', status: 'active' },
+      { slug: 't-secret', name: 'A', framework: 'astro', version: '1.0.0', apiToken: 'secret' },
+      { slug: 't-pubkey', name: 'A', framework: 'astro', version: '1.0.0', publisherKey: {} },
+      // Invalid/reserved slugs
+      { slug: 'Core', name: 'A', framework: 'astro', version: '1.0.0' },
+      { slug: 'core', name: 'A', framework: 'astro', version: '1.0.0' },
+      { slug: 'admin', name: 'A', framework: 'astro', version: '1.0.0' },
+      { slug: 'a', name: 'A', framework: 'astro', version: '1.0.0' },
+      // Non-canonical domains
+      { slug: 't-dom1', name: 'A', framework: 'astro', version: '1.0.0', mappedDomain: '' },
+      { slug: 't-dom2', name: 'A', framework: 'astro', version: '1.0.0', mappedDomain: 'Shop.Example.COM' },
+      { slug: 't-dom3', name: 'A', framework: 'astro', version: '1.0.0', mappedDomain: ' shop.example.com ' },
+      { slug: 't-dom4', name: 'A', framework: 'astro', version: '1.0.0', mappedDomain: 'shop.example.com.' },
+      { slug: 't-dom5', name: 'A', framework: 'astro', version: '1.0.0', mappedDomain: 'https://shop.example.com' },
+      { slug: 't-dom6', name: 'A', framework: 'astro', version: '1.0.0', mappedDomain: 'localhost' },
+      { slug: 't-dom7', name: 'A', framework: 'astro', version: '1.0.0', mappedDomain: '127.0.0.1' },
+      { slug: 't-dom8', name: 'A', framework: 'astro', version: '1.0.0', mappedDomain: 'app.workers.dev' },
+      { slug: 't-dom9', name: 'A', framework: 'astro', version: '1.0.0', mappedDomain: 'site.pages.dev' },
+      // Invalid version / framework
+      { slug: 't-ver1', name: 'A', framework: 'astro', version: 'v1.0.0' },
+      { slug: 't-ver2', name: 'A', framework: 'astro', version: '1.0' },
+      { slug: 't-fw1', name: 'A', framework: 'Astro', version: '1.0.0' },
+      // Unsafe deploymentRef (URLs, userinfo, traversal, raw credentials)
+      { slug: 't-ref1', name: 'A', framework: 'astro', version: '1.0.0', deploymentRef: 'https://evil.example.com/hook' },
+      { slug: 't-ref2', name: 'A', framework: 'astro', version: '1.0.0', deploymentRef: 'user:pass@pages.internal' },
+      { slug: 't-ref3', name: 'A', framework: 'astro', version: '1.0.0', deploymentRef: 'pages:../../etc/passwd' },
+      { slug: 't-ref4', name: 'A', framework: 'astro', version: '1.0.0', deploymentRef: 'wb_sk_live_secret123456' },
+      { slug: 't-ref5', name: 'A', framework: 'astro', version: '1.0.0', deploymentRef: 'eyJhbGciOiJFUzI1NiJ9.payload.sig' },
+      { slug: 't-ref6', name: 'A', framework: 'astro', version: '1.0.0', deploymentRef: 'pages:ref:token=abc123' },
+      { slug: 't-name-sec', name: 'wb_sk_leaked_key', framework: 'astro', version: '1.0.0' },
+    ];
+
+    for (const [idx, payload] of invalidPayloads.entries()) {
+      const r = await themesApp.fetch(
+        new Request('https://api.example.com/', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        }),
+        fix.env
+      );
+      assert.equal(r.status, 400, `Invalid theme payload #${idx} must be rejected 400`);
+    }
+
+    // 6. Content-Type enforcement (415) + Pre-parser bounded body limit (> 16 KiB with falsified Content-Length -> 413) & JSON depth > 6 -> 400
+    const badCtReg = await themesApp.fetch(
+      new Request('https://api.example.com/', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'text/plain' },
+        body: JSON.stringify({ slug: 'plain01', name: 'Plain', framework: 'astro', version: '1.0.0' }),
+      }),
+      fix.env
+    );
+    assert.equal(badCtReg.status, 415);
+    assert.equal(((await badCtReg.json()) as any).error_code, 'UNSUPPORTED_MEDIA_TYPE');
+
+    const badCtAct = await themesApp.fetch(
+      new Request('https://api.example.com/corporate01/activate', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'text/plain' },
+        body: JSON.stringify({ expectedVersion: '1.2.0' }),
+      }),
+      fix.env
+    );
+    assert.equal(badCtAct.status, 415);
+
+    const overBytes = new TextEncoder().encode(JSON.stringify({ slug: 'big01', name: 'x'.repeat(THEME_MAX_JSON_BYTES + 200), framework: 'astro', version: '1.0.0' }));
+    const overStream = new ReadableStream<Uint8Array>({
+      start(ctrl) {
+        ctrl.enqueue(overBytes);
+        ctrl.close();
+      },
+    });
+    const overRes = await themesApp.fetch(
+      new Request('https://api.example.com/', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${ownerJwt}`,
+          'Content-Type': 'application/json',
+          'Content-Length': '10', // falsified small Content-Length
+        },
+        body: overStream,
+        duplex: 'half',
+      } as any),
+      fix.env
+    );
+    assert.equal(overRes.status, 413, 'Stream exceeding 16 KiB must fail 413 regardless of falsified Content-Length');
+
+    const deepJson = '{"a":{"b":{"c":{"d":{"e":{"f":{"g":1}}}}}}}';
+    const deepRes = await themesApp.fetch(
+      new Request('https://api.example.com/', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+        body: deepJson,
+      }),
+      fix.env
+    );
+    assert.equal(deepRes.status, 400);
+    assert.equal(((await deepRes.json()) as any).error_code, 'JSON_DEPTH_EXCEEDED');
+
+    // 7. Scoped API key registration (default slot mappedDomain: null) + Audit Log check (user_id=NULL for API key, no FK failure!)
+    const keyReg = await themesApp.fetch(
+      new Request('https://api.example.com/', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${fix.apiKeyManage}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ slug: 'default-theme', name: 'Default Site', framework: 'astro', version: '1.0.0', mappedDomain: null }),
+      }),
+      fix.env
+    );
+    assert.equal(keyReg.status, 201);
+    const keyRegJson = (await keyReg.json()) as any;
+    assert.equal(keyRegJson.data.slot, 'default');
+    assert.equal(keyRegJson.data.mappedDomain, null);
+
+    // List filters (slot=default, domain=shop.example.com, invalid combos -> 400)
+    const defaultOnly = await themesApp.fetch(
+      new Request('https://api.example.com/?slot=default', { headers: { Authorization: `Bearer ${fix.apiKeyViewOnly}` } }),
+      fix.env
+    );
+    assert.equal(defaultOnly.status, 200);
+    assert.deepEqual(((await defaultOnly.json()) as any).data.map((t: any) => t.slug), ['default-theme']);
+
+    const badFilterCombo = await themesApp.fetch(
+      new Request('https://api.example.com/?slot=default&domain=shop.example.com', {
+        headers: { Authorization: `Bearer ${viewerJwt}` },
+      }),
+      fix.env
+    );
+    assert.equal(badFilterCombo.status, 400);
+
+    const badLimit = await themesApp.fetch(
+      new Request('https://api.example.com/?limit=999', { headers: { Authorization: `Bearer ${viewerJwt}` } }),
+      fix.env
+    );
+    assert.equal(badLimit.status, 400);
+
+    // Audit trail verification: both JWT user and API key mutations audited with zero raw secrets/tokens
+    const audits = fix.raw
+      .prepare(`SELECT user_id, action, resource_type, resource_id, changes FROM wb_audit_logs WHERE resource_type = 'theme' ORDER BY rowid ASC`)
+      .all() as any[];
+    assert.equal(audits.length, 2);
+    assert.equal(audits[0].user_id, 'usr-manager');
+    assert.equal(audits[0].action, 'theme.registered');
+    assert.equal(audits[0].resource_id, 'corporate01');
+    assert.equal(audits[1].user_id, null, 'API key audit row must leave user_id NULL to respect wb_users FK');
+    assert.equal(audits[1].action, 'theme.registered');
+    assert.equal(audits[1].resource_id, 'default-theme');
+    assert.ok(!String(audits[1].changes).includes(fix.apiKeyManage), 'Audit changes must NEVER leak raw API key');
+
+    assert.equal(realNetworkCalls, 0, 'Theme Manager must perform zero arbitrary network/fetch calls');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+// ============================================================================
+// Suite 14: R14 Batch C — Signed Layer 2A Release Descriptor Verification Trust Boundary
+// ============================================================================
+test('R14 Batch C (Release Descriptor): reuses OFFICIAL verifySignedReleaseDescriptor fail-closed against server-trusted publisher keys only (rejects untrusted/private/tampered/channel/non-theme/mismatched descriptors)', async () => {
+  const pubKp = await generateEs256KeyPair();
+  const rogueKp = await generateEs256KeyPair();
+
+  // Env JWKS parser MUST reject private key material (`d`) fail-closed
+  const privateJwkWithD = { ...pubKp.publicJwk, d: 'forged-private-scalar', kid: 'pub-priv' };
+  assert.equal(
+    resolvePublisherKeyFromEnvJson(JSON.stringify({ keys: [privateJwkWithD] }), 'pub-priv'),
+    null,
+    'Private JWK containing `d` must be rejected fail-closed'
+  );
+  assert.deepEqual(
+    resolvePublisherKeyFromEnvJson(JSON.stringify({ keys: [{ ...pubKp.publicJwk, kid: 'pub-k1' }] }), 'pub-k1'),
+    pubKp.publicJwk
+  );
+
+  const trustedJwksJson = JSON.stringify({
+    keys: [{ ...pubKp.publicJwk, kid: 'pub-k1', alg: 'ES256', use: 'sig' }],
+  });
+
+  const fix = await setupThemeFixture({ publisherJwksJson: trustedJwksJson });
+  const managerJwt = await fix.makeJwt('usr-manager', 'sid-manager', 'app_manager');
+
+  const validDesc = await signReleaseDescriptor(
+    makeThemeDescriptorPayload({ slug: 'corporate01', version: '1.2.0', releaseId: 'rel-corp-120' }),
+    'pub-k1',
+    pubKp.privateKey
+  );
+
+  // 1. Valid signed theme descriptor verified via env RELEASE_PUBLISHER_JWKS_JSON -> 201 verified=true, deploymentVerification='NOT_VERIFIED'
+  const okRes = await themesApp.fetch(
+    new Request('https://api.example.com/', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${managerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        slug: 'corporate01',
+        name: 'Corporate Signed',
+        framework: 'astro',
+        version: '1.2.0',
+        mappedDomain: 'corp.example.com',
+        deploymentRef: 'cf-pages:corporate01/rel-120',
+        releaseDescriptorJwt: validDesc,
+      }),
+    }),
+    fix.env
+  );
+  assert.equal(okRes.status, 201);
+  const okJson = (await okRes.json()) as any;
+  assert.equal(okJson.descriptorVerification.verified, true);
+  assert.equal(okJson.descriptorVerification.releaseId, 'rel-corp-120');
+  assert.equal(okJson.descriptorVerification.kid, 'pub-k1');
+  assert.equal(okJson.deploymentVerification, 'NOT_VERIFIED', 'Signed release descriptor must NOT falsely verify live deploymentRef provisioning');
+
+  // Verify raw releaseDescriptorJwt is NOT persisted in audit logs
+  const auditRow = fix.raw.prepare(`SELECT changes FROM wb_audit_logs WHERE resource_id = 'corporate01'`).get() as any;
+  assert.ok(!String(auditRow.changes).includes(validDesc), 'Audit log must not store raw descriptor JWT');
+  assert.ok(String(auditRow.changes).includes('rel-corp-120'));
+
+  // 2. Untrusted publisher key (unset RELEASE_PUBLISHER_JWKS_JSON OR unknown kid OR rogue key) -> 403 fail-closed, 0 DB writes
+  const envWithoutKeys = { ...fix.env, RELEASE_PUBLISHER_JWKS_JSON: undefined };
+  const noKeysRes = await themesApp.fetch(
+    new Request('https://api.example.com/', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${managerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        slug: 'untrusted01',
+        name: 'No Keys',
+        framework: 'astro',
+        version: '1.0.0',
+        releaseDescriptorJwt: validDesc,
+      }),
+    }),
+    envWithoutKeys
+  );
+  assert.equal(noKeysRes.status, 403);
+  assert.equal(((await noKeysRes.json()) as any).error_code, 'UNTRUSTED_PUBLISHER_KEY');
+
+  const rogueSigDesc = await signReleaseDescriptor(
+    makeThemeDescriptorPayload({ slug: 'rogue01', version: '1.0.0' }),
+    'pub-k1', // claims trusted kid, signed by rogue private key
+    rogueKp.privateKey
+  );
+  const rogueRes = await themesApp.fetch(
+    new Request('https://api.example.com/', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${managerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        slug: 'rogue01',
+        name: 'Rogue',
+        framework: 'astro',
+        version: '1.0.0',
+        releaseDescriptorJwt: rogueSigDesc,
+      }),
+    }),
+    fix.env
+  );
+  assert.equal(rogueRes.status, 403);
+  assert.equal(((await rogueRes.json()) as any).error_code, 'INVALID_DESCRIPTOR_SIGNATURE');
+
+  // 3. Mutable `channel` field in Layer 2A descriptor -> 400 MUTABLE_CHANNEL_FORBIDDEN
+  const channelDesc = await signEs256CompactJwt(
+    { alg: 'ES256', typ: RELEASE_DESCRIPTOR_TYP, kid: 'pub-k1' },
+    { ...makeThemeDescriptorPayload({ slug: 'chan01', version: '1.0.0' }), channel: 'stable' },
+    pubKp.privateKey
+  );
+  const chanRes = await themesApp.fetch(
+    new Request('https://api.example.com/', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${managerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        slug: 'chan01',
+        name: 'Channel Bad',
+        framework: 'astro',
+        version: '1.0.0',
+        releaseDescriptorJwt: channelDesc,
+      }),
+    }),
+    fix.env
+  );
+  assert.equal(chanRes.status, 400);
+  assert.equal(((await chanRes.json()) as any).error_code, 'MUTABLE_CHANNEL_FORBIDDEN');
+
+  // 4. Cross-artifact substitution (`artifactType: 'app'`) -> 400 NOT_A_THEME_DESCRIPTOR
+  const appDesc = await signReleaseDescriptor(
+    makeThemeDescriptorPayload({ artifactType: 'app', slug: 'app-sub', version: '1.0.0' }),
+    'pub-k1',
+    pubKp.privateKey
+  );
+  const appSubRes = await themesApp.fetch(
+    new Request('https://api.example.com/', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${managerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        slug: 'app-sub',
+        name: 'App Sub',
+        framework: 'astro',
+        version: '1.0.0',
+        releaseDescriptorJwt: appDesc,
+      }),
+    }),
+    fix.env
+  );
+  assert.equal(appSubRes.status, 400);
+  assert.equal(((await appSubRes.json()) as any).error_code, 'NOT_A_THEME_DESCRIPTOR');
+
+  // 5. Slug mismatch, version mismatch, and empty descriptor string -> 400, 0 DB writes
+  const wrongSlugRes = await themesApp.fetch(
+    new Request('https://api.example.com/', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${managerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        slug: 'other-theme',
+        name: 'Other',
+        framework: 'astro',
+        version: '1.2.0',
+        releaseDescriptorJwt: validDesc, // signed for corporate01
+      }),
+    }),
+    fix.env
+  );
+  assert.equal(wrongSlugRes.status, 400);
+  assert.equal(((await wrongSlugRes.json()) as any).error_code, 'DESCRIPTOR_SLUG_MISMATCH');
+
+  const wrongVerRes = await themesApp.fetch(
+    new Request('https://api.example.com/', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${managerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        slug: 'corporate01',
+        name: 'Wrong Ver',
+        framework: 'astro',
+        version: '2.0.0',
+        releaseDescriptorJwt: validDesc, // signed for 1.2.0
+      }),
+    }),
+    fix.env
+  );
+  assert.equal(wrongVerRes.status, 400);
+  assert.equal(((await wrongVerRes.json()) as any).error_code, 'DESCRIPTOR_VERSION_MISMATCH');
+
+  const emptyDescRes = await themesApp.fetch(
+    new Request('https://api.example.com/', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${managerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        slug: 'empty-desc',
+        name: 'Empty Desc',
+        framework: 'astro',
+        version: '1.0.0',
+        releaseDescriptorJwt: '',
+      }),
+    }),
+    fix.env
+  );
+  assert.equal(emptyDescRes.status, 400);
+
+  // Confirm ONLY the 1 valid theme was inserted
+  assert.equal((fix.raw.prepare(`SELECT COUNT(*) AS cnt FROM wb_themes`).get() as any).cnt, 1);
+
+  // 6. Activation with invalid descriptor fails closed even on valid target (0 state mutation)
+  const badActivateDesc = await themesApp.fetch(
+    new Request('https://api.example.com/corporate01/activate', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${managerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ releaseDescriptorJwt: rogueSigDesc }),
+    }),
+    fix.env
+  );
+  assert.equal(badActivateDesc.status, 403);
+  assert.equal(
+    (fix.raw.prepare(`SELECT status FROM wb_themes WHERE slug = 'corporate01'`).get() as any).status,
+    'inactive'
+  );
+});
+
+// ============================================================================
+// Suite 15: R14 Batch C — Atomic Activation, Domain/Default Slot Isolation, Concurrency, Rollback Failure & Dirty-DB Preflight
+// ============================================================================
+test('R14 Batch C (Activation & Concurrency): isolates default vs domain slots, resolves concurrent races deterministically [200,409], rolls back atomically preserving previous state on failure, and fails closed on corrupt unmigrated DB', async () => {
+  // 1. Default slot vs independent domain slots + atomic switch + idempotent activate/deactivate + CAS conflict
+  {
+    const fix = await setupThemeFixture();
+    const managerJwt = await fix.makeJwt('usr-manager', 'sid-manager', 'app_manager');
+
+    const register = (body: Record<string, unknown>) =>
+      themesApp.fetch(
+        new Request('https://api.example.com/', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${managerJwt}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        }),
+        fix.env
+      );
+
+    const activate = (slug: string, body?: Record<string, unknown>) =>
+      themesApp.fetch(
+        new Request(`https://api.example.com/${slug}/activate`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${managerJwt}`,
+            ...(body ? { 'Content-Type': 'application/json' } : {}),
+          },
+          body: body ? JSON.stringify(body) : undefined,
+        }),
+        fix.env
+      );
+
+    const deactivate = (slug: string, body?: Record<string, unknown>) =>
+      themesApp.fetch(
+        new Request(`https://api.example.com/${slug}/deactivate`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${managerJwt}`,
+            ...(body ? { 'Content-Type': 'application/json' } : {}),
+          },
+          body: body ? JSON.stringify(body) : undefined,
+        }),
+        fix.env
+      );
+
+    assert.equal((await register({ slug: 'def-a', name: 'Def A', framework: 'astro', version: '1.0.0' })).status, 201);
+    assert.equal((await register({ slug: 'def-b', name: 'Def B', framework: 'astro', version: '2.0.0' })).status, 201);
+    assert.equal(
+      (await register({ slug: 'shop-a', name: 'Shop A', framework: 'astro', version: '1.0.0', mappedDomain: 'shop.example.com' })).status,
+      201
+    );
+    assert.equal(
+      (await register({ slug: 'shop-b', name: 'Shop B', framework: 'astro', version: '2.0.0', mappedDomain: 'shop.example.com' })).status,
+      201
+    );
+    assert.equal(
+      (await register({ slug: 'blog-a', name: 'Blog A', framework: 'nextjs', version: '1.0.0', mappedDomain: 'blog.example.com' })).status,
+      201
+    );
+
+    // Activate 1 theme in each independent slot
+    const actDefA = await activate('def-a');
+    assert.equal(actDefA.status, 200);
+    assert.equal(((await actDefA.json()) as any).changed, true);
+
+    const actShopA = await activate('shop-a');
+    assert.equal(actShopA.status, 200);
+
+    const actBlogA = await activate('blog-a');
+    assert.equal(actBlogA.status, 200);
+
+    // Idempotent re-activate -> 200 changed=false
+    const reActDefA = await activate('def-a');
+    assert.equal(reActDefA.status, 200);
+    assert.equal(((await reActDefA.json()) as any).changed, false);
+
+    // CAS expectedVersion mismatch -> 409, previous active def-a preserved!
+    const badCas = await activate('def-b', { expectedVersion: '9.9.9' });
+    assert.equal(badCas.status, 409);
+    assert.equal(((await badCas.json()) as any).error_code, 'THEME_VERSION_CONFLICT');
+    assert.equal((fix.raw.prepare(`SELECT status FROM wb_themes WHERE slug = 'def-a'`).get() as any).status, 'active');
+    assert.equal((fix.raw.prepare(`SELECT status FROM wb_themes WHERE slug = 'def-b'`).get() as any).status, 'inactive');
+
+    // Atomic switch on default slot (def-a -> def-b): shop-a & blog-a untouched!
+    const switchDef = await activate('def-b', { expectedVersion: '2.0.0' });
+    assert.equal(switchDef.status, 200);
+    const switchDefJson = (await switchDef.json()) as any;
+    assert.equal(switchDefJson.changed, true);
+    assert.equal(switchDefJson.previousActiveSlug, 'def-a');
+
+    // Atomic switch on shop.example.com (shop-a -> shop-b): def-b & blog-a untouched!
+    const switchShop = await activate('shop-b');
+    assert.equal(switchShop.status, 200);
+    assert.equal(((await switchShop.json()) as any).previousActiveSlug, 'shop-a');
+
+    const activeSlugs = (
+      fix.raw.prepare(`SELECT slug FROM wb_themes WHERE status = 'active' ORDER BY slug`).all() as any[]
+    ).map((r) => r.slug);
+    assert.deepEqual(activeSlugs, ['blog-a', 'def-b', 'shop-b']);
+
+    // Non-destructive deactivate preserves row & data
+    const deactShopB = await deactivate('shop-b', { expectedVersion: '2.0.0' });
+    assert.equal(deactShopB.status, 200);
+    const deactJson = (await deactShopB.json()) as any;
+    assert.equal(deactJson.changed, true);
+    assert.equal(deactJson.dataRetained, true);
+    assert.equal(deactJson.data.status, 'inactive');
+    assert.equal((fix.raw.prepare(`SELECT COUNT(*) AS cnt FROM wb_themes`).get() as any).cnt, 5);
+
+    // Idempotent re-deactivate
+    const reDeact = await deactivate('shop-b');
+    assert.equal(reDeact.status, 200);
+    assert.equal(((await reDeact.json()) as any).changed, false);
+
+    // Missing theme -> 404
+    assert.equal((await activate('missing-slug')).status, 404);
+    assert.equal((await deactivate('missing-slug')).status, 404);
+
+    // Verify lifecycle audit log entries for theme.activated & theme.deactivated
+    const lifecycleActions = (
+      fix.raw
+        .prepare(`SELECT action, resource_id FROM wb_audit_logs WHERE resource_type = 'theme' AND action IN ('theme.activated', 'theme.deactivated') ORDER BY rowid ASC`)
+        .all() as any[]
+    ).map((r) => `${r.action}:${r.resource_id}`);
+    assert.deepEqual(lifecycleActions, [
+      'theme.activated:def-a',
+      'theme.activated:shop-a',
+      'theme.activated:blog-a',
+      'theme.activated:def-b',
+      'theme.activated:shop-b',
+      'theme.deactivated:shop-b',
+    ]);
+  }
+
+  // 2. Concurrent activation on EMPTY slot (beta vs gamma racing past preflight barrier) -> deterministic [200, 409], exact 1 active
+  {
+    let arrived = 0;
+    let releaseBarrier!: () => void;
+    const barrier = new Promise<void>((resolve) => {
+      releaseBarrier = resolve;
+    });
+    const fix = await setupThemeFixture({
+      async onBeforeActivateRun() {
+        arrived += 1;
+        if (arrived >= 2) {
+          releaseBarrier();
+        } else {
+          await barrier;
+        }
+      },
+    });
+    const managerJwt = await fix.makeJwt('usr-manager', 'sid-manager', 'app_manager');
+    fix.raw.exec(`
+      INSERT INTO wb_themes (slug, name, framework, version, mapped_domain, status, created_at, updated_at) VALUES
+        ('race-beta', 'Beta', 'astro', '1.0.0', 'race.example.com', 'inactive', '2026-12-06T00:00:00.000Z', '2026-12-06T00:00:00.000Z'),
+        ('race-gamma', 'Gamma', 'astro', '1.0.0', 'race.example.com', 'inactive', '2026-12-06T00:00:00.000Z', '2026-12-06T00:00:00.000Z');
+    `);
+
+    const frozenApp = createThemesApp({ nowMs: () => Date.parse('2026-12-06T00:01:00.000Z') });
+    const [resB, resG] = await Promise.all([
+      frozenApp.fetch(
+        new Request('https://api.example.com/race-beta/activate', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${managerJwt}` },
+        }),
+        fix.env
+      ),
+      frozenApp.fetch(
+        new Request('https://api.example.com/race-gamma/activate', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${managerJwt}` },
+        }),
+        fix.env
+      ),
+    ]);
+
+    assert.deepEqual([resB.status, resG.status].sort((a, b) => a - b), [200, 409]);
+    const activeRows = fix.raw
+      .prepare(`SELECT slug FROM wb_themes WHERE mapped_domain = 'race.example.com' AND status = 'active'`)
+      .all() as any[];
+    assert.equal(activeRows.length, 1, 'Concurrent activation on empty slot must leave exactly ONE active theme');
+  }
+
+  // 3. Concurrent activation on OCCUPIED slot (alpha active; beta vs gamma race past preflight barrier) -> deterministic [200, 409], exact 1 winner active
+  {
+    let arrived = 0;
+    let releaseBarrier!: () => void;
+    const barrier = new Promise<void>((resolve) => {
+      releaseBarrier = resolve;
+    });
+    const fix = await setupThemeFixture({
+      async onBeforeBatch() {
+        arrived += 1;
+        if (arrived >= 2) {
+          releaseBarrier();
+        } else {
+          await barrier;
+        }
+      },
+    });
+    const managerJwt = await fix.makeJwt('usr-manager', 'sid-manager', 'app_manager');
+    fix.raw.exec(`
+      INSERT INTO wb_themes (slug, name, framework, version, mapped_domain, status, created_at, updated_at) VALUES
+        ('occ-alpha', 'Alpha', 'astro', '1.0.0', NULL, 'active', '2026-12-06T00:00:00.000Z', '2026-12-06T00:00:00.000Z'),
+        ('occ-beta', 'Beta', 'astro', '2.0.0', NULL, 'inactive', '2026-12-06T00:00:00.000Z', '2026-12-06T00:00:00.000Z'),
+        ('occ-gamma', 'Gamma', 'astro', '3.0.0', NULL, 'inactive', '2026-12-06T00:00:00.000Z', '2026-12-06T00:00:00.000Z');
+    `);
+
+    const frozenApp = createThemesApp({ nowMs: () => Date.parse('2026-12-06T00:01:00.000Z') });
+    const [resB, resG] = await Promise.all([
+      frozenApp.fetch(
+        new Request('https://api.example.com/occ-beta/activate', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${managerJwt}` },
+        }),
+        fix.env
+      ),
+      frozenApp.fetch(
+        new Request('https://api.example.com/occ-gamma/activate', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${managerJwt}` },
+        }),
+        fix.env
+      ),
+    ]);
+
+    assert.deepEqual([resB.status, resG.status].sort((a, b) => a - b), [200, 409]);
+    const winnerSlug = resB.status === 200 ? 'occ-beta' : 'occ-gamma';
+    const activeRows = fix.raw
+      .prepare(`SELECT slug FROM wb_themes WHERE mapped_domain IS NULL AND status = 'active'`)
+      .all() as any[];
+    assert.deepEqual(
+      activeRows.map((r) => r.slug),
+      [winnerSlug],
+      'Winner of occupied-slot activation race must remain solely active; loser conflict must not clobber'
+    );
+  }
+
+  // 4. Concurrent deactivate(alpha) vs activate(beta) under identical frozen clock -> [200, 409], zero silent commit on conflict!
+  {
+    let releaseDeactToRun!: () => void;
+    const allowDeactToRun = new Promise<void>((resolve) => {
+      releaseDeactToRun = resolve;
+    });
+    let releaseStaleBatch!: () => void;
+    const allowStaleBatch = new Promise<void>((resolve) => {
+      releaseStaleBatch = resolve;
+    });
+    const fix = await setupThemeFixture({
+      async onBeforeBatch() {
+        // 1. activate(mix-beta) has completed preflight observing mix-alpha as active; now release deactivate(mix-alpha)
+        releaseDeactToRun();
+        // 3. Wait until deactivate(mix-alpha) completes its UPDATE before executing activate's stale batch
+        await allowStaleBatch;
+      },
+      async onBeforeActivateRun() {
+        // 2. Hold deactivate(mix-alpha)'s UPDATE until activate(mix-beta) has observed mix-alpha active
+        await allowDeactToRun;
+        queueMicrotask(() => releaseStaleBatch());
+      },
+    });
+    const managerJwt = await fix.makeJwt('usr-manager', 'sid-manager', 'app_manager');
+    fix.raw.exec(`
+      INSERT INTO wb_themes (slug, name, framework, version, mapped_domain, status, created_at, updated_at) VALUES
+        ('mix-alpha', 'Alpha', 'astro', '1.0.0', 'mix.example.com', 'active', '2026-12-06T00:00:00.000Z', '2026-12-06T00:00:00.000Z'),
+        ('mix-beta', 'Beta', 'astro', '2.0.0', 'mix.example.com', 'inactive', '2026-12-06T00:00:00.000Z', '2026-12-06T00:00:00.000Z');
+    `);
+
+    const frozenApp = createThemesApp({ nowMs: () => Date.parse('2026-12-06T00:01:00.000Z') });
+    const [resAct, resDeact] = await Promise.all([
+      frozenApp.fetch(
+        new Request('https://api.example.com/mix-beta/activate', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${managerJwt}` },
+        }),
+        fix.env
+      ),
+      frozenApp.fetch(
+        new Request('https://api.example.com/mix-alpha/deactivate', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${managerJwt}` },
+        }),
+        fix.env
+      ),
+    ]);
+
+    assert.equal(resDeact.status, 200);
+    assert.equal(resAct.status, 409, 'Stale activate after concurrent deactivate must fail 409');
+    assert.equal(
+      (fix.raw.prepare(`SELECT status FROM wb_themes WHERE slug = 'mix-beta'`).get() as any).status,
+      'inactive',
+      '409 conflict must NEVER silently commit mix-beta as active'
+    );
+    assert.equal(
+      (fix.raw.prepare(`SELECT status FROM wb_themes WHERE slug = 'mix-alpha'`).get() as any).status,
+      'inactive'
+    );
+  }
+
+  // 5. Atomic rollback preservation when Statement 2 of db.batch fails -> previous active theme MUST remain active!
+  {
+    const fix = await setupThemeFixture();
+    const managerJwt = await fix.makeJwt('usr-manager', 'sid-manager', 'app_manager');
+    fix.raw.exec(`
+      INSERT INTO wb_themes (slug, name, framework, version, mapped_domain, status, created_at, updated_at) VALUES
+        ('rb-alpha', 'Alpha', 'astro', '1.0.0', 'rb.example.com', 'active', '2026-12-06T00:00:00.000Z', '2026-12-06T00:00:00.000Z'),
+        ('rb-beta', 'Beta', 'astro', '2.0.0', 'rb.example.com', 'inactive', '2026-12-06T00:00:00.000Z', '2026-12-06T00:00:00.000Z');
+      CREATE TRIGGER trg_inject_fail_activate_beta
+      BEFORE UPDATE OF status ON wb_themes
+      WHEN NEW.slug = 'rb-beta' AND NEW.status = 'active'
+      BEGIN
+        SELECT RAISE(ABORT, 'INJECTED_ACTIVATE_FAILURE_SECRET_DETAIL');
+      END;
+    `);
+
+    const failRes = await themesApp.fetch(
+      new Request('https://api.example.com/rb-beta/activate', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${managerJwt}` },
+      }),
+      fix.env
+    );
+    assert.equal(failRes.status, 500);
+    const failJson = (await failRes.json()) as any;
+    assert.equal(failJson.error_code, 'THEME_ACTIVATION_FAILED');
+    assert.ok(
+      !String(failJson.error || '').includes('INJECTED_ACTIVATE_FAILURE_SECRET_DETAIL'),
+      '500 activation failure must remain sanitized'
+    );
+
+    // Crucial rollback proof: rb-alpha MUST still be active (Statement 1 rolled back!), rb-beta still inactive
+    assert.equal((fix.raw.prepare(`SELECT status FROM wb_themes WHERE slug = 'rb-alpha'`).get() as any).status, 'active');
+    assert.equal((fix.raw.prepare(`SELECT status FROM wb_themes WHERE slug = 'rb-beta'`).get() as any).status, 'inactive');
+  }
+
+  // 6. Runtime fail-closed preflight against pre-existing corrupt unmigrated DB (duplicate active & non-canonical rows) -> 409, zero destructive cleanup!
+  {
+    const fix = await setupThemeFixture({ applyMigration0019: false });
+    const managerJwt = await fix.makeJwt('usr-manager', 'sid-manager', 'app_manager');
+    fix.raw.exec(`
+      INSERT INTO wb_themes (slug, name, framework, version, mapped_domain, status) VALUES
+        ('dup-1', 'Dup 1', 'astro', '1.0.0', 'corrupt.example.com', 'active'),
+        ('dup-2', 'Dup 2', 'astro', '1.1.0', 'corrupt.example.com', 'active'),
+        ('dup-3', 'Dup 3', 'astro', '1.2.0', 'corrupt.example.com', 'inactive'),
+        ('dirty-1', 'Dirty', 'astro', '1.0.0', 'Dirty.Example.com', 'inactive'),
+        ('clean-in-dirty-slot', 'Clean', 'astro', '1.0.0', 'dirty.example.com', 'inactive'),
+        ('trail-1', 'Trail', 'astro', '1.0.0', 'trail.example.com.', 'inactive'),
+        ('clean-in-trail-slot', 'Clean Trail', 'astro', '1.0.0', 'trail.example.com', 'inactive');
+    `);
+
+    const dupAct = await themesApp.fetch(
+      new Request('https://api.example.com/dup-3/activate', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${managerJwt}` },
+      }),
+      fix.env
+    );
+    assert.equal(dupAct.status, 409);
+    assert.equal(((await dupAct.json()) as any).error_code, 'DUPLICATE_ACTIVE_THEME_STATE');
+    assert.equal(
+      (fix.raw.prepare(`SELECT COUNT(*) AS cnt FROM wb_themes WHERE mapped_domain = 'corrupt.example.com' AND status = 'active'`).get() as any).cnt,
+      2,
+      'Runtime preflight must fail closed without destructively modifying pre-existing duplicate rows'
+    );
+
+    const dirtyAct = await themesApp.fetch(
+      new Request('https://api.example.com/clean-in-dirty-slot/activate', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${managerJwt}` },
+      }),
+      fix.env
+    );
+    assert.equal(dirtyAct.status, 409);
+    assert.equal(((await dirtyAct.json()) as any).error_code, 'NONCANONICAL_THEME_STATE');
+    assert.equal(
+      (fix.raw.prepare(`SELECT mapped_domain FROM wb_themes WHERE slug = 'dirty-1'`).get() as any).mapped_domain,
+      'Dirty.Example.com',
+      'Runtime preflight must fail closed without mutating non-canonical rows'
+    );
+
+    const trailAct = await themesApp.fetch(
+      new Request('https://api.example.com/clean-in-trail-slot/activate', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${managerJwt}` },
+      }),
+      fix.env
+    );
+    assert.equal(trailAct.status, 409);
+    assert.equal(((await trailAct.json()) as any).error_code, 'NONCANONICAL_THEME_STATE');
   }
 });

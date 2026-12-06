@@ -3,7 +3,7 @@ import { sql } from 'drizzle-orm';
 
 /**
  * WebbiOS Foundation Registry, Key Lifecycle & Broker Replay Schema
- * Engine: Cloudflare D1 (SQLite) — additive forward-only tables (0017 / 0018)
+ * Engine: Cloudflare D1 (SQLite) — additive forward-only tables (0017 / 0018 / 0019)
  */
 
 // ============================================================
@@ -109,6 +109,8 @@ export const wbMigrationJournal = sqliteTable('wb_migration_journal', {
 
 // ============================================================
 // 6. wb_themes — Minimal Theme Manager Inventory
+//    Migration 0019 enforces canonical slug/domain invariants and
+//    at most one active theme per canonical domain or default slot.
 // ============================================================
 export const wbThemes = sqliteTable('wb_themes', {
   slug: text('slug').primaryKey(),
@@ -123,6 +125,9 @@ export const wbThemes = sqliteTable('wb_themes', {
 }, (table) => ({
   statusIdx: index('idx_wb_themes_status').on(table.status),
   domainIdx: index('idx_wb_themes_domain').on(table.mappedDomain),
+  activeSlotUq: uniqueIndex('uq_wb_themes_active_slot')
+    .on(sql`COALESCE(lower(trim(${table.mappedDomain})), '')`)
+    .where(sql`${table.status} = 'active'`),
 }));
 
 // ============================================================
