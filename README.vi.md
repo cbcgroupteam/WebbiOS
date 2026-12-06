@@ -46,8 +46,6 @@ WebbiOS Core được tổ chức dưới dạng **Monorepo** (`pnpm` + `Turbore
    - **`@webbios/ui`** (`packages/ui`): Thư viện component dùng chung cho Dashboard.
    - **`@webbios/sdk`** (`packages/sdk`): SDK TypeScript và middlewares tương tác với dịch vụ lõi WebbiOS.
    - **`@webbios/cli`** (`packages/cli`): Công cụ dòng lệnh và đóng gói hỗ trợ phát triển.
-3. **Thành phần Storefront Legacy (Bảo toàn cho các trang đang hoạt động)**:
-   - **`webbios-storefront-engine`** (`apps/storefront-engine`) & **`@webbios/storefront-ui`** (`packages/storefront-ui`): Các gói kết xuất storefront legacy được giữ lại trong quá trình chuyển đổi sang frontend độc lập không phụ thuộc framework.
 
 ### Công nghệ sử dụng
 - **Tính toán (Compute)**: Cloudflare Workers (và Cloudflare Pages cho frontend độc lập)
