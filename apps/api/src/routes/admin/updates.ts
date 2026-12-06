@@ -97,7 +97,7 @@ app.post('/install', async (c) => {
   }
 });
 
-// API for WebbiPlatform to trigger automatic D1 Database schema updates for customers
+// API for control plane to trigger automatic D1 Database schema updates for instances
 app.post('/upgrade-db', async (c) => {
   try {
     const db = getDb(c.env.DB);

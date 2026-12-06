@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { validateApiDeployGuard, validateDashboardDeployGuard } from '../../../tools/deploy-guard.mjs';
 
 function buildInternalChatIframeUrl(botId) {
   const safeId = encodeURIComponent(String(botId || '').trim());
@@ -134,10 +136,10 @@ test('App ProtectedRoute: fail-closed when user is null or lacks requiredPermiss
   assert.equal(src.includes('platformSuite/'), false, 'Static platformSuite MFE imports must be removed');
 });
 
-test('R2-B public-boundary, static MFE & mock hygiene checks', () => {
+test('R2-B / R2-B1 public-boundary, static MFE, SeoCard, xlsx removal & deploy-guard checks', () => {
   const viteCfg = readFileSync(resolve('apps/dashboard/vite.config.ts'), 'utf8');
   assert.equal(viteCfg.includes('platformSuite'), false);
-  assert.equal(viteCfg.includes('god-platform-suite-ui'), false);
+  assert.equal(/pages\.dev\/assets\/remoteEntry/i.test(viteCfg), false);
 
   const apiIdx = readFileSync(resolve('apps/dashboard/src/api/index.ts'), 'utf8');
   assert.equal(/\.workers\.dev/i.test(apiIdx), false);
@@ -148,5 +150,110 @@ test('R2-B public-boundary, static MFE & mock hygiene checks', () => {
   assert.equal(themesSrc.includes('WEBBIOS_PLATFORM'), false);
 
   const cliPack = readFileSync(resolve('packages/cli/src/commands/pack.ts'), 'utf8');
-  assert.equal(cliPack.includes('../WebbiPlatform'), false);
+  assert.equal(/\.\.\/Webbi[A-Z]/.test(cliPack), false);
+
+  const seoCard = readFileSync(resolve('packages/ui/src/components/SeoCard.tsx'), 'utf8');
+  assert.equal(seoCard.includes('https://example.com/'), true);
+
+  const auditPage = readFileSync(resolve('apps/dashboard/src/pages/system/AuditLogsPage.tsx'), 'utf8');
+  assert.equal(auditPage.includes('value="xlsx"'), false);
+
+  // Cross-platform deploy guard negative & positive tests (no real deploy, temp mock config only)
+  const tmpDir = mkdtempSync(join(tmpdir(), 'webbios-guard-'));
+  try {
+    const validCfg = join(tmpDir, 'wrangler.valid.toml');
+    writeFileSync(validCfg, 'name = "wb-staging-api"\nmain = "src/index.ts"\n', 'utf8');
+
+    const cronCfg = join(tmpDir, 'wrangler.cron.toml');
+    writeFileSync(cronCfg, 'name = "wb-staging-api"\n[triggers]\ncrons = ["* * * * *"]\n', 'utf8');
+
+    const placeholderCfg = join(tmpDir, 'wrangler.placeholder.toml');
+    writeFileSync(placeholderCfg, 'name = "wb-staging-api"\ndatabase_id = "REPLACE_WITH_YOUR_CORE_D1_ID"\n', 'utf8');
+
+    const legacyNameCfg = join(tmpDir, 'wrangler.legacy.toml');
+    writeFileSync(legacyNameCfg, 'name = "webbios-api"\n', 'utf8');
+
+    // Missing env / legacy target / template config / placeholders / cron / CLI override bypass -> ALL BLOCKED
+    assert.equal(validateApiDeployGuard({ env: {}, repoRoot: resolve('.') }).ok, false);
+    assert.equal(
+      validateApiDeployGuard({
+        env: { WEBBIOS_API_WORKER_NAME: 'webbios-api', WEBBIOS_API_WRANGLER_CONFIG: validCfg },
+        repoRoot: resolve('.'),
+      }).ok,
+      false
+    );
+    assert.equal(
+      validateApiDeployGuard({
+        env: { WEBBIOS_API_WORKER_NAME: 'wb-staging-api', WEBBIOS_API_WRANGLER_CONFIG: 'apps/api/wrangler.toml' },
+        repoRoot: resolve('.'),
+      }).ok,
+      false
+    );
+    assert.equal(
+      validateApiDeployGuard({
+        env: { WEBBIOS_API_WORKER_NAME: 'wb-staging-api', WEBBIOS_API_WRANGLER_CONFIG: cronCfg },
+        repoRoot: resolve('.'),
+      }).ok,
+      false
+    );
+    assert.equal(
+      validateApiDeployGuard({
+        env: { WEBBIOS_API_WORKER_NAME: 'wb-staging-api', WEBBIOS_API_WRANGLER_CONFIG: placeholderCfg },
+        repoRoot: resolve('.'),
+      }).ok,
+      false
+    );
+    assert.equal(
+      validateApiDeployGuard({
+        env: { WEBBIOS_API_WORKER_NAME: 'wb-staging-api', WEBBIOS_API_WRANGLER_CONFIG: legacyNameCfg },
+        repoRoot: resolve('.'),
+      }).ok,
+      false
+    );
+    assert.equal(
+      validateApiDeployGuard({
+        env: { WEBBIOS_API_WORKER_NAME: 'wb-staging-api', WEBBIOS_API_WRANGLER_CONFIG: validCfg },
+        extraArgs: ['--name=webbios-api'],
+        repoRoot: resolve('.'),
+      }).ok,
+      false
+    );
+    assert.equal(
+      validateApiDeployGuard({
+        env: { WEBBIOS_API_WORKER_NAME: 'wb-staging-api', WEBBIOS_API_WRANGLER_CONFIG: validCfg },
+        extraArgs: ['-c', 'apps/api/wrangler.toml'],
+        repoRoot: resolve('.'),
+      }).ok,
+      false
+    );
+
+    // Valid non-legacy config & matching target -> ALLOWED
+    assert.equal(
+      validateApiDeployGuard({
+        env: { WEBBIOS_API_WORKER_NAME: 'wb-staging-api', WEBBIOS_API_WRANGLER_CONFIG: validCfg },
+        repoRoot: resolve('.'),
+      }).ok,
+      true
+    );
+
+    // Dashboard deploy guard
+    assert.equal(validateDashboardDeployGuard({ env: {} }).ok, false);
+    assert.equal(
+      validateDashboardDeployGuard({ env: { WEBBIOS_DASHBOARD_PAGES_PROJECT: 'webbios-dashboard-webbios-platform' } }).ok,
+      false
+    );
+    assert.equal(
+      validateDashboardDeployGuard({
+        env: { WEBBIOS_DASHBOARD_PAGES_PROJECT: 'wb-staging-dashboard' },
+        extraArgs: ['--project-name=webbios-dashboard-webbios-platform'],
+      }).ok,
+      false
+    );
+    assert.equal(
+      validateDashboardDeployGuard({ env: { WEBBIOS_DASHBOARD_PAGES_PROJECT: 'wb-staging-dashboard' } }).ok,
+      true
+    );
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

@@ -5,7 +5,7 @@
   "scripts": {
     "dev": "wrangler dev src/index.ts",
     "typecheck": "tsc --noEmit",
-    "deploy": "node -e \"const t = process.env.WEBBIOS_API_WORKER_NAME; if (!t || t === 'webbios-api' || t === 'webbios-core-api-template') { console.error('Blocked: set explicit WEBBIOS_API_WORKER_NAME and a configured wrangler config (deploying legacy webbios-api or template is forbidden).'); process.exit(1); }\" && wrangler deploy --minify --name \"$WEBBIOS_API_WORKER_NAME\" src/index.ts",
+    "deploy": "node ../../tools/deploy-guard.mjs api",
     "db:migrate:local": "wrangler d1 migrations apply DB --local",
     "db:migrate:remote": "wrangler d1 migrations apply DB --remote"
   },

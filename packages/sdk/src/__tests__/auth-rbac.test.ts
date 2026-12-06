@@ -4,6 +4,7 @@ import { Hono } from 'hono';
 import { sign } from 'hono/jwt';
 import { authMiddleware } from '../middlewares/auth';
 import { checkPermission } from '../middlewares/rbac';
+import { sanitizeCsvCell, formatCsvContent, formatTxtContent, exportData } from '../utils/export';
 
 const TEST_SECRET = 'sdk-test-only-local-jwt-secret-32-chars';
 
@@ -211,4 +212,83 @@ test('SDK authMiddleware (SEC-R2A-04): authoritative D1 lookup enforces immediat
     { DB: failingDb, CACHE_KV: staleKv, JWT_SECRET: TEST_SECRET }
   );
   assert.equal(res5.status, 500);
+});
+
+test('SDK export (R2-B1): pure CSV/TXT escaping, formula injection protection, UTF-8 BOM, revokeObjectURL, rejects xlsx', async () => {
+  // Formula injection neutralization (OWASP)
+  assert.equal(sanitizeCsvCell('=SUM(A1:A2)'), "'=SUM(A1:A2)");
+  assert.equal(sanitizeCsvCell('+cmd|"/C calc"!A0'), `"' +cmd|""/C calc""!A0"`.replace("' +", "'+"));
+  assert.equal(sanitizeCsvCell('-2+3'), "'-2+3");
+  assert.equal(sanitizeCsvCell('@HYPERLINK("http://evil")'), `"'@HYPERLINK(""http://evil"")"`);
+  assert.equal(sanitizeCsvCell('  =1+1'), "'  =1+1");
+
+  // RFC 4180 escaping for commas, quotes, newlines
+  assert.equal(sanitizeCsvCell('hello, "world"\nline2'), '"hello, ""world""\nline2"');
+  assert.equal(sanitizeCsvCell('plain text'), 'plain text');
+  assert.equal(sanitizeCsvCell(null), '');
+
+  const rows = [
+    { name: 'Alice, Jr.', note: '=1+1' },
+    { name: 'Bob "B"', note: 'ok' },
+  ];
+  const cols = [
+    { label: 'Name', getValue: (r: any) => r.name },
+    { label: 'Note', getValue: (r: any) => r.note },
+  ];
+  const csv = formatCsvContent(rows, cols);
+  assert.equal(csv, 'Name,Note\r\n"Alice, Jr.",\'=1+1\r\n"Bob ""B""",ok');
+
+  const txt = formatTxtContent(rows, cols, 'AUDIT');
+  assert.ok(txt.includes('AUDIT'));
+  assert.ok(txt.includes('Alice, Jr.'));
+
+  // Mock DOM + URL.createObjectURL / revokeObjectURL to verify BOM & cleanup
+  let createdBlob: Blob | null = null;
+  let revokedUrl: string | null = null;
+  const origCreate = URL.createObjectURL;
+  const origRevoke = URL.revokeObjectURL;
+  const origDoc = (globalThis as any).document;
+  URL.createObjectURL = ((b: Blob) => {
+    createdBlob = b;
+    return 'blob:mock-url';
+  }) as any;
+  URL.revokeObjectURL = ((u: string) => {
+    revokedUrl = u;
+  }) as any;
+  (globalThis as any).document = {
+    createElement() {
+      return {
+        parentNode: null as any,
+        setAttribute() {},
+        click() {},
+      };
+    },
+    body: {
+      appendChild(el: any) {
+        el.parentNode = this;
+      },
+      removeChild() {},
+    },
+  };
+
+  try {
+    await exportData({ data: rows, columns: cols, format: 'csv', filename: 'audit' });
+    assert.ok(createdBlob);
+    const bytes = new Uint8Array(await (createdBlob as Blob).arrayBuffer());
+    // UTF-8 BOM: EF BB BF
+    assert.equal(bytes[0], 0xef);
+    assert.equal(bytes[1], 0xbb);
+    assert.equal(bytes[2], 0xbf);
+    assert.equal(revokedUrl, 'blob:mock-url');
+
+    // Unsupported format ('xlsx') must reject explicitly, never fake success
+    await assert.rejects(
+      () => exportData({ data: rows, columns: cols, format: 'xlsx' as any, filename: 'audit' }),
+      /Unsupported export format/
+    );
+  } finally {
+    URL.createObjectURL = origCreate;
+    URL.revokeObjectURL = origRevoke;
+    (globalThis as any).document = origDoc;
+  }
 });

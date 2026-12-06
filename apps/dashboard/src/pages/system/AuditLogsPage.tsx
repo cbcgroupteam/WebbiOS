@@ -340,7 +340,6 @@ const AuditLogsPage = () => {
                 wrapperClassName="w-full flex"
               >
                 <option value="txt">{t('audit.exportModal.formatText')}</option>
-                <option value="xlsx">{t('audit.exportModal.formatExcel')}</option>
                 <option value="csv">{t('audit.exportModal.formatCsv')}</option>
               </Select>
             </div>

@@ -23,7 +23,7 @@ export interface SeoCardProps {
 
 export function SeoCard({
   title,
-  baseUrl = "https://coolmom.vn/collections/",
+  baseUrl = "https://example.com/",
   slug = "",
   metaTitle = "",
   onMetaTitleChange,

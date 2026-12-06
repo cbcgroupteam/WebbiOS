@@ -546,11 +546,11 @@ test('R2-B SQL & anti-recreation: updates.ts SQL has no trailing comma; wrangler
 
   const apiPkg = JSON.parse(readFileSync(resolve('apps/api/package.json'), 'utf8'))
   assert.ok(apiPkg.scripts.typecheck)
-  assert.ok(apiPkg.scripts.deploy.includes('WEBBIOS_API_WORKER_NAME'))
+  assert.ok(apiPkg.scripts.deploy.includes('deploy-guard.mjs api'))
 
   const rootPkg = JSON.parse(readFileSync(resolve('package.json'), 'utf8'))
   assert.ok(rootPkg.scripts.typecheck)
-  assert.ok(rootPkg.scripts['deploy:dashboard'].includes('WEBBIOS_DASHBOARD_PAGES_PROJECT'))
+  assert.ok(rootPkg.scripts['deploy:dashboard'].includes('deploy-guard.mjs dashboard'))
 
   const releaseYml = readFileSync(resolve('.github/workflows/release-core.yml'), 'utf8')
   assert.ok(releaseYml.includes('permissions:'))
