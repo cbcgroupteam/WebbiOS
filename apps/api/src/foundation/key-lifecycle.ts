@@ -192,6 +192,145 @@ export async function resolveVerifiableCoreKey(
   }
 }
 
+export interface ActiveCoreSigningKey {
+  kid: string;
+  alg: 'ES256';
+  publicJwk: Es256PublicJwk;
+  activatedAt: string | null;
+}
+
+export interface CorePublicJwkEntry {
+  kty: 'EC';
+  crv: 'P-256';
+  alg: 'ES256';
+  use: 'sig';
+  kid: string;
+  x: string;
+  y: string;
+}
+
+/**
+ * Authoritative D1 read (zero isolate caching) for the currently active Core ES256 signing key.
+ * Fails closed (returns null) if no active key exists, if multiple ambiguous active keys exist,
+ * if an expectedKid is not active, or if stored JWK metadata is invalid/contains private material.
+ */
+export async function getActiveCoreSigningKey(
+  db: D1Database,
+  expectedKid?: string
+): Promise<ActiveCoreSigningKey | null> {
+  if (expectedKid !== undefined) {
+    if (!KID_RE.test(expectedKid)) return null;
+    const row = (await db
+      .prepare(
+        `SELECT kid, public_jwk_json, activated_at
+         FROM wb_signing_keys
+         WHERE state = 'active' AND kid = ?1
+         LIMIT 1`
+      )
+      .bind(expectedKid)
+      .first()) as Pick<CoreSigningKeyRecord, 'kid' | 'public_jwk_json' | 'activated_at'> | null;
+
+    if (!row) return null;
+    try {
+      const parsed = JSON.parse(row.public_jwk_json);
+      if (!validatePublicEs256Jwk(parsed)) return null;
+      return {
+        kid: row.kid,
+        alg: 'ES256',
+        publicJwk: { kty: 'EC', crv: 'P-256', x: parsed.x, y: parsed.y },
+        activatedAt: row.activated_at,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  const res = await db
+    .prepare(
+      `SELECT kid, public_jwk_json, activated_at
+       FROM wb_signing_keys
+       WHERE state = 'active'
+       LIMIT 2`
+    )
+    .all();
+
+  const rows = (res.results ?? []) as Array<
+    Pick<CoreSigningKeyRecord, 'kid' | 'public_jwk_json' | 'activated_at'>
+  >;
+  if (rows.length !== 1) {
+    return null;
+  }
+
+  const row = rows[0];
+  try {
+    const parsed = JSON.parse(row.public_jwk_json);
+    if (!validatePublicEs256Jwk(parsed)) return null;
+    return {
+      kid: row.kid,
+      alg: 'ES256',
+      publicJwk: { kty: 'EC', crv: 'P-256', x: parsed.x, y: parsed.y },
+      activatedAt: row.activated_at,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Authoritative D1 read (zero isolate caching) returning strictly public ES256 JWK fields
+ * for Core keys in `active` or unexpired `verify_only` state.
+ * Never exposes `pending`, `revoked`, expired `verify_only`, or private key material (`d`).
+ */
+export async function listVerifiableCoreJwks(
+  db: D1Database,
+  nowMs: number = Date.now()
+): Promise<CorePublicJwkEntry[]> {
+  const res = await db
+    .prepare(
+      `SELECT kid, public_jwk_json, state, retire_after
+       FROM wb_signing_keys
+       WHERE state IN ('active', 'verify_only')
+       ORDER BY CASE state WHEN 'active' THEN 0 ELSE 1 END, activated_at DESC`
+    )
+    .all();
+
+  const rows = (res.results ?? []) as Array<
+    Pick<CoreSigningKeyRecord, 'kid' | 'public_jwk_json' | 'state' | 'retire_after'>
+  >;
+
+  const keys: CorePublicJwkEntry[] = [];
+  for (const row of rows) {
+    if (!KID_RE.test(row.kid)) continue;
+    if (row.state === 'verify_only') {
+      if (!row.retire_after) continue;
+      const retireMs = Date.parse(row.retire_after);
+      if (!Number.isFinite(retireMs) || retireMs <= nowMs) {
+        continue;
+      }
+    } else if (row.state !== 'active') {
+      continue;
+    }
+
+    try {
+      const parsed = JSON.parse(row.public_jwk_json);
+      if (!validatePublicEs256Jwk(parsed)) continue;
+      keys.push({
+        kty: 'EC',
+        crv: 'P-256',
+        alg: 'ES256',
+        use: 'sig',
+        kid: row.kid,
+        x: parsed.x,
+        y: parsed.y,
+      });
+    } catch {
+      continue;
+    }
+  }
+
+  return keys;
+}
+
 export async function registerAppClientKey(
   db: D1Database,
   params: { id?: string; slug: string; kid: string; publicJwk: Es256PublicJwk; nowMs?: number }

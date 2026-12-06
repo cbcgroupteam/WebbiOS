@@ -9,6 +9,13 @@ type Bindings = {
   STORAGE: R2Bucket
   CRM_API?: Fetcher
   ALLOWED_ORIGINS?: string
+  CORE_INSTANCE_ID?: string
+  CORE_ISSUER?: string
+  CORE_SIGNING_PRIVATE_KEY_JWK?: string
+  CORE_SIGNING_KEY_ID?: string
+  GATEWAY_ALLOWED_ZONE_SUFFIX?: string
+  GATEWAY_REQUEST_TIMEOUT_MS?: string
+  PRIVATE_STORAGE?: R2Bucket
 }
 
 const DEFAULT_ALLOWED_ORIGINS = [
@@ -95,8 +102,11 @@ import cloudflareApp from './routes/admin/cloudflare'
 import aiApp from './routes/admin/ai'
 import chatbotApp from './routes/admin/chatbot'
 
+import gatewayApp from './routes/gateway'
 import publicApp from './routes/public'
 
+// Mount Generic App Gateway & Core JWKS BEFORE public catch-all (/:folder/:file)
+app.route('/', gatewayApp)
 app.route('/v1/public', publicApp)
 app.route('/v1/admin/auth', authApp)
 app.route('/v1/admin/dashboard', dashboardApp)
