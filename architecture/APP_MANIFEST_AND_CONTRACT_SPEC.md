@@ -204,7 +204,25 @@ interface ManifestPublicRoutePolicyV2 {
 6. **Registry Consistency Check:**
    - At runtime, Gateway reads `manifest_json` and `routes_allowlist_json` together with `observed_version`, `observed_digest`, `revocation_epoch`, and `origin_host` from the single atomic active-route JOIN. Any missing/malformed manifest, `schemaVersion !== "2.0.0"`, mismatch against `slug`/`observed_version`, or drift between `manifest_json.backend.routes` and `routes_allowlist_json` fails closed.
 
-### 7.3. Illustrative `backend.routes` Snippet (`v2.0.0 — DRAFT`)
+### 7.3. Proposed Core Broker & User Delegation Policy Extensions (`v2.0.0 — DRAFT — NOT OFFICIAL`)
+
+> **DRAFT STATUS — NOT OFFICIAL:** Extensions below remain part of **Proposed Manifest Schema `v2.0.0` (`DRAFT`)** for Core Broker (`WP-P2-02B`). They do **not** alter `v1.0.0` (`OFFICIAL`), Layer 2A Release Descriptor (`schemaVersion: "1.0.0"`), Canonical Delegation JWT (`wb-delegation+jwt`), or Broker Client Assertion (`wb-broker-assertion+jwt`, `aud: "wb-core-broker"`, `TTL ≤ 30s`).
+
+1. **Reserved Platform Slugs:** Installed Apps in `v2.0.0` (`DRAFT`) must never use reserved slugs (`core`, `system`, `admin`, `public`, `broker`, `gateway`). `target = "core"` is reserved exclusively for minimal Core-hosted Broker capabilities (`POST /v1/broker/core/audit/events` first; `core/me` and `users/:id` deferred).
+2. **Explicit Broker Target Routes (`backend.routes.broker[]`):**
+   - Optional array on `backend.routes` (defaults to `[]` when omitted).
+   - Each entry declares `{ method: GatewayAdminHttpMethod, path: string, requiredScopes: string[], authModes: Array<'service_only' | 'user_delegated'> }`.
+   - Same fail-closed rules as `admin[]`: explicit uppercase HTTP methods (no `"*"`, no implicit `HEAD` fallback), unified canonical path grammar, no overlapping rules per method, non-empty `requiredScopes` declared in `manifest.permissions[].slug`, and non-empty unique `authModes`.
+3. **Explicit `service_only` Dependency Grants (`dependencies.{required,optional}[].serviceScopes?`):**
+   - Optional array of explicit non-wildcard scopes namespaced under `<dependency.slug>.` (`core.audit.write` for `slug: "core"`, `contractId: "core.audit.v1"`).
+   - Required whenever an App calls a target Broker route or Core capability in `service_only` mode (caller must also declare `"inter-app.broker"` in `capabilities`).
+4. **Explicit Gateway-to-Broker User Delegation Grants (`backend.routes.admin[].delegatedBrokerGrants?`):**
+   - Optional array (at most `1` explicit grant per admin route in Foundation `v2.0.0 DRAFT`) declaring `{ target: string, method: GatewayAdminHttpMethod, path: string, scopes: string[] }`.
+   - `target` must match a declared dependency slug (`"core"` or target App slug) and `capabilities` must include `"inter-app.broker"`.
+   - Core Gateway issues a dedicated short-lived ES256 **`wb-broker-user-proof+jwt`** (`aud: "wb-core-broker"`, `TTL ≤ min(30s, remaining session lifetime)`, `auth_src: "core-session-jwt"` ONLY — API keys and anonymous callers never receive user proofs) on `X-WebbiOS-Broker-Proof` **only** when the caller authenticated via a real Core Session JWT and holds all intersected scopes.
+   - At Core Broker, mutations consume the proof single-use atomically before any side effect using an isolated replay namespace (`__wb_user_proof__:<callerSlug>`) disjoint from App-controlled assertion JTIs, require `Idempotency-Key` (replay guard ≠ durable idempotency; timeout does not imply upstream rollback), and clamp outbound `wb-delegation+jwt` TTL to `min(45s, remaining proof lifetime, remaining session lifetime)`.
+
+### 7.4. Illustrative `backend.routes` Snippet (`v2.0.0 — DRAFT`)
 
 ```json
 {
@@ -220,8 +238,23 @@ interface ManifestPublicRoutePolicyV2 {
       "admin": [
         { "method": "GET", "path": "/v1/items", "requiredScopes": ["sample-app.items.read"] },
         { "method": "GET", "path": "/v1/items/:id", "requiredScopes": ["sample-app.items.read"] },
-        { "method": "POST", "path": "/v1/items", "requiredScopes": ["sample-app.items.write"] },
+        {
+          "method": "POST",
+          "path": "/v1/items",
+          "requiredScopes": ["sample-app.items.write"],
+          "delegatedBrokerGrants": [
+            { "target": "core", "method": "POST", "path": "/audit/events", "scopes": ["core.audit.write"] }
+          ]
+        },
         { "method": "DELETE", "path": "/v1/items/:id", "requiredScopes": ["sample-app.items.write"] }
+      ],
+      "broker": [
+        {
+          "method": "GET",
+          "path": "/v1/items/:id",
+          "requiredScopes": ["sample-app.items.read"],
+          "authModes": ["service_only", "user_delegated"]
+        }
       ]
     }
   }

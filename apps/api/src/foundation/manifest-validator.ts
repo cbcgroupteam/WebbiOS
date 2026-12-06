@@ -27,8 +27,21 @@ export type GatewayAdminHttpMethod = (typeof GATEWAY_ADMIN_HTTP_METHODS)[number]
 export const GATEWAY_PUBLIC_HTTP_METHODS = ['GET', 'HEAD'] as const;
 export type GatewayPublicHttpMethod = (typeof GATEWAY_PUBLIC_HTTP_METHODS)[number];
 
+export const BROKER_AUTH_MODES = ['service_only', 'user_delegated'] as const;
+export type BrokerAuthMode = (typeof BROKER_AUTH_MODES)[number];
+
+export const RESERVED_APP_SLUGS = new Set([
+  'core',
+  'system',
+  'admin',
+  'public',
+  'broker',
+  'gateway',
+]);
+
 const ADMIN_METHOD_SET = new Set<string>(GATEWAY_ADMIN_HTTP_METHODS);
 const PUBLIC_METHOD_SET = new Set<string>(GATEWAY_PUBLIC_HTTP_METHODS);
+const BROKER_AUTH_MODE_SET = new Set<string>(BROKER_AUTH_MODES);
 
 const SLUG_RE = /^[a-z][a-z0-9-]{1,31}$/;
 const SCOPE_TOKEN_RE = /^[a-z][a-z0-9-]{1,31}\.[a-z0-9._-]{1,96}$/;
@@ -133,10 +146,18 @@ export interface AppManifestV1 {
   }>;
 }
 
+export interface DelegatedBrokerGrantV2 {
+  target: string;
+  method: GatewayAdminHttpMethod;
+  path: string;
+  scopes: string[];
+}
+
 export interface ManifestRoutePolicyV2 {
   method: GatewayAdminHttpMethod;
   path: string;
   requiredScopes: string[];
+  delegatedBrokerGrants?: DelegatedBrokerGrantV2[];
 }
 
 export interface ManifestPublicRoutePolicyV2 {
@@ -145,16 +166,34 @@ export interface ManifestPublicRoutePolicyV2 {
   requiredScopes: string[];
 }
 
+export interface ManifestBrokerRoutePolicyV2 {
+  method: GatewayAdminHttpMethod;
+  path: string;
+  requiredScopes: string[];
+  authModes: BrokerAuthMode[];
+}
+
 export interface ManifestRoutesAllowlistV2 {
   public: ManifestPublicRoutePolicyV2[];
   admin: ManifestRoutePolicyV2[];
+  broker?: ManifestBrokerRoutePolicyV2[];
+}
+
+export interface ManifestDependencyV2 {
+  slug: string;
+  contractId: string;
+  versionRange: string;
+  serviceScopes?: string[];
 }
 
 export interface AppManifestV2 {
   schemaVersion: '2.0.0';
   identity: AppManifestV1['identity'];
   compatibility: AppManifestV1['compatibility'];
-  dependencies: AppManifestV1['dependencies'];
+  dependencies: {
+    required: ManifestDependencyV2[];
+    optional: ManifestDependencyV2[];
+  };
   frontend?: AppManifestV1['frontend'];
   backend?: {
     workerEntry: string;
@@ -227,8 +266,8 @@ export function validateAppManifestV1(
   }
 
   const slug = m.identity?.slug;
-  if (typeof slug !== 'string' || !SLUG_RE.test(slug)) {
-    errors.push('identity.slug must match ^[a-z][a-z0-9-]{1,31}$');
+  if (typeof slug !== 'string' || !SLUG_RE.test(slug) || RESERVED_APP_SLUGS.has(slug)) {
+    errors.push('identity.slug must match ^[a-z][a-z0-9-]{1,31}$ and must not be a reserved platform slug');
   }
   if (typeof m.identity?.name !== 'string' || !m.identity.name.trim()) {
     errors.push('identity.name is required');
@@ -248,12 +287,33 @@ export function validateAppManifestV1(
     errors.push('compatibility must declare core, sdk, and ui SemVer ranges');
   }
 
+  const declaredDependencySlugs = new Set<string>();
   if (!m.dependencies || !Array.isArray(m.dependencies.required) || !Array.isArray(m.dependencies.optional)) {
     errors.push('dependencies.required and dependencies.optional must be arrays');
   } else {
     for (const dep of [...m.dependencies.required, ...m.dependencies.optional]) {
-      if (!dep || typeof dep.slug !== 'string' || !SLUG_RE.test(dep.slug) || !dep.contractId || !dep.versionRange) {
+      if (
+        !dep ||
+        typeof dep.slug !== 'string' ||
+        !SLUG_RE.test(dep.slug) ||
+        (dep.slug !== 'core' && RESERVED_APP_SLUGS.has(dep.slug)) ||
+        !dep.contractId ||
+        !dep.versionRange
+      ) {
         errors.push('Each dependency must declare valid slug, contractId, and versionRange');
+        continue;
+      }
+      declaredDependencySlugs.add(dep.slug);
+      if (dep.serviceScopes !== undefined) {
+        if (!Array.isArray(dep.serviceScopes) || dep.serviceScopes.length === 0) {
+          errors.push(`Dependency "${dep.slug}" serviceScopes must be a non-empty array when present`);
+        } else {
+          for (const s of dep.serviceScopes) {
+            if (typeof s !== 'string' || !SCOPE_TOKEN_RE.test(s) || s.includes('*') || !s.startsWith(`${dep.slug}.`)) {
+              errors.push(`Dependency "${dep.slug}" contains invalid, wildcard, or foreign serviceScope "${String(s)}"`);
+            }
+          }
+        }
       }
     }
   }
@@ -405,11 +465,16 @@ export function routePatternsOverlap(
 
 export function validateRoutesAllowlistV2(
   routesInput: unknown,
-  opts: { slug: string; declaredPermissions: ReadonlySet<string> }
+  opts: {
+    slug: string;
+    declaredPermissions: ReadonlySet<string>;
+    declaredDependencySlugs?: ReadonlySet<string>;
+    hasBrokerCapability?: boolean;
+  }
 ): { ok: true; routes: ManifestRoutesAllowlistV2 } | { ok: false; errors: string[] } {
   const errors: string[] = [];
-  if (!SLUG_RE.test(opts.slug)) {
-    return { ok: false, errors: [`Invalid app slug "${opts.slug}"`] };
+  if (!SLUG_RE.test(opts.slug) || RESERVED_APP_SLUGS.has(opts.slug)) {
+    return { ok: false, errors: [`Invalid or reserved app slug "${opts.slug}"`] };
   }
   if (!routesInput || typeof routesInput !== 'object' || Array.isArray(routesInput)) {
     return { ok: false, errors: ['routes allowlist must be an object with "public" and "admin" arrays'] };
@@ -419,13 +484,108 @@ export function validateRoutesAllowlistV2(
   if (!Array.isArray(raw.public) || !Array.isArray(raw.admin)) {
     return { ok: false, errors: ['routes.public and routes.admin must both be arrays'] };
   }
+  if (raw.broker !== undefined && !Array.isArray(raw.broker)) {
+    return { ok: false, errors: ['routes.broker must be an array when present'] };
+  }
+
+  const validateDelegatedGrants = (
+    rawGrants: unknown,
+    label: string
+  ): DelegatedBrokerGrantV2[] | undefined => {
+    if (rawGrants === undefined) return undefined;
+    if (!Array.isArray(rawGrants) || rawGrants.length === 0) {
+      errors.push(`${label}.delegatedBrokerGrants must be a non-empty array when present`);
+      return undefined;
+    }
+    if (rawGrants.length > 1) {
+      errors.push(`${label}.delegatedBrokerGrants supports at most 1 explicit grant per route in v2.0.0 DRAFT`);
+      return undefined;
+    }
+    if (opts.hasBrokerCapability === false) {
+      errors.push(`${label}.delegatedBrokerGrants requires "inter-app.broker" in manifest.capabilities`);
+      return undefined;
+    }
+
+    const grants: DelegatedBrokerGrantV2[] = [];
+    rawGrants.forEach((g, idx) => {
+      const gLabel = `${label}.delegatedBrokerGrants[${idx}]`;
+      if (!g || typeof g !== 'object' || Array.isArray(g)) {
+        errors.push(`${gLabel} must be an object`);
+        return;
+      }
+      const rec = g as Record<string, unknown>;
+      const target = rec.target;
+      if (
+        typeof target !== 'string' ||
+        !SLUG_RE.test(target) ||
+        target === opts.slug ||
+        (target !== 'core' && RESERVED_APP_SLUGS.has(target))
+      ) {
+        errors.push(`${gLabel}.target "${String(target)}" must be "core" or a valid non-self target app slug`);
+        return;
+      }
+      if (opts.declaredDependencySlugs && !opts.declaredDependencySlugs.has(target)) {
+        errors.push(`${gLabel}.target "${target}" is not declared in manifest.dependencies`);
+        return;
+      }
+
+      const rawMethod = rec.method;
+      if (typeof rawMethod !== 'string' || rawMethod === '*' || !ADMIN_METHOD_SET.has(rawMethod)) {
+        errors.push(`${gLabel}.method "${String(rawMethod)}" must be an explicit uppercase HTTP method`);
+        return;
+      }
+      const pathRes = parseCanonicalRoutePattern(rec.path);
+      if (!pathRes.ok) {
+        errors.push(`${gLabel}.path: ${(pathRes as { ok: false; error: string }).error}`);
+        return;
+      }
+      const canonicalGrantPath = (pathRes as { ok: true; canonicalPath: string }).canonicalPath;
+
+      if (!Array.isArray(rec.scopes) || rec.scopes.length === 0) {
+        errors.push(`${gLabel}.scopes must be a non-empty array of explicit target scopes`);
+        return;
+      }
+      const scopes: string[] = [];
+      for (const s of rec.scopes) {
+        if (typeof s !== 'string' || !SCOPE_TOKEN_RE.test(s) || s.includes('*') || !s.startsWith(`${target}.`)) {
+          errors.push(`${gLabel}.scopes contains invalid, wildcard, or foreign scope "${String(s)}" for target "${target}"`);
+          continue;
+        }
+        if (!scopes.includes(s)) {
+          scopes.push(s);
+        }
+      }
+      if (scopes.length === 0) return;
+
+      grants.push({
+        target,
+        method: rawMethod as GatewayAdminHttpMethod,
+        path: canonicalGrantPath,
+        scopes,
+      });
+    });
+
+    return grants;
+  };
 
   const validateGroup = <M extends string>(
-    groupName: 'public' | 'admin',
+    groupName: 'public' | 'admin' | 'broker',
     entries: unknown[],
     allowedMethods: ReadonlySet<string>
-  ): Array<{ method: M; path: string; requiredScopes: string[] }> => {
-    const normalized: Array<{ method: M; path: string; requiredScopes: string[] }> = [];
+  ): Array<{
+    method: M;
+    path: string;
+    requiredScopes: string[];
+    authModes?: BrokerAuthMode[];
+    delegatedBrokerGrants?: DelegatedBrokerGrantV2[];
+  }> => {
+    const normalized: Array<{
+      method: M;
+      path: string;
+      requiredScopes: string[];
+      authModes?: BrokerAuthMode[];
+      delegatedBrokerGrants?: DelegatedBrokerGrantV2[];
+    }> = [];
     const patternsByMethod = new Map<string, Array<{ path: string; segments: readonly ParsedRoutePatternSegment[] }>>();
     const requiredPrefix = groupName === 'public' ? `${opts.slug}.public.` : `${opts.slug}.`;
 
@@ -476,6 +636,34 @@ export function validateRoutesAllowlistV2(
         return;
       }
 
+      let authModes: BrokerAuthMode[] | undefined;
+      if (groupName === 'broker') {
+        if (!Array.isArray(rec.authModes) || rec.authModes.length === 0) {
+          errors.push(`${label}.authModes must be a non-empty array ("service_only" | "user_delegated")`);
+          return;
+        }
+        const modes: BrokerAuthMode[] = [];
+        for (const mode of rec.authModes) {
+          if (typeof mode !== 'string' || !BROKER_AUTH_MODE_SET.has(mode)) {
+            errors.push(`${label}.authModes contains unsupported auth mode "${String(mode)}"`);
+            continue;
+          }
+          if (!modes.includes(mode as BrokerAuthMode)) {
+            modes.push(mode as BrokerAuthMode);
+          }
+        }
+        if (modes.length === 0) return;
+        authModes = modes;
+      }
+
+      let delegatedBrokerGrants: DelegatedBrokerGrantV2[] | undefined;
+      if (groupName === 'admin' && rec.delegatedBrokerGrants !== undefined) {
+        delegatedBrokerGrants = validateDelegatedGrants(rec.delegatedBrokerGrants, label);
+      } else if (groupName !== 'admin' && rec.delegatedBrokerGrants !== undefined) {
+        errors.push(`${label}.delegatedBrokerGrants is only permitted on admin routes`);
+        return;
+      }
+
       const existing = patternsByMethod.get(method) ?? [];
       for (const prev of existing) {
         if (routePatternsOverlap(prev.segments, parsedPath.segments)) {
@@ -492,6 +680,8 @@ export function validateRoutesAllowlistV2(
         method: method as M,
         path: parsedPath.canonicalPath,
         requiredScopes: scopes,
+        ...(authModes ? { authModes } : {}),
+        ...(delegatedBrokerGrants ? { delegatedBrokerGrants } : {}),
       });
     });
 
@@ -500,6 +690,9 @@ export function validateRoutesAllowlistV2(
 
   const publicRoutes = validateGroup<GatewayPublicHttpMethod>('public', raw.public, PUBLIC_METHOD_SET);
   const adminRoutes = validateGroup<GatewayAdminHttpMethod>('admin', raw.admin, ADMIN_METHOD_SET);
+  const brokerRoutes = Array.isArray(raw.broker)
+    ? (validateGroup<GatewayAdminHttpMethod>('broker', raw.broker, ADMIN_METHOD_SET) as ManifestBrokerRoutePolicyV2[])
+    : [];
 
   if (errors.length > 0) {
     return { ok: false, errors };
@@ -509,17 +702,40 @@ export function validateRoutesAllowlistV2(
     routes: {
       public: publicRoutes,
       admin: adminRoutes,
+      ...(raw.broker !== undefined ? { broker: brokerRoutes } : {}),
     },
   };
 }
 
-function canonicalRouteRuleSignature(rule: { method: string; path: string; requiredScopes: readonly string[] }): string {
+function canonicalGrantsSignature(grants?: readonly DelegatedBrokerGrantV2[]): string {
+  if (!grants || grants.length === 0) return '';
+  return grants
+    .map((g) => `${g.target}:${g.method}:${g.path}:[${[...g.scopes].sort().join(',')}]`)
+    .sort()
+    .join('|');
+}
+
+function canonicalRouteRuleSignature(rule: {
+  method: string;
+  path: string;
+  requiredScopes: readonly string[];
+  authModes?: readonly BrokerAuthMode[];
+  delegatedBrokerGrants?: readonly DelegatedBrokerGrantV2[];
+}): string {
   const sortedScopes = [...rule.requiredScopes].sort();
-  return `${rule.method} ${rule.path} [${sortedScopes.join(',')}]`;
+  const sortedModes = rule.authModes ? [...rule.authModes].sort().join(',') : '';
+  const grantsSig = canonicalGrantsSignature(rule.delegatedBrokerGrants);
+  return `${rule.method} ${rule.path} [${sortedScopes.join(',')}] modes=[${sortedModes}] grants=[${grantsSig}]`;
 }
 
 export function areRoutesAllowlistsEqualV2(a: ManifestRoutesAllowlistV2, b: ManifestRoutesAllowlistV2): boolean {
-  if (a.public.length !== b.public.length || a.admin.length !== b.admin.length) {
+  const brokerA = a.broker ?? [];
+  const brokerB = b.broker ?? [];
+  if (
+    a.public.length !== b.public.length ||
+    a.admin.length !== b.admin.length ||
+    brokerA.length !== brokerB.length
+  ) {
     return false;
   }
   const pubA = a.public.map(canonicalRouteRuleSignature).sort();
@@ -531,6 +747,11 @@ export function areRoutesAllowlistsEqualV2(a: ManifestRoutesAllowlistV2, b: Mani
   const admB = b.admin.map(canonicalRouteRuleSignature).sort();
   for (let i = 0; i < admA.length; i++) {
     if (admA[i] !== admB[i]) return false;
+  }
+  const brkA = brokerA.map(canonicalRouteRuleSignature).sort();
+  const brkB = brokerB.map(canonicalRouteRuleSignature).sort();
+  for (let i = 0; i < brkA.length; i++) {
+    if (brkA[i] !== brkB[i]) return false;
   }
   return true;
 }
@@ -557,8 +778,8 @@ export function validateAppManifestV2(
   }
 
   const slug = m.identity?.slug;
-  if (typeof slug !== 'string' || !SLUG_RE.test(slug)) {
-    errors.push('identity.slug must match ^[a-z][a-z0-9-]{1,31}$');
+  if (typeof slug !== 'string' || !SLUG_RE.test(slug) || RESERVED_APP_SLUGS.has(slug)) {
+    errors.push('identity.slug must match ^[a-z][a-z0-9-]{1,31}$ and must not be a reserved platform slug');
   }
   if (typeof m.identity?.name !== 'string' || !m.identity.name.trim()) {
     errors.push('identity.name is required');
@@ -581,12 +802,33 @@ export function validateAppManifestV2(
     errors.push('compatibility must declare core, sdk, and ui SemVer ranges');
   }
 
+  const declaredDependencySlugs = new Set<string>();
   if (!m.dependencies || !Array.isArray(m.dependencies.required) || !Array.isArray(m.dependencies.optional)) {
     errors.push('dependencies.required and dependencies.optional must be arrays');
   } else {
     for (const dep of [...m.dependencies.required, ...m.dependencies.optional]) {
-      if (!dep || typeof dep.slug !== 'string' || !SLUG_RE.test(dep.slug) || !dep.contractId || !dep.versionRange) {
+      if (
+        !dep ||
+        typeof dep.slug !== 'string' ||
+        !SLUG_RE.test(dep.slug) ||
+        (dep.slug !== 'core' && RESERVED_APP_SLUGS.has(dep.slug)) ||
+        !dep.contractId ||
+        !dep.versionRange
+      ) {
         errors.push('Each dependency must declare valid slug, contractId, and versionRange');
+        continue;
+      }
+      declaredDependencySlugs.add(dep.slug);
+      if (dep.serviceScopes !== undefined) {
+        if (!Array.isArray(dep.serviceScopes) || dep.serviceScopes.length === 0) {
+          errors.push(`Dependency "${dep.slug}" serviceScopes must be a non-empty array when present`);
+        } else {
+          for (const s of dep.serviceScopes) {
+            if (typeof s !== 'string' || !SCOPE_TOKEN_RE.test(s) || s.includes('*') || !s.startsWith(`${dep.slug}.`)) {
+              errors.push(`Dependency "${dep.slug}" contains invalid, wildcard, or foreign serviceScope "${String(s)}"`);
+            }
+          }
+        }
       }
     }
   }
@@ -632,8 +874,14 @@ export function validateAppManifestV2(
       if (typeof m.backend.readinessPath !== 'string' || !m.backend.readinessPath.startsWith('/')) {
         errors.push('backend.readinessPath must start with "/"');
       }
-      if (typeof slug === 'string' && SLUG_RE.test(slug)) {
-        const routesRes = validateRoutesAllowlistV2(m.backend.routes, { slug, declaredPermissions });
+      if (typeof slug === 'string' && SLUG_RE.test(slug) && !RESERVED_APP_SLUGS.has(slug)) {
+        const hasBrokerCapability = Array.isArray(m.capabilities) && m.capabilities.includes('inter-app.broker');
+        const routesRes = validateRoutesAllowlistV2(m.backend.routes, {
+          slug,
+          declaredPermissions,
+          declaredDependencySlugs,
+          hasBrokerCapability,
+        });
         if (!routesRes.ok) {
           errors.push(...(routesRes as { ok: false; errors: string[] }).errors);
         }

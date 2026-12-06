@@ -45,6 +45,14 @@ import {
   verifySignedReleaseDescriptor,
 } from '../foundation/manifest-validator';
 import {
+  BROKER_PROOF_REPLAY_PREFIX,
+  BROKER_USER_PROOF_TYP,
+  buildIsolatedProofReplayKey,
+  consumeSingleUseBrokerProof,
+  mintBrokerUserProof,
+  verifyBrokerUserProof,
+} from '../gateway/broker-proof';
+import {
   activateLocalInstallation,
   bumpRevocationEpoch,
   createOrStageLocalInstallation,
@@ -2437,4 +2445,350 @@ test('Manifest Schema v2.0.0 (DRAFT) & Registry manifestJson projection: strict 
     }),
     null
   );
+});
+
+test('WP-P2-02B Commit 1: Manifest v2.0.0 DRAFT Broker extensions, wb-broker-user-proof+jwt & disjoint single-use replay namespace (F-R8-01..04)', async () => {
+  const makeBrokerV2Manifest = (overrides: Record<string, unknown> = {}) => ({
+    ...makeSampleManifest(),
+    schemaVersion: MANIFEST_SCHEMA_V2,
+    dependencies: {
+      required: [
+        { slug: 'core', contractId: 'core.audit.v1', versionRange: '^1.0.0', serviceScopes: ['core.audit.write'] },
+        { slug: 'inventory', contractId: 'inventory.stock.v1', versionRange: '^1.0.0', serviceScopes: ['inventory.stock.read'] },
+      ],
+      optional: [],
+    },
+    permissions: [
+      { slug: 'sample-app.items.read', description: 'Read items' },
+      { slug: 'sample-app.items.write', description: 'Write items' },
+      { slug: 'sample-app.public.read', description: 'Public read' },
+    ],
+    capabilities: ['inter-app.broker'],
+    backend: {
+      workerEntry: 'api/dist/index.js',
+      transportCapabilities: ['https-custom-domain'],
+      readinessPath: '/_internal/ready',
+      routes: {
+        public: [{ method: 'GET', path: '/v1/public/catalog', requiredScopes: ['sample-app.public.read'] }],
+        admin: [
+          {
+            method: 'POST',
+            path: '/v1/items',
+            requiredScopes: ['sample-app.items.write'],
+            delegatedBrokerGrants: [
+              { target: 'core', method: 'POST', path: '/audit/events', scopes: ['core.audit.write'] },
+            ],
+          },
+        ],
+        broker: [
+          {
+            method: 'GET',
+            path: '/v1/items/:id',
+            requiredScopes: ['sample-app.items.read'],
+            authModes: ['service_only', 'user_delegated'],
+          },
+          {
+            method: 'POST',
+            path: '/v1/items',
+            requiredScopes: ['sample-app.items.write'],
+            authModes: ['user_delegated'],
+          },
+        ],
+      },
+    },
+    ...overrides,
+  });
+
+  // 1. Valid Manifest v2 with broker routes, serviceScopes & delegatedBrokerGrants passes
+  const validBrokerManifest = makeBrokerV2Manifest();
+  assert.equal(validateAppManifestV2(validBrokerManifest).ok, true);
+
+  // 2. Reserved slug "core" as app identity rejected fail-closed
+  assert.equal(
+    validateAppManifestV2(
+      makeBrokerV2Manifest({
+        identity: { ...validBrokerManifest.identity, slug: 'core' },
+      })
+    ).ok,
+    false
+  );
+
+  // 3. Invalid broker extensions fail closed (missing capability, undeclared dependency target, >1 grant, empty/invalid authModes, wildcard/foreign serviceScopes, broker overlap)
+  assert.equal(validateAppManifestV2(makeBrokerV2Manifest({ capabilities: [] })).ok, false);
+  assert.equal(
+    validateAppManifestV2(
+      makeBrokerV2Manifest({
+        backend: {
+          ...validBrokerManifest.backend,
+          routes: {
+            ...validBrokerManifest.backend.routes,
+            admin: [
+              {
+                method: 'POST',
+                path: '/v1/items',
+                requiredScopes: ['sample-app.items.write'],
+                delegatedBrokerGrants: [
+                  { target: 'undeclared-app', method: 'POST', path: '/v1/x', scopes: ['undeclared-app.x.write'] },
+                ],
+              },
+            ],
+          },
+        },
+      })
+    ).ok,
+    false
+  );
+  assert.equal(
+    validateAppManifestV2(
+      makeBrokerV2Manifest({
+        backend: {
+          ...validBrokerManifest.backend,
+          routes: {
+            ...validBrokerManifest.backend.routes,
+            broker: [
+              { method: 'GET', path: '/v1/items/:id', requiredScopes: ['sample-app.items.read'], authModes: [] },
+            ],
+          },
+        },
+      })
+    ).ok,
+    false
+  );
+  assert.equal(
+    validateAppManifestV2(
+      makeBrokerV2Manifest({
+        backend: {
+          ...validBrokerManifest.backend,
+          routes: {
+            ...validBrokerManifest.backend.routes,
+            broker: [
+              { method: 'GET', path: '/v1/items/:id', requiredScopes: ['sample-app.items.read'], authModes: ['service_only'] },
+              { method: 'GET', path: '/v1/items/export', requiredScopes: ['sample-app.items.read'], authModes: ['service_only'] },
+            ],
+          },
+        },
+      })
+    ).ok,
+    false
+  );
+  assert.equal(
+    validateAppManifestV2(
+      makeBrokerV2Manifest({
+        dependencies: {
+          required: [{ slug: 'inventory', contractId: 'inventory.stock.v1', versionRange: '^1.0.0', serviceScopes: ['inventory.*'] }],
+          optional: [],
+        },
+      })
+    ).ok,
+    false
+  );
+
+  // 4. Policy equality detects broker/grant drift
+  const routesOriginal = validBrokerManifest.backend.routes as any;
+  const routesGrantDrifted = {
+    ...routesOriginal,
+    admin: [{ method: 'POST', path: '/v1/items', requiredScopes: ['sample-app.items.write'] }],
+  };
+  assert.equal(areRoutesAllowlistsEqualV2(routesOriginal, routesGrantDrifted), false);
+
+  // 5. Core-issued wb-broker-user-proof+jwt mint, TTL clamp to session expiry, verification & substitution defenses
+  const { db } = createIsolatedSqliteD1();
+  const coreKp = await generateEs256KeyPair();
+  const appKp = await generateEs256KeyPair();
+  const baseMs = 1765010000 * 1000;
+  await registerCoreSigningKey(db, { kid: 'core-k1', publicJwk: coreKp.publicJwk, nowMs: baseMs });
+  await activateCoreSigningKey(db, { kid: 'core-k1', nowMs: baseMs });
+  await registerAppClientKey(db, { slug: 'sample-app', kid: 'app-k1', publicJwk: appKp.publicJwk, nowMs: baseMs });
+  await activateAppClientKey(db, { slug: 'sample-app', kid: 'app-k1', nowMs: baseMs });
+
+  // Clamp TTL to remaining session lifetime (12s < 30s)
+  const mintedClamped = await mintBrokerUserProof({
+    issuer: 'wb-inst:inst-01',
+    instanceId: 'inst-01',
+    callerSlug: 'sample-app',
+    callerEpoch: 1,
+    targetSlug: 'core',
+    targetMethod: 'POST',
+    targetRoutePattern: '/audit/events',
+    userId: 'usr-1',
+    sessionId: 'sid-1',
+    sessionExpiresAtIso: new Date(baseMs + 12_000).toISOString(),
+    scopes: ['core.audit.write'],
+    kid: 'core-k1',
+    privateKey: coreKp.privateKey,
+    activePublicKey: coreKp.publicKey,
+    ttlSeconds: 30,
+    nowMs: baseMs,
+  });
+  assert.equal(mintedClamped.claims.exp - mintedClamped.claims.iat, 12);
+
+  // Expired session refuses to mint
+  await assert.rejects(
+    () =>
+      mintBrokerUserProof({
+        issuer: 'wb-inst:inst-01',
+        instanceId: 'inst-01',
+        callerSlug: 'sample-app',
+        callerEpoch: 1,
+        targetSlug: 'core',
+        targetMethod: 'POST',
+        targetRoutePattern: '/audit/events',
+        userId: 'usr-1',
+        sessionId: 'sid-1',
+        sessionExpiresAtIso: new Date(baseMs - 1000).toISOString(),
+        scopes: ['core.audit.write'],
+        kid: 'core-k1',
+        privateKey: coreKp.privateKey,
+        nowMs: baseMs,
+      }),
+    /expired session/i
+  );
+
+  // Valid verification passes
+  const verOk = await verifyBrokerUserProof({
+    proofJwt: mintedClamped.token,
+    expectedIssuer: 'wb-inst:inst-01',
+    expectedInstanceId: 'inst-01',
+    expectedCallerSlug: 'sample-app',
+    expectedCallerEpoch: 1,
+    expectedTargetSlug: 'core',
+    expectedMethod: 'POST',
+    expectedTargetRoutePattern: '/audit/events',
+    resolveCorePublicKey: (kid) => resolveVerifiableCoreKey(db, kid, baseMs),
+    nowMs: baseMs + 2000,
+  });
+  assert.equal(verOk.ok, true);
+  if (verOk.ok) {
+    assert.equal(verOk.remainingSeconds, 10);
+    assert.equal(verOk.claims.auth_src, 'core-session-jwt');
+  }
+
+  // Token substitution: wb-delegation+jwt rejected as INVALID_PROOF_TYP
+  const userPrincipal = createVerifiedUserPrincipal({ userId: 'usr-1', grantedScopes: ['core.audit.write'] });
+  const delJwt = await mintDelegationJwt({
+    principal: userPrincipal,
+    issuer: 'wb-inst:inst-01',
+    instanceId: 'inst-01',
+    targetSlug: 'core',
+    targetAudience: 'app-sample.example.com',
+    requestedScopes: ['core.audit.write'],
+    revocationEpoch: 1,
+    kid: 'core-k1',
+    privateKey: coreKp.privateKey,
+    nowSec: Math.floor(baseMs / 1000),
+  });
+  const subCheck = await verifyBrokerUserProof({
+    proofJwt: delJwt.token,
+    expectedIssuer: 'wb-inst:inst-01',
+    expectedInstanceId: 'inst-01',
+    expectedCallerSlug: 'sample-app',
+    expectedCallerEpoch: 1,
+    expectedTargetSlug: 'core',
+    expectedMethod: 'POST',
+    expectedTargetRoutePattern: '/audit/events',
+    resolveCorePublicKey: (kid) => resolveVerifiableCoreKey(db, kid, baseMs),
+    nowMs: baseMs + 2000,
+  });
+  assert.equal(subCheck.ok, false);
+  if (!subCheck.ok) assert.equal(subCheck.code, 'INVALID_PROOF_TYP');
+
+  // Forged proof signed by App key fails signature verification; forged auth_src='core-api-key' rejected
+  const forgedByApp = await signEs256CompactJwt(
+    { alg: 'ES256', typ: BROKER_USER_PROOF_TYP, kid: 'core-k1' },
+    mintedClamped.claims as unknown as Record<string, unknown>,
+    appKp.privateKey
+  );
+  const forgedRes = await verifyBrokerUserProof({
+    proofJwt: forgedByApp,
+    expectedIssuer: 'wb-inst:inst-01',
+    expectedInstanceId: 'inst-01',
+    expectedCallerSlug: 'sample-app',
+    expectedCallerEpoch: 1,
+    expectedTargetSlug: 'core',
+    expectedMethod: 'POST',
+    expectedTargetRoutePattern: '/audit/events',
+    resolveCorePublicKey: (kid) => resolveVerifiableCoreKey(db, kid, baseMs),
+    nowMs: baseMs + 2000,
+  });
+  assert.equal(forgedRes.ok, false);
+  if (!forgedRes.ok) assert.equal(forgedRes.code, 'INVALID_PROOF_SIGNATURE');
+
+  const apiKeyAuthSrcToken = await signEs256CompactJwt(
+    { alg: 'ES256', typ: BROKER_USER_PROOF_TYP, kid: 'core-k1' },
+    { ...mintedClamped.claims, auth_src: 'core-api-key' },
+    coreKp.privateKey
+  );
+  const apiKeyRes = await verifyBrokerUserProof({
+    proofJwt: apiKeyAuthSrcToken,
+    expectedIssuer: 'wb-inst:inst-01',
+    expectedInstanceId: 'inst-01',
+    expectedCallerSlug: 'sample-app',
+    expectedCallerEpoch: 1,
+    expectedTargetSlug: 'core',
+    expectedMethod: 'POST',
+    expectedTargetRoutePattern: '/audit/events',
+    resolveCorePublicKey: (kid) => resolveVerifiableCoreKey(db, kid, baseMs),
+    nowMs: baseMs + 2000,
+  });
+  assert.equal(apiKeyRes.ok, false);
+  if (!apiKeyRes.ok) assert.equal(apiKeyRes.code, 'PROOF_AUTH_SOURCE_FORBIDDEN');
+
+  // 6. F-R8-03 Adversarial namespace collision: App-controlled assertion with identical JTI cannot occupy or collide with proof replay namespace
+  const bodyBytes = utf8Encode('{"action":"item_created","resourceType":"item"}');
+  const adversarialAssertion = await signBrokerClientAssertion({
+    callerAppSlug: 'sample-app',
+    instanceId: 'inst-01',
+    targetAppSlug: 'core',
+    method: 'POST',
+    path: '/audit/events',
+    bodyBytes,
+    kid: 'app-k1',
+    privateKey: appKp.privateKey,
+    nowSec: Math.floor(baseMs / 1000),
+    jti: mintedClamped.claims.jti, // Adversarial App intentionally reuses the EXACT proof.jti!
+  });
+  const advAssertRes = await verifyAndConsumeBrokerAssertion(db, {
+    assertionJwt: adversarialAssertion.token,
+    expectedInstanceId: 'inst-01',
+    expectedTargetSlug: 'core',
+    method: 'POST',
+    path: '/audit/events',
+    bodyBytes,
+    nowMs: baseMs + 1000,
+  });
+  assert.equal(advAssertRes.ok, true);
+
+  // Proof namespace ("__wb_user_proof__:sample-app", jti) MUST remain completely isolated & un-occupied!
+  assert.equal(buildIsolatedProofReplayKey('sample-app'), `${BROKER_PROOF_REPLAY_PREFIX}sample-app`);
+  const pathHash = await sha256HexString('/audit/events');
+  const bodyHash = await sha256HexString('{"action":"item_created","resourceType":"item"}');
+  const consume1 = await consumeSingleUseBrokerProof(db, {
+    callerSlug: 'sample-app',
+    proofJti: mintedClamped.claims.jti,
+    targetSlug: 'core',
+    method: 'POST',
+    pathHash,
+    bodySha256: bodyHash,
+    proofExpSec: mintedClamped.claims.exp,
+    nowMs: baseMs + 1000,
+  });
+  assert.equal(consume1.ok, true);
+
+  // Second consumption of same proofJti fails atomically with 409 PROOF_REPLAY_DETECTED
+  const consume2 = await consumeSingleUseBrokerProof(db, {
+    callerSlug: 'sample-app',
+    proofJti: mintedClamped.claims.jti,
+    targetSlug: 'core',
+    method: 'POST',
+    pathHash,
+    bodySha256: bodyHash,
+    proofExpSec: mintedClamped.claims.exp,
+    nowMs: baseMs + 1500,
+  });
+  assert.equal(consume2.ok, false);
+  if (!consume2.ok) assert.equal(consume2.status, 409);
+
+  // Lazy prune cleans BOTH expired assertion and expired proof rows
+  const pruned = await pruneExpiredBrokerJtis(db, baseMs + 60_000, 100);
+  assert.equal(pruned, 2);
 });
