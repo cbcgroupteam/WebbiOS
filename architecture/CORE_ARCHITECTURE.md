@@ -1,7 +1,8 @@
 # WebbiOS Core Architecture Specification
 
-> **STATUS: `v1.0.0 — OFFICIAL — EFFECTIVE` (Effective `05/12/2026`)**
-> Core Technical Architecture **`v1.0.0`** — officially effective across the ecosystem as the **Target Architecture** specification. Does not claim target capabilities are already implemented in the current codebase, and does not authorize automatic deployments or breaking changes. Always distinguish **As-Built (Current Codebase)** from **Target Architecture (v1.0.0)** sections below.
+> **STATUS: `v1.1.0-draft — DRAFT — NOT EFFECTIVE` (Draft `06/12/2026`)**
+> Draft evolutionary architecture revision — **not yet effective** pending review and maintainer approval. The officially effective **`v1.0.0 — OFFICIAL — EFFECTIVE`** baseline remains intact on `main` at commit `f6e87a5ff318e98adc673ee534510a2f3bb41325` (`05/12/2026`).
+> Does not claim target capabilities are already implemented in the current codebase, and does not authorize automatic deployments, releases, migrations, or breaking changes. Always distinguish **As-Built (Current Codebase)** from **Target Architecture** sections below.
 
 ---
 
@@ -10,13 +11,16 @@
 **WebbiOS** is a **Free-first, Cloudflare-native, Modular Development Platform** licensed under AGPLv3. Its target architecture enables independent applications (Apps) and framework-agnostic frontends (Themes) to run on a minimal Core kernel on Cloudflare Edge without coupling business domains into Core.
 
 ### Target Core Principles
-1. **Cloudflare-Native & Free-First:** Designed to operate cleanly on Cloudflare Free and Workers Paid tiers using Workers, D1, R2, KV, Pages, Queues, AI, and Vectorize where needed.
-2. **Minimal Core Kernel:** Core owns identity, authorization primitives, local installation/resource registries, generic API gateway, installer/reconciler, Core update management, Dashboard host shell, SDK, and shared UI kit. Domain-specific business logic belongs in external Apps, never hardcoded into Core.
-3. **App Independence & Zero Core Redeploy:** Installing, updating, disabling, or uninstalling an App must **not** require rebuilding or redeploying the Core API Worker.
-4. **API-First & Strict Data Ownership:** Core owns its own D1 database; each stateful App owns an isolated D1 database per instance. Cross-App and Theme-to-Backend communication happens exclusively through versioned APIs.
-5. **Frontend-Agnostic Themes:** Public websites and storefronts are independent projects (e.g., Astro on Cloudflare Pages) consuming APIs only — no direct database access and no monolithic visual page builder inside Core.
-6. **Control Plane / Runtime Plane Separation:** An optional Control Plane (catalog, immutable release registry, signed artifact distribution, release channels) distributes verified releases, while every installed Core runtime instance operates **100% independently when the Control Plane is offline**.
-7. **Security by Design (Fail-Closed):** Fail-closed authentication, deny-by-default authorization, scoped short-lived delegation tokens, no shared signing secrets across services, and non-destructive uninstall with explicit data retention.
+1. **Cloudflare-Native & Free-First:** Designed to operate cleanly on Cloudflare Free and Workers Paid tiers using Workers, D1, R2, KV, Pages, Queues, AI, and Vectorize where needed; no default dependency on Workers for Platforms (WfP).
+2. **Minimal Core & Zero Business Logic:** Core owns essential platform primitives only — identity, RBAC, local installation/resource registries, generic API gateway, App/Core lifecycle and update management, File Manager, Dashboard host shell, SDK, and shared UI kit. Domain-specific business logic belongs in external Apps, never hardcoded into Core.
+3. **Reuse-First, Rewrite-Last & Evolutionary Development:** Inherit existing Core capabilities (such as Admin UI, File Manager, Core Update, and App Update — *runtime quality subject to dedicated audit, not assumed verified*) through structured **`KEEP / FIX / REFACTOR / REMOVE`** assessment rather than defaulting to a full rewrite. Prioritize simplicity and anti-overengineering.
+4. **Admin UI Design Freeze:** Existing Admin UI visual design is frozen by default; scoped logic, API, and security fixes are allowed under approved tasks, while unsolicited UI redesigns are out of scope.
+5. **App-First, App Independence & Zero Core Redeploy:** Business capabilities live in independent Apps. Installing, updating, disabling, or uninstalling an App must **not** require rebuilding or redeploying the Core API Worker.
+6. **Single API Entry Point & Strict Data Ownership:** Each instance exposes **one official API hostname** (e.g., `api.example.com`) through the Core API Gateway for both Core and Apps; App Worker technical hostnames are internal gateway targets only, never client-facing APIs. Core owns its own D1 database; each stateful App owns an isolated D1 database per instance.
+7. **Frontend-Agnostic Themes & Website-First Independence:** Public websites and storefronts are independent projects consuming APIs only — no direct database access and no monolithic visual page builder inside Core. Framework selection follows survey rather than upfront lock-in.
+8. **Control Plane / Runtime Plane Separation:** A minimal external Control Plane (catalog, immutable release registry, signed artifact distribution, release channels — no default commercial marketplace or auto-CI/CD) distributes verified releases, while every installed Core runtime instance operates **100% independently when the Control Plane is offline**.
+9. **Developer Experience First, Automated Safety & Version Integrity:** Support rapid first-party App/Theme iteration backed by automated essential checks (build, manifest, compatibility, integrity, permissions, migrations, readiness/smoke, data retention/recovery), proportional isolated testing for high-risk or live-data changes, and strict SemVer 2.0.0 Version Integrity.
+10. **Security by Design (Fail-Closed):** Fail-closed authentication, deny-by-default authorization, scoped short-lived delegation tokens (including on public App routes), no shared signing secrets across services, and non-destructive uninstall with explicit data retention.
 
 ---
 
@@ -27,8 +31,8 @@
 | Workspace Path | Package Name | Current Role (`As-Built`) | Target Direction (`v1.0.0` — Target) |
 | :--- | :--- | :--- | :--- |
 | `apps/api` | `@webbios/api` | Hono Cloudflare Worker exposing admin/public routes, Drizzle D1 access, and static Service Bindings for legacy Apps. | Evolve into Minimal Core API Kernel with Local Registry, Generic App Gateway (`/v1/apps/:slug/*`), and `AppTransport` abstraction. |
-| `apps/dashboard` | `@webbios/dashboard` | Vite + React + Tailwind admin shell hosting Module Federation remote apps (`RemoteAppLoader.tsx`) and management pages. | Retain as Universal Dashboard Host with registry-driven version-pinned first-party federation, minimal Theme Manager, and signed release update UI. |
-| `apps/storefront-engine` | `webbios-storefront-engine` | Legacy React 19 streaming edge renderer for JSON-based themes via KV cache. | **Legacy / Conditional Retirement:** Preserve active website hosting continuity during platform transitions; retire source code only in a separate later phase after independent frontend migration, dependency audit, and verified rollback readiness. |
+| `apps/dashboard` | `@webbios/dashboard` | Vite + React + Tailwind admin shell hosting Module Federation remote apps (`RemoteAppLoader.tsx`), File Manager, and update/management pages *(runtime quality pending audit)*. | Retain under **Admin UI Design Freeze** (no unsolicited redesign); evolve logic/API/security for registry-driven version-pinned first-party federation, minimal Theme Manager, File Manager, and signed release update UI. |
+| `apps/storefront-engine` | `webbios-storefront-engine` | Legacy React 19 streaming edge renderer for JSON-based themes via KV cache. | **Legacy / Conditional Source Cleanup:** Preserve active website hosting continuity first; remove source code only after independent websites are accepted, a full dependency audit confirms zero remaining dependency, and maintainers approve cleanup *(distinct from separate legacy infrastructure/data retirement)*. |
 | `packages/db` | `@webbios/db` | Drizzle ORM schema (`wb_*` tables: users, roles, permissions, sessions, api_keys, menus, installed_apps, settings, audit_logs, webhooks, media, etc.). | Retain as Core-owned D1 schema; extend with Local Installation Registry, Resource Registry, Operation Journal, and Release Pointer tables. |
 | `packages/sdk` | `@webbios/sdk` | TypeScript SDK, API client modules, and Hono auth/RBAC middlewares. | Harden to strict fail-closed auth and DB-independent distributed authorization helpers compatible with isolated App D1 databases. |
 | `packages/ui` | `@webbios/ui` | Shared Dashboard UI component library (Tailwind, TipTap, icons, forms). | Retain as canonical Dashboard UI kit with versioned semver compatibility. |
@@ -57,17 +61,17 @@
 
 ---
 
-## 3. Core Architecture Document Map (`v1.0.0 — OFFICIAL — EFFECTIVE`)
+## 3. Core Architecture Document Map (`v1.0.0` Official / `v1.1.0-draft` Revision)
 
 All public technical specifications for WebbiOS Core live under `architecture/`:
 
 | Document | Scope | Status |
 | :--- | :--- | :---: |
-| [`CORE_ARCHITECTURE.md`](CORE_ARCHITECTURE.md) | System overview, principles, monorepo As-Built vs Target, component boundaries | `v1.0.0 — OFFICIAL — EFFECTIVE` |
+| [`CORE_ARCHITECTURE.md`](CORE_ARCHITECTURE.md) | System overview, evolutionary principles, monorepo As-Built vs Target, component boundaries | `v1.1.0-draft — DRAFT` *(base `v1.0.0` on `main`)* |
 | [`APP_MANIFEST_AND_CONTRACT_SPEC.md`](APP_MANIFEST_AND_CONTRACT_SPEC.md) | 3-layer App Manifest, Signed Release Descriptor, Dependency DAG, Inter-App Service Contracts | `v1.0.0 — OFFICIAL — EFFECTIVE` |
-| [`APP_RUNTIME_GATEWAY_AND_TRANSPORT.md`](APP_RUNTIME_GATEWAY_AND_TRANSPORT.md) | Installer/Reconciler, Module Federation trust boundary, Generic Gateway, `AppTransport` & Transport Profiles | `v1.0.0 — OFFICIAL — EFFECTIVE` |
+| [`APP_RUNTIME_GATEWAY_AND_TRANSPORT.md`](APP_RUNTIME_GATEWAY_AND_TRANSPORT.md) | Installer/Reconciler, Module Federation trust boundary, Single API Entry Point Gateway, `AppTransport` | `v1.1.0-draft — DRAFT` *(base `v1.0.0` on `main`)* |
 | [`AUTH_RBAC_AND_DATA_ISOLATION.md`](AUTH_RBAC_AND_DATA_ISOLATION.md) | Fail-closed auth, Centralized Identity / Distributed Authorization, D1 isolation & Migration Engine | `v1.0.0 — OFFICIAL — EFFECTIVE` |
-| [`CORE_UPDATE_AND_LIFECYCLE_SPEC.md`](CORE_UPDATE_AND_LIFECYCLE_SPEC.md) | Signed Core releases, compatibility preflight, independent Core/App/Theme lifecycles, rollback & recovery | `v1.0.0 — OFFICIAL — EFFECTIVE` |
+| [`CORE_UPDATE_AND_LIFECYCLE_SPEC.md`](CORE_UPDATE_AND_LIFECYCLE_SPEC.md) | Signed Core releases, Version Integrity (SemVer 2.0.0), Rapid App/Theme loop, lifecycles & recovery | `v1.1.0-draft — DRAFT` *(base `v1.0.0` on `main`)* |
 
 ---
 
