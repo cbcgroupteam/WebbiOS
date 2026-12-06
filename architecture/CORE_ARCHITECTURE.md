@@ -1,7 +1,7 @@
 # WebbiOS Core Architecture Specification
 
-> **STATUS: `v1.1.0-draft — DRAFT — NOT EFFECTIVE` (Draft `06/12/2026`)**
-> Draft evolutionary architecture revision — **not yet effective** pending review and maintainer approval. The officially effective **`v1.0.0 — OFFICIAL — EFFECTIVE`** baseline remains intact on `main` at commit `f6e87a5ff318e98adc673ee534510a2f3bb41325` (`05/12/2026`).
+> **STATUS: `v1.1.0 — OFFICIAL — EFFECTIVE` (Effective `06/12/2026`)**
+> Core Technical Architecture **`v1.1.0`** — officially effective across the ecosystem as the **Target Architecture** specification (superseding `v1.0.0` preserved at `main` commit `f6e87a5ff318e98adc673ee534510a2f3bb41325`, `05/12/2026`).
 > Does not claim target capabilities are already implemented in the current codebase, and does not authorize automatic deployments, releases, migrations, or breaking changes. Always distinguish **As-Built (Current Codebase)** from **Target Architecture** sections below.
 
 ---
@@ -61,17 +61,17 @@
 
 ---
 
-## 3. Core Architecture Document Map (`v1.0.0` Official / `v1.1.0-draft` Revision)
+## 3. Core Architecture Document Map (Overall Baseline `v1.1.0 — OFFICIAL — EFFECTIVE`)
 
-All public technical specifications for WebbiOS Core live under `architecture/`:
+All public technical specifications for WebbiOS Core live under `architecture/` (individual document revisions reflect unchanged `v1.0.0` vs updated `v1.1.0` specifications):
 
 | Document | Scope | Status |
 | :--- | :--- | :---: |
-| [`CORE_ARCHITECTURE.md`](CORE_ARCHITECTURE.md) | System overview, evolutionary principles, monorepo As-Built vs Target, component boundaries | `v1.1.0-draft — DRAFT` *(base `v1.0.0` on `main`)* |
-| [`APP_MANIFEST_AND_CONTRACT_SPEC.md`](APP_MANIFEST_AND_CONTRACT_SPEC.md) | 3-layer App Manifest, Signed Release Descriptor, Dependency DAG, Inter-App Service Contracts | `v1.0.0 — OFFICIAL — EFFECTIVE` |
-| [`APP_RUNTIME_GATEWAY_AND_TRANSPORT.md`](APP_RUNTIME_GATEWAY_AND_TRANSPORT.md) | Installer/Reconciler, Module Federation trust boundary, Single API Entry Point Gateway, `AppTransport` | `v1.1.0-draft — DRAFT` *(base `v1.0.0` on `main`)* |
-| [`AUTH_RBAC_AND_DATA_ISOLATION.md`](AUTH_RBAC_AND_DATA_ISOLATION.md) | Fail-closed auth, Centralized Identity / Distributed Authorization, D1 isolation & Migration Engine | `v1.0.0 — OFFICIAL — EFFECTIVE` |
-| [`CORE_UPDATE_AND_LIFECYCLE_SPEC.md`](CORE_UPDATE_AND_LIFECYCLE_SPEC.md) | Signed Core releases, Version Integrity (SemVer 2.0.0), Rapid App/Theme loop, lifecycles & recovery | `v1.1.0-draft — DRAFT` *(base `v1.0.0` on `main`)* |
+| [`CORE_ARCHITECTURE.md`](CORE_ARCHITECTURE.md) | System overview, evolutionary principles, monorepo As-Built vs Target, component boundaries | `v1.1.0 — OFFICIAL — EFFECTIVE` (`06/12/2026`) |
+| [`APP_MANIFEST_AND_CONTRACT_SPEC.md`](APP_MANIFEST_AND_CONTRACT_SPEC.md) | 3-layer App Manifest, Signed Release Descriptor, Dependency DAG, Inter-App Service Contracts | `v1.0.0 — OFFICIAL — EFFECTIVE` (`05/12/2026`) |
+| [`APP_RUNTIME_GATEWAY_AND_TRANSPORT.md`](APP_RUNTIME_GATEWAY_AND_TRANSPORT.md) | Installer/Reconciler, Module Federation trust boundary, Single API Entry Point Gateway, `AppTransport` | `v1.1.0 — OFFICIAL — EFFECTIVE` (`06/12/2026`) |
+| [`AUTH_RBAC_AND_DATA_ISOLATION.md`](AUTH_RBAC_AND_DATA_ISOLATION.md) | Fail-closed auth, Centralized Identity / Distributed Authorization, D1 isolation & Migration Engine | `v1.0.0 — OFFICIAL — EFFECTIVE` (`05/12/2026`) |
+| [`CORE_UPDATE_AND_LIFECYCLE_SPEC.md`](CORE_UPDATE_AND_LIFECYCLE_SPEC.md) | Signed Core releases, Version Integrity (SemVer 2.0.0), Rapid App/Theme loop, lifecycles & recovery | `v1.1.0 — OFFICIAL — EFFECTIVE` (`06/12/2026`) |
 
 ---
 

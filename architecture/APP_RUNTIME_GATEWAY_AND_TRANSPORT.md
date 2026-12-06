@@ -1,7 +1,7 @@
 # WebbiOS App Runtime, Gateway & Transport Specification
 
-> **STATUS: `v1.1.0-draft — DRAFT — NOT EFFECTIVE` (Draft `06/12/2026`)**
-> Draft technical specification revision — **not yet effective** pending review and maintainer approval. The officially effective **`v1.0.0 — OFFICIAL — EFFECTIVE`** baseline remains intact on `main` at commit `f6e87a5ff318e98adc673ee534510a2f3bb41325` (`05/12/2026`).
+> **STATUS: `v1.1.0 — OFFICIAL — EFFECTIVE` (Effective `06/12/2026`)**
+> Technical specification **`v1.1.0`** — officially effective Target Architecture specification (superseding `v1.0.0` preserved at `main` commit `f6e87a5ff318e98adc673ee534510a2f3bb41325`, `05/12/2026`).
 > The default candidate transport (**Authenticated HTTPS to per-App Worker Custom Domains**) remains **`TARGET / PENDING POC`** and has not yet been runtime-verified on Cloudflare Free and Paid profiles.
 
 ---
