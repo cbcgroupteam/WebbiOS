@@ -103,10 +103,12 @@ import aiApp from './routes/admin/ai'
 import chatbotApp from './routes/admin/chatbot'
 
 import gatewayApp from './routes/gateway'
+import brokerApp from './routes/broker'
 import publicApp from './routes/public'
 
-// Mount Generic App Gateway & Core JWKS BEFORE public catch-all (/:folder/:file)
+// Mount Generic App Gateway, Core JWKS & Core Broker BEFORE public catch-all (/:folder/:file)
 app.route('/', gatewayApp)
+app.route('/', brokerApp)
 app.route('/v1/public', publicApp)
 app.route('/v1/admin/auth', authApp)
 app.route('/v1/admin/dashboard', dashboardApp)

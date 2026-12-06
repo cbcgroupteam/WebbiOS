@@ -204,7 +204,29 @@ interface ManifestPublicRoutePolicyV2 {
 6. **Registry Consistency Check:**
    - At runtime, Gateway reads `manifest_json` and `routes_allowlist_json` together with `observed_version`, `observed_digest`, `revocation_epoch`, and `origin_host` from the single atomic active-route JOIN. Any missing/malformed manifest, `schemaVersion !== "2.0.0"`, mismatch against `slug`/`observed_version`, or drift between `manifest_json.backend.routes` and `routes_allowlist_json` fails closed.
 
-### 7.3. Illustrative `backend.routes` Snippet (`v2.0.0 — DRAFT`)
+### 7.3. Proposed Core Broker & User Delegation Policy Extensions (`v2.0.0 — DRAFT — NOT OFFICIAL`)
+
+> **DRAFT STATUS — NOT OFFICIAL:** Extensions below remain part of **Proposed Manifest Schema `v2.0.0` (`DRAFT`)** for Core Broker (`WP-P2-02B`). They do **not** alter `v1.0.0` (`OFFICIAL`), Layer 2A Release Descriptor (`schemaVersion: "1.0.0"`), Canonical Delegation JWT (`wb-delegation+jwt`), or Broker Client Assertion (`wb-broker-assertion+jwt`, `aud: "wb-core-broker"`, `TTL ≤ 30s`).
+
+1. **Reserved Platform Slugs:** Installed Apps in `v2.0.0` (`DRAFT`) must never use reserved slugs (`core`, `system`, `admin`, `public`, `broker`, `gateway`). `target = "core"` is reserved exclusively for minimal Core-hosted Broker capabilities (`POST /v1/broker/core/audit/events` first; `core/me` and `users/:id` deferred).
+2. **Explicit Broker Target Routes (`backend.routes.broker[]`):**
+   - Optional array on `backend.routes` (defaults to `[]` when omitted).
+   - Each entry declares `{ method: GatewayAdminHttpMethod, path: string, requiredScopes: string[], authModes: Array<'service_only' | 'user_delegated'> }`.
+   - Same fail-closed rules as `admin[]`: explicit uppercase HTTP methods (no `"*"`, no implicit `HEAD` fallback), unified canonical path grammar, no overlapping rules per method, non-empty `requiredScopes` declared in `manifest.permissions[].slug`, and non-empty unique `authModes`.
+3. **Explicit `service_only` Dependency Grants (`dependencies.{required,optional}[].serviceScopes?`):**
+   - Optional array of explicit non-wildcard scopes namespaced under `<dependency.slug>.` (`core.audit.write` for `slug: "core"`, `contractId: "core.audit.v1"`).
+   - Required whenever an App calls a target Broker route or Core capability in `service_only` mode (caller must also declare `"inter-app.broker"` in `capabilities`).
+4. **Explicit Gateway-to-Broker User Delegation Grants (`backend.routes.admin[].delegatedBrokerGrants?`):**
+   - Optional array (at most `1` explicit grant per admin route in Foundation `v2.0.0 DRAFT`) declaring `{ target: string, method: GatewayAdminHttpMethod, path: string, scopes: string[] }`.
+   - `target` must match a declared dependency slug (`"core"` or target App slug) and `capabilities` must include `"inter-app.broker"`.
+   - Core Gateway issues a dedicated short-lived ES256 **`wb-broker-user-proof+jwt`** (`aud: "wb-core-broker"`, `TTL ≤ min(30s, remaining session lifetime)`, `auth_src: "core-session-jwt"` ONLY — API keys and anonymous callers never receive user proofs) on `X-WebbiOS-Broker-Proof` **only** after authoritative user authentication/authorization and when the caller holds all intersected scopes.
+   - **Mandatory Canonical Source Route & Grant Binding (`F-R9-01`):** Every `wb-broker-user-proof+jwt` **must** carry `src_method`, `src_route` (canonical source admin route pattern), and `grant_fp` (deterministic 64-hex SHA-256 fingerprint over `{ v: 1, src_method, src_route, src_scopes, grant_target, grant_method, grant_route, grant_scopes }`). Proof verification fails closed by default on any missing, malformed, or mismatched source binding. At Broker time, Core revalidates the **exact** current source admin route (`src_method`, `src_route`) and recomputes `grant_fp` against authoritative D1 manifest policy (never falling back to an alternate route's grant, even if `revocation_epoch` has not changed).
+   - **Atomic Consumption & Post-Consume Recheck (`F-R9-02`):** At Core Broker, mutations consume the proof single-use atomically before any side effect using an isolated replay namespace (`__wb_user_proof__:<callerSlug>`) disjoint from App-controlled assertion JTIs, require `Idempotency-Key` (replay guard ≠ durable idempotency; timeout does not imply upstream rollback or exactly-once delivery), and clamp outbound `wb-delegation+jwt` TTL atomically to `min(45s, remaining proof lifetime, remaining session lifetime)`. Immediately after awaited proof consumption and before any audit write or upstream dispatch, Broker re-verifies proof expiry, authoritative session expiry, outbound token expiry, client cancellation, and fresh remaining shared I/O budget; if expired or aborted after consumption, Broker fails closed with zero side effects while preserving the consumed replay record.
+5. **Minimal Core Capability — App-Declared Audit Events (`POST /v1/broker/core/audit/events`, `DRAFT` — `F-R9-03`):**
+   - Requires `core.audit.write`, `Idempotency-Key`, and bounded payload `≤ 4 KiB`. Core determines `user_id` (`null` for `service_only`, verified `proof.sub` for `user_delegated`), namespaces `resource_type` as `app:<callerSlug>:<resourceType>` and `action` as `app_event:<action>`, and tags `event_source: "app_declared"`.
+   - **Strict Finite Allowlist Schema (No Free-Form Business Text / `resourceTitle` Removed):** Top-level accepts only `{ action, resourceType, resourceId?, metadata? }`. `action` and `resourceType` are restricted to explicit finite technical enums (Core security actions such as `auth.*`, `session.*`, `key.*`, `revoke`, `app_event:*` are rejected `403`). `resourceId` is an optional opaque technical identifier (`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$`, no whitespace/punctuation/JWT-like or API-key prefixes). `metadata` is an optional **flat** object allowing only explicit finite technical keys (`outcome` enum, `reasonCode` enum, bounded integers `httpStatus` `100..599`, `durationMs` `0..3600000`, `itemCount` `0..1000000`, `retryCount` `0..100`, and boolean `dryRun`). Unknown keys, nested objects/arrays, free-form fields (`resourceTitle`, notes, PII/secret keys), or out-of-range values are rejected fail-closed (`400`). Structural allowlisting minimizes accidental PII/secret persistence without claiming universal elimination of all possible PII (for example, if an App misuses an opaque `resourceId` slot).
+
+### 7.4. Illustrative `backend.routes` Snippet (`v2.0.0 — DRAFT`)
 
 ```json
 {
@@ -220,8 +242,23 @@ interface ManifestPublicRoutePolicyV2 {
       "admin": [
         { "method": "GET", "path": "/v1/items", "requiredScopes": ["sample-app.items.read"] },
         { "method": "GET", "path": "/v1/items/:id", "requiredScopes": ["sample-app.items.read"] },
-        { "method": "POST", "path": "/v1/items", "requiredScopes": ["sample-app.items.write"] },
+        {
+          "method": "POST",
+          "path": "/v1/items",
+          "requiredScopes": ["sample-app.items.write"],
+          "delegatedBrokerGrants": [
+            { "target": "core", "method": "POST", "path": "/audit/events", "scopes": ["core.audit.write"] }
+          ]
+        },
         { "method": "DELETE", "path": "/v1/items/:id", "requiredScopes": ["sample-app.items.write"] }
+      ],
+      "broker": [
+        {
+          "method": "GET",
+          "path": "/v1/items/:id",
+          "requiredScopes": ["sample-app.items.read"],
+          "authModes": ["service_only", "user_delegated"]
+        }
       ]
     }
   }

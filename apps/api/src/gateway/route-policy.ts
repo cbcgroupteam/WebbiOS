@@ -18,6 +18,8 @@ import {
 } from '../foundation/delegation-jwt';
 import {
   AppManifestV2,
+  BrokerAuthMode,
+  DelegatedBrokerGrantV2,
   GATEWAY_ADMIN_HTTP_METHODS,
   GATEWAY_PUBLIC_HTTP_METHODS,
   GatewayAdminHttpMethod,
@@ -41,10 +43,16 @@ const EXTRA_FORBIDDEN_GATEWAY_INBOUND_HEADERS = new Set([
   'x-webbios-delegation',
   'x-webbios-instance',
   'x-webbios-broker-assertion',
+  'x-webbios-broker-proof',
   'x-webbios-principal',
   'x-webbios-actor',
   'x-webbios-roles',
   'x-webbios-scopes',
+  'x-webbios-user-id',
+  'x-webbios-session-id',
+  'x-webbios-sub',
+  'x-webbios-sid',
+  'x-session-id',
   'x-forwarded-user',
 ]);
 
@@ -53,6 +61,15 @@ export interface CompiledGatewayRoute {
   path: string;
   segments: readonly ParsedRoutePatternSegment[];
   requiredScopes: readonly string[];
+  delegatedBrokerGrants?: readonly DelegatedBrokerGrantV2[];
+}
+
+export interface CompiledBrokerRoute {
+  method: GatewayAdminHttpMethod;
+  path: string;
+  segments: readonly ParsedRoutePatternSegment[];
+  requiredScopes: readonly string[];
+  authModes: readonly BrokerAuthMode[];
 }
 
 export interface VerifiedGatewayPolicyV2 {
@@ -61,10 +78,12 @@ export interface VerifiedGatewayPolicyV2 {
   declaredPermissions: ReadonlySet<string>;
   publicRoutes: readonly CompiledGatewayRoute[];
   adminRoutes: readonly CompiledGatewayRoute[];
+  brokerRoutes: readonly CompiledBrokerRoute[];
 }
 
 export interface GatewayAuthUserContext {
   sub: string;
+  sid?: string;
   role?: string | null;
   authType?: 'jwt' | 'api_key';
   scopes?: string[];
@@ -227,6 +246,11 @@ export function loadVerifiedGatewayPolicyV2(target: {
   }
 
   const declaredPermissions = new Set<string>(manifest.permissions.map((p) => p.slug));
+  const declaredDependencySlugs = new Set<string>([
+    ...manifest.dependencies.required.map((d) => d.slug),
+    ...manifest.dependencies.optional.map((d) => d.slug),
+  ]);
+  const hasBrokerCapability = manifest.capabilities.includes('inter-app.broker');
 
   let rawRoutes: unknown;
   try {
@@ -238,6 +262,8 @@ export function loadVerifiedGatewayPolicyV2(target: {
   const routesRes = validateRoutesAllowlistV2(rawRoutes, {
     slug: target.slug,
     declaredPermissions,
+    declaredDependencySlugs,
+    hasBrokerCapability,
   });
   if (!routesRes.ok) {
     return {
@@ -257,7 +283,12 @@ export function loadVerifiedGatewayPolicyV2(target: {
   }
 
   const compileGroup = (
-    entries: ReadonlyArray<{ method: GatewayAdminHttpMethod | GatewayPublicHttpMethod; path: string; requiredScopes: readonly string[] }>
+    entries: ReadonlyArray<{
+      method: GatewayAdminHttpMethod | GatewayPublicHttpMethod;
+      path: string;
+      requiredScopes: readonly string[];
+      delegatedBrokerGrants?: readonly DelegatedBrokerGrantV2[];
+    }>
   ): CompiledGatewayRoute[] | null => {
     const compiled: CompiledGatewayRoute[] = [];
     for (const entry of entries) {
@@ -268,6 +299,32 @@ export function loadVerifiedGatewayPolicyV2(target: {
         path: parsed.canonicalPath,
         segments: parsed.segments,
         requiredScopes: Object.freeze([...entry.requiredScopes]),
+        ...(entry.delegatedBrokerGrants
+          ? { delegatedBrokerGrants: Object.freeze(entry.delegatedBrokerGrants.map((g) => Object.freeze({ ...g, scopes: [...g.scopes] }))) }
+          : {}),
+      });
+    }
+    return compiled;
+  };
+
+  const compileBrokerGroup = (
+    entries: ReadonlyArray<{
+      method: GatewayAdminHttpMethod;
+      path: string;
+      requiredScopes: readonly string[];
+      authModes: readonly BrokerAuthMode[];
+    }>
+  ): CompiledBrokerRoute[] | null => {
+    const compiled: CompiledBrokerRoute[] = [];
+    for (const entry of entries) {
+      const parsed = parseCanonicalRoutePattern(entry.path);
+      if (!parsed.ok) return null;
+      compiled.push({
+        method: entry.method,
+        path: parsed.canonicalPath,
+        segments: parsed.segments,
+        requiredScopes: Object.freeze([...entry.requiredScopes]),
+        authModes: Object.freeze([...entry.authModes]),
       });
     }
     return compiled;
@@ -275,7 +332,8 @@ export function loadVerifiedGatewayPolicyV2(target: {
 
   const publicRoutes = compileGroup(validatedRoutes.public);
   const adminRoutes = compileGroup(validatedRoutes.admin);
-  if (!publicRoutes || !adminRoutes) {
+  const brokerRoutes = compileBrokerGroup(validatedRoutes.broker ?? []);
+  if (!publicRoutes || !adminRoutes || !brokerRoutes) {
     return { ok: false, code: 'INVALID_ROUTES_POLICY', error: 'Failed to compile canonical route patterns' };
   }
 
@@ -287,8 +345,57 @@ export function loadVerifiedGatewayPolicyV2(target: {
       declaredPermissions,
       publicRoutes: Object.freeze(publicRoutes),
       adminRoutes: Object.freeze(adminRoutes),
+      brokerRoutes: Object.freeze(brokerRoutes),
     },
   };
+}
+
+export function matchBrokerRouteV2(params: {
+  policy: VerifiedGatewayPolicyV2;
+  method: string;
+  canonicalPathname: string;
+}):
+  | { ok: true; route: CompiledBrokerRoute }
+  | { ok: false; status: 403 | 405 | 503; code: string; error: string } {
+  const { policy, canonicalPathname } = params;
+  const method = params.method.toUpperCase();
+
+  if (!ADMIN_METHOD_SET.has(method)) {
+    return {
+      ok: false,
+      status: 405,
+      code: 'METHOD_NOT_ALLOWED',
+      error: `HTTP method "${method}" is not allowed on broker routes`,
+    };
+  }
+
+  const concreteSegments = canonicalPathname === '/' ? [] : canonicalPathname.slice(1).split('/');
+  const matches: CompiledBrokerRoute[] = [];
+  for (const rule of policy.brokerRoutes) {
+    if (rule.method !== method) continue;
+    if (concretePathMatchesPattern(concreteSegments, rule.segments)) {
+      matches.push(rule);
+    }
+  }
+
+  if (matches.length === 0) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'ROUTE_NOT_ALLOWLISTED',
+      error: 'Requested broker route and HTTP method are not allowlisted for target app',
+    };
+  }
+  if (matches.length > 1) {
+    return {
+      ok: false,
+      status: 503,
+      code: 'AMBIGUOUS_ROUTE_POLICY',
+      error: 'Ambiguous overlapping broker route policy detected',
+    };
+  }
+
+  return { ok: true, route: matches[0] };
 }
 
 function concretePathMatchesPattern(

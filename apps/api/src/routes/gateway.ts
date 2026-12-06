@@ -21,14 +21,11 @@ import {
   VerifiedCorePrincipal,
   createAnonymousPublicPrincipal,
   createVerifiedUserPrincipal,
-  importEs256PrivateKey,
-  importEs256PublicKey,
   mintDelegationJwt,
   parseCompactJwtUnverified,
   verifyEs256Signature,
 } from '../foundation/delegation-jwt';
 import {
-  getActiveCoreSigningKey,
   listVerifiableCoreJwks,
 } from '../foundation/key-lifecycle';
 import { resolveActiveRouteTarget } from '../foundation/registry-repo';
@@ -50,8 +47,20 @@ import {
 import {
   GATEWAY_ADMIN_HTTP_METHODS,
   GATEWAY_PUBLIC_HTTP_METHODS,
+  GatewayAdminHttpMethod,
 } from '../foundation/manifest-validator';
 import {
+  BROKER_USER_PROOF_HEADER,
+  MAX_BROKER_USER_PROOF_TTL_SECONDS,
+  mintBrokerUserProof,
+} from '../gateway/broker-proof';
+import {
+  VerifiedActiveSigningMaterial,
+  loadVerifiedActiveSigningKeyMaterial,
+  resolveGatewayBrokerProofGrant,
+} from '../gateway/broker-policy';
+import {
+  CompiledGatewayRoute,
   GatewayAuthUserContext,
   VerifiedGatewayPolicyV2,
   assertNoUntrustedGatewayHeaders,
@@ -136,76 +145,24 @@ async function mintVerifiedDelegationToken(params: {
   revocationEpoch: number;
   ttlSeconds: number;
   nowMs: number;
-}): Promise<{ ok: true; token: string } | { ok: false; code: string; message: string }> {
-  if (!params.privateKeyJwkRaw || !params.privateKeyJwkRaw.trim()) {
-    return { ok: false, code: 'SIGNING_KEY_UNAVAILABLE', message: 'Core signing key is not configured' };
+}): Promise<
+  | { ok: true; token: string; material: VerifiedActiveSigningMaterial }
+  | { ok: false; code: string; message: string }
+> {
+  const matRes = await loadVerifiedActiveSigningKeyMaterial({
+    db: params.db,
+    privateKeyJwkRaw: params.privateKeyJwkRaw,
+    configuredKeyId: params.configuredKeyId,
+  });
+  if (!matRes.ok) {
+    return matRes as { ok: false; code: string; message: string };
   }
-
-  // Authoritative D1 read (zero isolate cache) for active signing key
-  const activeKey = await getActiveCoreSigningKey(params.db, params.configuredKeyId?.trim() || undefined);
-  if (!activeKey) {
-    return { ok: false, code: 'SIGNING_KEY_UNAVAILABLE', message: 'No active Core signing key available' };
-  }
-
-  let parsedPrivateJwk: Record<string, unknown>;
-  try {
-    const parsed = JSON.parse(params.privateKeyJwkRaw);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return { ok: false, code: 'SIGNING_KEY_UNAVAILABLE', message: 'Malformed Core signing key material' };
-    }
-    parsedPrivateJwk = parsed as Record<string, unknown>;
-  } catch {
-    return { ok: false, code: 'SIGNING_KEY_UNAVAILABLE', message: 'Malformed Core signing key material' };
-  }
-
-  if (
-    parsedPrivateJwk.kty !== 'EC' ||
-    parsedPrivateJwk.crv !== 'P-256' ||
-    typeof parsedPrivateJwk.d !== 'string' ||
-    !parsedPrivateJwk.d.trim() ||
-    parsedPrivateJwk.x !== activeKey.publicJwk.x ||
-    parsedPrivateJwk.y !== activeKey.publicJwk.y
-  ) {
-    return {
-      ok: false,
-      code: 'SIGNING_KEY_MISMATCH',
-      message: 'Runtime signing key does not match authoritative active Core public key',
-    };
-  }
-
-  if (typeof parsedPrivateJwk.kid === 'string' && parsedPrivateJwk.kid.trim() && parsedPrivateJwk.kid !== activeKey.kid) {
-    return {
-      ok: false,
-      code: 'SIGNING_KEY_MISMATCH',
-      message: 'Runtime signing key kid does not match authoritative active Core key',
-    };
-  }
+  const material = (matRes as { ok: true; material: VerifiedActiveSigningMaterial }).material;
 
   const effectiveTtl = Math.min(
     MAX_DELEGATION_TTL_SECONDS,
     Math.max(1, Math.floor(params.ttlSeconds || DEFAULT_DELEGATION_TTL_SECONDS))
   );
-
-  const normalizedPrivateJwk: JsonWebKey = {
-    kty: 'EC',
-    crv: 'P-256',
-    x: activeKey.publicJwk.x,
-    y: activeKey.publicJwk.y,
-    d: parsedPrivateJwk.d,
-  };
-
-  let privateKey: CryptoKey;
-  let activePublicKey: CryptoKey;
-  try {
-    privateKey = await importEs256PrivateKey(normalizedPrivateJwk);
-    activePublicKey = await importEs256PublicKey(activeKey.publicJwk);
-  } catch {
-    return {
-      ok: false,
-      code: 'SIGNING_KEY_MISMATCH',
-      message: 'Runtime private key is invalid or does not match active Core public key',
-    };
-  }
 
   try {
     const minted = await mintDelegationJwt({
@@ -216,8 +173,8 @@ async function mintVerifiedDelegationToken(params: {
       targetAudience: params.targetAudience,
       requestedScopes: params.requestedScopes,
       revocationEpoch: params.revocationEpoch,
-      kid: activeKey.kid,
-      privateKey,
+      kid: material.kid,
+      privateKey: material.privateKey,
       ttlSeconds: effectiveTtl,
       nowSec: Math.floor(params.nowMs / 1000),
     });
@@ -230,7 +187,7 @@ async function mintVerifiedDelegationToken(params: {
     const verified = await verifyEs256Signature(
       parsedToken.signingInput,
       parsedToken.signatureBytes,
-      activePublicKey
+      material.activePublicKey
     );
     if (!verified) {
       return {
@@ -240,7 +197,7 @@ async function mintVerifiedDelegationToken(params: {
       };
     }
 
-    return { ok: true, token: minted.token };
+    return { ok: true, token: minted.token, material };
   } catch {
     return { ok: false, code: 'SIGNING_KEY_UNAVAILABLE', message: 'Failed to mint delegation token' };
   }
@@ -404,11 +361,12 @@ export function createGatewayApp(options: CreateGatewayAppOptions = {}) {
       const fail = matchRes as { ok: false; status: 403 | 405 | 503; code: string; error: string };
       return sanitizedJsonError(fail.status, fail.code, fail.error, correlationId, isAuthenticated);
     }
-    const matchedRoute = (matchRes as { ok: true; route: { requiredScopes: readonly string[] } }).route;
+    const matchedRoute = (matchRes as { ok: true; route: CompiledGatewayRoute }).route;
 
     // Build sealed VerifiedCorePrincipal using real D1 authorization (no stubs)
     let principal: VerifiedCorePrincipal;
     let grantedScopes: readonly string[];
+    let sessionUserForProof: { userId: string; sessionId: string } | null = null;
 
     if (isAuthenticated) {
       const userCtx = c.get('user') as GatewayAuthUserContext | undefined;
@@ -439,6 +397,11 @@ export function createGatewayApp(options: CreateGatewayAppOptions = {}) {
         callerService: 'core-gateway',
         authenticatedAtSec: Math.floor(nowMs() / 1000),
       });
+
+      // F-R8-04: Strictly Core Session JWT callers may receive Core-issued broker user proofs (never API keys or anonymous)
+      if (okAuthz.authSource === 'core-session-jwt' && typeof userCtx.sid === 'string' && userCtx.sid.trim()) {
+        sessionUserForProof = { userId: userCtx.sub, sessionId: userCtx.sid.trim() };
+      }
     } else {
       grantedScopes = matchedRoute.requiredScopes;
       try {
@@ -515,6 +478,73 @@ export function createGatewayApp(options: CreateGatewayAppOptions = {}) {
         const fail = mintRes as { ok: false; code: string; message: string };
         return sanitizedJsonError(503, fail.code, fail.message, correlationId, isAuthenticated);
       }
+      const mintedOk = mintRes as { ok: true; token: string; material: VerifiedActiveSigningMaterial };
+
+      // PA-2 / F-R8-01 / F-R8-04: Mint dedicated Core-issued user delegation proof ONLY for real Core Session JWT
+      // callers on admin routes declaring explicit delegatedBrokerGrants (never for API keys or anonymous_public).
+      let brokerUserProofToken: string | null = null;
+      if (
+        isAuthenticated &&
+        sessionUserForProof &&
+        matchedRoute.delegatedBrokerGrants &&
+        matchedRoute.delegatedBrokerGrants.length === 1
+      ) {
+        const grant = matchedRoute.delegatedBrokerGrants[0];
+        const grantRes = await resolveGatewayBrokerProofGrant({
+          db: c.env.DB,
+          coreInstanceId,
+          allowedZoneSuffix: c.env.GATEWAY_ALLOWED_ZONE_SUFFIX?.trim() || undefined,
+          callerPolicy: policy,
+          grant,
+          userId: sessionUserForProof.userId,
+          sessionId: sessionUserForProof.sessionId,
+          nowMs: nowMs(),
+        });
+        if (!grantRes.ok) {
+          const failGrant = grantRes as { ok: false; status: 401; code: string; error: string };
+          return sanitizedJsonError(failGrant.status, failGrant.code, failGrant.error, correlationId, true);
+        }
+        if (grantRes.issue) {
+          try {
+            const mintedProof = await mintBrokerUserProof({
+              issuer: coreIssuer,
+              instanceId: coreInstanceId,
+              callerSlug: activeTarget.slug,
+              callerEpoch: activeTarget.revocationEpoch,
+              sourceGrant: {
+                sourceMethod: matchedRoute.method as GatewayAdminHttpMethod,
+                sourceRoutePattern: matchedRoute.path,
+                sourceRequiredScopes: matchedRoute.requiredScopes,
+                grantTarget: grant.target,
+                grantMethod: grant.method,
+                grantPath: grant.path,
+                grantScopes: grant.scopes,
+              },
+              targetSlug: grant.target,
+              targetMethod: grant.method,
+              targetRoutePattern: grant.path,
+              userId: sessionUserForProof.userId,
+              sessionId: sessionUserForProof.sessionId,
+              sessionExpiresAtIso: grantRes.sessionExpiresAtIso,
+              scopes: grantRes.scopes,
+              kid: mintedOk.material.kid,
+              privateKey: mintedOk.material.privateKey,
+              activePublicKey: mintedOk.material.activePublicKey,
+              ttlSeconds: MAX_BROKER_USER_PROOF_TTL_SECONDS,
+              nowMs: nowMs(),
+            });
+            brokerUserProofToken = mintedProof.token;
+          } catch {
+            return sanitizedJsonError(
+              503,
+              'PROOF_MINT_FAILED',
+              'Failed to mint Core user delegation proof',
+              correlationId,
+              true
+            );
+          }
+        }
+      }
 
       const remainingForUpstream = budget.remainingMs();
       if (budget.signal.aborted || remainingForUpstream <= 0) {
@@ -524,10 +554,13 @@ export function createGatewayApp(options: CreateGatewayAppOptions = {}) {
 
       const upstreamHeaders = buildSanitizedUpstreamRequestHeaders({
         inboundHeaders: c.req.raw.headers,
-        delegationJwt: (mintRes as { ok: true; token: string }).token,
+        delegationJwt: mintedOk.token,
         instanceId: coreInstanceId,
         correlationId,
       });
+      if (brokerUserProofToken) {
+        upstreamHeaders.set(BROKER_USER_PROOF_HEADER, brokerUserProofToken);
+      }
 
       const upstreamUrl = `https://${activeTarget.originHost}${canonicalTarget}`;
       const upstreamInit: RequestInit = {
