@@ -3,10 +3,11 @@
  *
  * Security invariants:
  * - Asymmetric ES256 verification using per-App public JWKs from wb_app_client_keys.
+ * - Explicit supported HTTP method allowlist (GET, HEAD, POST, PUT, PATCH, DELETE); unsupported methods fail closed (405).
+ * - Unified canonical request target (pathname + query string) shared with signBrokerClientAssertion();
+ *   query mismatches, fragments, dot segments, and ambiguous targets fail closed.
  * - Strict max TTL = 30 seconds (fail-closed on exp - iat > 30, expired, or future-skewed iat).
- * - Mandatory body_sha256 binding for all mutating HTTP methods (POST, PUT, PATCH, DELETE).
- * - Atomic D1 INSERT into wb_broker_jti_replay (PRIMARY KEY (caller_service, jti)): duplicate jti
- *   fails closed with REPLAY_DETECTED (HTTP 409).
+ * - Mandatory body_sha256 binding and mandatory atomic D1 jti replay guard for all mutating methods (POST, PUT, PATCH, DELETE).
  */
 
 import {
@@ -14,7 +15,10 @@ import {
   BrokerAssertionClaims,
   MAX_BROKER_ASSERTION_TTL_SECONDS,
   MAX_CLOCK_SKEW_SECONDS,
+  SupportedBrokerHttpMethod,
+  canonicalizeBrokerRequestTarget,
   importEs256PublicKey,
+  normalizeSupportedBrokerMethod,
   parseCompactJwtUnverified,
   sha256HexBytes,
   sha256HexString,
@@ -22,12 +26,11 @@ import {
 } from './delegation-jwt';
 import { resolveVerifiableAppClientKey } from './key-lifecycle';
 
-const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const SLUG_RE = /^[a-z][a-z0-9-]{1,31}$/;
 
 export type BrokerReplayResult =
-  | { ok: true; callerService: string; kid: string; claims: BrokerAssertionClaims }
-  | { ok: false; status: 401 | 403 | 409; code: string; error: string };
+  | { ok: true; callerService: string; kid: string; canonicalTarget: string; claims: BrokerAssertionClaims }
+  | { ok: false; status: 400 | 401 | 403 | 405 | 409; code: string; error: string };
 
 export interface VerifyBrokerAssertionOptions {
   assertionJwt: string;
@@ -35,6 +38,7 @@ export interface VerifyBrokerAssertionOptions {
   expectedTargetSlug: string;
   method: string;
   path: string;
+  query?: string;
   bodyBytes?: Uint8Array;
   enforceReplayOnReads?: boolean;
   nowMs?: number;
@@ -49,6 +53,50 @@ export async function verifyAndConsumeBrokerAssertion(
   db: D1Database,
   opts: VerifyBrokerAssertionOptions
 ): Promise<BrokerReplayResult> {
+  // 1. Validate supported HTTP method allowlist before touching crypto/DB
+  const expectedMethodCheck = normalizeSupportedBrokerMethod(opts.method);
+  if (!expectedMethodCheck.ok) {
+    return {
+      ok: false,
+      status: 405,
+      code: 'UNSUPPORTED_HTTP_METHOD',
+      error: (expectedMethodCheck as { ok: false; error: string }).error,
+    };
+  }
+  const { method: expectedMethod, isMutation } = expectedMethodCheck as {
+    ok: true;
+    method: SupportedBrokerHttpMethod;
+    isMutation: boolean;
+  };
+
+  // 2. Canonicalize request target (pathname + query string) identically to signer
+  const targetCheck = canonicalizeBrokerRequestTarget(opts.path, opts.query);
+  if (!targetCheck.ok) {
+    const errTarget = targetCheck as { ok: false; code: string; error: string };
+    return {
+      ok: false,
+      status: 400,
+      code: errTarget.code,
+      error: errTarget.error,
+    };
+  }
+  const { canonicalTarget } = targetCheck as {
+    ok: true;
+    canonicalTarget: string;
+    pathname: string;
+    queryString: string;
+  };
+
+  if (!isMutation && opts.bodyBytes && opts.bodyBytes.byteLength > 0) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'UNEXPECTED_READ_BODY',
+      error: `Safe read method (${expectedMethod}) must not carry a request body`,
+    };
+  }
+
+  // 3. Parse and verify ES256 assertion structure & signature
   const parsed = parseCompactJwtUnverified(opts.assertionJwt);
   if (!parsed) {
     return { ok: false, status: 401, code: 'MALFORMED_ASSERTION', error: 'Malformed broker assertion JWT' };
@@ -96,6 +144,7 @@ export async function verifyAndConsumeBrokerAssertion(
     return { ok: false, status: 401, code: 'INVALID_SIGNATURE', error: 'Broker assertion signature invalid' };
   }
 
+  // 4. Validate timestamps, TTL <= 30s, audience, instance, target, method & canonical path_hash
   const iat = payload.iat;
   const exp = payload.exp;
   if (typeof iat !== 'number' || typeof exp !== 'number' || !Number.isFinite(iat) || !Number.isFinite(exp)) {
@@ -126,41 +175,56 @@ export async function verifyAndConsumeBrokerAssertion(
     return { ok: false, status: 403, code: 'TARGET_MISMATCH', error: 'Broker assertion target mismatch' };
   }
 
-  const expectedMethod = opts.method.toUpperCase();
-  if (payload.method !== expectedMethod) {
+  const claimMethodCheck = normalizeSupportedBrokerMethod(payload.method);
+  if (!claimMethodCheck.ok) {
+    return {
+      ok: false,
+      status: 405,
+      code: 'UNSUPPORTED_HTTP_METHOD',
+      error: 'Broker assertion claim contains unsupported HTTP method',
+    };
+  }
+  const claimMethod = (claimMethodCheck as { ok: true; method: SupportedBrokerHttpMethod }).method;
+  if (claimMethod !== expectedMethod) {
     return { ok: false, status: 403, code: 'METHOD_MISMATCH', error: 'Broker assertion method mismatch' };
   }
 
-  const expectedPathHash = await sha256HexString(opts.path);
+  const expectedPathHash = await sha256HexString(canonicalTarget);
   if (payload.path_hash !== expectedPathHash) {
-    return { ok: false, status: 403, code: 'PATH_HASH_MISMATCH', error: 'Broker assertion path_hash mismatch' };
+    return { ok: false, status: 403, code: 'PATH_HASH_MISMATCH', error: 'Broker assertion canonical request target mismatch' };
   }
 
-  const isMutation = MUTATING_METHODS.has(expectedMethod);
+  // 5. Mandatory body_sha256 binding for all mutations
   let verifiedBodyHash: string | null = null;
   if (isMutation) {
-    if (typeof payload.body_sha256 !== 'string' || !payload.body_sha256) {
-      return { ok: false, status: 403, code: 'MISSING_BODY_HASH', error: 'Mutating broker assertion requires body_sha256' };
+    if (typeof payload.body_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(payload.body_sha256)) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'MISSING_BODY_HASH',
+        error: 'Mutating broker assertion requires 64-hex body_sha256',
+      };
     }
     const actualBodyHash = await sha256HexBytes(opts.bodyBytes ?? new Uint8Array(0));
     if (payload.body_sha256 !== actualBodyHash) {
       return { ok: false, status: 403, code: 'BODY_HASH_MISMATCH', error: 'Mutating broker assertion body_sha256 mismatch' };
     }
     verifiedBodyHash = actualBodyHash;
-  } else if (typeof payload.body_sha256 === 'string') {
-    const actualBodyHash = await sha256HexBytes(opts.bodyBytes ?? new Uint8Array(0));
-    if (payload.body_sha256 !== actualBodyHash) {
-      return { ok: false, status: 403, code: 'BODY_HASH_MISMATCH', error: 'Broker assertion body_sha256 mismatch' };
-    }
-    verifiedBodyHash = actualBodyHash;
+  } else if (payload.body_sha256 !== undefined) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'UNEXPECTED_BODY_HASH',
+      error: `Safe read method (${expectedMethod}) must not carry body_sha256`,
+    };
   }
 
   if (typeof payload.jti !== 'string' || payload.jti.trim().length < 8) {
     return { ok: false, status: 401, code: 'INVALID_JTI', error: 'Broker assertion requires valid jti' };
   }
 
-  // Atomic jti replay guard: mandatory for all mutations, enabled by default for reads too
-  const mustRecordReplay = isMutation || (opts.enforceReplayOnReads ?? true);
+  // 6. Atomic jti replay guard: unconditionally mandatory for all mutations; enabled by default for reads
+  const mustRecordReplay = isMutation ? true : (opts.enforceReplayOnReads ?? true);
   if (mustRecordReplay) {
     const expiresAtIso = new Date(exp * 1000).toISOString();
     const createdAtIso = new Date(nowMs).toISOString();
@@ -208,7 +272,7 @@ export async function verifyAndConsumeBrokerAssertion(
     jti: payload.jti,
   };
 
-  return { ok: true, callerService, kid: header.kid, claims };
+  return { ok: true, callerService, kid: header.kid, canonicalTarget, claims };
 }
 
 /**

@@ -8,12 +8,16 @@ import {
   MAX_DELEGATION_TTL_SECONDS,
   MAX_BROKER_ASSERTION_TTL_SECONDS,
   DELEGATION_JWT_TYP,
+  BROKER_ASSERTION_TYP,
   assertNoUntrustedSubjectHeaders,
+  canonicalizeBrokerRequestTarget,
   createAnonymousPublicPrincipal,
   createServiceOnlyPrincipal,
   createVerifiedUserPrincipal,
   generateEs256KeyPair,
+  isVerifiedCorePrincipal,
   mintDelegationJwt,
+  sha256HexString,
   signBrokerClientAssertion,
   signEs256CompactJwt,
   utf8Encode,
@@ -39,8 +43,10 @@ import {
   bumpRevocationEpoch,
   createOrStageLocalInstallation,
   disableLocalInstallation,
+  markInstallationRecoveryRequired,
   registerTrustedProvisionedHost,
   resolveActiveRouteTarget,
+  revokeProvisionedHost,
   signOperatorAdapterPlan,
   uninstallLocalInstallationRetainData,
 } from '../foundation/registry-repo';
@@ -60,7 +66,6 @@ function createIsolatedSqliteD1(): { db: D1Database; raw: DatabaseSync } {
   const raw = new DatabaseSync(':memory:');
   raw.exec('PRAGMA foreign_keys = ON;');
 
-  // Minimal prerequisite wb_media table matching existing Core schema before 0017 ALTER TABLE
   raw.exec(`
     CREATE TABLE wb_media (
       id text PRIMARY KEY NOT NULL,
@@ -183,6 +188,80 @@ function makeSampleManifest(overrides: Record<string, unknown> = {}) {
   };
 }
 
+async function stageAndProvisionApp(params: {
+  db: D1Database;
+  slug?: string;
+  version?: string;
+  digest: string;
+  instanceId: string;
+  originHost?: string;
+  planId?: string;
+  approvedAt?: number;
+  publisherKp: Awaited<ReturnType<typeof generateEs256KeyPair>>;
+  adapterKp: Awaited<ReturnType<typeof generateEs256KeyPair>>;
+}) {
+  const slug = params.slug ?? 'sample-app';
+  const version = params.version ?? '1.0.0';
+  const originHost = params.originHost ?? 'app-sample-demo.example.com';
+  const staged = await createOrStageLocalInstallation(params.db, {
+    slug,
+    releaseId: `rel_${slug}_${version}`,
+    version,
+    digest: params.digest,
+    manifestJson: JSON.stringify(makeSampleManifest({ identity: { slug, name: 'Sample', version, publisher: 'first-party', license: 'AGPL-3.0-only' } })),
+    routesAllowlistJson: '{"public":[],"admin":[{"method":"*","path":"/v1/items/*"}]}',
+    dependenciesJson: '{"required":[],"optional":[]}',
+    assetIntegrityJson: '{}',
+  });
+
+  const descJwt = await signReleaseDescriptor(
+    {
+      schemaVersion: '1.0.0',
+      releaseId: staged.release_id,
+      artifactType: 'app',
+      slug,
+      version,
+      bundleSha256: params.digest,
+      migrationsDigests: [{ id: '0001_init', sha256: 'b'.repeat(64) }],
+      assetIntegrityManifest: { 'remoteEntry.js': 'sha256-test' },
+      issuedAt: params.approvedAt ?? 1765000000,
+      publisher: 'first-party',
+    },
+    'pub-k1',
+    params.publisherKp.privateKey
+  );
+
+  const planJwt = await signOperatorAdapterPlan(
+    {
+      schemaVersion: '1.0.0',
+      planId: params.planId ?? `plan_${staged.revocation_epoch}`,
+      slug,
+      instanceId: params.instanceId,
+      originHost,
+      workerScriptId: `wb-app-${slug}`,
+      releaseDigest: params.digest,
+      installationEpoch: staged.revocation_epoch,
+      workersDevDisabled: true,
+      previewUrlsDisabled: true,
+      approvedBy: 'owner-1',
+      approvedAt: params.approvedAt ?? 1765000010,
+    },
+    'adapter-k1',
+    params.adapterKp.privateKey
+  );
+
+  const regRes = await registerTrustedProvisionedHost(params.db, {
+    signedDescriptorJwt: descJwt,
+    signedAdapterPlanJwt: planJwt,
+    expectedInstanceId: params.instanceId,
+    allowedZoneSuffix: 'example.com',
+    resolvePublisherKey: async (kid) => (kid === 'pub-k1' ? params.publisherKp.publicJwk : null),
+    resolveAdapterKey: async (kid) => (kid === 'adapter-k1' ? params.adapterKp.publicJwk : null),
+  });
+  assert.equal(regRes.ok, true);
+  return { staged, descJwt, planJwt };
+}
+
 test('Migrations 0017/0018: additive-only (0 DROP), wb_media.visibility defaults to private, active operation lock enforced', async () => {
   const sql17 = fs.readFileSync(MIGRATION_0017_PATH, 'utf8');
   const sql18 = fs.readFileSync(MIGRATION_0018_PATH, 'utf8');
@@ -191,7 +270,6 @@ test('Migrations 0017/0018: additive-only (0 DROP), wb_media.visibility defaults
 
   const { raw } = createIsolatedSqliteD1();
 
-  // Existing/new media row without explicit visibility defaults to 'private' (deny-by-default)
   raw.prepare(
     `INSERT INTO wb_media (id, filename, r2_key, url, mime_type, size)
      VALUES ('m1', 'doc.pdf', 'uploads/doc.pdf', '/media/doc.pdf', 'application/pdf', 1024)`
@@ -199,7 +277,6 @@ test('Migrations 0017/0018: additive-only (0 DROP), wb_media.visibility defaults
   const row = raw.prepare(`SELECT visibility FROM wb_media WHERE id = 'm1'`).get() as { visibility: string };
   assert.equal(row.visibility, 'private');
 
-  // Invalid visibility rejected by SQL CHECK constraint
   assert.throws(() => {
     raw.prepare(
       `INSERT INTO wb_media (id, filename, r2_key, url, visibility)
@@ -207,7 +284,6 @@ test('Migrations 0017/0018: additive-only (0 DROP), wb_media.visibility defaults
     ).run();
   }, /CHECK/i);
 
-  // Per-instance mutex lock prevents concurrent locked_executing operations
   raw.prepare(
     `INSERT INTO wb_operation_journal (op_id, instance_lock_key, operation_type, target_slug, plan_hash, state)
      VALUES ('op1', 'inst-1', 'install', 'sample-app', 'hash1', 'locked_executing')`
@@ -224,7 +300,6 @@ test('Manifest Validator & OBS-01: rejects forbidden fields, mutable channel, ra
   const validManifest = makeSampleManifest();
   assert.equal(validateAppManifestV1(validManifest).ok, true);
 
-  // Forbidden manifest fields fail closed
   assert.equal(validateAppManifestV1(makeSampleManifest({ originHost: 'evil.example.com' })).ok, false);
   assert.equal(
     validateAppManifestV1(
@@ -271,7 +346,6 @@ test('Manifest Validator & OBS-01: rejects forbidden fields, mutable channel, ra
     publisher: 'first-party',
   };
 
-  // Layer 2A descriptor with mutable channel field MUST be rejected
   const forgedChannelJwt = await signEs256CompactJwt(
     { alg: 'ES256', typ: 'wb-release-descriptor+jwt', kid: 'pub-k1' },
     { ...descriptorPayload, channel: 'stable' },
@@ -294,6 +368,7 @@ test('Manifest Validator & OBS-01: rejects forbidden fields, mutable channel, ra
       originHost: 'app-sample-demo.example.com',
       workerScriptId: 'wb-app-sample-demo',
       releaseDigest: digest,
+      installationEpoch: 1,
       workersDevDisabled: true,
       previewUrlsDisabled: true,
       approvedBy: 'owner-1',
@@ -302,6 +377,30 @@ test('Manifest Validator & OBS-01: rejects forbidden fields, mutable channel, ra
     'adapter-k1',
     adapterKp.privateKey
   );
+
+  // Refuses host registration when no staged installation exists
+  const noInstallRes = await registerTrustedProvisionedHost(db, {
+    signedDescriptorJwt: validDescJwt,
+    signedAdapterPlanJwt: validPlanJwt,
+    expectedInstanceId: 'inst-demo-01',
+    allowedZoneSuffix: 'example.com',
+    resolvePublisherKey: async (kid) => (kid === 'pub-k1' ? publisherKp.publicJwk : null),
+    resolveAdapterKey: async (kid) => (kid === 'adapter-k1' ? adapterKp.publicJwk : null),
+  });
+  assert.equal(noInstallRes.ok, false);
+  if (!noInstallRes.ok) assert.equal(noInstallRes.code, 'INSTALLATION_NOT_FOUND');
+
+  // Stage installation first
+  await createOrStageLocalInstallation(db, {
+    slug: 'sample-app',
+    releaseId: 'rel_sample_100',
+    version: '1.0.0',
+    digest,
+    manifestJson: JSON.stringify(validManifest),
+    routesAllowlistJson: '{"public":[],"admin":[{"method":"*","path":"/v1/items/*"}]}',
+    dependenciesJson: '{"required":[],"optional":[]}',
+    assetIntegrityJson: '{}',
+  });
 
   // Forged adapter signature rejected
   const forgedPlanJwt = await signOperatorAdapterPlan(
@@ -313,6 +412,7 @@ test('Manifest Validator & OBS-01: rejects forbidden fields, mutable channel, ra
       originHost: 'app-sample-demo.example.com',
       workerScriptId: 'wb-app-sample-demo',
       releaseDigest: digest,
+      installationEpoch: 1,
       workersDevDisabled: true,
       previewUrlsDisabled: true,
       approvedBy: 'attacker',
@@ -341,6 +441,7 @@ test('Manifest Validator & OBS-01: rejects forbidden fields, mutable channel, ra
       originHost: 'app-sample-demo.example.com',
       workerScriptId: 'wb-app-sample-demo',
       releaseDigest: 'c'.repeat(64),
+      installationEpoch: 1,
       workersDevDisabled: true,
       previewUrlsDisabled: true,
       approvedBy: 'owner-1',
@@ -370,6 +471,7 @@ test('Manifest Validator & OBS-01: rejects forbidden fields, mutable channel, ra
       originHost: 'app-sample.example.workers.dev',
       workerScriptId: 'wb-app-sample-demo',
       releaseDigest: digest,
+      installationEpoch: 1,
       workersDevDisabled: true,
       previewUrlsDisabled: true,
       approvedBy: 'owner-1',
@@ -408,35 +510,36 @@ test('OBS-02: monotonic revocation_epoch (guarded CAS + SQL trigger), tombstone 
   const { db, raw } = createIsolatedSqliteD1();
   const digest = 'd'.repeat(64);
   const coreKp = await generateEs256KeyPair();
+  const publisherKp = await generateEs256KeyPair();
+  const adapterKp = await generateEs256KeyPair();
+
   await registerCoreSigningKey(db, { kid: 'core-k1', publicJwk: coreKp.publicJwk });
   await activateCoreSigningKey(db, { kid: 'core-k1' });
 
-  const staged = await createOrStageLocalInstallation(db, {
-    slug: 'sample-app',
-    releaseId: 'rel_1',
-    version: '1.0.0',
+  const { staged } = await stageAndProvisionApp({
+    db,
     digest,
-    manifestJson: JSON.stringify(makeSampleManifest()),
-    routesAllowlistJson: '{"public":[],"admin":[{"method":"*","path":"/v1/items/*"}]}',
-    dependenciesJson: '{"required":[],"optional":[]}',
-    assetIntegrityJson: '{}',
+    instanceId: 'inst-01',
+    publisherKp,
+    adapterKp,
   });
   assert.equal(staged.revocation_epoch, 1);
 
   const actRes = await activateLocalInstallation(db, {
     slug: 'sample-app',
+    expectedInstanceId: 'inst-01',
     observedVersion: '1.0.0',
     observedDigest: digest,
+    expectedRevocationEpoch: 1,
+    expectedCurrentStatus: 'installed_inactive',
   });
   assert.equal(actRes.ok, true);
 
-  // Register a retained D1 resource
   raw.prepare(
     `INSERT INTO wb_local_resources (id, slug, logical_name, resource_type, physical_ref, retention_policy, status)
      VALUES ('res-1', 'sample-app', 'primary', 'd1', 'app-sample-d1', 'retain', 'active')`
   ).run();
 
-  // Mint token at epoch 1
   const nowSec = 1765001000;
   const principal = createVerifiedUserPrincipal({
     userId: 'usr_123',
@@ -456,13 +559,11 @@ test('OBS-02: monotonic revocation_epoch (guarded CAS + SQL trigger), tombstone 
     nowSec,
   });
 
-  // App-layer guarded bump rejects nextEpoch <= currentEpoch
   const sameEpochRes = await bumpRevocationEpoch(db, { slug: 'sample-app', expectedCurrentEpoch: 1, nextEpoch: 1 });
   assert.equal(sameEpochRes.ok, false);
   const lowerEpochRes = await bumpRevocationEpoch(db, { slug: 'sample-app', expectedCurrentEpoch: 2, nextEpoch: 1 });
   assert.equal(lowerEpochRes.ok, false);
 
-  // Concurrent CAS update: two callers reading epoch=1 attempt 1 -> 2
   const [c1, c2] = await Promise.all([
     bumpRevocationEpoch(db, { slug: 'sample-app', expectedCurrentEpoch: 1, nextEpoch: 2 }),
     bumpRevocationEpoch(db, { slug: 'sample-app', expectedCurrentEpoch: 1, nextEpoch: 2 }),
@@ -472,20 +573,16 @@ test('OBS-02: monotonic revocation_epoch (guarded CAS + SQL trigger), tombstone 
   assert.equal(successes, 1);
   assert.equal(conflicts, 1);
 
-  // Direct SQL trigger rejects decreasing AND non-increasing revocation_epoch
   assert.throws(() => {
     raw.prepare(`UPDATE wb_local_installations SET revocation_epoch = 1 WHERE slug = 'sample-app'`).run();
   }, /ERR_MONOTONIC_EPOCH_VIOLATION/);
   assert.throws(() => {
     raw.prepare(`UPDATE wb_local_installations SET revocation_epoch = 2 WHERE slug = 'sample-app'`).run();
   }, /ERR_MONOTONIC_EPOCH_VIOLATION/);
-
-  // Direct SQL trigger forbids deleting installation tombstone
   assert.throws(() => {
     raw.prepare(`DELETE FROM wb_local_installations WHERE slug = 'sample-app'`).run();
   }, /ERR_TOMBSTONE_DELETE_FORBIDDEN/);
 
-  // Disable bumps epoch (2 -> 3) and token from epoch 1 is rejected as STALE_EPOCH
   const disRes = await disableLocalInstallation(db, 'sample-app');
   assert.equal(disRes.ok, true);
   if (disRes.ok) assert.equal(disRes.revocationEpoch, 3);
@@ -503,7 +600,6 @@ test('OBS-02: monotonic revocation_epoch (guarded CAS + SQL trigger), tombstone 
   assert.equal(staleVerify.ok, false);
   if (!staleVerify.ok) assert.equal(staleVerify.code, 'STALE_EPOCH');
 
-  // Non-destructive uninstall retains tombstone + resources and increments epoch (3 -> 4)
   const unRes = await uninstallLocalInstallationRetainData(db, 'sample-app');
   assert.equal(unRes.ok, true);
   if (unRes.ok) {
@@ -512,9 +608,8 @@ test('OBS-02: monotonic revocation_epoch (guarded CAS + SQL trigger), tombstone 
   }
   const retainedRes = raw.prepare(`SELECT status FROM wb_local_resources WHERE id = 'res-1'`).get() as { status: string };
   assert.equal(retainedRes.status, 'retained');
-  assert.equal(await resolveActiveRouteTarget(db, 'sample-app'), null);
+  assert.equal(await resolveActiveRouteTarget(db, { slug: 'sample-app', expectedInstanceId: 'inst-01' }), null);
 
-  // Reinstall preserves tombstone and increments epoch (4 -> 5), NEVER resets to 1
   const reinstalled = await createOrStageLocalInstallation(db, {
     slug: 'sample-app',
     releaseId: 'rel_2',
@@ -535,7 +630,6 @@ test('OBS-03 & OBS-04: ES256 strict TTL (60s/30s), rotation overlap, emergency r
   const k2 = await generateEs256KeyPair();
   const appAK1 = await generateEs256KeyPair();
 
-  // Private key material in public JWK rejected fail-closed
   await assert.rejects(
     () =>
       registerCoreSigningKey(db, {
@@ -545,34 +639,16 @@ test('OBS-03 & OBS-04: ES256 strict TTL (60s/30s), rotation overlap, emergency r
     /private ES256 JWK/i
   );
 
-  // OBS-04: Reject client-supplied subject headers and unverified principal objects
   const headerCheck = assertNoUntrustedSubjectHeaders({ 'X-Poc-Subject': 'admin-fake', Authorization: 'Bearer x' });
   assert.equal(headerCheck.ok, false);
   const headerCheck2 = assertNoUntrustedSubjectHeaders({ 'x-user-id': 'u1' });
   assert.equal(headerCheck2.ok, false);
   assert.equal(assertNoUntrustedSubjectHeaders({ 'content-type': 'application/json' }).ok, true);
 
-  await assert.rejects(
-    () =>
-      mintDelegationJwt({
-        principal: { verifiedBy: 'client-header' } as any,
-        issuer: 'wb-inst:inst-01',
-        instanceId: 'inst-01',
-        targetSlug: 'sample-app',
-        targetAudience: 'app-sample.example.com',
-        requestedScopes: ['sample-app.items.read'],
-        revocationEpoch: 1,
-        kid: 'core-k1',
-        privateKey: k1.privateKey,
-      }),
-    /VerifiedCorePrincipal/
-  );
-
   const baseMs = 1765002000 * 1000;
   const baseSec = 1765002000;
 
   await registerCoreSigningKey(db, { kid: 'core-k1', publicJwk: k1.publicJwk, nowMs: baseMs });
-  // Pending key MUST NOT verify
   assert.equal(await resolveVerifiableCoreKey(db, 'core-k1', baseMs), null);
   await activateCoreSigningKey(db, { kid: 'core-k1', nowMs: baseMs });
 
@@ -581,7 +657,6 @@ test('OBS-03 & OBS-04: ES256 strict TTL (60s/30s), rotation overlap, emergency r
     grantedScopes: ['sample-app.items.read'],
   });
 
-  // Strict TTL <= 60s (120s MUST be rejected on both mint and verify)
   assert.equal(MAX_DELEGATION_TTL_SECONDS, 60);
   await assert.rejects(
     () =>
@@ -601,7 +676,6 @@ test('OBS-03 & OBS-04: ES256 strict TTL (60s/30s), rotation overlap, emergency r
     /between 1 and 60s/
   );
 
-  // Manually signed 120s token rejected by verifier fail-closed
   const overTtlJwt = await signEs256CompactJwt(
     { alg: 'ES256', typ: DELEGATION_JWT_TYP, kid: 'core-k1' },
     {
@@ -632,7 +706,6 @@ test('OBS-03 & OBS-04: ES256 strict TTL (60s/30s), rotation overlap, emergency r
   assert.equal(overTtlRes.ok, false);
   if (!overTtlRes.ok) assert.equal(overTtlRes.code, 'TTL_EXCEEDED');
 
-  // Public route token enforces anonymous_public + sub=null + <slug>.public.* scope
   const pubPrincipal = createAnonymousPublicPrincipal(['sample-app.public.read']);
   const pubMint = await mintDelegationJwt({
     principal: pubPrincipal,
@@ -650,7 +723,6 @@ test('OBS-03 & OBS-04: ES256 strict TTL (60s/30s), rotation overlap, emergency r
   assert.equal(pubMint.claims.sub, null);
   assert.equal(pubMint.claims.auth_ctx, 'anonymous_public');
 
-  // Service-only principal works with sub=null and explicit callerService
   const svcPrincipal = createServiceOnlyPrincipal('caller-app', ['sample-app.items.read']);
   const svcMint = await mintDelegationJwt({
     principal: svcPrincipal,
@@ -668,7 +740,6 @@ test('OBS-03 & OBS-04: ES256 strict TTL (60s/30s), rotation overlap, emergency r
   assert.equal(svcMint.claims.caller_service, 'caller-app');
   assert.equal(svcMint.claims.sub, null);
 
-  // Key rotation with controlled overlap (300s)
   const mintedK1 = await mintDelegationJwt({
     principal: userPrincipal,
     issuer: 'wb-inst:inst-01',
@@ -687,7 +758,6 @@ test('OBS-03 & OBS-04: ES256 strict TTL (60s/30s), rotation overlap, emergency r
   const rotRes = await activateCoreSigningKey(db, { kid: 'core-k2', overlapSeconds: 300, nowMs: baseMs + 2000 });
   assert.equal(rotRes.ok, true);
 
-  // Within overlap: k1 token STILL verifies
   const k1DuringOverlap = await verifyDelegationJwt({
     token: mintedK1.token,
     expectedIssuer: 'wb-inst:inst-01',
@@ -701,17 +771,14 @@ test('OBS-03 & OBS-04: ES256 strict TTL (60s/30s), rotation overlap, emergency r
   });
   assert.equal(k1DuringOverlap.ok, true);
 
-  // After overlap retires: k1 is rejected
   const retiredCount = await retireExpiredCoreVerifyKeys(db, baseMs + 400_000);
   assert.equal(retiredCount, 1);
   assert.equal(await resolveVerifiableCoreKey(db, 'core-k1', baseMs + 400_000), null);
 
-  // SQL trigger prevents un-revoking a revoked key
   assert.throws(() => {
     raw.prepare(`UPDATE wb_signing_keys SET state = 'active' WHERE kid = 'core-k1'`).run();
   }, /ERR_REVOKED_KEY_IMMUTABLE/);
 
-  // Emergency revocation of k2 fails closed immediately
   const mintedK2 = await mintDelegationJwt({
     principal: userPrincipal,
     issuer: 'wb-inst:inst-01',
@@ -739,7 +806,6 @@ test('OBS-03 & OBS-04: ES256 strict TTL (60s/30s), rotation overlap, emergency r
   assert.equal(k2AfterRevoke.ok, false);
   if (!k2AfterRevoke.ok) assert.equal(k2AfterRevoke.code, 'KEY_UNTRUSTED_OR_REVOKED');
 
-  // Broker client assertion: strict max TTL 30s + body_sha256 + atomic jti replay guard
   assert.equal(MAX_BROKER_ASSERTION_TTL_SECONDS, 30);
   await registerAppClientKey(db, { slug: 'app-alpha', kid: 'alpha-k1', publicJwk: appAK1.publicJwk, nowMs: baseMs });
   await activateAppClientKey(db, { slug: 'app-alpha', kid: 'alpha-k1', nowMs: baseMs });
@@ -775,7 +841,6 @@ test('OBS-03 & OBS-04: ES256 strict TTL (60s/30s), rotation overlap, emergency r
     nowSec: baseSec,
   });
 
-  // Tampered body rejected
   const tamperedRes = await verifyAndConsumeBrokerAssertion(db, {
     assertionJwt: assertion.token,
     expectedInstanceId: 'inst-01',
@@ -788,7 +853,6 @@ test('OBS-03 & OBS-04: ES256 strict TTL (60s/30s), rotation overlap, emergency r
   assert.equal(tamperedRes.ok, false);
   if (!tamperedRes.ok) assert.equal(tamperedRes.code, 'BODY_HASH_MISMATCH');
 
-  // First valid call succeeds and consumes jti atomically
   const firstCall = await verifyAndConsumeBrokerAssertion(db, {
     assertionJwt: assertion.token,
     expectedInstanceId: 'inst-01',
@@ -800,7 +864,6 @@ test('OBS-03 & OBS-04: ES256 strict TTL (60s/30s), rotation overlap, emergency r
   });
   assert.equal(firstCall.ok, true);
 
-  // Replay of exact same jti fails closed with 409 REPLAY_DETECTED
   const replayCall = await verifyAndConsumeBrokerAssertion(db, {
     assertionJwt: assertion.token,
     expectedInstanceId: 'inst-01',
@@ -816,11 +879,9 @@ test('OBS-03 & OBS-04: ES256 strict TTL (60s/30s), rotation overlap, emergency r
     assert.equal(replayCall.code, 'REPLAY_DETECTED');
   }
 
-  // Lazy pruning cleans up expired jti entries cleanly
   const pruned = await pruneExpiredBrokerJtis(db, baseMs + 60_000, 50);
   assert.equal(pruned, 1);
 
-  // Emergency revoke of app client key blocks subsequent assertions
   await revokeAppClientKey(db, { slug: 'app-alpha', kid: 'alpha-k1', nowMs: baseMs + 5000 });
   const freshAssertion = await signBrokerClientAssertion({
     callerAppSlug: 'app-alpha',
@@ -845,4 +906,561 @@ test('OBS-03 & OBS-04: ES256 strict TTL (60s/30s), rotation overlap, emergency r
   });
   assert.equal(revokedAppRes.ok, false);
   if (!revokedAppRes.ok) assert.equal(revokedAppRes.code, 'KEY_UNTRUSTED_OR_REVOKED');
+});
+
+test('Activation State Machine & Concurrency: forbids activating uninstalled/recovery_required, enforces version/digest/host/CAS guards', async () => {
+  const { db } = createIsolatedSqliteD1();
+  const publisherKp = await generateEs256KeyPair();
+  const adapterKp = await generateEs256KeyPair();
+  const digestV1 = '1'.repeat(64);
+  const digestV2 = '2'.repeat(64);
+
+  // 1. Staged app WITHOUT trusted provisioned host MUST NOT activate
+  await createOrStageLocalInstallation(db, {
+    slug: 'sample-app',
+    releaseId: 'rel_v1',
+    version: '1.0.0',
+    digest: digestV1,
+    manifestJson: JSON.stringify(makeSampleManifest()),
+    routesAllowlistJson: '{"public":[],"admin":[]}',
+    dependenciesJson: '{"required":[],"optional":[]}',
+    assetIntegrityJson: '{}',
+  });
+  const noHostAct = await activateLocalInstallation(db, {
+    slug: 'sample-app',
+    expectedInstanceId: 'inst-01',
+    observedVersion: '1.0.0',
+    observedDigest: digestV1,
+    expectedRevocationEpoch: 1,
+    expectedCurrentStatus: 'installed_inactive',
+  });
+  assert.equal(noHostAct.ok, false);
+  if (!noHostAct.ok) assert.equal(noHostAct.code, 'MISSING_OR_STALE_PROVISIONED_HOST');
+
+  // Register trusted provisioned host for inst-01 & digestV1
+  await stageAndProvisionApp({
+    db,
+    digest: digestV1,
+    instanceId: 'inst-01',
+    publisherKp,
+    adapterKp,
+  });
+
+  // 2. Version mismatch rejected fail-closed
+  const badVer = await activateLocalInstallation(db, {
+    slug: 'sample-app',
+    expectedInstanceId: 'inst-01',
+    observedVersion: '1.0.1',
+    observedDigest: digestV1,
+    expectedRevocationEpoch: 1,
+  });
+  assert.equal(badVer.ok, false);
+  if (!badVer.ok) assert.equal(badVer.code, 'VERSION_OR_DIGEST_MISMATCH');
+
+  // 3. Wrong instance trust rejected fail-closed
+  const wrongInst = await activateLocalInstallation(db, {
+    slug: 'sample-app',
+    expectedInstanceId: 'inst-other',
+    observedVersion: '1.0.0',
+    observedDigest: digestV1,
+    expectedRevocationEpoch: 1,
+  });
+  assert.equal(wrongInst.ok, false);
+  if (!wrongInst.ok) assert.equal(wrongInst.code, 'MISSING_OR_STALE_PROVISIONED_HOST');
+
+  // 4. Stale expectedRevocationEpoch rejected fail-closed
+  const staleEpoch = await activateLocalInstallation(db, {
+    slug: 'sample-app',
+    expectedInstanceId: 'inst-01',
+    observedVersion: '1.0.0',
+    observedDigest: digestV1,
+    expectedRevocationEpoch: 99,
+  });
+  assert.equal(staleEpoch.ok, false);
+  if (!staleEpoch.ok) assert.equal(staleEpoch.code, 'EPOCH_CONFLICT');
+
+  // 5. Concurrency race: disable bumps epoch while concurrent activation tries epoch 1 -> CAS blocks stale activation
+  const [disRace, actRace] = await Promise.all([
+    disableLocalInstallation(db, 'sample-app'),
+    activateLocalInstallation(db, {
+      slug: 'sample-app',
+      expectedInstanceId: 'inst-01',
+      observedVersion: '1.0.0',
+      observedDigest: digestV1,
+      expectedRevocationEpoch: 1,
+      expectedCurrentStatus: 'installed_inactive',
+    }),
+  ]);
+  assert.equal(disRace.ok, true);
+  assert.equal(actRace.ok, false);
+  if (!actRace.ok) {
+    assert.ok(actRace.code === 'EPOCH_CONFLICT' || actRace.code === 'STATE_CONFLICT');
+  }
+
+  // 6. Direct activation from recovery_required MUST be blocked
+  await markInstallationRecoveryRequired(db, 'sample-app');
+  const fromRecovery = await activateLocalInstallation(db, {
+    slug: 'sample-app',
+    expectedInstanceId: 'inst-01',
+    observedVersion: '1.0.0',
+    observedDigest: digestV1,
+    expectedRevocationEpoch: 3,
+  });
+  assert.equal(fromRecovery.ok, false);
+  if (!fromRecovery.ok) assert.equal(fromRecovery.code, 'INVALID_STATE_TRANSITION');
+
+  // 7. Direct activation from uninstalled MUST be blocked
+  const unRes = await uninstallLocalInstallationRetainData(db, 'sample-app');
+  assert.equal(unRes.ok, true);
+  const unEpoch = unRes.ok ? unRes.revocationEpoch : 4;
+  const fromUninstalled = await activateLocalInstallation(db, {
+    slug: 'sample-app',
+    expectedInstanceId: 'inst-01',
+    observedVersion: '1.0.0',
+    observedDigest: digestV1,
+    expectedRevocationEpoch: unEpoch,
+  });
+  assert.equal(fromUninstalled.ok, false);
+  if (!fromUninstalled.ok) assert.equal(fromUninstalled.code, 'INVALID_STATE_TRANSITION');
+
+  // 8. Clean reinstall -> fresh provisioned host for v2 -> valid activation succeeds
+  const { staged: v2Staged } = await stageAndProvisionApp({
+    db,
+    version: '2.0.0',
+    digest: digestV2,
+    instanceId: 'inst-01',
+    planId: 'plan_v2_fresh',
+    approvedAt: Math.floor(Date.now() / 1000) + 60,
+    publisherKp,
+    adapterKp,
+  });
+  const okV2 = await activateLocalInstallation(db, {
+    slug: 'sample-app',
+    expectedInstanceId: 'inst-01',
+    observedVersion: '2.0.0',
+    observedDigest: digestV2,
+    expectedRevocationEpoch: v2Staged.revocation_epoch,
+    expectedCurrentStatus: 'installed_inactive',
+  });
+  assert.equal(okV2.ok, true);
+});
+
+test('Route Resolution Trust & Stale Signed Plan Anti-Resurrection: rejects mismatched digest/instance, revoked host, and replayed plans', async () => {
+  const { db, raw } = createIsolatedSqliteD1();
+  const publisherKp = await generateEs256KeyPair();
+  const adapterKp = await generateEs256KeyPair();
+  const digestV1 = '3'.repeat(64);
+  const digestV2 = '4'.repeat(64);
+
+  const { descJwt: descV1, planJwt: planV1 } = await stageAndProvisionApp({
+    db,
+    version: '1.0.0',
+    digest: digestV1,
+    instanceId: 'inst-prod-a',
+    planId: 'plan_initial_v1',
+    approvedAt: 1765005000,
+    publisherKp,
+    adapterKp,
+  });
+
+  const actV1 = await activateLocalInstallation(db, {
+    slug: 'sample-app',
+    expectedInstanceId: 'inst-prod-a',
+    observedVersion: '1.0.0',
+    observedDigest: digestV1,
+    expectedRevocationEpoch: 1,
+  });
+  assert.equal(actV1.ok, true);
+
+  // 1. Exact active/provisioned/matching instance & digest resolves cleanly
+  const targetOk = await resolveActiveRouteTarget(db, {
+    slug: 'sample-app',
+    expectedInstanceId: 'inst-prod-a',
+    allowedZoneSuffix: 'example.com',
+  });
+  assert.ok(targetOk);
+  assert.equal(targetOk.observedDigest, digestV1);
+
+  // 2. Wrong instanceId returns null (fail-closed)
+  assert.equal(
+    await resolveActiveRouteTarget(db, { slug: 'sample-app', expectedInstanceId: 'inst-other-b' }),
+    null
+  );
+
+  // 3. Stale/mismatched release digest on wb_provisioned_hosts returns null
+  raw.prepare(`UPDATE wb_provisioned_hosts SET release_digest = ?1 WHERE slug = 'sample-app'`).run(digestV2);
+  assert.equal(
+    await resolveActiveRouteTarget(db, { slug: 'sample-app', expectedInstanceId: 'inst-prod-a' }),
+    null
+  );
+  raw.prepare(`UPDATE wb_provisioned_hosts SET release_digest = ?1 WHERE slug = 'sample-app'`).run(digestV1);
+
+  // 4. Staged desired version drift (desired != observed) returns null until verified active
+  await createOrStageLocalInstallation(db, {
+    slug: 'sample-app',
+    releaseId: 'rel_v2',
+    version: '2.0.0',
+    digest: digestV2,
+    manifestJson: JSON.stringify(makeSampleManifest()),
+    routesAllowlistJson: '{"public":[],"admin":[]}',
+    dependenciesJson: '{"required":[],"optional":[]}',
+    assetIntegrityJson: '{}',
+  });
+  assert.equal(
+    await resolveActiveRouteTarget(db, { slug: 'sample-app', expectedInstanceId: 'inst-prod-a' }),
+    null
+  );
+
+  // Restore desired to v1 to test host revocation + stale signed plan replay
+  await createOrStageLocalInstallation(db, {
+    slug: 'sample-app',
+    releaseId: 'rel_v1',
+    version: '1.0.0',
+    digest: digestV1,
+    manifestJson: JSON.stringify(makeSampleManifest()),
+    routesAllowlistJson: '{"public":[],"admin":[]}',
+    dependenciesJson: '{"required":[],"optional":[]}',
+    assetIntegrityJson: '{}',
+  });
+
+  // 5. Revoke provisioned host -> route returns null AND epoch bumps (1 -> 2)
+  const revTimeIso = new Date(1765006000 * 1000).toISOString();
+  const revHost = await revokeProvisionedHost(db, { slug: 'sample-app', nowIso: revTimeIso });
+  assert.equal(revHost.ok, true);
+  if (revHost.ok) assert.equal(revHost.revocationEpoch, 2);
+  assert.equal(
+    await resolveActiveRouteTarget(db, { slug: 'sample-app', expectedInstanceId: 'inst-prod-a' }),
+    null
+  );
+
+  // 6. Replaying the stale signed planV1 (epoch 1, pre-revocation) MUST fail closed!
+  const replayOldPlan = await registerTrustedProvisionedHost(db, {
+    signedDescriptorJwt: descV1,
+    signedAdapterPlanJwt: planV1,
+    expectedInstanceId: 'inst-prod-a',
+    allowedZoneSuffix: 'example.com',
+    resolvePublisherKey: async (kid) => (kid === 'pub-k1' ? publisherKp.publicJwk : null),
+    resolveAdapterKey: async (kid) => (kid === 'adapter-k1' ? adapterKp.publicJwk : null),
+  });
+  assert.equal(replayOldPlan.ok, false);
+  if (!replayOldPlan.ok) assert.equal(replayOldPlan.code, 'STALE_PLAN_EPOCH');
+
+  // 7. Reusing the exact revoked planId even with bumped epoch MUST fail closed!
+  const reusedPlanIdJwt = await signOperatorAdapterPlan(
+    {
+      schemaVersion: '1.0.0',
+      planId: 'plan_initial_v1',
+      slug: 'sample-app',
+      instanceId: 'inst-prod-a',
+      originHost: 'app-sample-demo.example.com',
+      workerScriptId: 'wb-app-sample-app',
+      releaseDigest: digestV1,
+      installationEpoch: 2,
+      workersDevDisabled: true,
+      previewUrlsDisabled: true,
+      approvedBy: 'owner-1',
+      approvedAt: 1765007000,
+    },
+    'adapter-k1',
+    adapterKp.privateKey
+  );
+  const reusedIdRes = await registerTrustedProvisionedHost(db, {
+    signedDescriptorJwt: descV1,
+    signedAdapterPlanJwt: reusedPlanIdJwt,
+    expectedInstanceId: 'inst-prod-a',
+    allowedZoneSuffix: 'example.com',
+    resolvePublisherKey: async (kid) => (kid === 'pub-k1' ? publisherKp.publicJwk : null),
+    resolveAdapterKey: async (kid) => (kid === 'adapter-k1' ? adapterKp.publicJwk : null),
+  });
+  assert.equal(reusedIdRes.ok, false);
+  if (!reusedIdRes.ok) assert.equal(reusedIdRes.code, 'STALE_REVOKED_PLAN_REPLAY');
+
+  // 8. Uninstall blocks registering ANY host mapping until reinstalled
+  await uninstallLocalInstallationRetainData(db, 'sample-app', revTimeIso);
+  const planWhileUninstalled = await signOperatorAdapterPlan(
+    {
+      schemaVersion: '1.0.0',
+      planId: 'plan_while_uninstalled',
+      slug: 'sample-app',
+      instanceId: 'inst-prod-a',
+      originHost: 'app-sample-demo.example.com',
+      workerScriptId: 'wb-app-sample-app',
+      releaseDigest: digestV1,
+      installationEpoch: 3,
+      workersDevDisabled: true,
+      previewUrlsDisabled: true,
+      approvedBy: 'owner-1',
+      approvedAt: 1765008000,
+    },
+    'adapter-k1',
+    adapterKp.privateKey
+  );
+  const unHostReg = await registerTrustedProvisionedHost(db, {
+    signedDescriptorJwt: descV1,
+    signedAdapterPlanJwt: planWhileUninstalled,
+    expectedInstanceId: 'inst-prod-a',
+    allowedZoneSuffix: 'example.com',
+    resolvePublisherKey: async (kid) => (kid === 'pub-k1' ? publisherKp.publicJwk : null),
+    resolveAdapterKey: async (kid) => (kid === 'adapter-k1' ? adapterKp.publicJwk : null),
+  });
+  assert.equal(unHostReg.ok, false);
+  if (!unHostReg.ok) assert.equal(unHostReg.code, 'INVALID_LIFECYCLE_STATE');
+});
+
+test('VerifiedCorePrincipal Hardening: rejects forged plain objects, cloned handles, invalid sources & privilege escalation', async () => {
+  const coreKp = await generateEs256KeyPair();
+  const legit = createVerifiedUserPrincipal({
+    userId: 'usr_legit',
+    source: 'core-session-jwt',
+    grantedScopes: ['sample-app.items.read'],
+  });
+  assert.equal(isVerifiedCorePrincipal(legit), true);
+
+  // 1. Plain object mimicking marker/fields MUST be rejected
+  const fakePlain = {
+    verifiedBy: 'core-auth-middleware',
+    source: 'core-session-jwt',
+    authCtx: 'user_delegated',
+    sub: 'usr_owner',
+    callerService: 'core-gateway',
+    grantedScopes: ['sample-app.items.write'],
+    authenticatedAtSec: 1765000000,
+  };
+  assert.equal(isVerifiedCorePrincipal(fakePlain), false);
+
+  // 2. Shallow clone / Object.assign copy of legitimate handle MUST be rejected (not in module WeakMap)
+  const cloned = Object.assign({}, legit);
+  assert.equal(isVerifiedCorePrincipal(cloned), false);
+
+  // 3. Forged Symbol with same description MUST be rejected
+  const fakeSymObj = {
+    [Symbol('webbios.verifiedCorePrincipal')]: true,
+    source: 'core-session-jwt',
+    authCtx: 'user_delegated',
+    sub: 'usr_owner',
+    callerService: 'core-gateway',
+    grantedScopes: ['sample-app.items.write'],
+    authenticatedAtSec: 1765000000,
+  };
+  assert.equal(isVerifiedCorePrincipal(fakeSymObj), false);
+
+  for (const badPrincipal of [fakePlain, cloned, fakeSymObj]) {
+    await assert.rejects(
+      () =>
+        mintDelegationJwt({
+          principal: badPrincipal as any,
+          issuer: 'wb-inst:inst-01',
+          instanceId: 'inst-01',
+          targetSlug: 'sample-app',
+          targetAudience: 'app-sample.example.com',
+          requestedScopes: ['sample-app.items.write'],
+          revocationEpoch: 1,
+          kid: 'core-k1',
+          privateKey: coreKp.privateKey,
+        }),
+      /sealed VerifiedCorePrincipal/
+    );
+  }
+
+  // 4. Factory rejects wildcard scopes & non-public scopes in anonymous_public
+  assert.throws(
+    () => createVerifiedUserPrincipal({ userId: 'u1', grantedScopes: ['sample-app.*'] }),
+    /wildcard/i
+  );
+  assert.throws(
+    () => createAnonymousPublicPrincipal(['sample-app.items.write']),
+    /public\./i
+  );
+
+  // 5. Scope escalation attempt (requesting write when only read was granted) fails closed
+  await assert.rejects(
+    () =>
+      mintDelegationJwt({
+        principal: legit,
+        issuer: 'wb-inst:inst-01',
+        instanceId: 'inst-01',
+        targetSlug: 'sample-app',
+        targetAudience: 'app-sample.example.com',
+        requestedScopes: ['sample-app.items.write'],
+        revocationEpoch: 1,
+        kid: 'core-k1',
+        privateKey: coreKp.privateKey,
+      }),
+    /at least one explicit scope/
+  );
+});
+
+test('Broker Assertion Method Allowlist, Canonical Request Target (Path + Query) & Mutation Replay Guards', async () => {
+  const { db } = createIsolatedSqliteD1();
+  const appKp = await generateEs256KeyPair();
+  const baseMs = 1765009000 * 1000;
+  const baseSec = 1765009000;
+
+  await registerAppClientKey(db, { slug: 'app-alpha', kid: 'alpha-k1', publicJwk: appKp.publicJwk, nowMs: baseMs });
+  await activateAppClientKey(db, { slug: 'app-alpha', kid: 'alpha-k1', nowMs: baseMs });
+
+  // 1. Canonical target helper rejects ambiguity, fragments, dot segments, encoded slashes, and dual query
+  for (const bad of [
+    ['v1/orders', undefined],
+    ['//evil.example.com/v1/orders', undefined],
+    ['/v1/orders#frag', undefined],
+    ['/v1/orders?', undefined],
+    ['/v1/orders?a=1?b=2', undefined],
+    ['/v1/orders?a=1', 'b=2'],
+    ['/v1/../admin/orders', undefined],
+    ['/v1/orders/%2e%2e/secret', undefined],
+    ['/v1/orders%2fadmin', undefined],
+    ['/v1\\orders', undefined],
+  ] as const) {
+    assert.equal(canonicalizeBrokerRequestTarget(bad[0], bad[1]).ok, false, `Expected reject for ${JSON.stringify(bad)}`);
+  }
+
+  // 2. Unsupported HTTP methods (OPTIONS, TRACE, CONNECT, CUSTOM) rejected at BOTH signer and verifier
+  for (const badMethod of ['OPTIONS', 'TRACE', 'CONNECT', 'PURGE', 'CUSTOM']) {
+    await assert.rejects(
+      () =>
+        signBrokerClientAssertion({
+          callerAppSlug: 'app-alpha',
+          instanceId: 'inst-01',
+          targetAppSlug: 'app-beta',
+          method: badMethod,
+          path: '/v1/orders',
+          kid: 'alpha-k1',
+          privateKey: appKp.privateKey,
+          nowSec: baseSec,
+        }),
+      /Unsupported HTTP method/
+    );
+  }
+
+  const getWithQuery = await signBrokerClientAssertion({
+    callerAppSlug: 'app-alpha',
+    instanceId: 'inst-01',
+    targetAppSlug: 'app-beta',
+    method: 'GET',
+    path: '/v1/orders',
+    query: 'status=open&page=1',
+    kid: 'alpha-k1',
+    privateKey: appKp.privateKey,
+    nowSec: baseSec,
+  });
+  assert.equal(getWithQuery.canonicalTarget, '/v1/orders?status=open&page=1');
+
+  // Verifier rejects unsupported HTTP method (405)
+  const badMethodVerify = await verifyAndConsumeBrokerAssertion(db, {
+    assertionJwt: getWithQuery.token,
+    expectedInstanceId: 'inst-01',
+    expectedTargetSlug: 'app-beta',
+    method: 'TRACE',
+    path: '/v1/orders?status=open&page=1',
+    nowMs: baseMs + 1000,
+  });
+  assert.equal(badMethodVerify.ok, false);
+  if (!badMethodVerify.ok) {
+    assert.equal(badMethodVerify.status, 405);
+    assert.equal(badMethodVerify.code, 'UNSUPPORTED_HTTP_METHOD');
+  }
+
+  // 3. Query string mismatch (status=closed vs status=open, or missing query) MUST fail closed
+  const queryMismatch = await verifyAndConsumeBrokerAssertion(db, {
+    assertionJwt: getWithQuery.token,
+    expectedInstanceId: 'inst-01',
+    expectedTargetSlug: 'app-beta',
+    method: 'GET',
+    path: '/v1/orders?status=closed&page=1',
+    nowMs: baseMs + 1000,
+  });
+  assert.equal(queryMismatch.ok, false);
+  if (!queryMismatch.ok) assert.equal(queryMismatch.code, 'PATH_HASH_MISMATCH');
+
+  const missingQueryMismatch = await verifyAndConsumeBrokerAssertion(db, {
+    assertionJwt: getWithQuery.token,
+    expectedInstanceId: 'inst-01',
+    expectedTargetSlug: 'app-beta',
+    method: 'GET',
+    path: '/v1/orders',
+    nowMs: baseMs + 1000,
+  });
+  assert.equal(missingQueryMismatch.ok, false);
+  if (!missingQueryMismatch.ok) assert.equal(missingQueryMismatch.code, 'PATH_HASH_MISMATCH');
+
+  // 4. Unified canonical target: signed via (path, query) verifies identically against inline path?query
+  const unifiedMatch = await verifyAndConsumeBrokerAssertion(db, {
+    assertionJwt: getWithQuery.token,
+    expectedInstanceId: 'inst-01',
+    expectedTargetSlug: 'app-beta',
+    method: 'GET',
+    path: '/v1/orders?status=open&page=1',
+    nowMs: baseMs + 1000,
+  });
+  assert.equal(unifiedMatch.ok, true);
+  if (unifiedMatch.ok) assert.equal(unifiedMatch.canonicalTarget, '/v1/orders?status=open&page=1');
+
+  // 5. Mutating DELETE with empty body still enforces body_sha256 AND mandatory atomic replay guard
+  //    even if caller passes enforceReplayOnReads: false
+  const delAssertion = await signBrokerClientAssertion({
+    callerAppSlug: 'app-alpha',
+    instanceId: 'inst-01',
+    targetAppSlug: 'app-beta',
+    method: 'DELETE',
+    path: '/v1/orders/ord-1?force=false',
+    kid: 'alpha-k1',
+    privateKey: appKp.privateKey,
+    nowSec: baseSec + 2,
+  });
+  assert.ok(delAssertion.claims.body_sha256);
+
+  const delOk = await verifyAndConsumeBrokerAssertion(db, {
+    assertionJwt: delAssertion.token,
+    expectedInstanceId: 'inst-01',
+    expectedTargetSlug: 'app-beta',
+    method: 'DELETE',
+    path: '/v1/orders/ord-1',
+    query: 'force=false',
+    enforceReplayOnReads: false,
+    nowMs: baseMs + 3000,
+  });
+  assert.equal(delOk.ok, true);
+
+  const delReplay = await verifyAndConsumeBrokerAssertion(db, {
+    assertionJwt: delAssertion.token,
+    expectedInstanceId: 'inst-01',
+    expectedTargetSlug: 'app-beta',
+    method: 'DELETE',
+    path: '/v1/orders/ord-1?force=false',
+    enforceReplayOnReads: false,
+    nowMs: baseMs + 4000,
+  });
+  assert.equal(delReplay.ok, false);
+  if (!delReplay.ok) {
+    assert.equal(delReplay.status, 409);
+    assert.equal(delReplay.code, 'REPLAY_DETECTED');
+  }
+
+  // 6. Manually crafted mutating assertion omitting body_sha256 MUST fail closed
+  const noBodyHashJwt = await signEs256CompactJwt(
+    { alg: 'ES256', typ: BROKER_ASSERTION_TYP, kid: 'alpha-k1' },
+    {
+      iss: 'app-alpha',
+      aud: 'wb-core-broker',
+      inst: 'inst-01',
+      target: 'app-beta',
+      method: 'POST',
+      path_hash: await sha256HexString('/v1/orders'),
+      iat: baseSec + 5,
+      exp: baseSec + 25,
+      jti: 'jti-missing-body-hash',
+    },
+    appKp.privateKey
+  );
+  const missingBodyRes = await verifyAndConsumeBrokerAssertion(db, {
+    assertionJwt: noBodyHashJwt,
+    expectedInstanceId: 'inst-01',
+    expectedTargetSlug: 'app-beta',
+    method: 'POST',
+    path: '/v1/orders',
+    nowMs: baseMs + 6000,
+  });
+  assert.equal(missingBodyRes.ok, false);
+  if (!missingBodyRes.ok) assert.equal(missingBodyRes.code, 'MISSING_BODY_HASH');
 });

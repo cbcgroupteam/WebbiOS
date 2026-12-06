@@ -4,12 +4,18 @@
  * Security invariants:
  * - Trusted Host Verification: wb_provisioned_hosts ONLY accepts mappings verified from BOTH
  *   a cryptographically signed Layer 2A Release Descriptor AND a cryptographically signed
- *   Operator-Approved Deployment Adapter Plan binding (slug, instanceId, originHost, workerScriptId, releaseDigest).
- *   Raw HTTP body input or Layer 1 manifest fields are never trusted.
- * - Monotonic revocation_epoch: enforced at BOTH application layer (guarded CAS update) and
- *   SQLite trigger layer (next_epoch > current_epoch, zero tombstone deletion).
- * - Non-destructive lifecycle: uninstall transitions to `uninstalled` (retaining tombstone and D1/R2 resources);
- *   reinstall preserves and increments revocation_epoch so pre-uninstall tokens can never be revived.
+ *   Operator-Approved Deployment Adapter Plan bound to (slug, instanceId, originHost, workerScriptId,
+ *   releaseDigest, installationEpoch). Stale signed plans cannot revive revoked mappings or register
+ *   hosts outside an eligible installation lifecycle state.
+ * - Controlled Activation State Machine: activateLocalInstallation() enforces allowed source states
+ *   (installed_inactive | disabled | active; NEVER uninstalled or recovery_required), matches
+ *   desired/observed version and digest, verifies an active trusted provisioned host for the same
+ *   instance and digest, and applies CAS guards against concurrent epoch/state mutations.
+ * - Strict Route Resolution: resolveActiveRouteTarget() returns a target ONLY when the installation is
+ *   active with observed === desired version/digest AND the provisioned host is active for the exact
+ *   expectedInstanceId and observed release digest.
+ * - Monotonic revocation_epoch: enforced at BOTH application layer (guarded CAS update) and SQLite
+ *   triggers (next_epoch > current_epoch, zero tombstone deletion).
  * - Live Cloudflare provisioning state is NOT called or verified here (`liveProvisionVerification: 'NOT_VERIFIED'`).
  */
 
@@ -20,7 +26,7 @@ import {
   signEs256CompactJwt,
   verifyEs256Signature,
 } from './delegation-jwt';
-import { verifySignedReleaseDescriptor } from './manifest-validator';
+import { ReleaseDescriptorPayload, verifySignedReleaseDescriptor } from './manifest-validator';
 
 export const ADAPTER_PLAN_TYP = 'wb-adapter-plan+jwt';
 
@@ -31,6 +37,18 @@ export type InstallationStatus =
   | 'uninstalled'
   | 'recovery_required';
 
+const ACTIVATABLE_SOURCE_STATUSES = new Set<InstallationStatus>([
+  'installed_inactive',
+  'disabled',
+  'active',
+]);
+
+const HOST_REGISTRABLE_STATUSES = new Set<InstallationStatus>([
+  'installed_inactive',
+  'disabled',
+  'active',
+]);
+
 export interface OperatorAdapterPlanPayload {
   schemaVersion: '1.0.0';
   planId: string;
@@ -39,6 +57,7 @@ export interface OperatorAdapterPlanPayload {
   originHost: string;
   workerScriptId: string;
   releaseDigest: string;
+  installationEpoch: number;
   workersDevDisabled: true;
   previewUrlsDisabled: true;
   approvedBy: string;
@@ -185,6 +204,13 @@ export async function verifyOperatorAdapterPlan(params: {
   if (typeof payload.releaseDigest !== 'string' || !SHA256_HEX_RE.test(payload.releaseDigest)) {
     return { ok: false, code: 'INVALID_RELEASE_DIGEST', error: 'Adapter plan releaseDigest must be 64-hex SHA-256' };
   }
+  if (
+    typeof payload.installationEpoch !== 'number' ||
+    !Number.isInteger(payload.installationEpoch) ||
+    payload.installationEpoch < 1
+  ) {
+    return { ok: false, code: 'INVALID_INSTALLATION_EPOCH', error: 'Adapter plan requires integer installationEpoch >= 1' };
+  }
   if (payload.workersDevDisabled !== true || payload.previewUrlsDisabled !== true) {
     return {
       ok: false,
@@ -194,6 +220,9 @@ export async function verifyOperatorAdapterPlan(params: {
   }
   if (typeof payload.approvedBy !== 'string' || !payload.approvedBy.trim()) {
     return { ok: false, code: 'MISSING_APPROVER', error: 'Adapter plan missing approvedBy' };
+  }
+  if (typeof payload.approvedAt !== 'number' || !Number.isFinite(payload.approvedAt) || payload.approvedAt <= 0) {
+    return { ok: false, code: 'INVALID_APPROVED_AT', error: 'Adapter plan requires positive approvedAt epoch timestamp' };
   }
 
   const hostCheck = isValidProvisionedOriginHost(String(payload.originHost || ''), params.allowedZoneSuffix);
@@ -213,19 +242,23 @@ export async function verifyOperatorAdapterPlan(params: {
     originHost: (hostCheck as { ok: true; normalizedHost: string }).normalizedHost,
     workerScriptId: payload.workerScriptId,
     releaseDigest: payload.releaseDigest,
+    installationEpoch: payload.installationEpoch,
     workersDevDisabled: true,
     previewUrlsDisabled: true,
     approvedBy: payload.approvedBy,
-    approvedAt: Number(payload.approvedAt || 0),
+    approvedAt: payload.approvedAt,
   };
 
   return { ok: true, kid: header.kid, plan };
 }
 
 /**
- * Register a trusted provisioned host mapping ONLY after verifying BOTH:
+ * Register a trusted provisioned host mapping ONLY after verifying:
  * 1. Signed Layer 2A Release Descriptor
- * 2. Signed Operator-Approved Deployment Adapter Plan bound to exact slug, instanceId, host, worker, and digest.
+ * 2. Signed Operator-Approved Deployment Adapter Plan bound to exact slug, instanceId, host, worker,
+ *    releaseDigest, and current installation revocation_epoch
+ * 3. Active/staged lifecycle eligibility in wb_local_installations (NEVER uninstalled/recovery_required)
+ * 4. Anti-resurrection guard: stale or previously revoked adapter plans cannot revive revoked mappings
  *
  * NOTE: Makes zero live Cloudflare calls; live DNS/Worker provisioning remains NOT_VERIFIED here.
  */
@@ -256,7 +289,7 @@ export async function registerTrustedProvisionedHost(
     const errRes = descRes as { ok: false; code: string; error: string };
     return { ok: false, code: errRes.code, error: errRes.error };
   }
-  const verifiedDesc = descRes as { ok: true; kid: string; descriptor: import('./manifest-validator').ReleaseDescriptorPayload };
+  const verifiedDesc = descRes as { ok: true; kid: string; descriptor: ReleaseDescriptorPayload };
   if (verifiedDesc.descriptor.artifactType !== 'app') {
     return { ok: false, code: 'NOT_AN_APP_DESCRIPTOR', error: 'Provisioned host mapping requires an app release descriptor' };
   }
@@ -282,6 +315,88 @@ export async function registerTrustedProvisionedHost(
   }
   if (plan.releaseDigest !== descriptor.bundleSha256) {
     return { ok: false, code: 'DIGEST_BINDING_MISMATCH', error: 'Adapter plan releaseDigest does not match signed release descriptor' };
+  }
+
+  // Lifecycle & epoch binding guard: prevents stale signed plans from creating/reviving hosts outside valid lifecycle
+  const installation = (await db
+    .prepare(
+      `SELECT slug, status, desired_version, desired_digest, revocation_epoch
+       FROM wb_local_installations
+       WHERE slug = ?1
+       LIMIT 1`
+    )
+    .bind(plan.slug)
+    .first()) as Pick<
+    LocalInstallationRecord,
+    'slug' | 'status' | 'desired_version' | 'desired_digest' | 'revocation_epoch'
+  > | null;
+
+  if (!installation) {
+    return {
+      ok: false,
+      code: 'INSTALLATION_NOT_FOUND',
+      error: `Cannot register provisioned host without staged local installation for "${plan.slug}"`,
+    };
+  }
+  if (!HOST_REGISTRABLE_STATUSES.has(installation.status)) {
+    return {
+      ok: false,
+      code: 'INVALID_LIFECYCLE_STATE',
+      error: `Cannot register or revive provisioned host while installation is "${installation.status}"`,
+    };
+  }
+  if (installation.desired_version !== descriptor.version || installation.desired_digest !== descriptor.bundleSha256) {
+    return {
+      ok: false,
+      code: 'INSTALLATION_RELEASE_MISMATCH',
+      error: 'Signed descriptor version/digest does not match installation desired release',
+    };
+  }
+  if (plan.installationEpoch !== installation.revocation_epoch) {
+    return {
+      ok: false,
+      code: 'STALE_PLAN_EPOCH',
+      error: `Adapter plan epoch (${plan.installationEpoch}) does not match current installation revocation_epoch (${installation.revocation_epoch})`,
+    };
+  }
+
+  // Anti-resurrection check against existing revoked host mapping or host collision
+  const existingHost = (await db
+    .prepare(`SELECT * FROM wb_provisioned_hosts WHERE slug = ?1 LIMIT 1`)
+    .bind(plan.slug)
+    .first()) as ProvisionedHostRecord | null;
+
+  if (existingHost && existingHost.status === 'revoked') {
+    if (existingHost.adapter_plan_id === plan.planId) {
+      return {
+        ok: false,
+        code: 'STALE_REVOKED_PLAN_REPLAY',
+        error: `Refusing to revive revoked host mapping with previously revoked plan "${plan.planId}"`,
+      };
+    }
+    if (existingHost.revoked_at) {
+      const revokedMs = Date.parse(existingHost.revoked_at);
+      if (Number.isFinite(revokedMs) && plan.approvedAt * 1000 <= revokedMs) {
+        return {
+          ok: false,
+          code: 'STALE_PLAN_PRE_REVOCATION',
+          error: 'Refusing to revive host mapping with an adapter plan approved at or before host revocation',
+        };
+      }
+    }
+  }
+
+  const hostOwner = (await db
+    .prepare(`SELECT slug FROM wb_provisioned_hosts WHERE origin_host = ?1 LIMIT 1`)
+    .bind(plan.originHost)
+    .first()) as { slug: string } | null;
+
+  if (hostOwner && hostOwner.slug !== plan.slug) {
+    return {
+      ok: false,
+      code: 'ORIGIN_HOST_CONFLICT',
+      error: `originHost "${plan.originHost}" is already bound to another app`,
+    };
   }
 
   const nowIso = params.nowIso ?? new Date().toISOString();
@@ -324,6 +439,54 @@ export async function registerTrustedProvisionedHost(
     host: saved,
     liveProvisionVerification: 'NOT_VERIFIED',
   };
+}
+
+/**
+ * Revoke a provisioned host mapping and atomically bump revocation_epoch + disable active routing
+ * so stale signed plans from the prior epoch can never resurrect the revoked host.
+ */
+export async function revokeProvisionedHost(
+  db: D1Database,
+  params: { slug: string; nowIso?: string }
+): Promise<{ ok: true; revocationEpoch: number } | { ok: false; error: string }> {
+  if (!SLUG_RE.test(params.slug)) {
+    return { ok: false, error: `Invalid app slug: ${params.slug}` };
+  }
+  const existing = (await db
+    .prepare(`SELECT slug FROM wb_local_installations WHERE slug = ?1 LIMIT 1`)
+    .bind(params.slug)
+    .first()) as { slug: string } | null;
+
+  if (!existing) {
+    return { ok: false, error: `Installation not found: ${params.slug}` };
+  }
+
+  const nowIso = params.nowIso ?? new Date().toISOString();
+  await db.batch([
+    db
+      .prepare(
+        `UPDATE wb_provisioned_hosts
+         SET status = 'revoked', revoked_at = COALESCE(revoked_at, ?1)
+         WHERE slug = ?2`
+      )
+      .bind(nowIso, params.slug),
+    db
+      .prepare(
+        `UPDATE wb_local_installations
+         SET status = CASE WHEN status = 'active' THEN 'disabled' ELSE status END,
+             revocation_epoch = revocation_epoch + 1,
+             updated_at = ?1
+         WHERE slug = ?2`
+      )
+      .bind(nowIso, params.slug),
+  ]);
+
+  const row = (await db
+    .prepare(`SELECT revocation_epoch FROM wb_local_installations WHERE slug = ?1 LIMIT 1`)
+    .bind(params.slug)
+    .first()) as { revocation_epoch: number };
+
+  return { ok: true, revocationEpoch: row.revocation_epoch };
 }
 
 export async function createOrStageLocalInstallation(
@@ -377,6 +540,8 @@ export async function createOrStageLocalInstallation(
          SET release_id = ?1,
              desired_version = ?2,
              desired_digest = ?3,
+             observed_version = NULL,
+             observed_digest = NULL,
              status = 'installed_inactive',
              revocation_epoch = ?4,
              manifest_json = ?5,
@@ -401,7 +566,7 @@ export async function createOrStageLocalInstallation(
       )
       .run();
   } else {
-    // Stage update on active/disabled/installed_inactive WITHOUT touching revocation_epoch
+    // Stage update on active/disabled/installed_inactive WITHOUT resetting revocation_epoch
     await db
       .prepare(
         `UPDATE wb_local_installations
@@ -435,11 +600,78 @@ export async function createOrStageLocalInstallation(
     .first()) as LocalInstallationRecord;
 }
 
+export async function markInstallationRecoveryRequired(
+  db: D1Database,
+  slug: string,
+  nowIso: string = new Date().toISOString()
+): Promise<{ ok: boolean; error?: string }> {
+  const res = await db
+    .prepare(
+      `UPDATE wb_local_installations
+       SET status = 'recovery_required',
+           revocation_epoch = revocation_epoch + 1,
+           updated_at = ?1
+       WHERE slug = ?2`
+    )
+    .bind(nowIso, slug)
+    .run();
+  if (!res.meta?.changes) {
+    return { ok: false, error: `Installation not found: ${slug}` };
+  }
+  return { ok: true };
+}
+
+/**
+ * Controlled activation transition with strict state machine, version/digest, trusted host, and CAS guards.
+ *
+ * Fail-closed invariants:
+ * - Only allowed from `installed_inactive`, `disabled`, or `active` (NEVER `uninstalled` or `recovery_required`).
+ * - Requires exact match on desired_version === observedVersion AND desired_digest === observedDigest.
+ * - Requires exact CAS match on expectedRevocationEpoch (and optional expectedCurrentStatus).
+ * - Atomically requires an active (`status = 'provisioned'`) host in wb_provisioned_hosts matching
+ *   (slug, instance_id = expectedInstanceId, release_digest = observedDigest).
+ */
 export async function activateLocalInstallation(
   db: D1Database,
-  params: { slug: string; observedVersion: string; observedDigest: string; nowIso?: string }
-): Promise<{ ok: true; record: LocalInstallationRecord } | { ok: false; error: string }> {
+  params: {
+    slug: string;
+    expectedInstanceId: string;
+    observedVersion: string;
+    observedDigest: string;
+    expectedRevocationEpoch: number;
+    expectedCurrentStatus?: 'installed_inactive' | 'disabled' | 'active';
+    nowIso?: string;
+  }
+): Promise<
+  | { ok: true; record: LocalInstallationRecord }
+  | { ok: false; code: string; error: string }
+> {
+  if (!SLUG_RE.test(params.slug)) {
+    return { ok: false, code: 'INVALID_SLUG', error: `Invalid app slug: ${params.slug}` };
+  }
+  if (!params.expectedInstanceId?.trim()) {
+    return { ok: false, code: 'MISSING_INSTANCE_ID', error: 'expectedInstanceId is required for activation' };
+  }
+  if (!params.observedVersion?.trim() || !SHA256_HEX_RE.test(params.observedDigest || '')) {
+    return { ok: false, code: 'INVALID_OBSERVED_RELEASE', error: 'Valid observedVersion and 64-hex observedDigest are required' };
+  }
+  if (!Number.isInteger(params.expectedRevocationEpoch) || params.expectedRevocationEpoch < 1) {
+    return { ok: false, code: 'INVALID_EPOCH', error: 'expectedRevocationEpoch must be an integer >= 1' };
+  }
+  if (
+    params.expectedCurrentStatus !== undefined &&
+    !ACTIVATABLE_SOURCE_STATUSES.has(params.expectedCurrentStatus)
+  ) {
+    return {
+      ok: false,
+      code: 'INVALID_STATE_TRANSITION',
+      error: `State "${String(params.expectedCurrentStatus)}" cannot transition directly to active`,
+    };
+  }
+
   const nowIso = params.nowIso ?? new Date().toISOString();
+  const statusFilter = params.expectedCurrentStatus ?? null;
+
   const res = await db
     .prepare(
       `UPDATE wb_local_installations
@@ -448,18 +680,99 @@ export async function activateLocalInstallation(
            observed_digest = ?2,
            last_readiness_at = ?3,
            updated_at = ?3
-       WHERE slug = ?4 AND desired_digest = ?2`
+       WHERE slug = ?4
+         AND status IN ('installed_inactive', 'disabled', 'active')
+         AND (?5 IS NULL OR status = ?5)
+         AND desired_version = ?1
+         AND desired_digest = ?2
+         AND revocation_epoch = ?6
+         AND EXISTS (
+           SELECT 1 FROM wb_provisioned_hosts h
+           WHERE h.slug = wb_local_installations.slug
+             AND h.instance_id = ?7
+             AND h.release_digest = ?2
+             AND h.status = 'provisioned'
+         )`
     )
-    .bind(params.observedVersion, params.observedDigest, nowIso, params.slug)
+    .bind(
+      params.observedVersion,
+      params.observedDigest,
+      nowIso,
+      params.slug,
+      statusFilter,
+      params.expectedRevocationEpoch,
+      params.expectedInstanceId
+    )
     .run();
 
-  if (!res.meta?.changes) {
-    return { ok: false, error: 'Installation not found or observed digest does not match desired digest' };
+  if (res.meta?.changes !== 1) {
+    // Diagnose fail-closed rejection reason accurately
+    const current = (await db
+      .prepare(`SELECT status, desired_version, desired_digest, revocation_epoch FROM wb_local_installations WHERE slug = ?1 LIMIT 1`)
+      .bind(params.slug)
+      .first()) as Pick<
+      LocalInstallationRecord,
+      'status' | 'desired_version' | 'desired_digest' | 'revocation_epoch'
+    > | null;
+
+    if (!current) {
+      return { ok: false, code: 'INSTALLATION_NOT_FOUND', error: `Installation not found: ${params.slug}` };
+    }
+    if (!ACTIVATABLE_SOURCE_STATUSES.has(current.status)) {
+      return {
+        ok: false,
+        code: 'INVALID_STATE_TRANSITION',
+        error: `Cannot activate installation directly from status "${current.status}"`,
+      };
+    }
+    if (statusFilter !== null && current.status !== statusFilter) {
+      return {
+        ok: false,
+        code: 'STATE_CONFLICT',
+        error: `Concurrent state change detected: expected "${statusFilter}", observed "${current.status}"`,
+      };
+    }
+    if (current.revocation_epoch !== params.expectedRevocationEpoch) {
+      return {
+        ok: false,
+        code: 'EPOCH_CONFLICT',
+        error: `Concurrent revocation_epoch change detected: expected ${params.expectedRevocationEpoch}, observed ${current.revocation_epoch}`,
+      };
+    }
+    if (current.desired_version !== params.observedVersion || current.desired_digest !== params.observedDigest) {
+      return {
+        ok: false,
+        code: 'VERSION_OR_DIGEST_MISMATCH',
+        error: 'Observed version/digest does not match staged desired version/digest',
+      };
+    }
+    return {
+      ok: false,
+      code: 'MISSING_OR_STALE_PROVISIONED_HOST',
+      error: 'Activation blocked: no trusted provisioned host matching slug, instanceId, and observedDigest',
+    };
   }
+
+  // Post-update fail-closed verification
   const record = (await db
     .prepare(`SELECT * FROM wb_local_installations WHERE slug = ?1 LIMIT 1`)
     .bind(params.slug)
-    .first()) as LocalInstallationRecord;
+    .first()) as LocalInstallationRecord | null;
+
+  if (
+    !record ||
+    record.status !== 'active' ||
+    record.observed_version !== params.observedVersion ||
+    record.observed_digest !== params.observedDigest ||
+    record.revocation_epoch !== params.expectedRevocationEpoch
+  ) {
+    return {
+      ok: false,
+      code: 'POST_UPDATE_VERIFICATION_FAILED',
+      error: 'Activation post-update state verification failed',
+    };
+  }
+
   return { ok: true, record };
 }
 
@@ -565,8 +878,8 @@ export async function uninstallLocalInstallationRetainData(
     db
       .prepare(
         `UPDATE wb_provisioned_hosts
-         SET status = 'revoked', revoked_at = ?1
-         WHERE slug = ?2 AND status = 'provisioned'`
+         SET status = 'revoked', revoked_at = COALESCE(revoked_at, ?1)
+         WHERE slug = ?2`
       )
       .bind(nowIso, slug),
     db
@@ -587,22 +900,30 @@ export async function uninstallLocalInstallationRetainData(
 }
 
 /**
- * Single-query active target lookup (joins installation + trusted provisioned host) for minimal D1 CPU overhead.
+ * Strict fail-closed active route resolution (single D1 JOIN query).
+ * Returns a route target ONLY when:
+ * - Installation is `active` with non-null observed version/digest matching desired version/digest
+ * - Provisioned host is `provisioned` (not revoked), matches exact `expectedInstanceId`,
+ *   matches exact `observed_digest`, and passes hostname validation
  */
 export async function resolveActiveRouteTarget(
   db: D1Database,
-  slug: string
+  params: { slug: string; expectedInstanceId: string; allowedZoneSuffix?: string }
 ): Promise<{
   slug: string;
   originHost: string;
   instanceId: string;
   workerScriptId: string;
-  observedVersion: string | null;
+  observedVersion: string;
+  observedDigest: string;
   revocationEpoch: number;
   routesAllowlistJson: string;
   dependenciesJson: string;
 } | null> {
-  if (!SLUG_RE.test(slug)) return null;
+  if (!SLUG_RE.test(params.slug) || !params.expectedInstanceId?.trim()) {
+    return null;
+  }
+
   const row = (await db
     .prepare(
       `SELECT
@@ -611,6 +932,7 @@ export async function resolveActiveRouteTarget(
          h.instance_id AS instanceId,
          h.worker_script_id AS workerScriptId,
          i.observed_version AS observedVersion,
+         i.observed_digest AS observedDigest,
          i.revocation_epoch AS revocationEpoch,
          i.routes_allowlist_json AS routesAllowlistJson,
          i.dependencies_json AS dependenciesJson
@@ -618,20 +940,32 @@ export async function resolveActiveRouteTarget(
        INNER JOIN wb_provisioned_hosts h ON h.slug = i.slug
        WHERE i.slug = ?1
          AND i.status = 'active'
+         AND i.observed_version IS NOT NULL
+         AND i.observed_digest IS NOT NULL
+         AND i.observed_version = i.desired_version
+         AND i.observed_digest = i.desired_digest
+         AND i.revocation_epoch >= 1
          AND h.status = 'provisioned'
+         AND h.instance_id = ?2
+         AND h.release_digest = i.observed_digest
        LIMIT 1`
     )
-    .bind(slug)
+    .bind(params.slug, params.expectedInstanceId)
     .first()) as {
     slug: string;
     originHost: string;
     instanceId: string;
     workerScriptId: string;
-    observedVersion: string | null;
+    observedVersion: string;
+    observedDigest: string;
     revocationEpoch: number;
     routesAllowlistJson: string;
     dependenciesJson: string;
   } | null;
 
-  return row ?? null;
+  if (!row) return null;
+  const hostCheck = isValidProvisionedOriginHost(row.originHost, params.allowedZoneSuffix);
+  if (!hostCheck.ok) return null;
+
+  return row;
 }

@@ -6,7 +6,12 @@
  * - Delegation JWT max TTL = 60 seconds (strictly enforced on both mint and verify).
  * - Broker client assertion max TTL = 30 seconds (strictly enforced on both sign and verify).
  * - Fail-closed verification of alg, typ, kid, iss, aud, inst, caller_service, auth_ctx, sub, scope, epoch, iat, exp, jti.
- * - Real delegated identity only: rejects client-supplied subject headers and unverified principals.
+ * - VerifiedCorePrincipal uses a module-private WeakMap + non-exported Symbol brand so plain objects
+ *   or copied marker properties cannot mint delegation tokens. (Note: in-process branding defends against
+ *   accidental or forged plain objects inside the worker; it does NOT substitute for real Core Auth/RBAC
+ *   middleware verification at the Gateway boundary.)
+ * - Explicit supported HTTP method allowlist and unified canonical request target (pathname + query string)
+ *   shared across broker assertion signing and verification.
  */
 
 export const MAX_DELEGATION_TTL_SECONDS = 60;
@@ -17,6 +22,18 @@ export const DELEGATION_JWT_TYP = 'wb-delegation+jwt';
 export const BROKER_ASSERTION_TYP = 'wb-broker-assertion+jwt';
 
 export type AuthContextType = 'user_delegated' | 'service_only' | 'anonymous_public';
+export type PrincipalAuthSource =
+  | 'core-session-jwt'
+  | 'core-api-key'
+  | 'core-public-route'
+  | 'core-broker-assertion';
+
+export const SUPPORTED_BROKER_HTTP_METHODS = ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'] as const;
+export type SupportedBrokerHttpMethod = (typeof SUPPORTED_BROKER_HTTP_METHODS)[number];
+
+export const MUTATING_BROKER_HTTP_METHODS = ['POST', 'PUT', 'PATCH', 'DELETE'] as const;
+const SUPPORTED_METHOD_SET = new Set<string>(SUPPORTED_BROKER_HTTP_METHODS);
+const MUTATING_METHOD_SET = new Set<string>(MUTATING_BROKER_HTTP_METHODS);
 
 export interface Es256PublicJwk extends JsonWebKey {
   kty: 'EC';
@@ -57,7 +74,7 @@ export interface BrokerAssertionClaims {
   aud: 'wb-core-broker';
   inst: string;
   target: string;
-  method: string;
+  method: SupportedBrokerHttpMethod;
   path_hash: string;
   body_sha256?: string;
   iat: number;
@@ -65,16 +82,32 @@ export interface BrokerAssertionClaims {
   jti: string;
 }
 
-/**
- * Authoritative caller principal produced ONLY after Core Auth/RBAC verification.
- * Callers MUST NOT fabricate this from client headers or unverified JWT payloads.
- */
-export interface VerifiedCorePrincipal {
-  readonly verifiedBy: 'core-auth-middleware';
+// Module-private unforgeable branding state (never exported)
+const VERIFIED_PRINCIPAL_BRAND: unique symbol = Symbol('webbios.verifiedCorePrincipal');
+
+interface InternalPrincipalRecord {
+  readonly source: PrincipalAuthSource;
   readonly authCtx: AuthContextType;
   readonly sub: string | null;
   readonly callerService: string;
   readonly grantedScopes: readonly string[];
+  readonly authenticatedAtSec: number;
+}
+
+const VERIFIED_PRINCIPALS = new WeakMap<VerifiedCorePrincipal, InternalPrincipalRecord>();
+
+/**
+ * Opaque handle for an authoritative caller principal created exclusively via factory helpers
+ * after Core Auth/RBAC verification. Plain objects or cloned objects with fake markers are rejected.
+ */
+export interface VerifiedCorePrincipal {
+  readonly [VERIFIED_PRINCIPAL_BRAND]: true;
+  readonly source: PrincipalAuthSource;
+  readonly authCtx: AuthContextType;
+  readonly sub: string | null;
+  readonly callerService: string;
+  readonly grantedScopes: readonly string[];
+  readonly authenticatedAtSec: number;
 }
 
 export const FORBIDDEN_CLIENT_SUBJECT_HEADERS = [
@@ -88,7 +121,9 @@ export const FORBIDDEN_CLIENT_SUBJECT_HEADERS = [
 ] as const;
 
 const APP_SLUG_RE = /^[a-z][a-z0-9-]{1,31}$/;
-const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+const SCOPE_TOKEN_RE = /^[a-z][a-z0-9-]{1,31}\.[a-z0-9._-]{1,96}$/;
+const CONTROL_OR_WHITESPACE_RE = /[\s\u0000-\u001f\u007f]/;
+const ENCODED_PATH_AMBIGUITY_RE = /%(?:2f|5c|2e|00)/i;
 
 export function base64UrlEncode(bytes: Uint8Array): string {
   let binary = '';
@@ -130,13 +165,122 @@ export async function sha256HexString(value: string): Promise<string> {
   return sha256HexBytes(utf8Encode(value));
 }
 
+export function isSupportedBrokerMethod(method: unknown): method is SupportedBrokerHttpMethod {
+  if (typeof method !== 'string') return false;
+  return SUPPORTED_METHOD_SET.has(method.toUpperCase());
+}
+
+export function normalizeSupportedBrokerMethod(
+  method: unknown
+): { ok: true; method: SupportedBrokerHttpMethod; isMutation: boolean } | { ok: false; error: string } {
+  if (typeof method !== 'string' || !method.trim()) {
+    return { ok: false, error: 'HTTP method is required' };
+  }
+  const upper = method.trim().toUpperCase();
+  if (!SUPPORTED_METHOD_SET.has(upper)) {
+    return {
+      ok: false,
+      error: `Unsupported HTTP method "${upper}" (allowed: ${SUPPORTED_BROKER_HTTP_METHODS.join(', ')})`,
+    };
+  }
+  return {
+    ok: true,
+    method: upper as SupportedBrokerHttpMethod,
+    isMutation: MUTATING_METHOD_SET.has(upper),
+  };
+}
+
+/**
+ * Canonicalize an origin-form HTTP request target (pathname + optional query string) identically
+ * for both broker assertion signing and verification.
+ *
+ * Rejects:
+ * - non-origin-form paths (missing leading "/", full URLs, protocol-relative "//")
+ * - fragments ("#"), backslashes ("\"), control chars or whitespace
+ * - path traversal / dot segments ("/./", "/../", trailing "/.", "/..") or encoded slash/dot ambiguity
+ * - ambiguous dual query specifications (query present in both `path` and `query` parameter)
+ * - bare trailing "?" with empty query string
+ */
+export function canonicalizeBrokerRequestTarget(
+  rawPath: unknown,
+  rawQuery?: unknown
+): { ok: true; canonicalTarget: string; pathname: string; queryString: string } | { ok: false; code: string; error: string } {
+  if (typeof rawPath !== 'string' || !rawPath) {
+    return { ok: false, code: 'INVALID_REQUEST_TARGET', error: 'Request target path must be a non-empty string' };
+  }
+  if (CONTROL_OR_WHITESPACE_RE.test(rawPath)) {
+    return { ok: false, code: 'INVALID_REQUEST_TARGET', error: 'Request target path must not contain whitespace or control characters' };
+  }
+  if (rawPath.includes('#')) {
+    return { ok: false, code: 'AMBIGUOUS_REQUEST_TARGET', error: 'Request target must not contain URL fragment (#)' };
+  }
+  if (rawPath.includes('\\')) {
+    return { ok: false, code: 'AMBIGUOUS_REQUEST_TARGET', error: 'Request target must not contain backslashes' };
+  }
+  if (!rawPath.startsWith('/') || rawPath.startsWith('//')) {
+    return { ok: false, code: 'INVALID_REQUEST_TARGET', error: 'Request target must be an origin-form path starting with a single "/"' };
+  }
+
+  const qIdx = rawPath.indexOf('?');
+  let pathname = qIdx === -1 ? rawPath : rawPath.slice(0, qIdx);
+  let inlineQuery: string | null = qIdx === -1 ? null : rawPath.slice(qIdx + 1);
+
+  if (inlineQuery !== null && inlineQuery.includes('?')) {
+    return { ok: false, code: 'AMBIGUOUS_REQUEST_TARGET', error: 'Request target contains ambiguous nested "?" delimiter' };
+  }
+  if (inlineQuery === '') {
+    return { ok: false, code: 'AMBIGUOUS_REQUEST_TARGET', error: 'Request target must not end with an empty "?" delimiter' };
+  }
+
+  let separateQuery: string | null = null;
+  if (rawQuery !== undefined && rawQuery !== null && rawQuery !== '') {
+    if (typeof rawQuery !== 'string') {
+      return { ok: false, code: 'INVALID_REQUEST_TARGET', error: 'Query string parameter must be a string' };
+    }
+    if (CONTROL_OR_WHITESPACE_RE.test(rawQuery) || rawQuery.includes('#') || rawQuery.includes('\\')) {
+      return { ok: false, code: 'INVALID_REQUEST_TARGET', error: 'Query string contains forbidden characters' };
+    }
+    const stripped = rawQuery.startsWith('?') ? rawQuery.slice(1) : rawQuery;
+    if (!stripped || stripped.includes('?')) {
+      return { ok: false, code: 'AMBIGUOUS_REQUEST_TARGET', error: 'Malformed or ambiguous query string parameter' };
+    }
+    separateQuery = stripped;
+  }
+
+  if (inlineQuery !== null && separateQuery !== null) {
+    return {
+      ok: false,
+      code: 'AMBIGUOUS_REQUEST_TARGET',
+      error: 'Ambiguous request target: query string specified in both path and query argument',
+    };
+  }
+
+  if (pathname.includes('//') || ENCODED_PATH_AMBIGUITY_RE.test(pathname)) {
+    return {
+      ok: false,
+      code: 'AMBIGUOUS_REQUEST_TARGET',
+      error: 'Request pathname contains ambiguous double slashes or encoded path delimiters/dots',
+    };
+  }
+
+  const segments = pathname.split('/');
+  for (const seg of segments) {
+    if (seg === '.' || seg === '..') {
+      return { ok: false, code: 'AMBIGUOUS_REQUEST_TARGET', error: 'Request pathname must not contain dot segments (. or ..)' };
+    }
+  }
+
+  const queryString = inlineQuery ?? separateQuery ?? '';
+  const canonicalTarget = queryString ? `${pathname}?${queryString}` : pathname;
+  return { ok: true, canonicalTarget, pathname, queryString };
+}
+
 export function validatePublicEs256Jwk(jwk: unknown): jwk is Es256PublicJwk {
   if (!jwk || typeof jwk !== 'object') return false;
   const candidate = jwk as Record<string, unknown>;
   if (candidate.kty !== 'EC' || candidate.crv !== 'P-256') return false;
   if (typeof candidate.x !== 'string' || !candidate.x.trim()) return false;
   if (typeof candidate.y !== 'string' || !candidate.y.trim()) return false;
-  // Strictly forbid private key material in public JWK objects
   if ('d' in candidate && candidate.d !== undefined) return false;
   return true;
 }
@@ -278,51 +422,119 @@ export function assertNoUntrustedSubjectHeaders(headers: Headers | Record<string
   return { ok: true };
 }
 
+function validatePrincipalScopes(scopes: readonly string[], authCtx: AuthContextType): readonly string[] {
+  if (!Array.isArray(scopes) || scopes.length === 0) {
+    throw new Error('VerifiedCorePrincipal requires at least one explicit non-empty scope');
+  }
+  const clean: string[] = [];
+  for (const s of scopes) {
+    if (typeof s !== 'string' || !SCOPE_TOKEN_RE.test(s) || s.includes('*')) {
+      throw new Error(`Invalid or wildcard scope in principal: "${String(s)}"`);
+    }
+    if (authCtx === 'anonymous_public') {
+      const firstDot = s.indexOf('.');
+      if (!s.slice(firstDot).startsWith('.public.')) {
+        throw new Error(`anonymous_public principal may only carry *.public.* scopes (got "${s}")`);
+      }
+    }
+    if (!clean.includes(s)) {
+      clean.push(s);
+    }
+  }
+  return Object.freeze(clean);
+}
+
+function sealVerifiedPrincipal(record: InternalPrincipalRecord): VerifiedCorePrincipal {
+  const handle: VerifiedCorePrincipal = Object.freeze({
+    [VERIFIED_PRINCIPAL_BRAND]: true as const,
+    source: record.source,
+    authCtx: record.authCtx,
+    sub: record.sub,
+    callerService: record.callerService,
+    grantedScopes: record.grantedScopes,
+    authenticatedAtSec: record.authenticatedAtSec,
+  });
+  VERIFIED_PRINCIPALS.set(handle, Object.freeze(record));
+  return handle;
+}
+
+export function isVerifiedCorePrincipal(candidate: unknown): candidate is VerifiedCorePrincipal {
+  if (!candidate || typeof candidate !== 'object') return false;
+  const typed = candidate as VerifiedCorePrincipal;
+  return typed[VERIFIED_PRINCIPAL_BRAND] === true && VERIFIED_PRINCIPALS.has(typed);
+}
+
 export function createVerifiedUserPrincipal(params: {
   userId: string;
   grantedScopes: readonly string[];
+  source?: 'core-session-jwt' | 'core-api-key';
   callerService?: string;
+  authenticatedAtSec?: number;
 }): VerifiedCorePrincipal {
   const userId = String(params.userId || '').trim();
-  if (!userId) {
-    throw new Error('Verified user principal requires non-empty userId');
+  if (!userId || CONTROL_OR_WHITESPACE_RE.test(userId)) {
+    throw new Error('Verified user principal requires a valid non-empty userId without whitespace');
   }
   const callerService = String(params.callerService || 'core-gateway').trim();
-  if (!callerService) {
-    throw new Error('Verified user principal requires non-empty callerService');
+  if (callerService !== 'core-gateway' && !APP_SLUG_RE.test(callerService)) {
+    throw new Error(`Invalid callerService for user principal: "${callerService}"`);
   }
-  return Object.freeze({
-    verifiedBy: 'core-auth-middleware' as const,
-    authCtx: 'user_delegated' as const,
+  const source: PrincipalAuthSource = params.source ?? 'core-session-jwt';
+  if (source !== 'core-session-jwt' && source !== 'core-api-key') {
+    throw new Error(`Invalid auth source for user_delegated principal: "${String(source)}"`);
+  }
+  const grantedScopes = validatePrincipalScopes(params.grantedScopes, 'user_delegated');
+  const authenticatedAtSec = params.authenticatedAtSec ?? Math.floor(Date.now() / 1000);
+  if (!Number.isInteger(authenticatedAtSec) || authenticatedAtSec <= 0) {
+    throw new Error('authenticatedAtSec must be a positive integer epoch timestamp');
+  }
+  return sealVerifiedPrincipal({
+    source,
+    authCtx: 'user_delegated',
     sub: userId,
     callerService,
-    grantedScopes: Object.freeze([...params.grantedScopes]),
+    grantedScopes,
+    authenticatedAtSec,
   });
 }
 
-export function createAnonymousPublicPrincipal(publicScopes: readonly string[]): VerifiedCorePrincipal {
-  return Object.freeze({
-    verifiedBy: 'core-auth-middleware' as const,
-    authCtx: 'anonymous_public' as const,
+export function createAnonymousPublicPrincipal(
+  publicScopes: readonly string[],
+  authenticatedAtSec: number = Math.floor(Date.now() / 1000)
+): VerifiedCorePrincipal {
+  const grantedScopes = validatePrincipalScopes(publicScopes, 'anonymous_public');
+  if (!Number.isInteger(authenticatedAtSec) || authenticatedAtSec <= 0) {
+    throw new Error('authenticatedAtSec must be a positive integer epoch timestamp');
+  }
+  return sealVerifiedPrincipal({
+    source: 'core-public-route',
+    authCtx: 'anonymous_public',
     sub: null,
     callerService: 'core-gateway',
-    grantedScopes: Object.freeze([...publicScopes]),
+    grantedScopes,
+    authenticatedAtSec,
   });
 }
 
 export function createServiceOnlyPrincipal(
   callerAppSlug: string,
-  grantedScopes: readonly string[]
+  grantedScopes: readonly string[],
+  authenticatedAtSec: number = Math.floor(Date.now() / 1000)
 ): VerifiedCorePrincipal {
   if (!APP_SLUG_RE.test(callerAppSlug)) {
     throw new Error(`Invalid callerAppSlug for service_only principal: ${callerAppSlug}`);
   }
-  return Object.freeze({
-    verifiedBy: 'core-auth-middleware' as const,
-    authCtx: 'service_only' as const,
+  const validatedScopes = validatePrincipalScopes(grantedScopes, 'service_only');
+  if (!Number.isInteger(authenticatedAtSec) || authenticatedAtSec <= 0) {
+    throw new Error('authenticatedAtSec must be a positive integer epoch timestamp');
+  }
+  return sealVerifiedPrincipal({
+    source: 'core-broker-assertion',
+    authCtx: 'service_only',
     sub: null,
     callerService: callerAppSlug,
-    grantedScopes: Object.freeze([...grantedScopes]),
+    grantedScopes: validatedScopes,
+    authenticatedAtSec,
   });
 }
 
@@ -337,7 +549,7 @@ function validateScopesForTarget(
   const prefix = authCtx === 'anonymous_public' ? `${targetSlug}.public.` : `${targetSlug}.`;
   const normalized: string[] = [];
   for (const s of scopes) {
-    if (typeof s !== 'string' || !s.trim() || s.includes('*')) {
+    if (typeof s !== 'string' || !SCOPE_TOKEN_RE.test(s) || s.includes('*')) {
       throw new Error(`Invalid or wildcard scope rejected: ${String(s)}`);
     }
     if (!s.startsWith(prefix)) {
@@ -372,8 +584,13 @@ export async function mintDelegationJwt(opts: MintDelegationOptions): Promise<{
   token: string;
   claims: DelegationJwtClaims;
 }> {
-  if (!opts.principal || opts.principal.verifiedBy !== 'core-auth-middleware') {
-    throw new Error('Refusing to mint delegation JWT without VerifiedCorePrincipal');
+  // Read authoritative state exclusively from module-private WeakMap (plain/cloned objects rejected)
+  if (!isVerifiedCorePrincipal(opts.principal)) {
+    throw new Error('Refusing to mint delegation JWT: principal is not a sealed VerifiedCorePrincipal');
+  }
+  const internal = VERIFIED_PRINCIPALS.get(opts.principal);
+  if (!internal) {
+    throw new Error('Refusing to mint delegation JWT: unverified principal handle');
   }
 
   const ttl = opts.ttlSeconds ?? MAX_DELEGATION_TTL_SECONDS;
@@ -389,18 +606,24 @@ export async function mintDelegationJwt(opts: MintDelegationOptions): Promise<{
     throw new Error('Missing required issuer, instanceId, targetAudience, or kid');
   }
 
-  const { authCtx, sub, callerService, grantedScopes } = opts.principal;
+  const { authCtx, sub, callerService, grantedScopes, source } = internal;
   if (authCtx === 'user_delegated') {
+    if (source !== 'core-session-jwt' && source !== 'core-api-key') {
+      throw new Error('user_delegated context requires core-session-jwt or core-api-key source');
+    }
     if (typeof sub !== 'string' || !sub.trim()) {
       throw new Error('user_delegated context requires non-empty sub');
     }
+  } else if (authCtx === 'anonymous_public') {
+    if (source !== 'core-public-route' || sub !== null || callerService !== 'core-gateway') {
+      throw new Error('anonymous_public context requires core-public-route source, sub === null, and core-gateway caller');
+    }
+  } else if (authCtx === 'service_only') {
+    if (source !== 'core-broker-assertion' || sub !== null || !APP_SLUG_RE.test(callerService)) {
+      throw new Error('service_only context requires core-broker-assertion source, sub === null, and valid app caller');
+    }
   } else {
-    if (sub !== null) {
-      throw new Error(`${authCtx} context requires sub === null`);
-    }
-    if (authCtx === 'anonymous_public' && callerService !== 'core-gateway') {
-      throw new Error('anonymous_public context must originate from core-gateway');
-    }
+    throw new Error('Unsupported auth_ctx in principal');
   }
 
   // Intersect requested scopes with principal's authoritative granted scopes (deny-by-default)
@@ -558,7 +781,7 @@ export async function verifyDelegationJwt(opts: VerifyDelegationOptions): Promis
     : `${opts.expectedTargetSlug}.`;
 
   for (const s of payload.scope) {
-    if (typeof s !== 'string' || !s.startsWith(requiredPrefix) || s.includes('*')) {
+    if (typeof s !== 'string' || !SCOPE_TOKEN_RE.test(s) || !s.startsWith(requiredPrefix) || s.includes('*')) {
       return { ok: false, code: 'SCOPE_NAMESPACE_VIOLATION', error: 'Scope violates target namespace policy' };
     }
   }
@@ -590,6 +813,7 @@ export interface SignBrokerAssertionOptions {
   targetAppSlug: string;
   method: string;
   path: string;
+  query?: string;
   bodyBytes?: Uint8Array;
   kid: string;
   privateKey: CryptoKey;
@@ -601,6 +825,7 @@ export interface SignBrokerAssertionOptions {
 export async function signBrokerClientAssertion(opts: SignBrokerAssertionOptions): Promise<{
   token: string;
   claims: BrokerAssertionClaims;
+  canonicalTarget: string;
 }> {
   if (!APP_SLUG_RE.test(opts.callerAppSlug) || !APP_SLUG_RE.test(opts.targetAppSlug)) {
     throw new Error('Invalid callerAppSlug or targetAppSlug');
@@ -609,16 +834,36 @@ export async function signBrokerClientAssertion(opts: SignBrokerAssertionOptions
   if (!Number.isInteger(ttl) || ttl < 1 || ttl > MAX_BROKER_ASSERTION_TTL_SECONDS) {
     throw new Error(`Broker assertion TTL must be an integer between 1 and ${MAX_BROKER_ASSERTION_TTL_SECONDS}s`);
   }
-  const method = opts.method.toUpperCase();
-  const pathHash = await sha256HexString(opts.path);
+
+  const methodCheck = normalizeSupportedBrokerMethod(opts.method);
+  if (!methodCheck.ok) {
+    throw new Error((methodCheck as { ok: false; error: string }).error);
+  }
+  const { method, isMutation } = methodCheck as {
+    ok: true;
+    method: SupportedBrokerHttpMethod;
+    isMutation: boolean;
+  };
+
+  const targetCheck = canonicalizeBrokerRequestTarget(opts.path, opts.query);
+  if (!targetCheck.ok) {
+    throw new Error((targetCheck as { ok: false; code: string; error: string }).error);
+  }
+  const { canonicalTarget } = targetCheck as {
+    ok: true;
+    canonicalTarget: string;
+    pathname: string;
+    queryString: string;
+  };
+
+  const pathHash = await sha256HexString(canonicalTarget);
   let bodySha256: string | undefined;
-  if (MUTATING_METHODS.has(method)) {
-    if (!opts.bodyBytes) {
-      throw new Error(`Mutating broker assertion (${method}) requires bodyBytes for body_sha256 binding`);
-    }
-    bodySha256 = await sha256HexBytes(opts.bodyBytes);
-  } else if (opts.bodyBytes) {
-    bodySha256 = await sha256HexBytes(opts.bodyBytes);
+  if (isMutation) {
+    // Always bind body_sha256 for mutations (including empty body as sha256(""))
+    const effectiveBytes = opts.bodyBytes ?? new Uint8Array(0);
+    bodySha256 = await sha256HexBytes(effectiveBytes);
+  } else if (opts.bodyBytes && opts.bodyBytes.byteLength > 0) {
+    throw new Error(`Safe read method (${method}) must not include a request body`);
   }
 
   const iat = opts.nowSec ?? Math.floor(Date.now() / 1000);
@@ -650,5 +895,5 @@ export async function signBrokerClientAssertion(opts: SignBrokerAssertionOptions
     opts.privateKey
   );
 
-  return { token, claims };
+  return { token, claims, canonicalTarget };
 }
