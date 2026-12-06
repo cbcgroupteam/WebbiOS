@@ -114,7 +114,8 @@ function getService(env: Env) {
 
 const InitSessionSchema = z.object({
   botId: z.string().min(1).max(128),
-  visitorId: z.string().min(1).max(128).optional(), // For public widget
+  // F-R13-05: Preserve pre-R13 optional empty string compatibility (nullable non-auth metadata column only)
+  visitorId: z.string().max(128).optional(), // For public widget
 });
 
 const SendMessageSchema = z.object({

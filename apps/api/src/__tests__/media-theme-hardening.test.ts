@@ -2942,3 +2942,183 @@ test('R13 Batch B (chatbot/*): preserves SDK/BotBuilder optional empty strings, 
     globalThis.fetch = origFetch;
   }
 });
+
+// ============================================================================
+// Suite 11: R13-A1 (F-R13-05) Optional ID Compatibility (visitorId & sourceId) & Required ID Enforcement
+// ============================================================================
+test('R13-A1 (F-R13-05): preserves optional empty string compatibility for visitorId & sourceId (absent/empty/valid/128 accepted; 129/invalid types/empty required IDs rejected with zero business side effects)', async () => {
+  const origFetch = globalThis.fetch;
+  let realNetworkCalls = 0;
+  globalThis.fetch = (async () => {
+    realNetworkCalls += 1;
+    throw new Error('UNEXPECTED_EXTERNAL_NETWORK_CALL');
+  }) as typeof fetch;
+
+  try {
+    const fix = await setupAiChatbotFixture();
+    const ownerJwt = await fix.makeJwt('usr-owner', 'sid-owner', 'owner');
+    const viewerJwt = await fix.makeJwt('usr-viewer', 'sid-viewer', 'viewer');
+
+    // Seed bot profile so FK constraints on wb_chatbot_sessions & wb_chatbot_knowledge succeed
+    fix.raw.exec(`
+      INSERT INTO wb_chatbot_profiles (id, name, type, is_active) VALUES
+        ('bot-f13-05', 'Compat Bot', 'internal', 1);
+    `);
+
+    const countSessions = () =>
+      (fix.raw.prepare(`SELECT COUNT(*) AS cnt FROM wb_chatbot_sessions`).get() as { cnt: number }).cnt;
+    const countKnowledge = () =>
+      (fix.raw.prepare(`SELECT COUNT(*) AS cnt FROM wb_chatbot_knowledge`).get() as { cnt: number }).cnt;
+
+    // ---- 1. POST /chatbot/chat/session (visitorId optional; botId required) ----
+    // Use distinct client IPs per batch so existing createSessionLimiter (5/60s) stays active without interfering
+    const postSession = (payload: Record<string, unknown>, ip: string) =>
+      chatApp.fetch(
+        new Request('https://api.example.com/session', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${viewerJwt}`,
+            'Content-Type': 'application/json',
+            'cf-connecting-ip': ip,
+          },
+          body: JSON.stringify(payload),
+        }),
+        fix.env
+      );
+
+    // 1a. Absent visitorId -> 200, stored NULL (unchanged business semantics)
+    const sessAbsent = await postSession({ botId: 'bot-f13-05' }, '198.51.100.1');
+    assert.equal(sessAbsent.status, 200);
+    const sessAbsentId = ((await sessAbsent.json()) as any).data.sessionId as string;
+    assert.equal(
+      (fix.raw.prepare(`SELECT visitor_id FROM wb_chatbot_sessions WHERE id = ?1`).get(sessAbsentId) as any).visitor_id,
+      null
+    );
+
+    // 1b. Empty string visitorId: "" -> 200, stored verbatim "" (no normalization)
+    const sessEmpty = await postSession({ botId: 'bot-f13-05', visitorId: '' }, '198.51.100.1');
+    assert.equal(sessEmpty.status, 200);
+    const sessEmptyId = ((await sessEmpty.json()) as any).data.sessionId as string;
+    assert.equal(
+      (fix.raw.prepare(`SELECT visitor_id FROM wb_chatbot_sessions WHERE id = ?1`).get(sessEmptyId) as any).visitor_id,
+      ''
+    );
+
+    // 1c. Valid non-empty visitorId -> 200
+    const sessValid = await postSession({ botId: 'bot-f13-05', visitorId: 'vis_valid_001' }, '198.51.100.1');
+    assert.equal(sessValid.status, 200);
+    const sessValidId = ((await sessValid.json()) as any).data.sessionId as string;
+    assert.equal(
+      (fix.raw.prepare(`SELECT visitor_id FROM wb_chatbot_sessions WHERE id = ?1`).get(sessValidId) as any).visitor_id,
+      'vis_valid_001'
+    );
+
+    // 1d. Exact boundary 128 chars -> 200
+    const v128 = 'v'.repeat(128);
+    const sess128 = await postSession({ botId: 'bot-f13-05', visitorId: v128 }, '198.51.100.1');
+    assert.equal(sess128.status, 200);
+    const sess128Id = ((await sess128.json()) as any).data.sessionId as string;
+    assert.equal(
+      (fix.raw.prepare(`SELECT visitor_id FROM wb_chatbot_sessions WHERE id = ?1`).get(sess128Id) as any).visitor_id,
+      v128
+    );
+
+    const sessionsAfterValid = countSessions();
+    assert.equal(sessionsAfterValid, 4);
+
+    // 1e. Over boundary 129 chars -> 400 VALIDATION_ERROR + zero DB inserts
+    const sess129 = await postSession({ botId: 'bot-f13-05', visitorId: 'v'.repeat(129) }, '198.51.100.2');
+    assert.equal(sess129.status, 400);
+    assert.equal(((await sess129.json()) as any).error_code, 'VALIDATION_ERROR');
+
+    // 1f. Invalid types for visitorId (number, boolean, null, object, array) -> 400 + zero DB inserts
+    for (const [idx, badVal] of [123, true, null, { id: 'x' }, ['x']].entries()) {
+      const r = await postSession({ botId: 'bot-f13-05', visitorId: badVal }, `198.51.100.${10 + idx}`);
+      assert.equal(r.status, 400, `Expected 400 for invalid visitorId type #${idx}`);
+      assert.equal(((await r.json()) as any).error_code, 'VALIDATION_ERROR');
+    }
+
+    // 1g. Required botId empty "" -> 400 + zero DB inserts; required sessionId empty "" on /message -> 400 + zero AI calls
+    const sessEmptyBot = await postSession({ botId: '' }, '198.51.100.20');
+    assert.equal(sessEmptyBot.status, 400);
+    assert.equal(((await sessEmptyBot.json()) as any).error_code, 'VALIDATION_ERROR');
+    assert.equal(countSessions(), sessionsAfterValid, 'Rejected /session requests must create zero sessions');
+
+    const aiCallsBeforeBadMsg = fix.getAiRunCalls();
+    const msgEmptySession = await chatApp.fetch(
+      new Request('https://api.example.com/message', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${viewerJwt}`,
+          'Content-Type': 'application/json',
+          'cf-connecting-ip': '198.51.100.21',
+        },
+        body: JSON.stringify({ sessionId: '', message: 'Hello world' }),
+      }),
+      fix.env
+    );
+    assert.equal(msgEmptySession.status, 400);
+    assert.equal(((await msgEmptySession.json()) as any).error_code, 'VALIDATION_ERROR');
+    assert.equal(fix.getAiRunCalls(), aiCallsBeforeBadMsg, 'Rejected /message must invoke zero AI calls');
+
+    // ---- 2. POST /chatbot/knowledge (sourceId optional; botId required) ----
+    const postKnowledge = (payload: Record<string, unknown>) =>
+      knowledgeApp.fetch(
+        new Request('https://api.example.com/', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${ownerJwt}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(payload),
+        }),
+        fix.env
+      );
+
+    // 2a. Absent sourceId -> 201, stored NULL
+    const knAbsent = await postKnowledge({ botId: 'bot-f13-05', sourceType: 'wiki', name: 'Wiki Absent' });
+    assert.equal(knAbsent.status, 201);
+    assert.equal(((await knAbsent.json()) as any).data.sourceId, null);
+
+    // 2b. Empty string sourceId: "" -> 201, stored verbatim "" (no normalization)
+    const knEmpty = await postKnowledge({ botId: 'bot-f13-05', sourceType: 'wiki', sourceId: '', name: 'Wiki Empty' });
+    assert.equal(knEmpty.status, 201);
+    assert.equal(((await knEmpty.json()) as any).data.sourceId, '');
+
+    // 2c. Valid non-empty sourceId -> 201
+    const knValid = await postKnowledge({ botId: 'bot-f13-05', sourceType: 'url', sourceId: 'src_valid_001', name: 'URL Src' });
+    assert.equal(knValid.status, 201);
+    assert.equal(((await knValid.json()) as any).data.sourceId, 'src_valid_001');
+
+    // 2d. Exact boundary 128 chars -> 201
+    const s128 = 's'.repeat(128);
+    const kn128 = await postKnowledge({ botId: 'bot-f13-05', sourceType: 'crm', sourceId: s128, name: 'CRM 128' });
+    assert.equal(kn128.status, 201);
+    assert.equal(((await kn128.json()) as any).data.sourceId, s128);
+
+    const knowledgeAfterValid = countKnowledge();
+    assert.equal(knowledgeAfterValid, 4);
+
+    // 2e. Over boundary 129 chars -> 400 VALIDATION_ERROR + zero DB inserts
+    const kn129 = await postKnowledge({ botId: 'bot-f13-05', sourceType: 'wiki', sourceId: 's'.repeat(129), name: 'Too Long' });
+    assert.equal(kn129.status, 400);
+    assert.equal(((await kn129.json()) as any).error_code, 'VALIDATION_ERROR');
+
+    // 2f. Invalid types for sourceId (number, boolean, null, object, array) -> 400 + zero DB inserts
+    for (const [idx, badVal] of [456, false, null, { id: 'y' }, ['y']].entries()) {
+      const r = await postKnowledge({ botId: 'bot-f13-05', sourceType: 'wiki', sourceId: badVal, name: `Bad ${idx}` });
+      assert.equal(r.status, 400, `Expected 400 for invalid sourceId type #${idx}`);
+      assert.equal(((await r.json()) as any).error_code, 'VALIDATION_ERROR');
+    }
+
+    // 2g. Required botId empty "" -> 400 + zero DB inserts
+    const knEmptyBot = await postKnowledge({ botId: '', sourceType: 'wiki', sourceId: '', name: 'No Bot' });
+    assert.equal(knEmptyBot.status, 400);
+    assert.equal(((await knEmptyBot.json()) as any).error_code, 'VALIDATION_ERROR');
+    assert.equal(countKnowledge(), knowledgeAfterValid, 'Rejected /knowledge requests must create zero rows');
+
+    assert.equal(realNetworkCalls, 0, 'Isolated F-R13-05 tests must make zero real network calls');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

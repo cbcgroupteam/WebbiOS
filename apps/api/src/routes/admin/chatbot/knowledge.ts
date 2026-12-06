@@ -106,7 +106,8 @@ function getService(env: Env) {
 const CreateKnowledgeSchema = z.object({
   botId: z.string().min(1).max(128),
   sourceType: z.enum(['wiki', 'crm', 'upload', 'url']),
-  sourceId: z.string().min(1).max(128).optional(),
+  // F-R13-05: Preserve pre-R13 optional empty string compatibility (nullable non-auth metadata column only)
+  sourceId: z.string().max(128).optional(),
   name: z.string().min(1).max(100),
 });
 
