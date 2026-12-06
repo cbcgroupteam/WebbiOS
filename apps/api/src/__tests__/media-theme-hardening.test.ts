@@ -18,7 +18,19 @@ import {
   checkJsonNestingDepth,
   createBodyLimitMiddleware,
 } from '../middlewares/body-limit';
+import aiApp, {
+  MAX_AI_CHAT_MESSAGES,
+  MAX_AI_CRUD_BODY_BYTES,
+  MAX_AI_EMBED_TEXTS,
+  MAX_AI_OPERATION_BODY_BYTES,
+} from '../routes/admin/ai';
+import botsApp, { MAX_BOT_ALLOWED_ROLES, MAX_BOT_BODY_BYTES } from '../routes/admin/chatbot/bots';
+import chatApp, { MAX_CHAT_BODY_BYTES } from '../routes/admin/chatbot/chat';
+import knowledgeApp, { MAX_KNOWLEDGE_BODY_BYTES } from '../routes/admin/chatbot/knowledge';
 
+const MIGRATION_0009_PATH = path.resolve(process.cwd(), 'apps/api/migrations/0009_ai_providers.sql');
+const MIGRATION_0010_PATH = path.resolve(process.cwd(), 'apps/api/migrations/0010_chatbot_schema.sql');
+const MIGRATION_0014_PATH = path.resolve(process.cwd(), 'apps/api/migrations/0014_groovy_skin.sql');
 const MIGRATION_0017_PATH = path.resolve(process.cwd(), 'apps/api/migrations/0017_foundation_registry.sql');
 const TEST_JWT_SECRET = 'test-only-media-hardening-secret-32-chars';
 
@@ -1952,5 +1964,981 @@ test('R12-A1/A2 (F-R12-02 / F-R12-02A): enforces atomic R2 conditional create (o
     assert.equal(fix.r2.getDeleteCalls(), 1);
     assert.equal(fix.r2.objects.size, 0);
     assert.equal((fix.raw.prepare(`SELECT COUNT(*) AS cnt FROM wb_media`).get() as { cnt: number }).cnt, 0);
+  }
+});
+
+// ============================================================================
+// Batch B (R13) Shared Isolated Fixture: AI + Chatbot (node:sqlite + mock AI/KV/Vectorize, zero network)
+// ============================================================================
+async function setupAiChatbotFixture(opts?: { streamDelayMs?: number }) {
+  const fix = await setupMediaFixture();
+  fix.raw.exec(fs.readFileSync(MIGRATION_0009_PATH, 'utf8'));
+  fix.raw.exec(fs.readFileSync(MIGRATION_0010_PATH, 'utf8'));
+  fix.raw.exec(fs.readFileSync(MIGRATION_0014_PATH, 'utf8'));
+
+  // Add AI & Chatbot RBAC permissions (viewer gets dashboard:view only; owner gets full wildcard via role slug='owner')
+  fix.raw.exec(`
+    INSERT INTO wb_permissions (id, slug, name, module) VALUES
+      ('p-dash-view', 'dashboard:view', 'View Dashboard', 'dashboard'),
+      ('p-set-view', 'settings:view', 'View Settings', 'settings'),
+      ('p-set-edit', 'settings:edit', 'Edit Settings', 'settings');
+    INSERT INTO wb_role_permissions (role_id, permission_id) VALUES
+      ('role-viewer', 'p-dash-view');
+  `);
+
+  let aiRunCalls = 0;
+  const mockAi = {
+    async run(_model: string, inputs: Record<string, unknown>) {
+      aiRunCalls += 1;
+      if (Array.isArray(inputs.text)) {
+        return { data: (inputs.text as string[]).map(() => [0.1, 0.2, 0.3]) };
+      }
+      if (inputs.stream === true) {
+        const delayMs = opts?.streamDelayMs ?? 10;
+        const enc = new TextEncoder();
+        return new ReadableStream<Uint8Array>({
+          async start(ctrl) {
+            ctrl.enqueue(enc.encode('data: {"response":"Hello "}\n\n'));
+            await new Promise((r) => setTimeout(r, delayMs));
+            ctrl.enqueue(enc.encode('data: {"response":"World"}\n\n'));
+            ctrl.enqueue(enc.encode('data: [DONE]\n\n'));
+            ctrl.close();
+          },
+        });
+      }
+      return { response: 'Mock AI response' };
+    },
+  };
+
+  const kvStore = new Map<string, string>();
+  const mockKv = {
+    async get(key: string) {
+      return kvStore.get(key) ?? null;
+    },
+    async put(key: string, value: string) {
+      kvStore.set(key, value);
+    },
+    async delete(key: string) {
+      kvStore.delete(key);
+    },
+  };
+
+  const mockVectorIndex = {
+    async query() {
+      return { matches: [] };
+    },
+    async upsert() {
+      return { count: 0 };
+    },
+    async deleteByIds() {
+      return { count: 0 };
+    },
+  };
+
+  const env = {
+    ...fix.env,
+    AI: mockAi,
+    CACHE_KV: mockKv,
+    VECTOR_INDEX: mockVectorIndex,
+  } as any;
+
+  return {
+    ...fix,
+    env,
+    kvStore,
+    getAiRunCalls: () => aiRunCalls,
+  };
+}
+
+// ============================================================================
+// Suite 8: R13 Batch B — AI 8 zValidator Endpoints, F-R13-02 credentialsEnc Strip, Body/Depth/Content-Type/Pre-Zod Guards
+// ============================================================================
+test('R13 Batch B (ai.ts): enforces auth/RBAC order, 32KiB/256KiB stream caps, depth<=10, JSON Content-Type, pre-Zod array caps, boundary validation, sanitized errors & F-R13-02 credentialsEnc stripping across all 8 AI endpoints', async () => {
+  const origFetch = globalThis.fetch;
+  let realNetworkCalls = 0;
+  globalThis.fetch = (async () => {
+    realNetworkCalls += 1;
+    throw new Error('UNEXPECTED_EXTERNAL_NETWORK_CALL');
+  }) as typeof fetch;
+
+  try {
+    const fix = await setupAiChatbotFixture();
+    const ownerJwt = await fix.makeJwt('usr-owner', 'sid-owner', 'owner');
+    const viewerJwt = await fix.makeJwt('usr-viewer', 'sid-viewer', 'viewer');
+    const noneJwt = await fix.makeJwt('usr-none', 'sid-none', 'none');
+
+    // 1. Positive SDK contracts across all 8 AI zValidator endpoints + F-R13-02 credentialsEnc stripping
+    const createProvRes = await aiApp.fetch(
+      new Request('https://api.example.com/providers', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json; charset=utf-8' },
+        body: JSON.stringify({
+          provider: 'cloudflare',
+          displayName: 'CF Primary',
+          credentials: { accountId: 'acc_123456', apiToken: 'cf_secret_token_alpha' },
+        }),
+      }),
+      fix.env
+    );
+    assert.equal(createProvRes.status, 201);
+    const createProvText = await createProvRes.text();
+    const createProvJson = JSON.parse(createProvText);
+    assert.equal(createProvJson.success, true);
+    assert.equal(createProvJson.data.displayName, 'CF Primary');
+    assert.equal(createProvJson.data.provider, 'cloudflare');
+    assert.equal(createProvJson.data.hasCredentials, true);
+    assert.equal('credentialsEnc' in createProvJson.data, false, 'F-R13-02: POST /providers must strip credentialsEnc');
+    assert.ok(!createProvText.includes('cf_secret_token_alpha'), 'Raw secret must never appear in POST /providers response');
+    const providerId = createProvJson.data.id as string;
+
+    const updateProvRes = await aiApp.fetch(
+      new Request(`https://api.example.com/providers/${providerId}`, {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          displayName: 'CF Primary Updated',
+          isActive: true,
+          credentials: { accountId: 'acc_123456', apiToken: 'cf_secret_token_beta' },
+        }),
+      }),
+      fix.env
+    );
+    assert.equal(updateProvRes.status, 200);
+    const updateProvText = await updateProvRes.text();
+    const updateProvJson = JSON.parse(updateProvText);
+    assert.equal(updateProvJson.data.displayName, 'CF Primary Updated');
+    assert.equal(updateProvJson.data.isActive, true);
+    assert.equal(updateProvJson.data.hasCredentials, true);
+    assert.equal('credentialsEnc' in updateProvJson.data, false, 'F-R13-02: PUT /providers/:id must strip credentialsEnc');
+    assert.ok(!updateProvText.includes('cf_secret_token_beta'));
+
+    const createChatModelRes = await aiApp.fetch(
+      new Request('https://api.example.com/models', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          providerId,
+          modelType: 'chat',
+          modelId: '@cf/zhipuai/glm-4.7-flash',
+          displayName: 'GLM Flash',
+          maxTokens: 4096,
+          temperature: 0.7,
+        }),
+      }),
+      fix.env
+    );
+    assert.equal(createChatModelRes.status, 201);
+    const chatModelId = ((await createChatModelRes.json()) as any).data.id as string;
+
+    const createEmbedModelRes = await aiApp.fetch(
+      new Request('https://api.example.com/models', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          providerId,
+          modelType: 'embedding',
+          modelId: '@cf/baai/bge-m3',
+          displayName: 'BGE M3',
+          dimensions: 1024,
+        }),
+      }),
+      fix.env
+    );
+    assert.equal(createEmbedModelRes.status, 201);
+    const embedModelId = ((await createEmbedModelRes.json()) as any).data.id as string;
+
+    const updateModelRes = await aiApp.fetch(
+      new Request(`https://api.example.com/models/${chatModelId}`, {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ displayName: 'GLM Flash v2', maxTokens: 8192, temperature: 0.5 }),
+      }),
+      fix.env
+    );
+    assert.equal(updateModelRes.status, 200);
+    assert.equal(((await updateModelRes.json()) as any).data.displayName, 'GLM Flash v2');
+
+    const setDefEmbedRes = await aiApp.fetch(
+      new Request(`https://api.example.com/models/${embedModelId}/default`, {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ modelType: 'embedding' }),
+      }),
+      fix.env
+    );
+    assert.equal(setDefEmbedRes.status, 200);
+
+    // Positive POST /chat (with 40 KiB content > 32 KiB CRUD cap, proving 256 KiB cap on AI ops!)
+    const validChatRes = await aiApp.fetch(
+      new Request('https://api.example.com/chat', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${viewerJwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          modelConfigId: chatModelId,
+          messages: [
+            { role: 'system', content: 'You are concise.' },
+            { role: 'user', content: 'x'.repeat(20_000) },
+            { role: 'user', content: 'y'.repeat(20_000) },
+          ],
+          options: { temperature: 0.4, maxTokens: 512 },
+        }),
+      }),
+      fix.env
+    );
+    assert.equal(validChatRes.status, 200);
+    assert.equal(((await validChatRes.json()) as any).data.content, 'Mock AI response');
+
+    // Positive POST /chat/stream (SSE preserved)
+    const validStreamRes = await aiApp.fetch(
+      new Request('https://api.example.com/chat/stream', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${viewerJwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          modelConfigId: chatModelId,
+          messages: [{ role: 'user', content: 'Stream please' }],
+        }),
+      }),
+      fix.env
+    );
+    assert.equal(validStreamRes.status, 200);
+    assert.equal(validStreamRes.headers.get('content-type'), 'text/event-stream');
+    const sseText = await validStreamRes.text();
+    assert.ok(sseText.includes('Hello ') && sseText.includes('World') && sseText.includes('[DONE]'));
+
+    // Positive POST /embed
+    const validEmbedRes = await aiApp.fetch(
+      new Request('https://api.example.com/embed', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${viewerJwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ texts: ['alpha', 'beta'] }),
+      }),
+      fix.env
+    );
+    assert.equal(validEmbedRes.status, 200);
+    assert.equal(((await validEmbedRes.json()) as any).data.embeddings.length, 2);
+
+    const aiCallsAfterPositives = fix.getAiRunCalls();
+
+    // 2. Auth & RBAC ordering BEFORE body guard / Zod (oversized body without auth -> 401; without settings:edit -> 403)
+    const unauthBigRes = await aiApp.fetch(
+      new Request('https://api.example.com/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: 'x'.repeat(MAX_AI_OPERATION_BODY_BYTES + 1024),
+      }),
+      fix.env
+    );
+    assert.equal(unauthBigRes.status, 401);
+
+    const viewerProvBigRes = await aiApp.fetch(
+      new Request('https://api.example.com/providers', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${viewerJwt}`, 'Content-Type': 'application/json' },
+        body: 'x'.repeat(MAX_AI_CRUD_BODY_BYTES + 1024),
+      }),
+      fix.env
+    );
+    assert.equal(viewerProvBigRes.status, 403);
+
+    const noneChatBigRes = await aiApp.fetch(
+      new Request('https://api.example.com/chat', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${noneJwt}`, 'Content-Type': 'application/json' },
+        body: 'x'.repeat(MAX_AI_OPERATION_BODY_BYTES + 1024),
+      }),
+      fix.env
+    );
+    assert.equal(noneChatBigRes.status, 403);
+
+    // 3. Actual chunked stream overflow (>32KiB CRUD, >256KiB AI ops), deep JSON, malformed JSON, unsupported Content-Type
+    let crudCancelled = false;
+    const crudOverStream = new ReadableStream<Uint8Array>({
+      pull(ctrl) {
+        ctrl.enqueue(new Uint8Array(16 * 1024).fill(0x20));
+      },
+      cancel() {
+        crudCancelled = true;
+      },
+    });
+    const crudOverRes = await aiApp.fetch(
+      new Request('https://api.example.com/providers', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+        body: crudOverStream,
+        // @ts-expect-error Node fetch duplex
+        duplex: 'half',
+      }),
+      fix.env
+    );
+    assert.equal(crudOverRes.status, 413);
+    assert.equal(crudCancelled, true);
+
+    let aiOpCancelled = false;
+    const aiOpOverStream = new ReadableStream<Uint8Array>({
+      pull(ctrl) {
+        ctrl.enqueue(new Uint8Array(64 * 1024).fill(0x20));
+      },
+      cancel() {
+        aiOpCancelled = true;
+      },
+    });
+    const aiOpOverRes = await aiApp.fetch(
+      new Request('https://api.example.com/chat', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${viewerJwt}`, 'Content-Type': 'application/json' },
+        body: aiOpOverStream,
+        // @ts-expect-error Node fetch duplex
+        duplex: 'half',
+      }),
+      fix.env
+    );
+    assert.equal(aiOpOverRes.status, 413);
+    assert.equal(aiOpCancelled, true);
+
+    const deepAiRes = await aiApp.fetch(
+      new Request('https://api.example.com/chat', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${viewerJwt}`, 'Content-Type': 'application/json' },
+        body: '{"a":'.repeat(12) + '1' + '}'.repeat(12),
+      }),
+      fix.env
+    );
+    assert.equal(deepAiRes.status, 400);
+    assert.equal(((await deepAiRes.json()) as any).error_code, 'JSON_DEPTH_EXCEEDED');
+
+    const badJsonAiRes = await aiApp.fetch(
+      new Request('https://api.example.com/embed', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${viewerJwt}`, 'Content-Type': 'application/json' },
+        body: '{not-json',
+      }),
+      fix.env
+    );
+    assert.equal(badJsonAiRes.status, 400);
+    assert.equal(((await badJsonAiRes.json()) as any).error_code, 'INVALID_JSON_BODY');
+
+    const badCtAiRes = await aiApp.fetch(
+      new Request('https://api.example.com/embed', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${viewerJwt}`, 'Content-Type': 'text/plain' },
+        body: JSON.stringify({ texts: ['hello'] }),
+      }),
+      fix.env
+    );
+    assert.equal(badCtAiRes.status, 415);
+    assert.equal(((await badCtAiRes.json()) as any).error_code, 'UNSUPPORTED_MEDIA_TYPE');
+
+    const arrayRootRes = await aiApp.fetch(
+      new Request('https://api.example.com/models', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify([{ bad: true }]),
+      }),
+      fix.env
+    );
+    assert.equal(arrayRootRes.status, 400);
+    assert.equal(((await arrayRootRes.json()) as any).error_code, 'INVALID_REQUEST_BODY');
+
+    // 4. Pre-Zod array cardinality rejection BEFORE Zod element traversal (GHSA-mrhx-c7xc-m3w5 runtime guard)
+    const overMessagesRes = await aiApp.fetch(
+      new Request('https://api.example.com/chat', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${viewerJwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          modelConfigId: chatModelId,
+          messages: Array.from({ length: MAX_AI_CHAT_MESSAGES + 1 }, () => 12345),
+        }),
+      }),
+      fix.env
+    );
+    assert.equal(overMessagesRes.status, 400);
+    assert.equal(((await overMessagesRes.json()) as any).error_code, 'ARRAY_LIMIT_EXCEEDED');
+
+    const overStreamMessagesRes = await aiApp.fetch(
+      new Request('https://api.example.com/chat/stream', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${viewerJwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          modelConfigId: chatModelId,
+          messages: Array.from({ length: MAX_AI_CHAT_MESSAGES + 1 }, () => ({ role: 'user', content: 'hi' })),
+        }),
+      }),
+      fix.env
+    );
+    assert.equal(overStreamMessagesRes.status, 400);
+    assert.equal(((await overStreamMessagesRes.json()) as any).error_code, 'ARRAY_LIMIT_EXCEEDED');
+
+    const overEmbedTextsRes = await aiApp.fetch(
+      new Request('https://api.example.com/embed', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${viewerJwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          texts: Array.from({ length: MAX_AI_EMBED_TEXTS + 1 }, () => 999),
+        }),
+      }),
+      fix.env
+    );
+    assert.equal(overEmbedTextsRes.status, 400);
+    assert.equal(((await overEmbedTextsRes.json()) as any).error_code, 'ARRAY_LIMIT_EXCEEDED');
+
+    // 5. Sanitized validation errors: never echo credentials, raw enum input, or raw ZodError unionErrors; enforce string/number bounds
+    const secretSentinel = 'SECRET_CREDENTIAL_MUST_NEVER_ECHO_777';
+    const badCredRes = await aiApp.fetch(
+      new Request('https://api.example.com/providers', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: 'gemini',
+          displayName: 'Bad Creds',
+          credentials: { apiKey: secretSentinel + 'x'.repeat(512) },
+        }),
+      }),
+      fix.env
+    );
+    assert.equal(badCredRes.status, 400);
+    const badCredText = await badCredRes.text();
+    const badCredJson = JSON.parse(badCredText);
+    assert.equal(badCredJson.success, false);
+    assert.equal(badCredJson.error_code, 'VALIDATION_ERROR');
+    assert.ok(typeof badCredJson.error === 'string' && typeof badCredJson.message === 'string');
+    assert.ok(!badCredText.includes(secretSentinel), 'Must never echo credential values in validation error');
+    assert.ok(!badCredText.includes('unionErrors'), 'Must never leak raw ZodError unionErrors');
+
+    const badEnumRes = await aiApp.fetch(
+      new Request('https://api.example.com/providers', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: 'SECRET_ENUM_VALUE_SHOULD_NOT_ECHO',
+          displayName: 'X',
+          credentials: { apiKey: 'abc' },
+        }),
+      }),
+      fix.env
+    );
+    assert.equal(badEnumRes.status, 400);
+    assert.ok(!(await badEnumRes.text()).includes('SECRET_ENUM_VALUE_SHOULD_NOT_ECHO'));
+
+    // Boundary checks on modelId, dimensions, message content, embed text
+    assert.equal(
+      (
+        await aiApp.fetch(
+          new Request('https://api.example.com/models', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              providerId,
+              modelType: 'embedding',
+              modelId: 'm'.repeat(129),
+              displayName: 'Too Long Model',
+            }),
+          }),
+          fix.env
+        )
+      ).status,
+      400
+    );
+    assert.equal(
+      (
+        await aiApp.fetch(
+          new Request('https://api.example.com/models', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              providerId,
+              modelType: 'embedding',
+              modelId: '@cf/baai/bge-m3',
+              displayName: 'Huge Dim',
+              dimensions: 16385,
+            }),
+          }),
+          fix.env
+        )
+      ).status,
+      400
+    );
+    assert.equal(
+      (
+        await aiApp.fetch(
+          new Request('https://api.example.com/chat', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${viewerJwt}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              modelConfigId: chatModelId,
+              messages: [{ role: 'user', content: 'c'.repeat(32769) }],
+            }),
+          }),
+          fix.env
+        )
+      ).status,
+      400
+    );
+    assert.equal(
+      (
+        await aiApp.fetch(
+          new Request('https://api.example.com/embed', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${viewerJwt}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ texts: ['e'.repeat(16385)] }),
+          }),
+          fix.env
+        )
+      ).status,
+      400
+    );
+
+    // Zero business/provider side effects on rejected requests and zero real network calls!
+    assert.equal(fix.getAiRunCalls(), aiCallsAfterPositives, 'Rejected AI requests must trigger zero provider calls');
+    assert.equal(realNetworkCalls, 0, 'Isolated tests must make zero real network calls');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+// ============================================================================
+// Suite 9: R13 Batch B — AI Client Cancellation & SSE Streaming Preservation (No Read-Budget Whole-Request Cutoff)
+// ============================================================================
+test('R13 Batch B (ai.ts): aborts pre-handoff with zero provider side effects and preserves multi-chunk SSE streaming on /chat/stream', async () => {
+  const fix = await setupAiChatbotFixture({ streamDelayMs: 40 });
+  const ownerJwt = await fix.makeJwt('usr-owner', 'sid-owner', 'owner');
+
+  // Seed provider & chat model directly in SQLite
+  fix.raw.exec(`
+    INSERT INTO wb_ai_providers (id, provider, display_name, is_active, health_status) VALUES
+      ('prov-cf', 'cloudflare', 'CF', 1, 'healthy');
+    INSERT INTO wb_ai_model_configs (id, provider_id, model_type, model_id, display_name, max_tokens, temperature, is_default_chat) VALUES
+      ('mod-chat', 'prov-cf', 'chat', '@cf/zhipuai/glm-4.7-flash', 'GLM', 4096, 0.7, 1);
+  `);
+
+  // 1. Pre-aborted requests to /chat, /chat/stream, /embed -> 499 + zero AI calls
+  const abortedCtrl = new AbortController();
+  abortedCtrl.abort();
+  for (const [pathName, payload] of [
+    ['/chat', { modelConfigId: 'mod-chat', messages: [{ role: 'user', content: 'hi' }] }],
+    ['/chat/stream', { modelConfigId: 'mod-chat', messages: [{ role: 'user', content: 'hi' }] }],
+    ['/embed', { texts: ['hi'] }],
+  ] as const) {
+    const res = await aiApp.fetch(
+      new Request(`https://api.example.com${pathName}`, {
+        method: 'POST',
+        signal: abortedCtrl.signal,
+        headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+      fix.env
+    );
+    assert.equal(res.status, 499, `Expected 499 for pre-aborted ${pathName}`);
+  }
+  assert.equal(fix.getAiRunCalls(), 0, 'Pre-aborted AI requests must invoke zero provider calls');
+
+  // 2. Multi-chunk SSE stream completes cleanly and preserves headers
+  const sseRes = await aiApp.fetch(
+    new Request('https://api.example.com/chat/stream', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        modelConfigId: 'mod-chat',
+        messages: [{ role: 'user', content: 'Stream test' }],
+      }),
+    }),
+    fix.env
+  );
+  assert.equal(sseRes.status, 200);
+  assert.equal(sseRes.headers.get('content-type'), 'text/event-stream');
+  assert.equal(sseRes.headers.get('cache-control'), 'no-cache');
+  const fullStream = await sseRes.text();
+  assert.ok(fullStream.includes('data: {"response":"Hello "}'));
+  assert.ok(fullStream.includes('data: {"response":"World"}'));
+  assert.ok(fullStream.includes('data: [DONE]'));
+  assert.equal(fix.getAiRunCalls(), 1);
+});
+
+// ============================================================================
+// Suite 10: R13 Batch B — Chatbot 6 zValidator Endpoints (bots.ts, chat.ts, knowledge.ts): Compatibility, Rate-Limiter Order & Pre-Zod Guards
+// ============================================================================
+test('R13 Batch B (chatbot/*): preserves SDK/BotBuilder optional empty strings, auth/RBAC/rate-limiter ordering, 32KiB/depth/Content-Type/pre-Zod allowedRoles<=50, bounds & sanitized errors across all 6 Chatbot endpoints', async () => {
+  const origFetch = globalThis.fetch;
+  let realNetworkCalls = 0;
+  globalThis.fetch = (async () => {
+    realNetworkCalls += 1;
+    throw new Error('UNEXPECTED_EXTERNAL_NETWORK_CALL');
+  }) as typeof fetch;
+
+  try {
+    const fix = await setupAiChatbotFixture();
+    const ownerJwt = await fix.makeJwt('usr-owner', 'sid-owner', 'owner');
+    const viewerJwt = await fix.makeJwt('usr-viewer', 'sid-viewer', 'viewer');
+    const noneJwt = await fix.makeJwt('usr-none', 'sid-none', 'none');
+
+    // Seed AI provider & chat model for chatbot/chat /message end-to-end test
+    fix.raw.exec(`
+      INSERT INTO wb_ai_providers (id, provider, display_name, is_active, health_status) VALUES
+        ('prov-cf', 'cloudflare', 'CF', 1, 'healthy');
+      INSERT INTO wb_ai_model_configs (id, provider_id, model_type, model_id, display_name, max_tokens, temperature, is_default_chat) VALUES
+        ('mod-chat', 'prov-cf', 'chat', '@cf/zhipuai/glm-4.7-flash', 'GLM', 4096, 0.7, 1);
+    `);
+
+    // 1. Positive BotBuilderPage / SDK contracts across all 6 Chatbot zValidator endpoints
+    // Including optional empty strings "" as sent by BotBuilderPage.tsx!
+    const createBotRes = await botsApp.fetch(
+      new Request('https://api.example.com/', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'Support Bot',
+          description: '',
+          type: 'internal',
+          chatModelConfigId: 'mod-chat',
+          systemPrompt: '',
+          welcomeMessage: '',
+          themeColor: '#6366f1',
+          avatarUrl: '',
+          position: 'bottom-right',
+          allowedRoles: ['owner', 'viewer'],
+        }),
+      }),
+      fix.env
+    );
+    assert.equal(createBotRes.status, 201);
+    const botId = ((await createBotRes.json()) as any).data.id as string;
+
+    const updateBotRes = await botsApp.fetch(
+      new Request(`https://api.example.com/${botId}`, {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          description: '',
+          systemPrompt: 'You are a helpful internal assistant.',
+          welcomeMessage: '',
+          isActive: true,
+        }),
+      }),
+      fix.env
+    );
+    assert.equal(updateBotRes.status, 200);
+    assert.equal(((await updateBotRes.json()) as any).data.systemPrompt, 'You are a helpful internal assistant.');
+
+    const addKnowledgeRes = await knowledgeApp.fetch(
+      new Request('https://api.example.com/', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          botId,
+          sourceType: 'wiki',
+          name: 'Wiki Full',
+        }),
+      }),
+      fix.env
+    );
+    assert.equal(addKnowledgeRes.status, 201);
+    const knowledgeId = ((await addKnowledgeRes.json()) as any).data.id as string;
+
+    // F-R13-03: legacy 'pm' enum must NOT be widened -> 400 VALIDATION_ERROR
+    const pmKnowledgeRes = await knowledgeApp.fetch(
+      new Request('https://api.example.com/', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ botId, sourceType: 'pm', name: 'PM Source' }),
+      }),
+      fix.env
+    );
+    assert.equal(pmKnowledgeRes.status, 400);
+    assert.equal(((await pmKnowledgeRes.json()) as any).error_code, 'VALIDATION_ERROR');
+
+    const syncKnowledgeRes = await knowledgeApp.fetch(
+      new Request(`https://api.example.com/${knowledgeId}/sync`, {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ syncStatus: 'synced' }),
+      }),
+      fix.env
+    );
+    assert.equal(syncKnowledgeRes.status, 200);
+    assert.equal(((await syncKnowledgeRes.json()) as any).data.syncStatus, 'synced');
+
+    // Positive POST /chat/session & POST /chat/message (with viewer dashboard:view perm)
+    const initSessionRes = await chatApp.fetch(
+      new Request('https://api.example.com/session', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${viewerJwt}`,
+          'Content-Type': 'application/json',
+          'cf-connecting-ip': '203.0.113.10',
+        },
+        body: JSON.stringify({ botId }),
+      }),
+      fix.env
+    );
+    assert.equal(initSessionRes.status, 200);
+    const sessionId = ((await initSessionRes.json()) as any).data.sessionId as string;
+
+    const sendMsgRes = await chatApp.fetch(
+      new Request('https://api.example.com/message', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${viewerJwt}`,
+          'Content-Type': 'application/json',
+          'cf-connecting-ip': '203.0.113.10',
+        },
+        body: JSON.stringify({ sessionId, message: 'Xin chào bot!' }),
+      }),
+      fix.env
+    );
+    assert.equal(sendMsgRes.status, 200);
+    assert.equal(((await sendMsgRes.json()) as any).data.message, 'Mock AI response');
+
+    // 2. Auth, RBAC & Rate-Limiter ordering (unauth -> 401; no perm -> 403; 6th /session -> 429 BEFORE body-limit!)
+    assert.equal(
+      (
+        await chatApp.fetch(
+          new Request('https://api.example.com/session', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ botId }),
+          }),
+          fix.env
+        )
+      ).status,
+      401
+    );
+    assert.equal(
+      (
+        await chatApp.fetch(
+          new Request('https://api.example.com/session', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${noneJwt}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ botId }),
+          }),
+          fix.env
+        )
+      ).status,
+      403
+    );
+
+    // Exhaust 5-req/60s createSessionLimiter for a fresh client IP 203.0.113.11 (5 allowed -> 6th hits 429 BEFORE body-limit!)
+    for (let i = 0; i < 5; i++) {
+      const r = await chatApp.fetch(
+        new Request('https://api.example.com/session', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${viewerJwt}`,
+            'Content-Type': 'application/json',
+            'cf-connecting-ip': '203.0.113.11',
+          },
+          body: JSON.stringify({ botId }),
+        }),
+        fix.env
+      );
+      assert.equal(r.status, 200);
+    }
+    // 6th request with oversized > 32 KiB body MUST hit 429 RATE_LIMIT_EXCEEDED BEFORE body-limit!
+    const rateLimitedRes = await chatApp.fetch(
+      new Request('https://api.example.com/session', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${viewerJwt}`,
+          'Content-Type': 'application/json',
+          'cf-connecting-ip': '203.0.113.11',
+        },
+        body: 'x'.repeat(MAX_CHAT_BODY_BYTES + 1024),
+      }),
+      fix.env
+    );
+    assert.equal(rateLimitedRes.status, 429);
+    assert.equal(((await rateLimitedRes.json()) as any).error_code, 'RATE_LIMIT_EXCEEDED');
+
+    // 3. Body caps (chunked > 32 KiB), deep JSON, Content-Type, pre-Zod allowedRoles <= 50 & string bounds
+    assert.equal(MAX_BOT_BODY_BYTES, 32 * 1024);
+    let botOverCancelled = false;
+    const botOverStream = new ReadableStream<Uint8Array>({
+      pull(ctrl) {
+        ctrl.enqueue(new Uint8Array(16 * 1024).fill(0x20));
+      },
+      cancel() {
+        botOverCancelled = true;
+      },
+    });
+    const botOverRes = await botsApp.fetch(
+      new Request('https://api.example.com/', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+        body: botOverStream,
+        // @ts-expect-error Node fetch duplex
+        duplex: 'half',
+      }),
+      fix.env
+    );
+    assert.equal(botOverRes.status, 413);
+    assert.equal(botOverCancelled, true);
+
+    assert.equal(
+      (
+        await knowledgeApp.fetch(
+          new Request('https://api.example.com/', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+            body: 'x'.repeat(MAX_KNOWLEDGE_BODY_BYTES + 512),
+          }),
+          fix.env
+        )
+      ).status,
+      413
+    );
+
+    assert.equal(
+      (
+        await chatApp.fetch(
+          new Request('https://api.example.com/message', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${viewerJwt}`,
+              'Content-Type': 'application/json',
+              'cf-connecting-ip': '203.0.113.20',
+            },
+            body: 'x'.repeat(MAX_CHAT_BODY_BYTES + 512),
+          }),
+          fix.env
+        )
+      ).status,
+      413
+    );
+
+    // Pre-Zod allowedRoles > 50 BEFORE Zod traversal (both POST / and PUT /:id)
+    const overRolesPost = await botsApp.fetch(
+      new Request('https://api.example.com/', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'Too Many Roles',
+          allowedRoles: Array.from({ length: MAX_BOT_ALLOWED_ROLES + 1 }, () => 123),
+        }),
+      }),
+      fix.env
+    );
+    assert.equal(overRolesPost.status, 400);
+    assert.equal(((await overRolesPost.json()) as any).error_code, 'ARRAY_LIMIT_EXCEEDED');
+
+    const overRolesPut = await botsApp.fetch(
+      new Request(`https://api.example.com/${botId}`, {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          allowedRoles: Array.from({ length: MAX_BOT_ALLOWED_ROLES + 1 }, (_, i) => `r_${i}`),
+        }),
+      }),
+      fix.env
+    );
+    assert.equal(overRolesPut.status, 400);
+    assert.equal(((await overRolesPut.json()) as any).error_code, 'ARRAY_LIMIT_EXCEEDED');
+
+    // Deep JSON & unsupported Content-Type
+    assert.equal(
+      (
+        await botsApp.fetch(
+          new Request('https://api.example.com/', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+            body: '{"a":'.repeat(12) + '1' + '}'.repeat(12),
+          }),
+          fix.env
+        )
+      ).status,
+      400
+    );
+    assert.equal(
+      (
+        await knowledgeApp.fetch(
+          new Request('https://api.example.com/', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'text/plain' },
+            body: JSON.stringify({ botId, sourceType: 'wiki', name: 'Bad CT' }),
+          }),
+          fix.env
+        )
+      ).status,
+      415
+    );
+
+    // String boundary checks + preserved Vietnamese message bounds on chat /message
+    assert.equal(
+      (
+        await botsApp.fetch(
+          new Request('https://api.example.com/', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name: 'Long Prompt', systemPrompt: 'p'.repeat(8001) }),
+          }),
+          fix.env
+        )
+      ).status,
+      400
+    );
+    assert.equal(
+      (
+        await botsApp.fetch(
+          new Request('https://api.example.com/', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name: 'Long Role', allowedRoles: ['r'.repeat(65)] }),
+          }),
+          fix.env
+        )
+      ).status,
+      400
+    );
+
+    const shortMsgRes = await chatApp.fetch(
+      new Request('https://api.example.com/message', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${viewerJwt}`,
+          'Content-Type': 'application/json',
+          'cf-connecting-ip': '203.0.113.20',
+        },
+        body: JSON.stringify({ sessionId, message: 'a' }),
+      }),
+      fix.env
+    );
+    assert.equal(shortMsgRes.status, 400);
+    const shortMsgJson = (await shortMsgRes.json()) as any;
+    assert.equal(shortMsgJson.error_code, 'VALIDATION_ERROR');
+    assert.ok(shortMsgJson.error.includes('Tin nhắn quá ngắn') && shortMsgJson.message.includes('Tin nhắn quá ngắn'));
+
+    const longMsgRes = await chatApp.fetch(
+      new Request('https://api.example.com/message', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${viewerJwt}`,
+          'Content-Type': 'application/json',
+          'cf-connecting-ip': '203.0.113.20',
+        },
+        body: JSON.stringify({ sessionId, message: 'm'.repeat(2001) }),
+      }),
+      fix.env
+    );
+    assert.equal(longMsgRes.status, 400);
+    assert.ok(((await longMsgRes.json()) as any).message.includes('Tin nhắn quá dài'));
+
+    // Sanitized 500 error (non-existent session throws SESSION_NOT_FOUND internally -> must NOT leak internal error string!)
+    const missingSessRes = await chatApp.fetch(
+      new Request('https://api.example.com/message', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${viewerJwt}`,
+          'Content-Type': 'application/json',
+          'cf-connecting-ip': '203.0.113.20',
+        },
+        body: JSON.stringify({ sessionId: 'does-not-exist-session', message: 'Hello there' }),
+      }),
+      fix.env
+    );
+    assert.equal(missingSessRes.status, 500);
+    const missingSessJson = (await missingSessRes.json()) as any;
+    assert.equal(missingSessJson.error_code, 'CHAT_PROCESS_FAILED');
+    assert.ok(!String(missingSessJson.message || '').includes('SESSION_NOT_FOUND'), '500 error must be sanitized');
+
+    assert.equal(realNetworkCalls, 0, 'Isolated chatbot tests must make zero real network calls');
+  } finally {
+    globalThis.fetch = origFetch;
   }
 });
