@@ -2,6 +2,7 @@ import { Hono } from 'hono'
 import { getDb } from '../../db'
 import { wbPermissions, wbRolePermissions } from '@webbios/db/src/schema'
 import { authMiddleware } from '../../middlewares/auth'
+import { checkPermission } from '../../middlewares/rbac'
 import { eq } from 'drizzle-orm'
 import { ulid } from 'ulid'
 
@@ -14,14 +15,14 @@ const permissionsApp = new Hono<{ Bindings: Bindings }>()
 permissionsApp.use('*', authMiddleware)
 
 // Get all permissions
-permissionsApp.get('/', async (c) => {
+permissionsApp.get('/', checkPermission('permissions:view'), async (c) => {
   const db = getDb(c.env.DB)
   const allPermissions = await db.select().from(wbPermissions)
   return c.json({ data: allPermissions })
 })
 
 // Create permission
-permissionsApp.post('/', async (c) => {
+permissionsApp.post('/', checkPermission('permissions:manage'), async (c) => {
   const db = getDb(c.env.DB)
   const body = await c.req.json()
   
@@ -40,7 +41,7 @@ permissionsApp.post('/', async (c) => {
 })
 
 // Update permission
-permissionsApp.put('/:id', async (c) => {
+permissionsApp.put('/:id', checkPermission('permissions:manage'), async (c) => {
   const db = getDb(c.env.DB)
   const id = c.req.param('id')
   const body = await c.req.json()
@@ -50,7 +51,7 @@ permissionsApp.put('/:id', async (c) => {
 })
 
 // Delete permission
-permissionsApp.delete('/:id', async (c) => {
+permissionsApp.delete('/:id', checkPermission('permissions:manage'), async (c) => {
   const db = getDb(c.env.DB)
   const id = c.req.param('id')
 

@@ -1,7 +1,38 @@
 import { Hono } from 'hono'
 import { getDb } from '../db'
-import { wbSettings } from '@webbios/db/src/schema'
-import { inArray } from 'drizzle-orm'
+import { wbMedia, wbSettings } from '@webbios/db/src/schema'
+import { and, eq, inArray, ne } from 'drizzle-orm'
+
+const RESERVED_PUBLIC_FOLDERS = new Set([
+  'webbios-apps',
+  'webbios-themes',
+  'private',
+  'backups',
+  'system',
+  'folders',
+  'internal',
+])
+
+const SAFE_INLINE_MEDIA_TYPES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+  'image/avif',
+  'video/mp4',
+  'video/webm',
+  'audio/mpeg',
+  'audio/ogg',
+  'audio/wav',
+])
+
+export function isValidPublicMediaKey(folder: string, file: string): boolean {
+  if (!/^[a-zA-Z0-9_-]{1,64}$/.test(folder)) return false
+  if (RESERVED_PUBLIC_FOLDERS.has(folder.toLowerCase())) return false
+  if (!/^[a-zA-Z0-9._-]{1,128}$/.test(file)) return false
+  if (file.includes('..') || file.startsWith('.')) return false
+  return true
+}
 
 type Bindings = {
   DB: D1Database
@@ -156,13 +187,35 @@ publicApp.get('/wiki-data', async (c) => {
   }
 });
 
-// Serve media files from R2
+// Serve registered public media files from R2 (fail-closed against arbitrary/private/platform keys)
 publicApp.get('/:folder/:file', async (c) => {
   const folder = c.req.param('folder')
   const file = c.req.param('file')
+
+  if (!isValidPublicMediaKey(folder, file)) {
+    return c.text('Forbidden', 403)
+  }
+
   const objectKey = `${folder}/${file}`
 
   try {
+    // Verify the requested key is an explicitly registered media file in wb_media
+    const db = getDb(c.env.DB)
+    const mediaRows = await db
+      .select({
+        id: wbMedia.id,
+        filename: wbMedia.filename,
+        mimeType: wbMedia.mimeType,
+      })
+      .from(wbMedia)
+      .where(and(eq(wbMedia.r2Key, objectKey), ne(wbMedia.mimeType, 'folder')))
+      .limit(1)
+
+    if (mediaRows.length === 0) {
+      return c.text('Not Found', 404)
+    }
+
+    const media = mediaRows[0]
     const object = await c.env.STORAGE.get(objectKey)
 
     if (object === null) {
@@ -172,12 +225,22 @@ publicApp.get('/:folder/:file', async (c) => {
     const headers = new Headers()
     object.writeHttpMetadata(headers)
     headers.set('etag', object.httpEtag)
-    
-    // Default Cache-Control for media
+    headers.set('X-Content-Type-Options', 'nosniff')
+    headers.set('Content-Security-Policy', "default-src 'none'; sandbox")
+
+    const effectiveMime = (media.mimeType || headers.get('content-type') || 'application/octet-stream').toLowerCase()
+    if (!SAFE_INLINE_MEDIA_TYPES.has(effectiveMime)) {
+      const safeName = (media.filename || file).replace(/["\r\n\\]/g, '_')
+      headers.set('Content-Type', 'application/octet-stream')
+      headers.set('Content-Disposition', `attachment; filename="${safeName}"`)
+    } else {
+      headers.set('Content-Type', effectiveMime)
+    }
+
     headers.set('Cache-Control', 'public, max-age=31536000, immutable')
 
     return new Response(object.body, { headers })
-  } catch (error: any) {
+  } catch {
     return c.text('Error retrieving file', 500)
   }
 })

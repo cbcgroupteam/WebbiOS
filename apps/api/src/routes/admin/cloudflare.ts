@@ -4,10 +4,11 @@ import { getDb } from '../../db'
 import { wbSettings } from '@webbios/db/src/schema'
 import { inArray } from 'drizzle-orm'
 import { authMiddleware } from '../../middlewares/auth'
+import { checkPermission } from '../../middlewares/rbac'
 
 const cloudflareApp = new Hono<{ Bindings: Env }>()
 
-cloudflareApp.use('*', authMiddleware)
+cloudflareApp.use('*', authMiddleware, checkPermission('settings:view'))
 
 // Helper to query GraphQL API
 async function fetchCloudflareGraphQL(accountId: string, apiToken: string, query: string, variables: any = {}) {

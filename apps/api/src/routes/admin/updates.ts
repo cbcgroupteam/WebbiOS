@@ -2,8 +2,12 @@ import { Hono } from 'hono';
 import { getDb } from '../../db';
 import { sql } from 'drizzle-orm';
 import { Env } from '../../bindings';
+import { authMiddleware } from '../../middlewares/auth';
+import { checkPermission } from '../../middlewares/rbac';
 
 const app = new Hono<{ Bindings: Env }>();
+
+app.use('*', authMiddleware, checkPermission('settings:edit'));
 
 import { wbSettings } from '@webbios/db/src/schema';
 import { eq } from 'drizzle-orm';

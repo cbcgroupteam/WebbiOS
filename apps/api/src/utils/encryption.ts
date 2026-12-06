@@ -23,6 +23,9 @@ const IV_LENGTH = 12;
  * @returns A CryptoKey suitable for AES-256-GCM encrypt/decrypt
  */
 async function deriveEncryptionKey(jwtSecret: string): Promise<CryptoKey> {
+  if (!jwtSecret || typeof jwtSecret !== 'string' || jwtSecret.trim().length < 16) {
+    throw new Error('Encryption key derivation failed: JWT_SECRET is missing or too short');
+  }
   const keyMaterial = await crypto.subtle.importKey(
     'raw',
     new TextEncoder().encode(jwtSecret),

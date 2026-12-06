@@ -3,7 +3,99 @@ import { getDb } from '../../db'
 import { wbMedia, wbStats } from '@webbios/db/src/schema'
 import { eq, desc, like, and, asc, sql, inArray, ne, isNull, gte, lte } from 'drizzle-orm'
 import { authMiddleware } from '../../middlewares/auth'
+import { checkPermission } from '../../middlewares/rbac'
 import { ulid } from 'ulid'
+
+export const MAX_UPLOAD_BYTES = 10 * 1024 * 1024 // 10 MB
+
+export const ALLOWED_UPLOAD_MIME_TYPES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+  'image/avif',
+  'application/pdf',
+  'text/plain',
+  'text/csv',
+  'video/mp4',
+  'video/webm',
+  'audio/mpeg',
+  'audio/ogg',
+  'audio/wav',
+])
+
+const MIME_TO_EXTENSIONS: Record<string, string[]> = {
+  'image/png': ['png'],
+  'image/jpeg': ['jpg', 'jpeg'],
+  'image/webp': ['webp'],
+  'image/gif': ['gif'],
+  'image/avif': ['avif'],
+  'application/pdf': ['pdf'],
+  'text/plain': ['txt'],
+  'text/csv': ['csv'],
+  'video/mp4': ['mp4'],
+  'video/webm': ['webm'],
+  'audio/mpeg': ['mp3'],
+  'audio/ogg': ['ogg'],
+  'audio/wav': ['wav'],
+}
+
+export const RESERVED_R2_FOLDERS = new Set([
+  'webbios-apps',
+  'webbios-themes',
+  'private',
+  'backups',
+  'system',
+  'folders',
+  'internal',
+])
+
+export function sanitizeMediaFolder(rawFolder: unknown): string | null {
+  const folder = typeof rawFolder === 'string' && rawFolder.trim() ? rawFolder.trim() : 'Uploads'
+  if (!/^[a-zA-Z0-9_-]{1,64}$/.test(folder)) {
+    return null
+  }
+  if (RESERVED_R2_FOLDERS.has(folder.toLowerCase())) {
+    return null
+  }
+  return folder
+}
+
+export function validateMediaUpload(file: { name?: string; type?: string; size?: number }): {
+  ok: true
+  extension: string
+  mimeType: string
+} | {
+  ok: false
+  status: 400 | 413 | 415
+  error: string
+} {
+  if (!file || typeof file.name !== 'string' || !file.name.trim()) {
+    return { ok: false, status: 400, error: 'Invalid file' }
+  }
+
+  const size = typeof file.size === 'number' ? file.size : 0
+  if (size <= 0) {
+    return { ok: false, status: 400, error: 'Empty file is not allowed' }
+  }
+  if (size > MAX_UPLOAD_BYTES) {
+    return { ok: false, status: 413, error: `File size exceeds maximum limit of ${MAX_UPLOAD_BYTES} bytes` }
+  }
+
+  const mimeType = (file.type || '').toLowerCase().trim()
+  if (!ALLOWED_UPLOAD_MIME_TYPES.has(mimeType)) {
+    return { ok: false, status: 415, error: 'Unsupported or disallowed media type' }
+  }
+
+  const nameParts = file.name.trim().split('.')
+  const ext = nameParts.length > 1 ? nameParts[nameParts.length - 1].toLowerCase() : ''
+  const allowedExts = MIME_TO_EXTENSIONS[mimeType] || []
+  if (!ext || !/^[a-z0-9]{1,10}$/.test(ext) || !allowedExts.includes(ext)) {
+    return { ok: false, status: 415, error: 'File extension does not match allowed media type' }
+  }
+
+  return { ok: true, extension: ext, mimeType }
+}
 
 type Bindings = {
   DB: D1Database
@@ -18,7 +110,7 @@ mediaApp.use('*', authMiddleware)
 // ──────────────────────────────────────────────
 // GET /media — List media with pagination, filters, sorting
 // ──────────────────────────────────────────────
-mediaApp.get('/', async (c) => {
+mediaApp.get('/', checkPermission('media:view'), async (c) => {
   try {
     const db = getDb(c.env.DB)
     const { 
@@ -171,38 +263,42 @@ mediaApp.get('/', async (c) => {
 // ──────────────────────────────────────────────
 // POST /media/upload — Upload a file
 // ──────────────────────────────────────────────
-mediaApp.post('/upload', async (c) => {
+mediaApp.post('/upload', checkPermission('media:upload'), async (c) => {
   try {
     const userPayload = c.get('user')
     const formData = await c.req.parseBody()
     const file = formData['file'] as File
 
-    if (!file) {
+    if (!file || typeof (file as any).name !== 'string') {
       return c.json({ error: 'No file provided' }, 400)
     }
 
-    const fileExtension = file.name.split('.').pop()
-    const isImage = file.type.startsWith('image/')
-    
-    // Save to UserProfiles if it's an avatar upload indicated by frontend, or Uploads by default
-    const folder = formData['folder'] || 'Uploads'
-    const parentId = formData['parentId'] as string | undefined
-    
-    // We should use original filename for the DB, but unique name for R2
-    const originalFilename = file.name
-    const r2Key = `${folder}/${userPayload.sub}-${Date.now()}.${fileExtension}`
+    const validation = validateMediaUpload(file)
+    if (!validation.ok) {
+      return c.json({ error: validation.error }, validation.status)
+    }
 
-    // Upload to R2
-    await c.env.STORAGE.put(r2Key, await file.arrayBuffer(), {
+    // Strict folder sanitization (blocks path traversal & reserved platform prefixes)
+    const folder = sanitizeMediaFolder(formData['folder'])
+    if (!folder) {
+      return c.json({ error: 'Invalid or reserved upload folder' }, 400)
+    }
+
+    const parentId = formData['parentId'] as string | undefined
+    const originalFilename = file.name
+    const safeSub = String(userPayload.sub).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32) || 'user'
+    const r2Key = `${folder}/${safeSub}-${Date.now()}-${ulid().slice(-6)}.${validation.extension}`
+
+    // Upload to R2 using stream when available (avoids buffering large files in RAM)
+    const body = typeof file.stream === 'function' ? file.stream() : await file.arrayBuffer()
+    await c.env.STORAGE.put(r2Key, body, {
       httpMetadata: {
-        contentType: file.type,
+        contentType: validation.mimeType,
       },
     })
 
     const db = getDb(c.env.DB)
-    
     const url = `/${r2Key}`
-    
     const mediaId = ulid()
 
     await db.insert(wbMedia).values({
@@ -211,7 +307,7 @@ mediaApp.post('/upload', async (c) => {
       filename: originalFilename,
       r2Key: r2Key,
       url: url,
-      mimeType: file.type,
+      mimeType: validation.mimeType,
       size: file.size,
       uploadedBy: userPayload.sub,
     })
@@ -227,7 +323,7 @@ mediaApp.post('/upload', async (c) => {
 // ──────────────────────────────────────────────
 // POST /media/folders — Create a folder
 // ──────────────────────────────────────────────
-mediaApp.post('/folders', async (c) => {
+mediaApp.post('/folders', checkPermission('media:upload'), async (c) => {
   try {
     const userPayload = c.get('user')
     const body = await c.req.json()
@@ -262,7 +358,7 @@ mediaApp.post('/folders', async (c) => {
 // ──────────────────────────────────────────────
 // DELETE /media/:id — Delete a single media item
 // ──────────────────────────────────────────────
-mediaApp.delete('/:id', async (c) => {
+mediaApp.delete('/:id', checkPermission('media:delete'), async (c) => {
   try {
     const id = c.req.param('id')
     const db = getDb(c.env.DB)
@@ -292,7 +388,7 @@ mediaApp.delete('/:id', async (c) => {
 // ──────────────────────────────────────────────
 // POST /media/bulk-delete — Delete multiple media items
 // ──────────────────────────────────────────────
-mediaApp.post('/bulk-delete', async (c) => {
+mediaApp.post('/bulk-delete', checkPermission('media:delete'), async (c) => {
   try {
     const body = await c.req.json()
     const { ids } = body
@@ -325,7 +421,7 @@ mediaApp.post('/bulk-delete', async (c) => {
 // ──────────────────────────────────────────────
 // PUT /media/:id — Update metadata
 // ──────────────────────────────────────────────
-mediaApp.put('/:id', async (c) => {
+mediaApp.put('/:id', checkPermission('media:upload'), async (c) => {
   try {
     const id = c.req.param('id')
     const body = await c.req.json()

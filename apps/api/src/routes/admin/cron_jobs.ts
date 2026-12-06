@@ -2,6 +2,7 @@ import { Hono } from 'hono'
 import { getDb } from '../../db'
 import { wbCronJobs } from '@webbios/db/src/schema'
 import { authMiddleware } from '../../middlewares/auth'
+import { checkPermission } from '../../middlewares/rbac'
 import { eq, desc, like, sql } from 'drizzle-orm'
 import { ulid } from 'ulid'
 
@@ -15,7 +16,7 @@ const cronJobsApp = new Hono<{ Bindings: Bindings }>()
 cronJobsApp.use('*', authMiddleware)
 
 // Get all cron jobs
-cronJobsApp.get('/', async (c) => {
+cronJobsApp.get('/', checkPermission('settings:view'), async (c) => {
   const db = getDb(c.env.DB)
   const url = new URL(c.req.url)
   const search = url.searchParams.get('search') || ''
@@ -32,7 +33,7 @@ cronJobsApp.get('/', async (c) => {
 })
 
 // Create cron job
-cronJobsApp.post('/', async (c) => {
+cronJobsApp.post('/', checkPermission('settings:edit'), async (c) => {
   const db = getDb(c.env.DB)
   const body = await c.req.json()
   
@@ -77,7 +78,7 @@ cronJobsApp.post('/', async (c) => {
 })
 
 // Update cron job status (pause/resume)
-cronJobsApp.put('/:id/status', async (c) => {
+cronJobsApp.put('/:id/status', checkPermission('settings:edit'), async (c) => {
   const db = getDb(c.env.DB)
   const jobId = c.req.param('id')
   const body = await c.req.json()
@@ -100,7 +101,7 @@ cronJobsApp.put('/:id/status', async (c) => {
 })
 
 // Delete cron job
-cronJobsApp.delete('/:id', async (c) => {
+cronJobsApp.delete('/:id', checkPermission('settings:edit'), async (c) => {
   const db = getDb(c.env.DB)
   const jobId = c.req.param('id')
 

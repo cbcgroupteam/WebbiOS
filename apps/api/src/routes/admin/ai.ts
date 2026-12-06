@@ -28,6 +28,7 @@ import { ulid } from 'ulid';
 import { Env } from '../../bindings';
 import { getDb } from '../../db';
 import { authMiddleware } from '../../middlewares/auth';
+import { checkPermission } from '../../middlewares/rbac';
 import { logAuditAction } from '../../utils/auditLogger';
 import { AiService } from '../../services/ai/ai.service';
 import { MODEL_CATALOG } from '../../services/ai/model-catalog';
@@ -114,7 +115,7 @@ const SetDefaultSchema = z.object({
 // Provider Endpoints
 // ============================================================
 
-aiApp.get('/providers', async (c) => {
+aiApp.get('/providers', checkPermission('settings:view'), async (c) => {
   try {
     const aiService = getAiService(c.env);
     const providers = await aiService.listProviders();
@@ -125,7 +126,7 @@ aiApp.get('/providers', async (c) => {
   }
 });
 
-aiApp.post('/providers', zValidator('json', CreateProviderSchema), async (c) => {
+aiApp.post('/providers', checkPermission('settings:edit'), zValidator('json', CreateProviderSchema), async (c) => {
   try {
     const aiService = getAiService(c.env);
     const body = c.req.valid('json');
@@ -149,7 +150,7 @@ aiApp.post('/providers', zValidator('json', CreateProviderSchema), async (c) => 
   }
 });
 
-aiApp.put('/providers/:id', zValidator('json', UpdateProviderSchema), async (c) => {
+aiApp.put('/providers/:id', checkPermission('settings:edit'), zValidator('json', UpdateProviderSchema), async (c) => {
   try {
     const aiService = getAiService(c.env);
     const providerId = c.req.param('id');
@@ -175,7 +176,7 @@ aiApp.put('/providers/:id', zValidator('json', UpdateProviderSchema), async (c) 
   }
 });
 
-aiApp.delete('/providers/:id', async (c) => {
+aiApp.delete('/providers/:id', checkPermission('settings:edit'), async (c) => {
   try {
     const aiService = getAiService(c.env);
     const providerId = c.req.param('id');
@@ -197,7 +198,7 @@ aiApp.delete('/providers/:id', async (c) => {
   }
 });
 
-aiApp.post('/providers/:id/test', async (c) => {
+aiApp.post('/providers/:id/test', checkPermission('settings:edit'), async (c) => {
   try {
     const aiService = getAiService(c.env);
     const providerId = c.req.param('id');
@@ -213,7 +214,7 @@ aiApp.post('/providers/:id/test', async (c) => {
 // Model Config Endpoints
 // ============================================================
 
-aiApp.get('/models', async (c) => {
+aiApp.get('/models', checkPermission('settings:view'), async (c) => {
   try {
     const aiService = getAiService(c.env);
     const modelType = c.req.query('type');
@@ -225,7 +226,7 @@ aiApp.get('/models', async (c) => {
   }
 });
 
-aiApp.post('/models', zValidator('json', CreateModelConfigSchema), async (c) => {
+aiApp.post('/models', checkPermission('settings:edit'), zValidator('json', CreateModelConfigSchema), async (c) => {
   try {
     const aiService = getAiService(c.env);
     const body = c.req.valid('json');
@@ -249,7 +250,7 @@ aiApp.post('/models', zValidator('json', CreateModelConfigSchema), async (c) => 
   }
 });
 
-aiApp.put('/models/:id', zValidator('json', UpdateModelConfigSchema), async (c) => {
+aiApp.put('/models/:id', checkPermission('settings:edit'), zValidator('json', UpdateModelConfigSchema), async (c) => {
   try {
     const aiService = getAiService(c.env);
     const configId = c.req.param('id');
@@ -267,7 +268,7 @@ aiApp.put('/models/:id', zValidator('json', UpdateModelConfigSchema), async (c) 
   }
 });
 
-aiApp.delete('/models/:id', async (c) => {
+aiApp.delete('/models/:id', checkPermission('settings:edit'), async (c) => {
   try {
     const aiService = getAiService(c.env);
     const configId = c.req.param('id');
@@ -289,7 +290,7 @@ aiApp.delete('/models/:id', async (c) => {
   }
 });
 
-aiApp.put('/models/:id/default', zValidator('json', SetDefaultSchema), async (c) => {
+aiApp.put('/models/:id/default', checkPermission('settings:edit'), zValidator('json', SetDefaultSchema), async (c) => {
   try {
     const aiService = getAiService(c.env);
     const configId = c.req.param('id');
@@ -367,7 +368,7 @@ aiApp.post('/embed', zValidator('json', EmbedSchema), async (c) => {
 // Catalog (no auth needed for this — informational only)
 // ============================================================
 
-aiApp.get('/catalog', async (c) => {
+aiApp.get('/catalog', checkPermission('settings:view'), async (c) => {
   return c.json({ success: true, data: MODEL_CATALOG });
 });
 

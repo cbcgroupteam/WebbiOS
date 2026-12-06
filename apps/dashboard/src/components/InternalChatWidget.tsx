@@ -2,6 +2,12 @@ import { useState, useEffect } from 'react';
 import { MessageSquare, Minimize2 } from 'lucide-react';
 import { webbios } from '../api';
 
+export function buildInternalChatIframeUrl(botId: string): string {
+  const safeId = encodeURIComponent(String(botId || '').trim());
+  // Never pass JWT or bearer tokens in iframe query strings; same-origin app uses host session storage.
+  return `/apps/chatbot/chat/${safeId}?hideHeader=true`;
+}
+
 export const InternalChatWidget = () => {
   const [isOpen, setIsOpen] = useState(false);
   const [internalBot, setInternalBot] = useState<any>(null);
@@ -45,11 +51,7 @@ export const InternalChatWidget = () => {
     }
   };
 
-  const getIframeUrl = () => {
-    const token = localStorage.getItem('webbios_token') || '';
-    // Use the absolute path if possible, or relative if on same origin
-    return `/apps/chatbot/chat/${internalBot.id}?token=${encodeURIComponent(token)}&hideHeader=true`;
-  };
+  const getIframeUrl = () => buildInternalChatIframeUrl(internalBot.id);
 
   return (
     <div className={`fixed ${getPositionClass()} z-[9999] font-sans`}>

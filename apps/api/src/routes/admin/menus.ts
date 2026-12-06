@@ -2,6 +2,7 @@ import { Hono } from 'hono'
 import { getDb } from '../../db'
 import { wbMenus, wbRolePermissions, wbUsers, wbPermissions } from '@webbios/db/src/schema'
 import { authMiddleware } from '../../middlewares/auth'
+import { checkPermission } from '../../middlewares/rbac'
 import { eq, asc } from 'drizzle-orm'
 import { ulid } from 'ulid'
 
@@ -78,7 +79,7 @@ menusApp.get('/', async (c) => {
 })
 
 // Create Menu
-menusApp.post('/', async (c) => {
+menusApp.post('/', checkPermission('menus:manage'), async (c) => {
   try {
     const db = getDb(c.env.DB)
     const body = await c.req.json()
@@ -96,7 +97,7 @@ menusApp.post('/', async (c) => {
 })
 
 // Update Menu
-menusApp.put('/:id', async (c) => {
+menusApp.put('/:id', checkPermission('menus:manage'), async (c) => {
   try {
     const db = getDb(c.env.DB)
     const id = c.req.param('id')
@@ -126,7 +127,7 @@ menusApp.put('/:id', async (c) => {
 })
 
 // Batch Reorder Menus
-menusApp.post('/reorder', async (c) => {
+menusApp.post('/reorder', checkPermission('menus:manage'), async (c) => {
   const db = getDb(c.env.DB)
   const body = await c.req.json()
   const items: { id: string, parentId: string | null, position: number }[] = body.items
@@ -154,7 +155,7 @@ menusApp.post('/reorder', async (c) => {
 })
 
 // Delete Menu
-menusApp.delete('/:id', async (c) => {
+menusApp.delete('/:id', checkPermission('menus:manage'), async (c) => {
   const db = getDb(c.env.DB)
   const id = c.req.param('id')
 

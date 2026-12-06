@@ -10,6 +10,62 @@ interface RemoteAppLoaderProps {
   moduleName: string;
 }
 
+export interface RemoteValidationOptions {
+  currentOrigin?: string;
+  allowedOrigins?: string[];
+  allowDevLocalhost?: boolean;
+}
+
+export function validateRemoteAppTarget(
+  appSlug: string,
+  workerUrl: string,
+  moduleName: string,
+  options: RemoteValidationOptions = {}
+): { ok: true; normalizedBaseUrl: string } | { ok: false; error: string } {
+  if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(appSlug || '')) {
+    return { ok: false, error: 'Untrusted or invalid application slug' };
+  }
+
+  if (!/^\.\/[A-Za-z0-9_/-]+$/.test(moduleName || '') || moduleName.includes('..')) {
+    return { ok: false, error: 'Invalid remote module identifier' };
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(workerUrl);
+  } catch {
+    return { ok: false, error: 'Invalid remote application URL' };
+  }
+
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: 'Remote URL must not contain embedded credentials' };
+  }
+
+  const isLocalhost = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+  if (parsed.protocol === 'http:') {
+    if (!options.allowDevLocalhost || !isLocalhost) {
+      return { ok: false, error: 'Remote application must use HTTPS' };
+    }
+  } else if (parsed.protocol !== 'https:') {
+    return { ok: false, error: 'Unsupported remote URL protocol' };
+  }
+
+  const origin = parsed.origin;
+  const allowlist = options.allowedOrigins || [];
+  const isSameOrigin = Boolean(options.currentOrigin && origin === options.currentOrigin);
+  const isExplicitlyAllowed = allowlist.includes(origin);
+  const isTrustedFirstPartyHost =
+    parsed.hostname.endsWith('.webbios.dev') ||
+    (parsed.hostname.endsWith('.pages.dev') && parsed.hostname.startsWith('wb-app-'));
+
+  if (!isSameOrigin && !isExplicitlyAllowed && !isTrustedFirstPartyHost && !(options.allowDevLocalhost && isLocalhost)) {
+    return { ok: false, error: `Untrusted remote origin blocked: ${origin}` };
+  }
+
+  const normalizedPath = parsed.pathname.replace(/\/+$/, '');
+  return { ok: true, normalizedBaseUrl: `${origin}${normalizedPath}` };
+}
+
 export default function RemoteAppLoader({ appSlug, workerUrl, moduleName }: RemoteAppLoaderProps) {
   const { t } = useTranslation();
   const [Component, setComponent] = useState<React.LazyExoticComponent<any> | null>(null);
@@ -22,9 +78,25 @@ export default function RemoteAppLoader({ appSlug, workerUrl, moduleName }: Remo
     try {
       setError(null);
       setErrorType('unknown');
-      
+
+      const configuredOrigins = String((import.meta as any).env?.VITE_ALLOWED_MFE_ORIGINS || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+      const validation = validateRemoteAppTarget(appSlug, workerUrl, moduleName, {
+        currentOrigin: typeof window !== 'undefined' ? window.location.origin : undefined,
+        allowedOrigins: configuredOrigins,
+        allowDevLocalhost: Boolean((import.meta as any).env?.DEV),
+      });
+
+      if (!validation.ok) {
+        setErrorType('unknown');
+        throw new Error(validation.error);
+      }
+
       const remoteName = `webbios${appSlug.charAt(0).toUpperCase() + appSlug.slice(1)}`;
-      const url = `${workerUrl}/assets/remoteEntry.js?t=${Date.now()}`;
+      const url = `${validation.normalizedBaseUrl}/assets/remoteEntry.js?t=${Date.now()}`;
       
       // Step 1: Check if the remote entry URL is accessible
       try {

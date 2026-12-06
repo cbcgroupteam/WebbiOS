@@ -2,6 +2,7 @@ import { Hono } from 'hono'
 import { getDb } from '../../db'
 import { wbRoles, wbRolePermissions } from '@webbios/db/src/schema'
 import { authMiddleware } from '../../middlewares/auth'
+import { checkPermission } from '../../middlewares/rbac'
 import { eq } from 'drizzle-orm'
 import { ulid } from 'ulid'
 
@@ -15,14 +16,14 @@ const rolesApp = new Hono<{ Bindings: Bindings }>()
 rolesApp.use('*', authMiddleware)
 
 // Get all roles
-rolesApp.get('/', async (c) => {
+rolesApp.get('/', checkPermission('roles:view'), async (c) => {
   const db = getDb(c.env.DB)
   const allRoles = await db.select().from(wbRoles).orderBy(wbRoles.createdAt)
   return c.json({ data: allRoles })
 })
 
 // Get permissions for a role
-rolesApp.get('/:id/permissions', async (c) => {
+rolesApp.get('/:id/permissions', checkPermission('roles:view'), async (c) => {
   const db = getDb(c.env.DB)
   const roleId = c.req.param('id')
   
@@ -34,7 +35,7 @@ rolesApp.get('/:id/permissions', async (c) => {
 })
 
 // Create role
-rolesApp.post('/', async (c) => {
+rolesApp.post('/', checkPermission('roles:manage'), async (c) => {
   const db = getDb(c.env.DB)
   const body = await c.req.json()
   
@@ -73,7 +74,7 @@ rolesApp.post('/', async (c) => {
 })
 
 // Update role
-rolesApp.put('/:id', async (c) => {
+rolesApp.put('/:id', checkPermission('roles:manage'), async (c) => {
   const db = getDb(c.env.DB)
   const roleId = c.req.param('id')
   const body = await c.req.json()
@@ -117,7 +118,7 @@ rolesApp.put('/:id', async (c) => {
 })
 
 // Delete role
-rolesApp.delete('/:id', async (c) => {
+rolesApp.delete('/:id', checkPermission('roles:manage'), async (c) => {
   const db = getDb(c.env.DB)
   const roleId = c.req.param('id')
 

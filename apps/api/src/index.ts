@@ -1,16 +1,60 @@
 import { Hono } from 'hono'
 import { cors } from 'hono/cors'
-import { seed } from '@webbios/db/src/seed'
+import { authMiddleware } from './middlewares/auth'
+import { checkPermission } from './middlewares/rbac'
 
 type Bindings = {
   DB: D1Database
   JWT_SECRET: string
   STORAGE: R2Bucket
+  CRM_API?: Fetcher
+  ALLOWED_ORIGINS?: string
+}
+
+const DEFAULT_ALLOWED_ORIGINS = [
+  'https://admin.webbios.dev',
+  'https://webbios.dev',
+  'https://docs.webbios.dev',
+  'https://wiki.webbios.dev',
+]
+
+export function resolveAllowedOrigin(origin: string | undefined, configuredOrigins?: string): string {
+  if (!origin) return ''
+  const allowlist = configuredOrigins
+    ? configuredOrigins.split(',').map((o) => o.trim()).filter(Boolean)
+    : DEFAULT_ALLOWED_ORIGINS
+
+  if (allowlist.includes(origin)) {
+    return origin
+  }
+
+  try {
+    const parsed = new URL(origin)
+    if (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
+    ) {
+      return origin
+    }
+  } catch {
+    return ''
+  }
+
+  return ''
 }
 
 const app = new Hono<{ Bindings: Bindings }>()
 
-app.use('*', cors())
+app.use(
+  '*',
+  cors({
+    origin: (origin, c) => resolveAllowedOrigin(origin, c.env?.ALLOWED_ORIGINS),
+    allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowHeaders: ['Content-Type', 'Authorization', 'X-Correlation-Id', 'Idempotency-Key'],
+    credentials: true,
+    maxAge: 600,
+  })
+)
 
 app.get('/', (c) => {
   return c.json({
@@ -21,44 +65,13 @@ app.get('/', (c) => {
   })
 })
 
-app.post('/seed', async (c) => {
-  try {
-    await seed(c.env)
-    return c.json({ success: true, message: 'Core Kernel database seeded successfully' })
-  } catch (err: any) {
-    return c.json({ success: false, error: err.message }, 500)
-  }
+// Runtime bootstrap endpoints are permanently disabled (fail-closed)
+app.post('/seed', (c) => {
+  return c.json({ success: false, error: 'Forbidden: Runtime bootstrap endpoints are disabled' }, 403)
 })
 
-import { getDb } from './db'
-import { wbUsers, wbRoles } from '@webbios/db/src/schema'
-import { eq } from 'drizzle-orm'
-import { hashPassword } from './utils/crypto'
-import { ulid } from 'ulid'
-
-app.post('/setup-owner', async (c) => {
-  try {
-    const db = getDb(c.env.DB)
-    const ownerRole = await db.select().from(wbRoles).where(eq(wbRoles.slug, 'owner')).limit(1)
-    if (ownerRole.length === 0) return c.json({ error: 'Owner role not found. Run /seed first.' }, 404)
-
-    const existingUser = await db.select().from(wbUsers).where(eq(wbUsers.email, 'admin@webbios.local')).limit(1)
-    if (existingUser.length > 0) return c.json({ error: 'Owner already exists' }, 400)
-
-    const pwdHash = await hashPassword('Admin@123')
-    await db.insert(wbUsers).values({
-      id: ulid(),
-      email: 'admin@webbios.local',
-      passwordHash: pwdHash,
-      firstName: 'System',
-      lastName: 'Admin',
-      roleId: ownerRole[0].id,
-      status: 'active',
-    })
-    return c.json({ success: true, message: 'Owner created: admin@webbios.local / Admin@123' })
-  } catch (err: any) {
-    return c.json({ success: false, error: err.message }, 500)
-  }
+app.post('/setup-owner', (c) => {
+  return c.json({ success: false, error: 'Forbidden: Runtime bootstrap endpoints are disabled' }, 403)
 })
 
 import authApp from './routes/admin/auth'
@@ -106,8 +119,8 @@ app.route('/v1/admin/cloudflare', cloudflareApp)
 app.route('/v1/admin/ai', aiApp)
 app.route('/v1/admin/chatbot', chatbotApp)
 
-// Gateway: Forward CRM requests to CRM Worker via Service Binding
-app.all('/v1/admin/crm/*', async (c) => {
+// Gateway: Forward CRM requests to CRM Worker via Service Binding (authenticated + RBAC)
+app.all('/v1/admin/crm/*', authMiddleware, checkPermission('apps:view'), async (c) => {
   const url = new URL(c.req.url);
   const crmPath = url.pathname.replace('/v1/admin/crm', '') || '/';
   const crmApi = c.env.CRM_API;
@@ -140,8 +153,8 @@ export default {
   async fetch(request: Request, env: Bindings, ctx: ExecutionContext) {
     const url = new URL(request.url);
     
-    // Route to API if hostname starts with api. or path starts with /v1/ or /setup-owner or /seed
-    if (url.hostname.startsWith('api.') || url.pathname.startsWith('/v1/') || url.pathname === '/seed' || url.pathname === '/setup-owner') {
+    // Route to API only if hostname starts with api. or path starts with /v1/ (runtime bootstrap routes are disabled)
+    if (url.hostname.startsWith('api.') || url.pathname.startsWith('/v1/')) {
       return app.fetch(request, env, ctx);
     }
 

@@ -2,6 +2,7 @@ import { Hono } from 'hono'
 import { getDb } from '../../db'
 import { wbAuditLogs, wbUsers, wbStats } from '@webbios/db/src/schema'
 import { authMiddleware } from '../../middlewares/auth'
+import { checkPermission } from '../../middlewares/rbac'
 import { eq, desc, and, gte, lte, like, or, count } from 'drizzle-orm'
 
 type Bindings = {
@@ -11,7 +12,7 @@ type Bindings = {
 
 const auditLogsApp = new Hono<{ Bindings: Bindings }>()
 
-auditLogsApp.use('*', authMiddleware)
+auditLogsApp.use('*', authMiddleware, checkPermission('audit:view'))
 
 auditLogsApp.get('/', async (c) => {
   const db = getDb(c.env.DB)

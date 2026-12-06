@@ -3,9 +3,10 @@ import { Env } from '../../bindings'
 import { getDb } from '../../db'
 import { wbSettings, wbRoles, wbRolePermissions, wbMenus, wbWebhooks, wbCronJobs } from '@webbios/db/src/schema'
 import { authMiddleware } from '../../middlewares/auth'
+import { checkPermission } from '../../middlewares/rbac'
 
 const backupApp = new Hono<{ Bindings: Env }>()
-backupApp.use('*', authMiddleware)
+backupApp.use('*', authMiddleware, checkPermission('settings:edit'))
 
 backupApp.get('/export', async (c) => {
   const db = getDb(c.env.DB)

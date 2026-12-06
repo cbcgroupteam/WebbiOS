@@ -61,11 +61,16 @@ authApp.post('/login', async (c) => {
   // 3. Update lastLoginAt
   await db.update(wbUsers).set({ lastLoginAt: new Date().toISOString() }).where(eq(wbUsers.id, user.id))
 
-  // 4. Generate JWT Access Token
-  const secret = c.env.JWT_SECRET || 'webbios-dev-secret-key'
-  
+  // 4. Fail-closed JWT secret check & session creation
+  const secret = c.env.JWT_SECRET
+  if (!secret || typeof secret !== 'string' || secret.trim().length === 0) {
+    return c.json({ error: 'Authentication service misconfigured' }, 500)
+  }
+
+  const sessionId = ulid()
   const payload = {
     sub: user.id,
+    sid: sessionId,
     role: user.roleSlug,
     exp: Math.floor(Date.now() / 1000) + 60 * 60 * 2, // 2 hours
   }
@@ -77,7 +82,7 @@ authApp.post('/login', async (c) => {
   expiresAt.setDate(expiresAt.getDate() + 30) // 30 days
 
   await db.insert(wbSessions).values({
-    id: ulid(),
+    id: sessionId,
     userId: user.id,
     refreshToken,
     userAgent: c.req.header('user-agent'),
@@ -146,13 +151,20 @@ authApp.post('/refresh-token', async (c) => {
     return c.json({ error: 'Account is deactivated or not found' }, 403)
   }
 
-  // 4. Token Rotation: Delete old session
+  // 4. Fail-closed JWT secret check before rotating session
+  const secret = c.env.JWT_SECRET
+  if (!secret || typeof secret !== 'string' || secret.trim().length === 0) {
+    return c.json({ error: 'Authentication service misconfigured' }, 500)
+  }
+
+  // Token Rotation: Delete old session
   await db.delete(wbSessions).where(eq(wbSessions.id, session.id))
 
-  // 5. Generate new tokens
-  const secret = c.env.JWT_SECRET || 'webbios-dev-secret-key'
+  // 5. Generate new tokens bound to rotated session ID
+  const newSessionId = ulid()
   const payload = {
     sub: user.id,
+    sid: newSessionId,
     role: user.roleSlug,
     exp: Math.floor(Date.now() / 1000) + 60 * 60 * 2, // 2 hours
   }
@@ -163,7 +175,7 @@ authApp.post('/refresh-token', async (c) => {
   expiresAt.setDate(expiresAt.getDate() + 30) // 30 days
 
   await db.insert(wbSessions).values({
-    id: ulid(),
+    id: newSessionId,
     userId: user.id,
     refreshToken: newRefreshToken,
     userAgent: c.req.header('user-agent'),
