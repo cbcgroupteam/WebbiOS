@@ -129,6 +129,7 @@ test('Core authMiddleware: fail-closed on missing JWT_SECRET, invalid/expired JW
   const pastExp = Math.floor(Date.now() / 1000) - 60
 
   const validToken = await sign({ sub: 'u_active', sid: 'sess_1', role: 'staff', exp: futureExp }, TEST_SECRET)
+  const noSidToken = await sign({ sub: 'u_active', role: 'staff', exp: futureExp }, TEST_SECRET)
   const wrongSigToken = await sign({ sub: 'u_active', sid: 'sess_1', role: 'owner', exp: futureExp }, 'wrong-secret-key')
   const expiredToken = await sign({ sub: 'u_active', sid: 'sess_1', role: 'staff', exp: pastExp }, TEST_SECRET)
 
@@ -190,6 +191,15 @@ test('Core authMiddleware: fail-closed on missing JWT_SECRET, invalid/expired JW
     { DB: revokedSessionDb, JWT_SECRET: TEST_SECRET }
   )
   assert.equal(resRevoked.status, 401)
+
+  // Missing sid (legacy token without session binding) -> 401 even when user has active sessions (SEC-R2A-02)
+  const resNoSid = await testApp.fetch(
+    new Request('https://api.webbios.dev/protected', {
+      headers: { Authorization: `Bearer ${noSidToken}` },
+    }),
+    { DB: activeDb, JWT_SECRET: TEST_SECRET }
+  )
+  assert.equal(resNoSid.status, 401)
 
   // Valid token + active user + active session -> 200
   const resOk = await testApp.fetch(
@@ -367,10 +377,15 @@ test('Media upload & public serving: strict folder/MIME/size validation, blocks 
   assert.equal(isValidPublicMediaKey('private', 'secret.pdf'), false)
   assert.equal(isValidPublicMediaKey('Uploads', '../secret.txt'), false)
 
-  // Public media route: reserved prefix -> 403, unregistered key -> 404, registered pdf -> attachment + nosniff + CSP
+  // Public media route (SEC-R2A-03):
+  // - reserved prefix -> 403
+  // - unregistered key -> 404
+  // - registered wb_media under Uploads/ without explicit public authorization -> 403 (deny-by-default)
+  // - registered wb_media under Public/ -> 200 with revocable Cache-Control (max-age=300), nosniff, CSP, attachment
+  // - registered wb_media referenced by site.logo -> 200 with revocable Cache-Control
   const mockStorage = {
     async get(key: string) {
-      if (key === 'Uploads/doc.pdf') {
+      if (key === 'Public/doc.pdf') {
         return {
           body: new ReadableStream(),
           httpEtag: '"etag-1"',
@@ -379,13 +394,33 @@ test('Media upload & public serving: strict folder/MIME/size validation, blocks 
           },
         }
       }
+      if (key === 'Uploads/logo.png') {
+        return {
+          body: new ReadableStream(),
+          httpEtag: '"etag-logo"',
+          writeHttpMetadata(h: Headers) {
+            h.set('content-type', 'image/png')
+          },
+        }
+      }
       return null
     },
   }
   const db = createMockD1({
     onQuery(sql, params) {
-      if (sql.includes('wb_media') && params.includes('Uploads/doc.pdf')) {
-        return [{ id: 'm_1', filename: 'doc.pdf', mimeType: 'application/pdf' }]
+      if (sql.includes('wb_media')) {
+        if (params.includes('Public/doc.pdf')) {
+          return [{ id: 'm_1', filename: 'doc.pdf', mimeType: 'application/pdf' }]
+        }
+        if (params.includes('Uploads/internal-note.pdf')) {
+          return [{ id: 'm_2', filename: 'internal-note.pdf', mimeType: 'application/pdf' }]
+        }
+        if (params.includes('Uploads/logo.png')) {
+          return [{ id: 'm_3', filename: 'logo.png', mimeType: 'image/png' }]
+        }
+      }
+      if (sql.includes('wb_settings')) {
+        return [{ value: '"/Uploads/logo.png"' }]
       }
       return []
     },
@@ -397,13 +432,21 @@ test('Media upload & public serving: strict folder/MIME/size validation, blocks 
   })
   assert.equal(resReserved.status, 403)
 
-  const resUnregistered = await publicApp.fetch(new Request('https://api.webbios.dev/Uploads/untracked.png'), {
+  const resUnregistered = await publicApp.fetch(new Request('https://api.webbios.dev/Public/untracked.png'), {
     DB: db,
     STORAGE: mockStorage,
   })
   assert.equal(resUnregistered.status, 404)
 
-  const resPdf = await publicApp.fetch(new Request('https://api.webbios.dev/Uploads/doc.pdf'), {
+  // Registered in wb_media under Uploads/ but NOT confirmed public -> 403 deny-by-default
+  const resUnconfirmedPrivate = await publicApp.fetch(new Request('https://api.webbios.dev/Uploads/internal-note.pdf'), {
+    DB: db,
+    STORAGE: mockStorage,
+  })
+  assert.equal(resUnconfirmedPrivate.status, 403)
+
+  // Registered in wb_media under Public/ -> 200 with short revocable cache + security headers
+  const resPdf = await publicApp.fetch(new Request('https://api.webbios.dev/Public/doc.pdf'), {
     DB: db,
     STORAGE: mockStorage,
   })
@@ -411,6 +454,15 @@ test('Media upload & public serving: strict folder/MIME/size validation, blocks 
   assert.equal(resPdf.headers.get('X-Content-Type-Options'), 'nosniff')
   assert.ok(resPdf.headers.get('Content-Security-Policy')?.includes('sandbox'))
   assert.ok(resPdf.headers.get('Content-Disposition')?.includes('attachment'))
+  assert.equal(resPdf.headers.get('Cache-Control'), 'public, max-age=300, must-revalidate')
+
+  // Registered in wb_media and referenced by site.logo -> 200 with short revocable cache
+  const resLogo = await publicApp.fetch(new Request('https://api.webbios.dev/Uploads/logo.png'), {
+    DB: db,
+    STORAGE: mockStorage,
+  })
+  assert.equal(resLogo.status, 200)
+  assert.equal(resLogo.headers.get('Cache-Control'), 'public, max-age=300, must-revalidate')
 })
 
 test('Regression: login/refresh fail-closed without JWT_SECRET & work with valid secret; public wiki-data/wiki-resolve intact', async () => {

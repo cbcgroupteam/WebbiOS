@@ -318,7 +318,7 @@ aiApp.put('/models/:id/default', checkPermission('settings:edit'), zValidator('j
 // AI Kernel Operations
 // ============================================================
 
-aiApp.post('/chat', zValidator('json', ChatSchema), async (c) => {
+aiApp.post('/chat', checkPermission('dashboard:view'), zValidator('json', ChatSchema), async (c) => {
   try {
     const aiService = getAiService(c.env);
     const { modelConfigId, messages, options } = c.req.valid('json');
@@ -331,7 +331,7 @@ aiApp.post('/chat', zValidator('json', ChatSchema), async (c) => {
   }
 });
 
-aiApp.post('/chat/stream', zValidator('json', ChatSchema), async (c) => {
+aiApp.post('/chat/stream', checkPermission('dashboard:view'), zValidator('json', ChatSchema), async (c) => {
   try {
     const aiService = getAiService(c.env);
     const { modelConfigId, messages, options } = c.req.valid('json');
@@ -351,7 +351,7 @@ aiApp.post('/chat/stream', zValidator('json', ChatSchema), async (c) => {
   }
 });
 
-aiApp.post('/embed', zValidator('json', EmbedSchema), async (c) => {
+aiApp.post('/embed', checkPermission('dashboard:view'), zValidator('json', EmbedSchema), async (c) => {
   try {
     const aiService = getAiService(c.env);
     const { texts } = c.req.valid('json');

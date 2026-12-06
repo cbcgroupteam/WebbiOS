@@ -83,11 +83,19 @@ export async function authMiddleware(c: Context, next: Next) {
   }
 
   const nowSec = Math.floor(Date.now() / 1000)
-  if (!payload || typeof payload.sub !== 'string' || !payload.sub || typeof payload.exp !== 'number' || payload.exp <= nowSec) {
-    return c.json({ error: 'Unauthorized: Invalid or expired token' }, 401)
+  if (
+    !payload ||
+    typeof payload.sub !== 'string' ||
+    !payload.sub ||
+    typeof payload.sid !== 'string' ||
+    !payload.sid.trim() ||
+    typeof payload.exp !== 'number' ||
+    payload.exp <= nowSec
+  ) {
+    return c.json({ error: 'Unauthorized: Invalid, expired, or session-unbound token' }, 401)
   }
 
-  // 3. Verify active user & non-revoked session in Core D1
+  // 3. Verify active user & exact non-revoked session (sid) in Core D1 (no fallback to arbitrary session)
   if (!c.env?.DB) {
     return c.json({ error: 'Authentication service misconfigured' }, 500)
   }
@@ -111,33 +119,20 @@ export async function authMiddleware(c: Context, next: Next) {
     }
 
     const nowIso = new Date().toISOString()
-    if (typeof payload.sid === 'string' && payload.sid.length > 0) {
-      const sessionRecords = await db
-        .select({ id: wbSessions.id })
-        .from(wbSessions)
-        .where(
-          and(
-            eq(wbSessions.id, payload.sid),
-            eq(wbSessions.userId, user.id),
-            gt(wbSessions.expiresAt, nowIso)
-          )
+    const sessionRecords = await db
+      .select({ id: wbSessions.id })
+      .from(wbSessions)
+      .where(
+        and(
+          eq(wbSessions.id, payload.sid),
+          eq(wbSessions.userId, user.id),
+          gt(wbSessions.expiresAt, nowIso)
         )
-        .limit(1)
+      )
+      .limit(1)
 
-      if (sessionRecords.length === 0) {
-        return c.json({ error: 'Unauthorized: Session revoked or expired' }, 401)
-      }
-    } else {
-      // Legacy JWT without sid: require at least one active non-expired session for the user
-      const activeSessions = await db
-        .select({ id: wbSessions.id })
-        .from(wbSessions)
-        .where(and(eq(wbSessions.userId, user.id), gt(wbSessions.expiresAt, nowIso)))
-        .limit(1)
-
-      if (activeSessions.length === 0) {
-        return c.json({ error: 'Unauthorized: No active session' }, 401)
-      }
+    if (sessionRecords.length === 0) {
+      return c.json({ error: 'Unauthorized: Session revoked or expired' }, 401)
     }
 
     c.set('user', {

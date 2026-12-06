@@ -139,7 +139,7 @@ settingsApp.get('/wiki-deploy-status/:jobId', checkPermission('settings:view'), 
   }
 });
 // Get system languages
-settingsApp.get('/languages', async (c) => {
+settingsApp.get('/languages', checkPermission('dashboard:view'), async (c) => {
   const db = getDb(c.env.DB)
   
   try {

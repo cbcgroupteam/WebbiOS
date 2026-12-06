@@ -22,6 +22,13 @@ menusApp.get('/', async (c) => {
     return c.json({ error: 'Unauthorized' }, 401)
   }
 
+  if (user.authType === 'api_key' || user.role === 'api_client') {
+    const scopes = Array.isArray(user.scopes) ? user.scopes : []
+    if (!scopes.includes('menus:view') && !scopes.includes('*')) {
+      return c.json({ error: 'Forbidden: Insufficient API key scope' }, 403)
+    }
+  }
+
   // 1. Fetch user's roleId from the database
   const dbUserRecords = await db.select({ roleId: wbUsers.roleId })
     .from(wbUsers)

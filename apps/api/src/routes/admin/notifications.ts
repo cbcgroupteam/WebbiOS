@@ -1,7 +1,7 @@
 import { Hono } from 'hono'
 import { getDb } from '../../db'
 import { wbNotifications } from '@webbios/db/src/schema'
-import { eq, desc, or, isNull } from 'drizzle-orm'
+import { and, eq, desc, or, isNull } from 'drizzle-orm'
 import { authMiddleware } from '../../middlewares/auth'
 
 type Bindings = {
@@ -51,7 +51,13 @@ notificationsApp.patch('/:id/read', async (c) => {
     await db.update(wbNotifications)
       .set({ isRead: true })
       .where(
-        eq(wbNotifications.id, notifId)
+        and(
+          eq(wbNotifications.id, notifId),
+          or(
+            eq(wbNotifications.userId, user.sub),
+            isNull(wbNotifications.userId)
+          )
+        )
       )
 
     return c.json({ success: true })

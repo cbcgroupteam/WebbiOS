@@ -33,13 +33,19 @@ function validateRemoteAppTarget(appSlug, workerUrl, moduleName, options = {}) {
     return { ok: false, error: 'Unsupported remote URL protocol' };
   }
   const origin = parsed.origin;
-  const allowlist = options.allowedOrigins || [];
+  const allowlist = (options.allowedOrigins || [])
+    .map((entry) => {
+      try {
+        return new URL(entry).origin;
+      } catch {
+        return '';
+      }
+    })
+    .filter(Boolean);
   const isSameOrigin = Boolean(options.currentOrigin && origin === options.currentOrigin);
   const isExplicitlyAllowed = allowlist.includes(origin);
-  const isTrustedFirstPartyHost =
-    parsed.hostname.endsWith('.webbios.dev') ||
-    (parsed.hostname.endsWith('.pages.dev') && parsed.hostname.startsWith('wb-app-'));
-  if (!isSameOrigin && !isExplicitlyAllowed && !isTrustedFirstPartyHost && !(options.allowDevLocalhost && isLocalhost)) {
+  const isAllowedDevLocalhost = Boolean(options.allowDevLocalhost && isLocalhost);
+  if (!isSameOrigin && !isExplicitlyAllowed && !isAllowedDevLocalhost) {
     return { ok: false, error: `Untrusted remote origin blocked: ${origin}` };
   }
   const normalizedPath = parsed.pathname.replace(/\/+$/, '');
@@ -63,23 +69,41 @@ test('InternalChatWidget: iframe URL never includes JWT token query parameter', 
   assert.equal(src.includes('buildInternalChatIframeUrl'), true);
 });
 
-test('RemoteAppLoader: enforces MFE origin, protocol, slug, and module trust boundary', () => {
-  assert.equal(validateRemoteAppTarget('crm', 'https://wb-app-crm.pages.dev', './App').ok, true);
-  assert.equal(validateRemoteAppTarget('wiki', 'https://wiki.webbios.dev', './App').ok, true);
+test('RemoteAppLoader (SEC-R2A-01): strict origin allowlist only (no prefix/suffix/wildcard hostname trust) and redirect check', () => {
+  // Explicit allowlist & same-origin allowed
   assert.equal(
-    validateRemoteAppTarget('custom', 'https://apps.example.com', './App', {
-      allowedOrigins: ['https://apps.example.com'],
+    validateRemoteAppTarget('crm', 'https://wb-app-crm.pages.dev', './App', {
+      allowedOrigins: ['https://wb-app-crm.pages.dev'],
+    }).ok,
+    true
+  );
+  assert.equal(
+    validateRemoteAppTarget('wiki', 'https://admin.webbios.dev/mfe/wiki', './App', {
+      currentOrigin: 'https://admin.webbios.dev',
     }).ok,
     true
   );
 
-  // Blocked cases
+  // Prefix/suffix wildcard hosts MUST be blocked when not explicitly allowlisted
+  assert.equal(validateRemoteAppTarget('crm', 'https://wb-app-crm.pages.dev', './App').ok, false);
+  assert.equal(validateRemoteAppTarget('crm', 'https://wb-app-attacker.pages.dev', './App').ok, false);
+  assert.equal(validateRemoteAppTarget('wiki', 'https://sub.webbios.dev', './App').ok, false);
   assert.equal(validateRemoteAppTarget('crm', 'https://evil.example.com', './App').ok, false);
   assert.equal(validateRemoteAppTarget('crm', 'http://wb-app-crm.pages.dev', './App').ok, false);
   assert.equal(validateRemoteAppTarget('crm', 'javascript:alert(1)', './App').ok, false);
   assert.equal(validateRemoteAppTarget('crm', 'https://user:pass@wb-app-crm.pages.dev', './App').ok, false);
-  assert.equal(validateRemoteAppTarget('crm', 'https://wb-app-crm.pages.dev', './../Evil').ok, false);
-  assert.equal(validateRemoteAppTarget('CRM_BAD!', 'https://wb-app-crm.pages.dev', './App').ok, false);
+  assert.equal(
+    validateRemoteAppTarget('crm', 'https://wb-app-crm.pages.dev', './../Evil', {
+      allowedOrigins: ['https://wb-app-crm.pages.dev'],
+    }).ok,
+    false
+  );
+  assert.equal(
+    validateRemoteAppTarget('CRM_BAD!', 'https://wb-app-crm.pages.dev', './App', {
+      allowedOrigins: ['https://wb-app-crm.pages.dev'],
+    }).ok,
+    false
+  );
   assert.equal(
     validateRemoteAppTarget('crm', 'http://localhost:5174', './App', { allowDevLocalhost: false }).ok,
     false
@@ -91,6 +115,10 @@ test('RemoteAppLoader: enforces MFE origin, protocol, slug, and module trust bou
 
   const src = readFileSync(resolve('apps/dashboard/src/components/RemoteAppLoader.tsx'), 'utf8');
   assert.equal(src.includes('validateRemoteAppTarget'), true);
+  assert.equal(src.includes(".endsWith('.webbios.dev')"), false, 'Must not trust suffix hostname');
+  assert.equal(src.includes(".endsWith('.pages.dev')"), false, 'Must not trust pages.dev prefix/suffix');
+  assert.equal(src.includes("mode: 'no-cors'"), false, 'Must not use opaque no-cors probe');
+  assert.equal(src.includes("redirect: 'manual'"), true, 'Must check redirects explicitly');
 });
 
 test('App ProtectedRoute: fail-closed when user is null or lacks requiredPermission', () => {

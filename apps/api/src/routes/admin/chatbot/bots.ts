@@ -38,7 +38,7 @@ const UpdateBotSchema = CreateBotSchema.partial().extend({
   isActive: z.boolean().optional(),
 });
 
-botsApp.get('/', async (c) => {
+botsApp.get('/', checkPermission('dashboard:view'), async (c) => {
   try {
     const service = getService(c.env);
     const profiles = await service.listProfiles();

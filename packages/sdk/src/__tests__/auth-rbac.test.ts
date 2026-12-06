@@ -137,3 +137,78 @@ test('SDK authMiddleware & checkPermission: enforces API key scopes/expiry and D
   );
   assert.equal(resRealOwner.status, 200);
 });
+
+test('SDK authMiddleware (SEC-R2A-04): authoritative D1 lookup enforces immediate revocation, expiry, scope change & storage failure (ignores stale KV)', async () => {
+  const app = new Hono<{ Bindings: any }>();
+  app.get('/admin', authMiddleware, checkPermission('apps:manage'), (c) => c.json({ ok: true }));
+
+  const key = 'wb_sk_dynamic_revocation_test';
+  const keyHash = await sha256(key);
+
+  // Stale KV cache claiming key still has full wildcard scope (must be ignored by authoritative D1 lookup)
+  const staleKv = {
+    async get() {
+      return JSON.stringify({ id: 'k_dyn', scopes: ['*'], expires_at: null });
+    },
+    async put() {},
+  };
+
+  let keyState: { status: 'active' | 'revoked'; scopes: string[]; expires_at: string | null } = {
+    status: 'active',
+    scopes: ['apps:manage'],
+    expires_at: null,
+  };
+
+  const dynamicDb = createSdkMockDb((sql, params) => {
+    if (sql.includes('wb_api_keys') && params[0] === keyHash) {
+      if (keyState.status !== 'active') return null;
+      return { id: 'k_dyn', scopes: JSON.stringify(keyState.scopes), expires_at: keyState.expires_at };
+    }
+    return null;
+  });
+
+  // 1. Active with apps:manage -> 200
+  const res1 = await app.fetch(
+    new Request('https://app.internal/admin', { headers: { Authorization: `Bearer ${key}` } }),
+    { DB: dynamicDb, CACHE_KV: staleKv, JWT_SECRET: TEST_SECRET }
+  );
+  assert.equal(res1.status, 200);
+
+  // 2. Scope downgraded in D1 (despite stale KV wildcard) -> immediate 403
+  keyState.scopes = ['media:view'];
+  const res2 = await app.fetch(
+    new Request('https://app.internal/admin', { headers: { Authorization: `Bearer ${key}` } }),
+    { DB: dynamicDb, CACHE_KV: staleKv, JWT_SECRET: TEST_SECRET }
+  );
+  assert.equal(res2.status, 403);
+
+  // 3. Key expired in D1 -> immediate 401
+  keyState.scopes = ['apps:manage'];
+  keyState.expires_at = '2020-01-01T00:00:00.000Z';
+  const res3 = await app.fetch(
+    new Request('https://app.internal/admin', { headers: { Authorization: `Bearer ${key}` } }),
+    { DB: dynamicDb, CACHE_KV: staleKv, JWT_SECRET: TEST_SECRET }
+  );
+  assert.equal(res3.status, 401);
+
+  // 4. Key revoked in D1 -> immediate 401
+  keyState.expires_at = null;
+  keyState.status = 'revoked';
+  const res4 = await app.fetch(
+    new Request('https://app.internal/admin', { headers: { Authorization: `Bearer ${key}` } }),
+    { DB: dynamicDb, CACHE_KV: staleKv, JWT_SECRET: TEST_SECRET }
+  );
+  assert.equal(res4.status, 401);
+
+  // 5. D1 storage failure -> fail-closed 500
+  const failingDb = {
+    prepare() {
+      throw new Error('D1 connection lost');
+    },
+  };
+  const res5 = await app.fetch(
+    new Request('https://app.internal/admin', { headers: { Authorization: `Bearer ${key}` } }),
+    { DB: failingDb, CACHE_KV: staleKv, JWT_SECRET: TEST_SECRET }
+  );
+  assert.equal(res5.status, 500);
+});

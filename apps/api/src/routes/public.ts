@@ -26,6 +26,38 @@ const SAFE_INLINE_MEDIA_TYPES = new Set([
   'audio/wav',
 ])
 
+const PUBLIC_ASSET_FOLDERS = new Set(['public'])
+
+const PUBLIC_MEDIA_SETTING_KEYS = ['site.logo', 'site.favicon']
+
+function normalizeMediaSettingPath(raw: unknown): string {
+  if (typeof raw !== 'string') return ''
+  let val = raw.trim()
+  if (val.startsWith('"') && val.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(val)
+      if (typeof parsed === 'string') val = parsed.trim()
+    } catch {
+      // keep raw
+    }
+  }
+  return val.replace(/^\/+/, '')
+}
+
+export function isExplicitlyPublicMedia(
+  folder: string,
+  objectKey: string,
+  publicSettingValues: string[]
+): boolean {
+  if (PUBLIC_ASSET_FOLDERS.has(folder.toLowerCase())) {
+    return true
+  }
+  return publicSettingValues.some((v) => {
+    const normalized = normalizeMediaSettingPath(v)
+    return normalized.length > 0 && normalized === objectKey
+  })
+}
+
 export function isValidPublicMediaKey(folder: string, file: string): boolean {
   if (!/^[a-zA-Z0-9_-]{1,64}$/.test(folder)) return false
   if (RESERVED_PUBLIC_FOLDERS.has(folder.toLowerCase())) return false
@@ -187,7 +219,7 @@ publicApp.get('/wiki-data', async (c) => {
   }
 });
 
-// Serve registered public media files from R2 (fail-closed against arbitrary/private/platform keys)
+// Serve ONLY explicitly public-authorized media files from R2 (deny-by-default for unconfirmed wb_media records)
 publicApp.get('/:folder/:file', async (c) => {
   const folder = c.req.param('folder')
   const file = c.req.param('file')
@@ -199,7 +231,7 @@ publicApp.get('/:folder/:file', async (c) => {
   const objectKey = `${folder}/${file}`
 
   try {
-    // Verify the requested key is an explicitly registered media file in wb_media
+    // 1. Verify the requested key is an existing non-folder record in wb_media
     const db = getDb(c.env.DB)
     const mediaRows = await db
       .select({
@@ -213,6 +245,21 @@ publicApp.get('/:folder/:file', async (c) => {
 
     if (mediaRows.length === 0) {
       return c.text('Not Found', 404)
+    }
+
+    // 2. Deny-by-default authorization: wb_media has no visibility column yet, so only serve
+    //    files in the explicit Public/ folder or explicitly referenced by public site settings.
+    const settingRows = await db
+      .select({ value: wbSettings.value })
+      .from(wbSettings)
+      .where(inArray(wbSettings.key, PUBLIC_MEDIA_SETTING_KEYS))
+
+    const publicSettingValues = settingRows
+      .map((r) => (typeof r.value === 'string' ? r.value : ''))
+      .filter(Boolean)
+
+    if (!isExplicitlyPublicMedia(folder, objectKey, publicSettingValues)) {
+      return c.text('Forbidden', 403)
     }
 
     const media = mediaRows[0]
@@ -237,7 +284,8 @@ publicApp.get('/:folder/:file', async (c) => {
       headers.set('Content-Type', effectiveMime)
     }
 
-    headers.set('Cache-Control', 'public, max-age=31536000, immutable')
+    // Short revocable cache window instead of 1-year immutable caching
+    headers.set('Cache-Control', 'public, max-age=300, must-revalidate')
 
     return new Response(object.body, { headers })
   } catch {

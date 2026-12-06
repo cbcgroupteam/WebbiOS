@@ -51,14 +51,22 @@ export function validateRemoteAppTarget(
   }
 
   const origin = parsed.origin;
-  const allowlist = options.allowedOrigins || [];
+  const allowlist = (options.allowedOrigins || [])
+    .map((entry) => {
+      try {
+        return new URL(entry).origin;
+      } catch {
+        return '';
+      }
+    })
+    .filter(Boolean);
+
   const isSameOrigin = Boolean(options.currentOrigin && origin === options.currentOrigin);
   const isExplicitlyAllowed = allowlist.includes(origin);
-  const isTrustedFirstPartyHost =
-    parsed.hostname.endsWith('.webbios.dev') ||
-    (parsed.hostname.endsWith('.pages.dev') && parsed.hostname.startsWith('wb-app-'));
+  const isAllowedDevLocalhost = Boolean(options.allowDevLocalhost && isLocalhost);
 
-  if (!isSameOrigin && !isExplicitlyAllowed && !isTrustedFirstPartyHost && !(options.allowDevLocalhost && isLocalhost)) {
+  // Strict origin allowlist only: never trust prefix/suffix hostname patterns or wildcards.
+  if (!isSameOrigin && !isExplicitlyAllowed && !isAllowedDevLocalhost) {
     return { ok: false, error: `Untrusted remote origin blocked: ${origin}` };
   }
 
@@ -79,7 +87,8 @@ export default function RemoteAppLoader({ appSlug, workerUrl, moduleName }: Remo
       setError(null);
       setErrorType('unknown');
 
-      const configuredOrigins = String((import.meta as any).env?.VITE_ALLOWED_MFE_ORIGINS || '')
+      const viteEnv = import.meta.env as Record<string, string | boolean | undefined>;
+      const configuredOrigins = String(viteEnv?.VITE_ALLOWED_MFE_ORIGINS || '')
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean);
@@ -87,7 +96,7 @@ export default function RemoteAppLoader({ appSlug, workerUrl, moduleName }: Remo
       const validation = validateRemoteAppTarget(appSlug, workerUrl, moduleName, {
         currentOrigin: typeof window !== 'undefined' ? window.location.origin : undefined,
         allowedOrigins: configuredOrigins,
-        allowDevLocalhost: Boolean((import.meta as any).env?.DEV),
+        allowDevLocalhost: Boolean(viteEnv?.DEV),
       });
 
       if (!validation.ok) {
@@ -98,13 +107,19 @@ export default function RemoteAppLoader({ appSlug, workerUrl, moduleName }: Remo
       const remoteName = `webbios${appSlug.charAt(0).toUpperCase() + appSlug.slice(1)}`;
       const url = `${validation.normalizedBaseUrl}/assets/remoteEntry.js?t=${Date.now()}`;
       
-      // Step 1: Check if the remote entry URL is accessible
+      // Step 1: Check if the remote entry URL is accessible without following redirects
       try {
-        await fetch(url, { method: 'HEAD', mode: 'no-cors' });
-        // no-cors mode won't give us status, but if it throws, the URL is unreachable
-      } catch (fetchErr) {
+        const probeRes = await fetch(url, { method: 'HEAD', redirect: 'manual' });
+        if (probeRes.type === 'opaqueredirect' || (probeRes.status >= 300 && probeRes.status < 400)) {
+          setErrorType('network');
+          throw new Error('Remote application entry redirect blocked');
+        }
+      } catch (fetchErr: unknown) {
         setErrorType('network');
-        throw new Error(t('common.appLoader.networkError', { url: workerUrl }));
+        if (fetchErr instanceof Error && fetchErr.message === 'Remote application entry redirect blocked') {
+          throw fetchErr;
+        }
+        throw new Error(t('common.appLoader.networkError', { url: workerUrl }), { cause: fetchErr });
       }
       
       // Step 2: Register the dynamic remote
