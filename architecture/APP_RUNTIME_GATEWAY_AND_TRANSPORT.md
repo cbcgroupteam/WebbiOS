@@ -1,7 +1,8 @@
 # WebbiOS App Runtime, Gateway & Transport Specification
 
-> **STATUS: `v1.0.0 — OFFICIAL — EFFECTIVE` (Effective `05/12/2026`)**
-> Technical specification **`v1.0.0`** — officially effective Target Architecture specification. The default candidate transport (**Authenticated HTTPS to per-App Worker Custom Domains**) remains **`TARGET / PENDING POC`** and has not yet been runtime-verified on Cloudflare Free and Paid profiles.
+> **STATUS: `v1.1.0 — OFFICIAL — EFFECTIVE` (Effective `06/12/2026`)**
+> Technical specification **`v1.1.0`** — officially effective Target Architecture specification (superseding `v1.0.0` preserved at `main` commit `f6e87a5ff318e98adc673ee534510a2f3bb41325`, `05/12/2026`).
+> The default candidate transport (**Authenticated HTTPS to per-App Worker Custom Domains**) remains **`TARGET / PENDING POC`** and has not yet been runtime-verified on Cloudflare Free and Paid profiles.
 
 ---
 
@@ -49,8 +50,9 @@
 
 ---
 
-## 4. Generic Backend API Gateway
+## 4. Generic Backend API Gateway (`Single API Entry Point`)
 
+- **Single API Entry Point per Instance:** Each WebbiOS instance exposes **one official API hostname** (e.g., `api.example.com`) served by the Core API Gateway for both Core and installed Apps. Themes, Dashboard, and external/mobile clients call only this official hostname; per-App Worker technical hostnames are internal gateway targets and **never** client-facing API endpoints.
 - **Uniform Route Pattern:** Core exposes a registry-driven gateway (illustrative pattern: `/v1/apps/:slug/*` for authenticated admin/user APIs and an explicitly separated public allowlist `/v1/public/apps/:slug/*` for declared public endpoints).
 - **Mandatory Gateway Pipeline:**
   1. Resolve `slug` in Local Installation Registry; reject (`404`/`503`) if not installed or not `active`.

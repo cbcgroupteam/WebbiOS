@@ -1,7 +1,8 @@
 # WebbiOS Core Update & Ecosystem Lifecycle Specification
 
-> **STATUS: `v1.0.0 — OFFICIAL — EFFECTIVE` (Effective `05/12/2026`)**
-> Technical specification **`v1.0.0`** — officially effective Target Architecture specification. Defines target independent release lifecycles for Core, Apps, and Themes, plus safe Core update and rollback architecture; does not claim current codebase compliance.
+> **STATUS: `v1.1.0 — OFFICIAL — EFFECTIVE` (Effective `06/12/2026`)**
+> Technical specification **`v1.1.0`** — officially effective Target Architecture specification (superseding `v1.0.0` preserved at `main` commit `f6e87a5ff318e98adc673ee534510a2f3bb41325`, `05/12/2026`).
+> Defines target independent release lifecycles, Version Integrity (`SemVer 2.0.0`), rapid first-party delivery safeguards, and safe Core update/rollback architecture; does not claim current codebase compliance or implemented Version Integrity tooling.
 
 ---
 
@@ -15,6 +16,24 @@ A foundational goal of WebbiOS is decoupling the release cadences of its four la
 | **Apps** | Signed Immutable App Release Descriptor (`<slug>@vX.Y.Z`) | Installing, updating, disabling, uninstalling, or rolling back an App **never rebuilds or redeploys Core**. |
 | **Themes** | Theme Descriptor + Independent Frontend Deployment (e.g., Cloudflare Pages) | Updating a Theme deploys independently and interacts with Core/Apps solely via versioned APIs. |
 | **Control Plane** (Optional) | Release Catalog & Distribution Service | Operates out-of-band; Control Plane unavailability blocks only new release discovery/distribution, never active instance business traffic. |
+
+### 1.1. Version Integrity Standard (`SemVer 2.0.0` — Target Spec, Tooling Not Yet Implemented)
+Applies uniformly to Core, every App, every Theme, and any independently released package:
+1. **SemVer 2.0.0 Rules:**
+   - **`PATCH`:** Backward-compatible bug fixes.
+   - **`MINOR`:** Backward-compatible additions; resets `PATCH = 0`.
+   - **`MAJOR`:** Breaking contract changes; resets `MINOR = 0, PATCH = 0` and requires explicit maintainer approval.
+   - **Prohibitions:** No arbitrary or per-commit version bumps; no reuse or overwrite of already-published releases.
+2. **Single Source of Truth (SSOT) & Metadata Sync:** Each artifact maintains one authoritative version in its Layer 1 source manifest; package metadata (`package.json`, etc.) synchronizes from that SSOT where applicable *(specification only; no tooling changes are implemented in this revision)*.
+3. **Changelog & Release Notes:** Maintain `CHANGELOG.md` following **Keep a Changelog** (`Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`, `Security` — include only non-empty sections); release notes are generated from the changelog.
+4. **End-to-End Artifact Traceability:** `commit` ↔ `Git tag` (maintainer-approved) ↔ `build metadata` ↔ `SHA-256 digest` ↔ `Signed Release Descriptor` (Layer 2A) ↔ `Control Plane Registry` ↔ `observed installed version` must align for the exact same artifact.
+5. **Three Distinct Version States:** **Development** (source), **Published** (latest registry release), and **Installed** (observed runtime) may legitimately differ — **never display fabricated/hardcoded fallback versions**. Fail closed on mismatch or duplicate publish; keep artifacts immutable and promote channels without rebuilding.
+6. **Version Skip Rule:** Skipping intermediate versions during an update is permitted **only** when declared `compatibility` ranges and ordered `migrations` allow it. Audit existing publish and update flows before considering rewrites.
+
+### 1.2. Rapid First-Party App/Theme Iteration & Automated Safety
+- **Rapid Delivery Loop:** First-party Apps and Themes follow a lightweight iteration cycle: `build/package → publish to Control Plane → install/update via Manager → maintainer trial → fix and publish next version`.
+- **Risk-Proportional Safeguards:** A dedicated separate staging environment is **not** mandatory by default for low-risk changes (especially on instances without live customer data) when protected by **Automated Safety** — automated essential checks (build, manifest validation, compatibility, integrity digests, permission diff, migration checks), readiness/smoke probes, compatible rollback, and non-destructive data retention/recovery.
+- **High-Risk & Live-Data Isolation:** Changes touching live customer data, security, schema/data contracts, Core kernel, or breaking contracts require proportional isolated testing prior to rollout. Publishing, tagging, releasing, deploying, and migrating remain explicit maintainer-approved actions; no automatic promotion to `stable`.
 
 ---
 
@@ -77,10 +96,11 @@ WebbiOS strictly separates **Release**, **Installation**, and **Operation/Job** 
 
 ---
 
-## 4. Theme Lifecycle & Conditional Legacy Retirement
+## 4. Theme Lifecycle, Website-First Cleanup & Legacy Retirement
 
 1. **Minimal Theme Manager:** Core tracks Theme inventory (slug, framework, version, mapped domain, deployment reference, operational status) without embedding a visual page builder or returning mock success responses.
-2. **Independent Theme Deployment:** Themes deploy independently (e.g., Cloudflare Pages) and consume versioned Core/App APIs.
-3. **Separation of Hosting Continuity vs Legacy Source Retirement:**
-   - **Website Hosting Preservation / Migration:** Any active website currently relying on legacy storefront components must retain full content, URLs, SEO, assets, and DNS rollback continuity; migrating hosting requires explicit approval and continuity verification.
-   - **Legacy Source Code Retirement (Separate Later Phase):** Removing `apps/storefront-engine`, `packages/storefront-ui`, `/v1/storefront/config`, and legacy Dashboard Theme Builder routes from the repository occurs only in a dedicated later retirement phase after a complete dependency audit, verified non-use / migrated hosting acceptance, and explicit maintainer deletion approval.
+2. **Independent Theme Deployment:** Themes deploy independently (framework selected after survey rather than upfront lock-in) and consume versioned Core/App APIs through the instance's Single API Entry Point.
+3. **Separation of Website Independence, Source Cleanup & Legacy Infrastructure Retirement:**
+   - **Website Independence First (`Design Freeze — Content Evolution — Architecture Migration`):** Active websites relying on legacy storefront components must be migrated to independent frontends preserving visual design, layout, branding, responsiveness, interactions, and URLs (no unsolicited redesign), while allowing reviewed content evolution to align copy, navigation, pricing, and SEO metadata with the current architecture rather than freezing obsolete claims.
+   - **Conditional Source Cleanup:** Removing `apps/storefront-engine`, `packages/storefront-ui`, `/v1/storefront/config`, legacy Dashboard Theme Builder routes, and redundant code/dependencies occurs **only after** a complete dependency audit, verified independent website acceptance, preservation of required capabilities, and explicit maintainer cleanup approval.
+   - **Separate Infrastructure & Data Retirement:** Source code cleanup is strictly distinct from retiring legacy runtime infrastructure or stored data/backups, which remains a separate later decision with zero implicit purge.
