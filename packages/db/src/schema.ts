@@ -164,6 +164,7 @@ export const wbMedia = sqliteTable('wb_media', {
   width: integer('width'), // pixels (images)
   height: integer('height'), // pixels (images)
   alt: text('alt'), // SEO alt text
+  visibility: text('visibility').notNull().default('private'), // 'public' | 'private' (deny-by-default)
   fileCount: integer('file_count').default(0), // used for folders
   folderCount: integer('folder_count').default(0), // used for folders
   uploadedBy: text('uploaded_by').references(() => wbUsers.id),
@@ -173,6 +174,7 @@ export const wbMedia = sqliteTable('wb_media', {
     typeIdx: index('idx_wb_media_type').on(table.mimeType),
     createdIdx: index('idx_wb_media_created').on(table.createdAt),
     parentIdx: index('idx_wb_media_parent').on(table.parentId),
+    visibilityIdx: index('idx_wb_media_visibility').on(table.visibility),
   };
 });
 
@@ -520,3 +522,5 @@ export const wbChatbotTemplates = sqliteTable('wb_chatbot_templates', {
   translations: text('translations', { mode: 'json' }), // i18n JSON: { "en": { "name": "...", "description": "..." } }
   createdAt: text('created_at').notNull().default(sql`(datetime('now'))`),
 });
+
+export * from './foundation-schema';
