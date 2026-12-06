@@ -1,56 +1,36 @@
-name = "webbios-api"
+# WebbiOS Core API — Template Wrangler Configuration (Free-First Minimal Core)
+# IMPORTANT: Do NOT deploy this template directly and do NOT reuse legacy worker name "webbios-api".
+# Copy to a local gitignored wrangler.local.toml (or supply explicit --config / --name) with your own resource IDs.
+
+name = "webbios-core-api-template"
 main = "src/index.ts"
 compatibility_date = "2024-03-20"
+workers_dev = false
 
 [[d1_databases]]
 binding = "DB"
-database_name = "webbios_db"
-database_id = "fd1e1975-5699-4587-a065-1533c3fafa48"
+database_name = "REPLACE_WITH_YOUR_CORE_D1_NAME"
+database_id = "REPLACE_WITH_YOUR_CORE_D1_ID"
 
 [vars]
-ENVIRONMENT = "production"
-INSTANCE_TYPE = "platform"
-WORKER_NAME = "webbios-api"
+ENVIRONMENT = "development"
+INSTANCE_TYPE = "standalone"
+WORKER_NAME = "webbios-core-api-template"
+# ALLOWED_ORIGINS = "https://admin.example.com"
 
 # Set sensitive values via Wrangler secrets instead of committing them:
 #   wrangler secret put JWT_SECRET
 #   wrangler secret put CLOUDFLARE_API_TOKEN
-# CLOUDFLARE_ACCOUNT_ID = "YOUR_CLOUDFLARE_ACCOUNT_ID"
 
 [[r2_buckets]]
 binding = "STORAGE"
-bucket_name = "webbios-platform"
+bucket_name = "REPLACE_WITH_YOUR_MEDIA_R2_BUCKET"
 
-[[kv_namespaces]]
-binding = "CACHE_KV"
-id = "a97c87f45d53428aac9e66738a9bfc9f"
+# Optional KV namespace (rate limiting / lightweight cache)
+# [[kv_namespaces]]
+# binding = "CACHE_KV"
+# id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
 
-# Service Bindings — App Workers (0ms latency inter-worker calls)
-[[services]]
-binding = "CRM_API"
-service = "wb-api-crm"
-
-[[services]]
-binding = "PM_API"
-service = "wb-api-pm"
-
-# Workers AI binding (free tier, zero-latency inference)
-[ai]
-binding = "AI"
-
-[[vectorize]]
-binding = "VECTOR_INDEX"
-index_name = "webbios_rag_data_vectors"
-
-[triggers]
-crons = ["* * * * *"]
-
-# Cloudflare Queues - Event Bus for WebbiOS
-[[queues.producers]]
-binding = "EVENTS_QUEUE"
-queue = "webbios-events"
-
-# NOTE: Consumer is configured separately via Cloudflare Dashboard/API
-# to avoid deploy conflicts when Worker name includes shop suffix.
-# Do NOT add [[queues.consumers]] here.
-
+# Legacy/optional bindings (AI, Vectorize, Queues, static Service Bindings, and Cron triggers)
+# are intentionally omitted from the Minimal Core template to preserve Free-first defaults and
+# prevent accidental recreation of legacy cron triggers or worker targets.

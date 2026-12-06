@@ -4,6 +4,7 @@ import { getDb } from '../../db'
 import { wbSettings, wbLanguages } from '@webbios/db/src/schema'
 import { eq, inArray } from 'drizzle-orm'
 import { authMiddleware } from '../../middlewares/auth'
+import { checkPermission } from '../../middlewares/rbac'
 
 async function mapPagesDomain(projectName: string, hostname: string, accountId: string, apiToken: string) {
   const res = await fetch(`https://api.cloudflare.com/client/v4/accounts/${accountId}/pages/projects/${projectName}/domains`, {
@@ -57,7 +58,7 @@ async function fetchLatestThemeVersion(slug: string): Promise<string> {
 settingsApp.use('*', authMiddleware)
 
 // Get settings list
-settingsApp.get('/', async (c) => {
+settingsApp.get('/', checkPermission('settings:view'), async (c) => {
   const db = getDb(c.env.DB)
   const group = c.req.query('group')
   
@@ -81,7 +82,7 @@ settingsApp.get('/', async (c) => {
 })
 
 // Update settings (Upsert)
-settingsApp.put('/', async (c) => {
+settingsApp.put('/', checkPermission('settings:edit'), async (c) => {
   const db = getDb(c.env.DB)
   
   try {
@@ -117,7 +118,7 @@ settingsApp.put('/', async (c) => {
 })
 
 // Check Wiki Deploy Status (Proxy to Platform API)
-settingsApp.get('/wiki-deploy-status/:jobId', async (c) => {
+settingsApp.get('/wiki-deploy-status/:jobId', checkPermission('settings:view'), async (c) => {
   const jobId = c.req.param('jobId');
   const shopId = getShopId(c);
   const PLATFORM_API_URL = 'https://platform.webbios.dev';
@@ -138,7 +139,7 @@ settingsApp.get('/wiki-deploy-status/:jobId', async (c) => {
   }
 });
 // Get system languages
-settingsApp.get('/languages', async (c) => {
+settingsApp.get('/languages', checkPermission('dashboard:view'), async (c) => {
   const db = getDb(c.env.DB)
   
   try {

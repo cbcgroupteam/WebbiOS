@@ -1,7 +1,11 @@
 import { Hono } from 'hono';
 import { Env } from '../../bindings';
+import { authMiddleware } from '../../middlewares/auth';
+import { checkPermission } from '../../middlewares/rbac';
 
 const app = new Hono<{ Bindings: Env }>();
+
+app.use('*', authMiddleware, checkPermission('apps:view'));
 
 const PLATFORM_API_URL = 'https://platform.webbios.dev';
 

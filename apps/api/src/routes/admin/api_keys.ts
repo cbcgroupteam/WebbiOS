@@ -2,6 +2,7 @@ import { Hono } from 'hono'
 import { getDb } from '../../db'
 import { wbApiKeys } from '@webbios/db/src/schema'
 import { authMiddleware } from '../../middlewares/auth'
+import { checkPermission } from '../../middlewares/rbac'
 import { eq, desc } from 'drizzle-orm'
 import { ulid } from 'ulid'
 import { logAuditAction } from '../../utils/auditLogger'
@@ -15,7 +16,7 @@ const apiKeysApp = new Hono<{ Bindings: Bindings }>()
 
 apiKeysApp.use('*', authMiddleware)
 
-apiKeysApp.get('/', async (c) => {
+apiKeysApp.get('/', checkPermission('api_keys:view'), async (c) => {
   const db = getDb(c.env.DB)
   const url = new URL(c.req.url)
   const page = parseInt(url.searchParams.get('page') || '1')
@@ -53,7 +54,7 @@ async function hashSecret(secret: string) {
   return hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
-apiKeysApp.post('/', async (c) => {
+apiKeysApp.post('/', checkPermission('api_keys:manage'), async (c) => {
   const db = getDb(c.env.DB)
   const body = await c.req.json()
   const currentUserId = (c.get as any)('jwtPayload')?.id
@@ -93,7 +94,7 @@ apiKeysApp.post('/', async (c) => {
   }
 })
 
-apiKeysApp.delete('/:id', async (c) => {
+apiKeysApp.delete('/:id', checkPermission('api_keys:manage'), async (c) => {
   const db = getDb(c.env.DB)
   const id = c.req.param('id')
   const currentUserId = (c.get as any)('jwtPayload')?.id

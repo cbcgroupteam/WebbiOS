@@ -2,6 +2,7 @@ import { Hono } from 'hono'
 import { getDb } from '../../db'
 import { wbMenus, wbRolePermissions, wbUsers, wbPermissions } from '@webbios/db/src/schema'
 import { authMiddleware } from '../../middlewares/auth'
+import { checkPermission } from '../../middlewares/rbac'
 import { eq, asc } from 'drizzle-orm'
 import { ulid } from 'ulid'
 
@@ -19,6 +20,13 @@ menusApp.get('/', async (c) => {
 
   if (!user || !user.sub) {
     return c.json({ error: 'Unauthorized' }, 401)
+  }
+
+  if (user.authType === 'api_key' || user.role === 'api_client') {
+    const scopes = Array.isArray(user.scopes) ? user.scopes : []
+    if (!scopes.includes('menus:view') && !scopes.includes('*')) {
+      return c.json({ error: 'Forbidden: Insufficient API key scope' }, 403)
+    }
   }
 
   // 1. Fetch user's roleId from the database
@@ -41,7 +49,7 @@ menusApp.get('/', async (c) => {
   // Explicitly ensure isCategory is a boolean
   const allMenusResult = allMenusResultRaw.map(m => ({
     ...m,
-    isCategory: m.isCategory === true || m.isCategory === 1 || (m as any).is_category === 1 || (m as any).is_category === true
+    isCategory: Boolean(m.isCategory) || (m as any).is_category === 1 || (m as any).is_category === true
   }))
 
   let allowedMenus = allMenusResult;
@@ -78,7 +86,7 @@ menusApp.get('/', async (c) => {
 })
 
 // Create Menu
-menusApp.post('/', async (c) => {
+menusApp.post('/', checkPermission('menus:manage'), async (c) => {
   try {
     const db = getDb(c.env.DB)
     const body = await c.req.json()
@@ -96,7 +104,7 @@ menusApp.post('/', async (c) => {
 })
 
 // Update Menu
-menusApp.put('/:id', async (c) => {
+menusApp.put('/:id', checkPermission('menus:manage'), async (c) => {
   try {
     const db = getDb(c.env.DB)
     const id = c.req.param('id')
@@ -126,7 +134,7 @@ menusApp.put('/:id', async (c) => {
 })
 
 // Batch Reorder Menus
-menusApp.post('/reorder', async (c) => {
+menusApp.post('/reorder', checkPermission('menus:manage'), async (c) => {
   const db = getDb(c.env.DB)
   const body = await c.req.json()
   const items: { id: string, parentId: string | null, position: number }[] = body.items
@@ -154,7 +162,7 @@ menusApp.post('/reorder', async (c) => {
 })
 
 // Delete Menu
-menusApp.delete('/:id', async (c) => {
+menusApp.delete('/:id', checkPermission('menus:manage'), async (c) => {
   const db = getDb(c.env.DB)
   const id = c.req.param('id')
 

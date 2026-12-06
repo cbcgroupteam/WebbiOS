@@ -1,10 +1,14 @@
 import { Hono } from 'hono';
-import { Env } from '../../../../bindings';
+import { Env } from '../../../bindings';
 import { drizzle } from 'drizzle-orm/d1';
 import { wbChatbotTemplates } from '@webbios/db';
 import { eq } from 'drizzle-orm';
+import { authMiddleware } from '../../../middlewares/auth';
+import { checkPermission } from '../../../middlewares/rbac';
 
 const templatesApp = new Hono<{ Bindings: Env }>();
+
+templatesApp.use('*', authMiddleware, checkPermission('settings:view'));
 
 /**
  * GET /api/admin/chatbot/templates

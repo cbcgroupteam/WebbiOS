@@ -1,0 +1,560 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { Hono } from 'hono'
+import { sign } from 'hono/jwt'
+import { authMiddleware } from '../middlewares/auth'
+import { checkPermission } from '../middlewares/rbac'
+import workerDefault, { resolveAllowedOrigin } from '../index'
+import { sanitizeMediaFolder, validateMediaUpload, MAX_UPLOAD_BYTES } from '../routes/admin/media'
+import { isValidPublicMediaKey } from '../routes/public'
+import publicApp from '../routes/public'
+import appsApp from '../routes/admin/apps'
+import authApp from '../routes/admin/auth'
+import { hashPassword, verifyPassword, timingSafeEqualStrings, sha256Hex } from '../utils/crypto'
+import { encryptSecret, decryptSecret } from '../utils/encryption'
+
+const TEST_SECRET = 'test-only-local-jwt-secret-32-chars-minimum'
+
+/**
+ * Lightweight in-memory D1 mock supporting Drizzle queries & raw SQL prepare()
+ * without any remote bindings or filesystem side effects.
+ */
+function createMockD1(handlers: {
+  onQuery: (sql: string, params: any[]) => any[]
+  onExec?: (sql: string) => void
+}) {
+  const executedSql: string[] = []
+  return {
+    executedSql,
+    prepare(sql: string) {
+      let bound: any[] = []
+      const stmt: any = {
+        bind(...args: any[]) {
+          bound = args
+          return stmt
+        },
+        async all() {
+          executedSql.push(sql)
+          return { results: handlers.onQuery(sql, bound), success: true, meta: {} }
+        },
+        async raw() {
+          executedSql.push(sql)
+          const rows = handlers.onQuery(sql, bound)
+          return rows.map((r: any) => Object.values(r))
+        },
+        async first() {
+          executedSql.push(sql)
+          const rows = handlers.onQuery(sql, bound)
+          return rows[0] ?? null
+        },
+        async run() {
+          executedSql.push(sql)
+          handlers.onQuery(sql, bound)
+          return { success: true, meta: {} }
+        },
+      }
+      return stmt
+    },
+    async exec(sql: string) {
+      executedSql.push(sql)
+      handlers.onExec?.(sql)
+      return { count: 1, duration: 1 }
+    },
+    async batch(stmts: any[]) {
+      return Promise.all(stmts.map((s) => s.all()))
+    },
+  } as any
+}
+
+test('crypto & encryption: timing-safe compare and fail-closed secret validation', async () => {
+  assert.equal(timingSafeEqualStrings('abcdef', 'abcdef'), true)
+  assert.equal(timingSafeEqualStrings('abcdef', 'abcdeg'), false)
+  assert.equal(timingSafeEqualStrings('short', 'longer'), false)
+
+  const hash = await hashPassword('StrongPass!123')
+  assert.equal(await verifyPassword('StrongPass!123', hash), true)
+  assert.equal(await verifyPassword('WrongPass!123', hash), false)
+
+  await assert.rejects(() => encryptSecret('secret-val', ''), /JWT_SECRET/)
+  await assert.rejects(() => encryptSecret('secret-val', 'too-short'), /JWT_SECRET/)
+
+  const cipher = await encryptSecret('dummy-provider-key', TEST_SECRET)
+  const plain = await decryptSecret(cipher, TEST_SECRET)
+  assert.equal(plain, 'dummy-provider-key')
+})
+
+test('Bootstrap endpoints: /seed and /setup-owner are locked (403/404) at runtime', async () => {
+  const resSeed = await workerDefault.fetch(
+    new Request('https://api.webbios.dev/seed', { method: 'POST' }),
+    { DB: {} as any, JWT_SECRET: TEST_SECRET, STORAGE: {} as any },
+    {} as any
+  )
+  assert.equal(resSeed.status, 403)
+
+  const resSetup = await workerDefault.fetch(
+    new Request('https://api.webbios.dev/setup-owner', { method: 'POST' }),
+    { DB: {} as any, JWT_SECRET: TEST_SECRET, STORAGE: {} as any },
+    {} as any
+  )
+  assert.equal(resSetup.status, 403)
+
+  // Non-api hostname trying to hit /seed -> 404 (not routed to API)
+  const resNonApiSeed = await workerDefault.fetch(
+    new Request('https://example.com/seed', { method: 'POST' }),
+    { DB: {} as any, JWT_SECRET: TEST_SECRET, STORAGE: {} as any },
+    {} as any
+  )
+  assert.equal(resNonApiSeed.status, 404)
+})
+
+test('CORS: allows configured/default trusted origins and blocks untrusted origins', () => {
+  assert.equal(resolveAllowedOrigin('https://admin.webbios.dev'), 'https://admin.webbios.dev')
+  assert.equal(resolveAllowedOrigin('http://localhost:5173'), 'http://localhost:5173')
+  assert.equal(resolveAllowedOrigin('https://evil.example.com'), '')
+  assert.equal(
+    resolveAllowedOrigin('https://custom.example.org', 'https://custom.example.org'),
+    'https://custom.example.org'
+  )
+  assert.equal(
+    resolveAllowedOrigin('https://admin.webbios.dev', 'https://custom.example.org'),
+    ''
+  )
+})
+
+test('Core authMiddleware: fail-closed on missing JWT_SECRET, invalid/expired JWT, inactive user, revoked session', async () => {
+  const testApp = new Hono<{ Bindings: any }>()
+  testApp.get('/protected', authMiddleware, (c) => c.json({ ok: true, user: c.get('user') }))
+
+  const futureExp = Math.floor(Date.now() / 1000) + 3600
+  const pastExp = Math.floor(Date.now() / 1000) - 60
+
+  const validToken = await sign({ sub: 'u_active', sid: 'sess_1', role: 'staff', exp: futureExp }, TEST_SECRET)
+  const noSidToken = await sign({ sub: 'u_active', role: 'staff', exp: futureExp }, TEST_SECRET)
+  const wrongSigToken = await sign({ sub: 'u_active', sid: 'sess_1', role: 'owner', exp: futureExp }, 'wrong-secret-key')
+  const expiredToken = await sign({ sub: 'u_active', sid: 'sess_1', role: 'staff', exp: pastExp }, TEST_SECRET)
+
+  const activeDb = createMockD1({
+    onQuery(sql, params) {
+      if (sql.includes('wb_users')) {
+        if (params.includes('u_active')) return [{ id: 'u_active', status: 'active', roleSlug: 'staff' }]
+        return []
+      }
+      if (sql.includes('wb_sessions')) {
+        if (params.includes('sess_1')) return [{ id: 'sess_1' }]
+        return []
+      }
+      return []
+    },
+  })
+
+  // Missing JWT_SECRET -> 500 fail-closed
+  const resMissingSecret = await testApp.fetch(
+    new Request('https://api.webbios.dev/protected', {
+      headers: { Authorization: `Bearer ${validToken}` },
+    }),
+    { DB: activeDb }
+  )
+  assert.equal(resMissingSecret.status, 500)
+
+  // Invalid signature -> 401 (no decode fallback)
+  const resBadSig = await testApp.fetch(
+    new Request('https://api.webbios.dev/protected', {
+      headers: { Authorization: `Bearer ${wrongSigToken}` },
+    }),
+    { DB: activeDb, JWT_SECRET: TEST_SECRET }
+  )
+  assert.equal(resBadSig.status, 401)
+  const badSigJson: any = await resBadSig.json()
+  assert.equal(badSigJson.details, undefined)
+
+  // Expired token -> 401
+  const resExpired = await testApp.fetch(
+    new Request('https://api.webbios.dev/protected', {
+      headers: { Authorization: `Bearer ${expiredToken}` },
+    }),
+    { DB: activeDb, JWT_SECRET: TEST_SECRET }
+  )
+  assert.equal(resExpired.status, 401)
+
+  // Revoked session -> 401
+  const revokedSessionDb = createMockD1({
+    onQuery(sql) {
+      if (sql.includes('wb_users')) return [{ id: 'u_active', status: 'active', roleSlug: 'staff' }]
+      if (sql.includes('wb_sessions')) return []
+      return []
+    },
+  })
+  const resRevoked = await testApp.fetch(
+    new Request('https://api.webbios.dev/protected', {
+      headers: { Authorization: `Bearer ${validToken}` },
+    }),
+    { DB: revokedSessionDb, JWT_SECRET: TEST_SECRET }
+  )
+  assert.equal(resRevoked.status, 401)
+
+  // Missing sid (legacy token without session binding) -> 401 even when user has active sessions (SEC-R2A-02)
+  const resNoSid = await testApp.fetch(
+    new Request('https://api.webbios.dev/protected', {
+      headers: { Authorization: `Bearer ${noSidToken}` },
+    }),
+    { DB: activeDb, JWT_SECRET: TEST_SECRET }
+  )
+  assert.equal(resNoSid.status, 401)
+
+  // Valid token + active user + active session -> 200
+  const resOk = await testApp.fetch(
+    new Request('https://api.webbios.dev/protected', {
+      headers: { Authorization: `Bearer ${validToken}` },
+    }),
+    { DB: activeDb, JWT_SECRET: TEST_SECRET }
+  )
+  assert.equal(resOk.status, 200)
+})
+
+test('Core authMiddleware & RBAC: API key scope/revocation & caller-specific RBAC (no .where overwrite)', async () => {
+  const testApp = new Hono<{ Bindings: any }>()
+  testApp.get('/settings', authMiddleware, checkPermission('settings:edit'), (c) => c.json({ ok: true }))
+
+  const validKey = 'wb_sk_test_valid_key_123'
+  const validKeyHash = await sha256Hex(validKey)
+  const expiredKey = 'wb_sk_test_expired_key_456'
+  const expiredKeyHash = await sha256Hex(expiredKey)
+
+  const db = createMockD1({
+    onQuery(sql, params) {
+      if (sql.includes('wb_api_keys')) {
+        if (params.includes(validKeyHash)) {
+          return [{ id: 'key_1', scopes: JSON.stringify(['media:view']), status: 'active', expiresAt: null }]
+        }
+        if (params.includes(expiredKeyHash)) {
+          return [{ id: 'key_2', scopes: JSON.stringify(['settings:edit']), status: 'active', expiresAt: '2020-01-01T00:00:00.000Z' }]
+        }
+        return []
+      }
+      if (sql.includes('wb_role_permissions') || sql.includes('wb_user_permissions')) {
+        // Verify BOTH caller id AND permission slug are bound in WHERE (regression against .where overwrite)
+        assert.ok(params.includes('u_low'), 'RBAC query must bind caller user ID')
+        assert.ok(params.includes('settings:edit'), 'RBAC query must bind required permission slug')
+        return []
+      }
+      if (sql.includes('wb_users')) {
+        return [{ id: 'u_low', status: 'active', roleSlug: 'staff' }]
+      }
+      if (sql.includes('wb_sessions')) {
+        return [{ id: 'sess_low' }]
+      }
+      return []
+    },
+  })
+
+  // API key lacking required scope -> 403
+  const resKeyDenied = await testApp.fetch(
+    new Request('https://api.webbios.dev/settings', {
+      headers: { Authorization: `Bearer ${validKey}` },
+    }),
+    { DB: db, JWT_SECRET: TEST_SECRET }
+  )
+  assert.equal(resKeyDenied.status, 403)
+
+  // Expired API key -> 401
+  const resKeyExpired = await testApp.fetch(
+    new Request('https://api.webbios.dev/settings', {
+      headers: { Authorization: `Bearer ${expiredKey}` },
+    }),
+    { DB: db, JWT_SECRET: TEST_SECRET }
+  )
+  assert.equal(resKeyExpired.status, 401)
+
+  // Low-privilege user claiming role='owner' in JWT -> still denied (403) because DB says staff
+  const forgedOwnerClaimToken = await sign(
+    { sub: 'u_low', sid: 'sess_low', role: 'owner', exp: Math.floor(Date.now() / 1000) + 3600 },
+    TEST_SECRET
+  )
+  const resLowUser = await testApp.fetch(
+    new Request('https://api.webbios.dev/settings', {
+      headers: { Authorization: `Bearer ${forgedOwnerClaimToken}` },
+    }),
+    { DB: db, JWT_SECRET: TEST_SECRET }
+  )
+  assert.equal(resLowUser.status, 403)
+})
+
+test('Uninstall app: requires auth+apps:manage, retains D1 data (zero DROP TABLE), never leaks JWT_SECRET', async () => {
+  const ownerToken = await sign(
+    { sub: 'u_owner', sid: 'sess_owner', role: 'owner', exp: Math.floor(Date.now() / 1000) + 3600 },
+    TEST_SECRET
+  )
+
+  let fetchCalled = false
+  const origFetch = globalThis.fetch
+  globalThis.fetch = (async () => {
+    fetchCalled = true
+    return new Response('should not be called', { status: 500 })
+  }) as any
+
+  try {
+    const db = createMockD1({
+      onQuery(sql) {
+        if (sql.includes('wb_users')) return [{ id: 'u_owner', status: 'active', roleSlug: 'owner' }]
+        if (sql.includes('wb_sessions')) return [{ id: 'sess_owner' }]
+        if (sql.includes('wb_installed_apps') && sql.toLowerCase().startsWith('select')) {
+          return [{
+            id: 'app_1',
+            slug: 'crm',
+            name: 'CRM',
+            version: '1.0.0',
+            type: 'app',
+            author: 'WebbiOS',
+            description: null,
+            iconUrl: null,
+            workerName: 'wb-api-crm',
+            workerUrl: 'https://wb-app-crm.pages.dev',
+            config: null,
+            permissionsRegistered: null,
+            hooks: null,
+            menuConfig: null,
+            tablesCreated: null,
+            status: 'active',
+            installedAt: '2026-01-01T00:00:00Z',
+            updatedAt: '2026-01-01T00:00:00Z',
+          }]
+        }
+        return []
+      },
+    })
+
+    // Unauthenticated -> 401
+    const resUnauth = await appsApp.fetch(new Request('https://api.webbios.dev/app_1', { method: 'DELETE' }), {
+      DB: db,
+      JWT_SECRET: TEST_SECRET,
+    })
+    assert.equal(resUnauth.status, 401)
+
+    // Authorized owner -> 200, zero DROP TABLE, zero fetch leaking JWT_SECRET
+    const resOk = await appsApp.fetch(
+      new Request('https://api.webbios.dev/app_1', {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${ownerToken}` },
+      }),
+      { DB: db, JWT_SECRET: TEST_SECRET }
+    )
+    assert.equal(resOk.status, 200)
+    const body: any = await resOk.json()
+    assert.equal(body.dataRetained, true)
+    assert.equal(fetchCalled, false, 'Uninstall must not call external worker with JWT_SECRET')
+    assert.equal(
+      db.executedSql.some((s: string) => /DROP\s+TABLE/i.test(s)),
+      false,
+      'Uninstall must never execute DROP TABLE'
+    )
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
+
+test('Media upload & public serving: strict folder/MIME/size validation, blocks reserved R2 prefixes & unregistered objects', async () => {
+  // Folder sanitization
+  assert.equal(sanitizeMediaFolder('Uploads'), 'Uploads')
+  assert.equal(sanitizeMediaFolder('UserProfiles'), 'UserProfiles')
+  assert.equal(sanitizeMediaFolder('../etc'), null)
+  assert.equal(sanitizeMediaFolder('webbios-apps'), null)
+  assert.equal(sanitizeMediaFolder('webbios-themes'), null)
+  assert.equal(sanitizeMediaFolder('private'), null)
+
+  // Upload validation
+  assert.equal(validateMediaUpload({ name: 'ok.png', type: 'image/png', size: 1024 }).ok, true)
+  const htmlRes = validateMediaUpload({ name: 'xss.html', type: 'text/html', size: 100 })
+  assert.equal(htmlRes.ok, false)
+  const svgRes = validateMediaUpload({ name: 'xss.svg', type: 'image/svg+xml', size: 100 })
+  assert.equal(svgRes.ok, false)
+  const hugeRes = validateMediaUpload({ name: 'big.png', type: 'image/png', size: MAX_UPLOAD_BYTES + 1 })
+  assert.equal(hugeRes.ok, false)
+  if (!hugeRes.ok) assert.equal(hugeRes.status, 413)
+
+  // Public key validation
+  assert.equal(isValidPublicMediaKey('Uploads', 'photo-1.png'), true)
+  assert.equal(isValidPublicMediaKey('webbios-apps', 'crm-1.0.0.zip'), false)
+  assert.equal(isValidPublicMediaKey('private', 'secret.pdf'), false)
+  assert.equal(isValidPublicMediaKey('Uploads', '../secret.txt'), false)
+
+  // Public media route (SEC-R2A-03):
+  // - reserved prefix -> 403
+  // - unregistered key -> 404
+  // - registered wb_media under Uploads/ without explicit public authorization -> 403 (deny-by-default)
+  // - registered wb_media under Public/ -> 200 with revocable Cache-Control (max-age=300), nosniff, CSP, attachment
+  // - registered wb_media referenced by site.logo -> 200 with revocable Cache-Control
+  const mockStorage = {
+    async get(key: string) {
+      if (key === 'Public/doc.pdf') {
+        return {
+          body: new ReadableStream(),
+          httpEtag: '"etag-1"',
+          writeHttpMetadata(h: Headers) {
+            h.set('content-type', 'application/pdf')
+          },
+        }
+      }
+      if (key === 'Uploads/logo.png') {
+        return {
+          body: new ReadableStream(),
+          httpEtag: '"etag-logo"',
+          writeHttpMetadata(h: Headers) {
+            h.set('content-type', 'image/png')
+          },
+        }
+      }
+      return null
+    },
+  }
+  const db = createMockD1({
+    onQuery(sql, params) {
+      if (sql.includes('wb_media')) {
+        if (params.includes('Public/doc.pdf')) {
+          return [{ id: 'm_1', filename: 'doc.pdf', mimeType: 'application/pdf' }]
+        }
+        if (params.includes('Uploads/internal-note.pdf')) {
+          return [{ id: 'm_2', filename: 'internal-note.pdf', mimeType: 'application/pdf' }]
+        }
+        if (params.includes('Uploads/logo.png')) {
+          return [{ id: 'm_3', filename: 'logo.png', mimeType: 'image/png' }]
+        }
+      }
+      if (sql.includes('wb_settings')) {
+        return [{ value: '"/Uploads/logo.png"' }]
+      }
+      return []
+    },
+  })
+
+  const resReserved = await publicApp.fetch(new Request('https://api.webbios.dev/webbios-apps/crm.zip'), {
+    DB: db,
+    STORAGE: mockStorage,
+  })
+  assert.equal(resReserved.status, 403)
+
+  const resUnregistered = await publicApp.fetch(new Request('https://api.webbios.dev/Public/untracked.png'), {
+    DB: db,
+    STORAGE: mockStorage,
+  })
+  assert.equal(resUnregistered.status, 404)
+
+  // Registered in wb_media under Uploads/ but NOT confirmed public -> 403 deny-by-default
+  const resUnconfirmedPrivate = await publicApp.fetch(new Request('https://api.webbios.dev/Uploads/internal-note.pdf'), {
+    DB: db,
+    STORAGE: mockStorage,
+  })
+  assert.equal(resUnconfirmedPrivate.status, 403)
+
+  // Registered in wb_media under Public/ -> 200 with short revocable cache + security headers
+  const resPdf = await publicApp.fetch(new Request('https://api.webbios.dev/Public/doc.pdf'), {
+    DB: db,
+    STORAGE: mockStorage,
+  })
+  assert.equal(resPdf.status, 200)
+  assert.equal(resPdf.headers.get('X-Content-Type-Options'), 'nosniff')
+  assert.ok(resPdf.headers.get('Content-Security-Policy')?.includes('sandbox'))
+  assert.ok(resPdf.headers.get('Content-Disposition')?.includes('attachment'))
+  assert.equal(resPdf.headers.get('Cache-Control'), 'public, max-age=300, must-revalidate')
+
+  // Registered in wb_media and referenced by site.logo -> 200 with short revocable cache
+  const resLogo = await publicApp.fetch(new Request('https://api.webbios.dev/Uploads/logo.png'), {
+    DB: db,
+    STORAGE: mockStorage,
+  })
+  assert.equal(resLogo.status, 200)
+  assert.equal(resLogo.headers.get('Cache-Control'), 'public, max-age=300, must-revalidate')
+})
+
+test('Regression: login/refresh fail-closed without JWT_SECRET & work with valid secret; public wiki-data/wiki-resolve intact', async () => {
+  const pwdHash = await hashPassword('ValidPass!2026')
+  const db = createMockD1({
+    onQuery(sql) {
+      if (sql.includes('wb_users')) {
+        return [{
+          id: 'u_1',
+          email: 'user@example.com',
+          passwordHash: pwdHash,
+          firstName: 'Test',
+          lastName: 'User',
+          avatarUrl: null,
+          status: 'active',
+          roleId: 'r_1',
+          roleSlug: 'owner',
+          roleName: 'Owner',
+        }]
+      }
+      if (sql.includes('wb_settings')) return [{ value: '"vi"' }]
+      if (sql.includes('wb_languages')) return [{ code: 'vi', name: 'Vietnamese', nativeName: 'Tiếng Việt' }]
+      if (sql.includes('wiki_folders')) return [{ id: 'f_1', name: 'Docs', slug: 'docs', order: 1, translations: null }]
+      if (sql.includes('wiki_documents')) return [{ id: 'd_1', folderId: 'f_1', title: 'Intro', slug: 'intro', documentSlug: 'intro', folderSlug: 'docs' }]
+      return []
+    },
+  })
+
+  // Login without JWT_SECRET -> 500 fail-closed
+  const resNoSecret = await authApp.fetch(
+    new Request('https://api.webbios.dev/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'user@example.com', password: 'ValidPass!2026' }),
+    }),
+    { DB: db } as any
+  )
+  assert.equal(resNoSecret.status, 500)
+
+  // Login with valid secret -> 200 with accessToken + refreshToken
+  const resLogin = await authApp.fetch(
+    new Request('https://api.webbios.dev/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'user@example.com', password: 'ValidPass!2026' }),
+    }),
+    { DB: db, JWT_SECRET: TEST_SECRET }
+  )
+  assert.equal(resLogin.status, 200)
+  const loginBody: any = await resLogin.json()
+  assert.ok(loginBody.accessToken)
+  assert.ok(loginBody.refreshToken)
+
+  // Legacy public wiki-data & wiki-resolve contracts preserved
+  const resWikiData = await publicApp.fetch(new Request('https://api.webbios.dev/wiki-data?lang=vi'), {
+    DB: db,
+    STORAGE: {} as any,
+  })
+  assert.equal(resWikiData.status, 200)
+
+  const resWikiResolve = await publicApp.fetch(new Request('https://api.webbios.dev/wiki-resolve?id=d_1&lang=vi'), {
+    DB: db,
+    STORAGE: {} as any,
+  })
+  assert.equal(resWikiResolve.status, 200)
+})
+
+test('R2-B SQL & anti-recreation: updates.ts SQL has no trailing comma; wrangler.toml & deploy scripts fail closed', async () => {
+  const { readFileSync } = await import('node:fs')
+  const { resolve } = await import('node:path')
+
+  const updatesSrc = readFileSync(resolve('apps/api/src/routes/admin/updates.ts'), 'utf8')
+  assert.equal(updatesSrc.includes("('shop_0', 'Gian hàng mặc định', 'default', 'default'),"), false)
+  assert.equal(updatesSrc.includes("('shop_0', 'Gian hàng mặc định', 'default', 'default');"), true)
+
+  const wranglerSrc = readFileSync(resolve('apps/api/wrangler.toml'), 'utf8')
+  assert.equal(wranglerSrc.includes('name = "webbios-api"'), false)
+  assert.equal(wranglerSrc.includes('crons ='), false)
+  assert.equal(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.test(wranglerSrc), false)
+  assert.equal(/\bid\s*=\s*"[0-9a-f]{32}"/i.test(wranglerSrc), false)
+
+  const apiPkg = JSON.parse(readFileSync(resolve('apps/api/package.json'), 'utf8'))
+  assert.ok(apiPkg.scripts.typecheck)
+  assert.ok(apiPkg.scripts.deploy.includes('deploy-guard.mjs api'))
+
+  const rootPkg = JSON.parse(readFileSync(resolve('package.json'), 'utf8'))
+  assert.ok(rootPkg.scripts.typecheck)
+  assert.ok(rootPkg.scripts['deploy:dashboard'].includes('deploy-guard.mjs dashboard'))
+
+  const releaseYml = readFileSync(resolve('.github/workflows/release-core.yml'), 'utf8')
+  assert.ok(releaseYml.includes('permissions:'))
+  assert.ok(releaseYml.includes('contents: read'))
+  assert.ok(releaseYml.includes('--fail-with-body'))
+  assert.ok(releaseYml.includes('jq -n'))
+})

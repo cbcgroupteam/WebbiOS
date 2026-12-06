@@ -8,6 +8,7 @@ import { z } from 'zod';
 import { Env } from '../../../bindings';
 import { getDb } from '../../../db';
 import { authMiddleware } from '../../../middlewares/auth';
+import { checkPermission } from '../../../middlewares/rbac';
 import { logAuditAction } from '../../../utils/auditLogger';
 import { KnowledgeService } from '../../../services/chatbot/knowledge.service';
 
@@ -29,7 +30,7 @@ const UpdateSyncSchema = z.object({
   syncStatus: z.enum(['pending', 'synced', 'error']),
 });
 
-knowledgeApp.get('/:botId', async (c) => {
+knowledgeApp.get('/:botId', checkPermission('settings:view'), async (c) => {
   try {
     const service = getService(c.env);
     const botId = c.req.param('botId');
@@ -40,12 +41,12 @@ knowledgeApp.get('/:botId', async (c) => {
   }
 });
 
-knowledgeApp.post('/', zValidator('json', CreateKnowledgeSchema), async (c) => {
+knowledgeApp.post('/', checkPermission('settings:edit'), zValidator('json', CreateKnowledgeSchema), async (c) => {
   try {
     const service = getService(c.env);
     const body = c.req.valid('json');
 
-    const source = await service.addKnowledge(body);
+    const source = await service.addKnowledge(body as any);
 
     const user = c.get('user') as { id?: string } | undefined;
     await logAuditAction(c, {
@@ -62,7 +63,7 @@ knowledgeApp.post('/', zValidator('json', CreateKnowledgeSchema), async (c) => {
   }
 });
 
-knowledgeApp.put('/:id/sync', zValidator('json', UpdateSyncSchema), async (c) => {
+knowledgeApp.put('/:id/sync', checkPermission('settings:edit'), zValidator('json', UpdateSyncSchema), async (c) => {
   try {
     const service = getService(c.env);
     const id = c.req.param('id');
@@ -76,7 +77,7 @@ knowledgeApp.put('/:id/sync', zValidator('json', UpdateSyncSchema), async (c) =>
   }
 });
 
-knowledgeApp.delete('/:id', async (c) => {
+knowledgeApp.delete('/:id', checkPermission('settings:edit'), async (c) => {
   try {
     const service = getService(c.env);
     const id = c.req.param('id');

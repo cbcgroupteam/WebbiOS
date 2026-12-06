@@ -7,24 +7,30 @@ import {
 import { Palette, CheckCircle2, LayoutTemplate, UploadCloud, DownloadCloud, RefreshCw } from 'lucide-react';
 import { webbios } from '../../api';
 
-// Mock local theme for testing publish feature
-const corporate01Theme = {
-  id: "corporate01",
-  name: "Corporate 01",
-  version: "1.0.0"
-};
+function isNewerSemver(current: string, candidate: string): boolean {
+  const c = current.replace(/^v/, '').split('.').map((n) => Number.parseInt(n, 10) || 0);
+  const n = candidate.replace(/^v/, '').split('.').map((v) => Number.parseInt(v, 10) || 0);
+  const len = Math.max(c.length, n.length);
+  for (let i = 0; i < len; i++) {
+    const cv = c[i] || 0;
+    const nv = n[i] || 0;
+    if (nv > cv) return true;
+    if (nv < cv) return false;
+  }
+  return false;
+}
 
 export default function ThemesPage() {
   const [isPublishing, setIsPublishing] = useState<string | null>(null);
   const [isUpdating, setIsUpdating] = useState<string | null>(null);
+  const [statusError, setStatusError] = useState<string | null>(null);
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
   const context = searchParams.get('context');
   
   const pageTitle = context === 'wiki' ? 'Giao diện Wiki' : 'Quản lý Giao diện';
 
-  // Thêm dữ liệu availableVersion để test cập nhật
-  const [themes, setThemes] = useState([
+  const [themes] = useState([
     {
       id: 'wiki01',
       name: 'Wiki 01',
@@ -45,24 +51,10 @@ export default function ThemesPage() {
 
   const handlePublish = async (themeId: string) => {
     setIsPublishing(themeId);
+    setStatusError(null);
     try {
-      const response = await fetch('http://127.0.0.1:8787/admin/storefront/theme/webbios.dev', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify(corporate01Theme)
-      });
-      
-      const data = await response.json();
-      if (data.success) {
-        alert('Đã publish thành công lên webbios.dev (Cloudflare KV)!');
-      } else {
-        alert('Lỗi publish: ' + data.message);
-      }
-    } catch (error) {
-      console.error(error);
-      alert('Lỗi kết nối tới Core API');
+      // Legacy localhost storefront publish endpoint removed; fail clearly until Theme Manager API is wired.
+      setStatusError(`Không thể publish theme "${themeId}": Theme publish backend chưa được cấu hình.`);
     } finally {
       setIsPublishing(null);
     }
@@ -70,73 +62,47 @@ export default function ThemesPage() {
 
   const handleUpdate = async (themeId: string, version: string) => {
     setIsUpdating(themeId);
+    setStatusError(null);
     try {
-      // Gọi API cập nhật từ Platform Gateway
-      const res: any = await webbios.adminUpdates.installUpdate({
-        shopId: 'WEBBIOS_PLATFORM',
-        version: version,
+      const configuredShopId = (import.meta.env as Record<string, string | undefined>).VITE_SHOP_ID;
+      if (!configuredShopId) {
+        setStatusError(`Không thể cập nhật theme "${themeId}": Thiếu cấu hình instance (VITE_SHOP_ID).`);
+        return;
+      }
+
+      const res = (await webbios.adminUpdates.installUpdate({
+        shopId: configuredShopId,
+        version,
         targetId: themeId,
         type: 'theme',
-        previousVersion: themes.find(t => t.id === themeId)?.version
-      });
+        previousVersion: themes.find((t) => t.id === themeId)?.version,
+      })) as { jobId?: string; message?: string } | null;
 
-      if (res && res.jobId) {
-        startPolling(res.jobId, themeId, version);
-      } else {
-        // Fallback for mock/local
-        setTimeout(() => {
-          setThemes(prev => prev.map(t => t.id === themeId ? { ...t, version: t.availableVersion } : t));
-          setIsUpdating(null);
-          alert(`Cập nhật theme ${themeId} lên phiên bản ${version} thành công!`);
-        }, 1500);
+      if (!res?.jobId) {
+        setStatusError(
+          res?.message || `Yêu cầu cập nhật theme "${themeId}" không trả về mã tiến trình hợp lệ (không giả lập thành công).`
+        );
+        return;
       }
-    } catch (error) {
-      console.error(error);
-      // Fallback cho local dev nếu SDK lỗi
-      setTimeout(() => {
-        setThemes(prev => prev.map(t => t.id === themeId ? { ...t, version: t.availableVersion } : t));
-        setIsUpdating(null);
-        alert(`Cập nhật theme ${themeId} lên phiên bản ${version} thành công! (MOCK)`);
-      }, 1500);
+
+      setStatusError(
+        `Đã gửi yêu cầu cập nhật theme "${themeId}" (jobId: ${res.jobId}). Theo dõi trạng thái qua kênh quản trị đã xác thực.`
+      );
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : 'Lỗi kết nối tới Core API';
+      setStatusError(`Cập nhật theme "${themeId}" thất bại: ${msg}`);
+    } finally {
+      setIsUpdating(null);
     }
-  };
-
-  const startPolling = (jobId: string, themeId: string, version: string) => {
-    let attempts = 0;
-    
-    const interval = setInterval(async () => {
-      attempts++;
-      try {
-        const res = await fetch(`https://platform.webbios.dev/api/v1/platform/jobs/${jobId}`);
-        const data = await res.json();
-        
-        if (data.success && data.job) {
-          if (data.job.status === 'success') {
-            clearInterval(interval);
-            setThemes(prev => prev.map(t => t.id === themeId ? { ...t, version: t.availableVersion } : t));
-            setIsUpdating(null);
-            alert(`Cập nhật theme ${themeId} lên phiên bản ${version} thành công! (Đã deploy lên Cloudflare)`);
-          } else if (data.job.status === 'failed') {
-            clearInterval(interval);
-            setIsUpdating(null);
-            alert(`Cập nhật thất bại: ${data.job.errorMessage || 'Lỗi không xác định'}`);
-          }
-        }
-      } catch (e) {
-        console.error('Lỗi khi kiểm tra tiến trình', e);
-      }
-      
-      // Timeout after 5 minutes (300 seconds / 3s interval = 100 attempts)
-      if (attempts > 100) {
-        clearInterval(interval);
-        setIsUpdating(null);
-        alert('Cập nhật đang diễn ra nhưng quá thời gian chờ, vui lòng kiểm tra lại sau.');
-      }
-    }, 3000);
   };
 
   return (
     <div className="p-6 max-w-7xl mx-auto space-y-6">
+      {statusError && (
+        <div role="alert" className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+          {statusError}
+        </div>
+      )}
       <div className="flex justify-between items-center">
         <div>
           <h1 className="text-3xl font-bold tracking-tight">{pageTitle}</h1>
@@ -152,7 +118,7 @@ export default function ThemesPage() {
 
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
         {themes.map((theme) => {
-          const hasUpdate = theme.availableVersion > theme.version;
+          const hasUpdate = isNewerSemver(theme.version, theme.availableVersion);
           
           return (
             <div key={theme.id} className={`overflow-hidden rounded-xl border bg-card text-card-foreground shadow ${theme.isActive ? 'border-blue-600 ring-1 ring-blue-600' : ''}`}>

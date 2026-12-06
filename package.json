@@ -6,9 +6,10 @@
     "build": "turbo run build",
     "dev": "turbo run dev",
     "lint": "turbo run lint",
+    "typecheck": "turbo run typecheck",
     "format": "prettier --write \"**/*.{ts,tsx,md}\"",
     "deploy:api": "turbo run deploy --filter=@webbios/api",
-    "deploy:dashboard": "turbo run build --filter=@webbios/dashboard --force && npx wrangler pages deploy apps/dashboard/dist --project-name webbios-dashboard-webbios-platform --branch main"
+    "deploy:dashboard": "node tools/deploy-guard.mjs dashboard"
   },
   "devDependencies": {
     "@types/adm-zip": "^0.5.5",

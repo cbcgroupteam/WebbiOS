@@ -8,6 +8,7 @@ import { z } from 'zod';
 import { Env } from '../../../bindings';
 import { getDb } from '../../../db';
 import { authMiddleware } from '../../../middlewares/auth';
+import { checkPermission } from '../../../middlewares/rbac';
 import { logAuditAction } from '../../../utils/auditLogger';
 import { BotProfileService } from '../../../services/chatbot/bot.service';
 
@@ -37,7 +38,7 @@ const UpdateBotSchema = CreateBotSchema.partial().extend({
   isActive: z.boolean().optional(),
 });
 
-botsApp.get('/', async (c) => {
+botsApp.get('/', checkPermission('dashboard:view'), async (c) => {
   try {
     const service = getService(c.env);
     const profiles = await service.listProfiles();
@@ -47,14 +48,14 @@ botsApp.get('/', async (c) => {
   }
 });
 
-botsApp.post('/', zValidator('json', CreateBotSchema), async (c) => {
+botsApp.post('/', checkPermission('settings:edit'), zValidator('json', CreateBotSchema), async (c) => {
   try {
     const service = getService(c.env);
     const body = c.req.valid('json');
     const user = c.get('user') as { id?: string } | undefined;
 
     const profile = await service.createProfile({
-      ...body,
+      ...(body as any),
       createdBy: user?.id,
     });
 
@@ -72,7 +73,7 @@ botsApp.post('/', zValidator('json', CreateBotSchema), async (c) => {
   }
 });
 
-botsApp.put('/:id', zValidator('json', UpdateBotSchema), async (c) => {
+botsApp.put('/:id', checkPermission('settings:edit'), zValidator('json', UpdateBotSchema), async (c) => {
   try {
     const service = getService(c.env);
     const id = c.req.param('id');
@@ -97,7 +98,7 @@ botsApp.put('/:id', zValidator('json', UpdateBotSchema), async (c) => {
   }
 });
 
-botsApp.delete('/:id', async (c) => {
+botsApp.delete('/:id', checkPermission('settings:edit'), async (c) => {
   try {
     const service = getService(c.env);
     const id = c.req.param('id');

@@ -2,8 +2,12 @@ import { Hono } from 'hono';
 import { getDb } from '../../db';
 import { sql } from 'drizzle-orm';
 import { Env } from '../../bindings';
+import { authMiddleware } from '../../middlewares/auth';
+import { checkPermission } from '../../middlewares/rbac';
 
 const app = new Hono<{ Bindings: Env }>();
+
+app.use('*', authMiddleware, checkPermission('settings:edit'));
 
 import { wbSettings } from '@webbios/db/src/schema';
 import { eq } from 'drizzle-orm';
@@ -93,7 +97,7 @@ app.post('/install', async (c) => {
   }
 });
 
-// API for WebbiPlatform to trigger automatic D1 Database schema updates for customers
+// API for control plane to trigger automatic D1 Database schema updates for instances
 app.post('/upgrade-db', async (c) => {
   try {
     const db = getDb(c.env.DB);
@@ -182,7 +186,7 @@ app.post('/upgrade-db', async (c) => {
     // Seed default rows into D1 if empty
     await db.run(sql`
       INSERT OR IGNORE INTO \`crm_shops\` (id, name, slug, website) VALUES
-      ('shop_0', 'Gian hàng mặc định', 'default', 'default'),
+      ('shop_0', 'Gian hàng mặc định', 'default', 'default');
     `);
 
     await db.run(sql`

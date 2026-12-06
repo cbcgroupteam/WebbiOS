@@ -2,6 +2,7 @@ import { Hono } from 'hono'
 import { getDb } from '../../db'
 import { wbUsers, wbRoles, wbUserPermissions, wbSettings } from '@webbios/db/src/schema'
 import { authMiddleware } from '../../middlewares/auth'
+import { checkPermission } from '../../middlewares/rbac'
 import { eq, desc, and, like } from 'drizzle-orm'
 import { ulid } from 'ulid'
 import { hashPassword } from '../../utils/crypto'
@@ -17,7 +18,7 @@ const usersApp = new Hono<{ Bindings: Bindings }>()
 usersApp.use('*', authMiddleware)
 
 // Get all users with pagination and search
-usersApp.get('/', async (c) => {
+usersApp.get('/', checkPermission('users:view'), async (c) => {
   const db = getDb(c.env.DB)
   const url = new URL(c.req.url)
   const page = parseInt(url.searchParams.get('page') || '1')
@@ -57,7 +58,7 @@ usersApp.get('/', async (c) => {
 })
 
 // Get user by id
-usersApp.get('/:id', async (c) => {
+usersApp.get('/:id', checkPermission('users:view'), async (c) => {
   const db = getDb(c.env.DB)
   const userId = c.req.param('id')
   
@@ -72,7 +73,7 @@ usersApp.get('/:id', async (c) => {
 })
 
 // Get permissions for a user
-usersApp.get('/:id/permissions', async (c) => {
+usersApp.get('/:id/permissions', checkPermission('users:view'), async (c) => {
   const db = getDb(c.env.DB)
   const userId = c.req.param('id')
   
@@ -84,7 +85,7 @@ usersApp.get('/:id/permissions', async (c) => {
 })
 
 // Create user
-usersApp.post('/', async (c) => {
+usersApp.post('/', checkPermission('users:manage'), async (c) => {
   const db = getDb(c.env.DB)
   const body = await c.req.json()
   const currentUserId = (c.get as any)('jwtPayload')?.id
@@ -136,7 +137,7 @@ usersApp.post('/', async (c) => {
 })
 
 // Update user info and permissions
-usersApp.put('/:id', async (c) => {
+usersApp.put('/:id', checkPermission('users:manage'), async (c) => {
   const db = getDb(c.env.DB)
   const userId = c.req.param('id')
   const body = await c.req.json()
@@ -185,7 +186,7 @@ usersApp.put('/:id', async (c) => {
 })
 
 // Update user status (lock/unlock/archive)
-usersApp.put('/:id/status', async (c) => {
+usersApp.put('/:id/status', checkPermission('users:manage'), async (c) => {
   const db = getDb(c.env.DB)
   const userId = c.req.param('id')
   const body = await c.req.json()
@@ -211,7 +212,7 @@ usersApp.put('/:id/status', async (c) => {
 })
 
 // Reset password
-usersApp.post('/:id/reset-password', async (c) => {
+usersApp.post('/:id/reset-password', checkPermission('users:manage'), async (c) => {
   const db = getDb(c.env.DB)
   const userId = c.req.param('id')
   const body = await c.req.json()

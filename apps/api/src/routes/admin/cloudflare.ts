@@ -4,10 +4,11 @@ import { getDb } from '../../db'
 import { wbSettings } from '@webbios/db/src/schema'
 import { inArray } from 'drizzle-orm'
 import { authMiddleware } from '../../middlewares/auth'
+import { checkPermission } from '../../middlewares/rbac'
 
 const cloudflareApp = new Hono<{ Bindings: Env }>()
 
-cloudflareApp.use('*', authMiddleware)
+cloudflareApp.use('*', authMiddleware, checkPermission('settings:view'))
 
 // Helper to query GraphQL API
 async function fetchCloudflareGraphQL(accountId: string, apiToken: string, query: string, variables: any = {}) {
@@ -24,7 +25,7 @@ async function fetchCloudflareGraphQL(accountId: string, apiToken: string, query
     throw new Error(`Cloudflare API Error: ${response.status} ${response.statusText}`)
   }
   
-  const result = await response.json()
+  const result: any = await response.json()
   if (result.errors && result.errors.length > 0) {
     throw new Error(result.errors[0].message)
   }
@@ -43,13 +44,14 @@ cloudflareApp.get('/quotas', async (c) => {
     let apiToken = ''
     
     for (const s of settings) {
+      const rawVal = typeof s.value === 'string' ? s.value : String(s.value ?? '')
       try {
-        const val = JSON.parse(s.value)
-        if (s.key === 'cloudflare.accountId') accountId = val
-        if (s.key === 'cloudflare.apiToken') apiToken = val
+        const val = JSON.parse(rawVal)
+        if (s.key === 'cloudflare.accountId') accountId = String(val)
+        if (s.key === 'cloudflare.apiToken') apiToken = String(val)
       } catch (e) {
-        if (s.key === 'cloudflare.accountId') accountId = s.value
-        if (s.key === 'cloudflare.apiToken') apiToken = s.value
+        if (s.key === 'cloudflare.accountId') accountId = rawVal
+        if (s.key === 'cloudflare.apiToken') apiToken = rawVal
       }
     }
     
@@ -192,13 +194,14 @@ cloudflareApp.get('/domains', async (c) => {
     let accountId = ''
     let apiToken = ''
     for (const s of settings) {
+      const rawVal = typeof s.value === 'string' ? s.value : String(s.value ?? '')
       try {
-        const val = JSON.parse(s.value)
-        if (s.key === 'cloudflare.accountId') accountId = val
-        if (s.key === 'cloudflare.apiToken') apiToken = val
+        const val = JSON.parse(rawVal)
+        if (s.key === 'cloudflare.accountId') accountId = String(val)
+        if (s.key === 'cloudflare.apiToken') apiToken = String(val)
       } catch (e) {
-        if (s.key === 'cloudflare.accountId') accountId = s.value
-        if (s.key === 'cloudflare.apiToken') apiToken = s.value
+        if (s.key === 'cloudflare.accountId') accountId = rawVal
+        if (s.key === 'cloudflare.apiToken') apiToken = rawVal
       }
     }
     if (!accountId && c.env.CLOUDFLARE_ACCOUNT_ID) accountId = c.env.CLOUDFLARE_ACCOUNT_ID;

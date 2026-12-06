@@ -8,6 +8,7 @@ import { z } from 'zod';
 import { Env } from '../../../bindings';
 import { getDb } from '../../../db';
 import { authMiddleware } from '../../../middlewares/auth';
+import { checkPermission } from '../../../middlewares/rbac';
 import { ChatService } from '../../../services/chatbot/chat.service';
 import { AiService } from '../../../services/ai/ai.service';
 import { RagService } from '../../../services/chatbot/rag.service';
@@ -17,7 +18,7 @@ const chatApp = new Hono<{ Bindings: Env }>();
 
 // Depending on the bot visibility, chat might be public, but for admin preview we require auth
 // We can apply conditional middleware if needed, but for MVP let's secure it.
-chatApp.use('*', authMiddleware);
+chatApp.use('*', authMiddleware, checkPermission('dashboard:view'));
 
 function getService(env: Env) {
   const db = getDb(env.DB);

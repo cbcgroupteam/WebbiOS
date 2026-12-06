@@ -2,7 +2,9 @@ import { Hono } from 'hono';
 import { Env } from '../../bindings';
 import { getDb } from '../../db';
 import { wbInstalledApps, wbMenus, wbSettings, wbStats } from '@webbios/db/src/schema';
-import { eq, inArray } from 'drizzle-orm';
+import { eq, inArray, sql } from 'drizzle-orm';
+import { authMiddleware } from '../../middlewares/auth';
+import { checkPermission } from '../../middlewares/rbac';
 
 async function getCloudflareCredentials(c: any, db: any) {
   const cfSettings = await db.select().from(wbSettings).where(inArray(wbSettings.key, ['cloudflare.accountId', 'cloudflare.apiToken'])).all()
@@ -25,6 +27,8 @@ async function getCloudflareCredentials(c: any, db: any) {
 const PLATFORM_API_URL = 'https://platform.webbios.dev';
 
 const app = new Hono<{ Bindings: Env }>();
+
+app.use('*', authMiddleware);
 
 // Helper: Fetch marketplace apps and enrich with latest version from R2
 async function fetchMarketplaceApps(): Promise<any[]> {
@@ -65,7 +69,7 @@ function getShopId(c: any): string {
 }
 
 // Get installed apps (with update info)
-app.get('/', async (c) => {
+app.get('/', checkPermission('apps:view'), async (c) => {
   try {
     const db = getDb(c.env.DB);
     const apps = await db.select().from(wbInstalledApps);
@@ -101,7 +105,7 @@ app.get('/', async (c) => {
 });
 
 // Check for updates (compare installed vs marketplace)
-app.get('/check-updates', async (c) => {
+app.get('/check-updates', checkPermission('apps:view'), async (c) => {
   try {
     const db = getDb(c.env.DB);
     const installedApps = await db.select().from(wbInstalledApps);
@@ -135,134 +139,24 @@ app.get('/check-updates', async (c) => {
   }
 });
 
-// Uninstall app (also deletes Cloudflare Pages project & menus)
-app.delete('/:id', async (c) => {
+// Uninstall app (non-destructive: retains all D1 tables/data and does not transmit signing secrets)
+app.delete('/:id', checkPermission('apps:manage'), async (c) => {
   try {
     const id = c.req.param('id');
     const db = getDb(c.env.DB);
 
-    // 1. Get app info before deleting
+    // 1. Get app info before updating registry
     const [appInfo] = await db.select().from(wbInstalledApps).where(eq(wbInstalledApps.id, id));
 
     if (!appInfo) {
       return c.json({ success: false, error: 'App not found' }, 404);
     }
 
-    // 2. Trigger app's internal uninstall hook BEFORE deleting Pages project
-    if (appInfo.workerUrl) {
-      try {
-        console.log(`Triggering uninstall hook for ${appInfo.slug} at ${appInfo.workerUrl}`);
-        const uninstallRes = await fetch(`${appInfo.workerUrl}/api/internal/uninstall`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            // Send JWT secret to authenticate the internal request
-            'x-webbios-internal-token': c.env.JWT_SECRET
-          }
-        });
-
-        if (uninstallRes.ok) {
-          console.log(`✅ Successfully executed uninstall hook for ${appInfo.slug}`);
-        } else {
-          console.warn(`Uninstall hook for ${appInfo.slug} returned ${uninstallRes.status}`);
-        }
-      } catch (err) {
-        console.warn(`Failed to call uninstall hook for ${appInfo.slug}:`, err);
-      }
-    }
-
-    // 3. Database Cleanup (Drop tables specific to this app)
-    if (appInfo.slug) {
-      try {
-        const prefix = `${appInfo.slug}_`;
-        console.log(`Cleaning up D1 tables with prefix: ${prefix}`);
-
-        // Query sqlite_master directly using raw D1 binding
-        const stmt = c.env.DB.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE ?");
-        const { results } = await stmt.bind(`${prefix}%`).all<{ name: string }>();
-
-        if (results && results.length > 0) {
-          console.log(`Found ${results.length} tables to delete:`, results.map(r => r.name).join(', '));
-
-          // Try batch drop first with defer_foreign_keys
-          // This perfectly handles foreign key dependencies by deferring constraint checks until the end of the transaction
-          try {
-            const dropStatements = results.map(r => `DROP TABLE IF EXISTS ${r.name};`).join('\n');
-            const execQuery = `PRAGMA defer_foreign_keys = ON;\n${dropStatements}`;
-            console.log(`Attempting batch drop...`);
-            await c.env.DB.exec(execQuery);
-          } catch (batchErr) {
-            console.warn(`Batch drop failed (likely due to corrupt schema or missing referenced tables). Falling back to iterative drop:`, batchErr);
-
-            // Fallback: Iterative drop with retries to resolve dependencies
-            let remaining = results.map(r => r.name);
-            let lastRemainingCount = remaining.length + 1;
-
-            while (remaining.length > 0 && remaining.length < lastRemainingCount) {
-              lastRemainingCount = remaining.length;
-              const failed = [];
-              for (const tableName of remaining) {
-                try {
-                  console.log(`Fallback: Dropping table ${tableName}...`);
-                  await c.env.DB.prepare(`DROP TABLE IF EXISTS ${tableName}`).run();
-                } catch (dropErr) {
-                  failed.push(tableName);
-                }
-              }
-              remaining = failed;
-            }
-            if (remaining.length > 0) {
-              console.warn(`Could not drop ${remaining.length} tables due to permanent constraint locks or missing referenced tables:`, remaining);
-            }
-          }
-
-          console.log(`✅ Database cleanup completed for ${appInfo.slug}`);
-        } else {
-          console.log(`No tables found with prefix ${prefix}`);
-        }
-      } catch (dbErr) {
-        console.warn(`Failed to clean up tables for ${appInfo.slug}:`, dbErr);
-      }
-    }
-
-    // 4. Try to delete Cloudflare Pages project
-    const { cfToken, cfAccountId } = await getCloudflareCredentials(c, db);
-
-    if (cfToken && cfAccountId && appInfo.workerUrl) {
-      try {
-        // Extract Pages project name from workerUrl
-        // URL format: https://wb-app-crm-wbshop9050.pages.dev
-        const urlObj = new URL(appInfo.workerUrl);
-        const hostname = urlObj.hostname; // wb-app-crm-wbshop9050.pages.dev
-        const projectName = hostname.split('.')[0]; // wb-app-crm-wbshop9050
-
-        if (projectName) {
-          console.log(`Deleting Cloudflare Pages project: ${projectName}`);
-
-          const deleteRes = await fetch(
-            `https://api.cloudflare.com/client/v4/accounts/${cfAccountId}/pages/projects/${projectName}`,
-            {
-              method: 'DELETE',
-              headers: {
-                'Authorization': `Bearer ${cfToken}`,
-                'Content-Type': 'application/json'
-              }
-            }
-          );
-
-          const deleteData: any = await deleteRes.json().catch(() => ({}));
-          if (!deleteRes.ok) {
-            console.warn(`Failed to delete Pages project ${projectName}:`, deleteData);
-            // Don't block uninstall if CF deletion fails
-          } else {
-            console.log(`✅ Deleted Cloudflare Pages project: ${projectName}`);
-          }
-        }
-      } catch (cfErr) {
-        console.warn('Failed to delete Cloudflare Pages project:', cfErr);
-        // Continue with local uninstall even if CF cleanup fails
-      }
-    }
+    // 2. Non-destructive uninstall policy:
+    // - Never transmit Core JWT_SECRET to external App Workers
+    // - Never execute DROP TABLE on D1 (retain all App data by default; purge requires separate explicit authorization)
+    // - Do not destructively delete Cloudflare Pages projects during standard uninstall
+    console.log(`[Apps] Non-destructive uninstall for ${appInfo.slug}: retaining D1 tables/data and external deployments.`);
 
     if (appInfo.slug) {
       await db.delete(wbMenus).where(eq(wbMenus.appSlug, appInfo.slug));
@@ -274,13 +168,17 @@ app.delete('/:id', async (c) => {
     }
     await db.delete(wbInstalledApps).where(eq(wbInstalledApps.id, id));
 
-    return c.json({ success: true, message: 'App uninstalled and resources cleaned up' });
+    return c.json({
+      success: true,
+      dataRetained: true,
+      message: 'App uninstalled safely (data retained)'
+    });
   } catch (err: any) {
     return c.json({ success: false, error: err.message }, 500);
   }
 });
 
-app.post('/:id/toggle-status', async (c) => {
+app.post('/:id/toggle-status', checkPermission('apps:manage'), async (c) => {
   try {
     const id = c.req.param('id');
     const db = getDb(c.env.DB);
@@ -306,7 +204,7 @@ app.post('/:id/toggle-status', async (c) => {
   }
 });
 
-app.post('/install', async (c) => {
+app.post('/install', checkPermission('apps:manage'), async (c) => {
   try {
     const body = await c.req.json();
     const { shopId, version, targetId } = body;
@@ -934,7 +832,7 @@ async function insertAppMenus(db: any, targetId: string) {
 
 
 
-app.post('/update', async (c) => {
+app.post('/update', checkPermission('apps:manage'), async (c) => {
   try {
     const body = await c.req.json();
     const { shopId, version, targetId } = body;

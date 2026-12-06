@@ -4,6 +4,7 @@ import { getDb } from '../../db'
 import { wbWebhooks } from '@webbios/db/src/schema'
 import { eq } from 'drizzle-orm'
 import { authMiddleware } from '../../middlewares/auth'
+import { checkPermission } from '../../middlewares/rbac'
 import { ulid } from 'ulid'
 
 const webhooksApp = new Hono<{ Bindings: Env }>()
@@ -11,7 +12,7 @@ const webhooksApp = new Hono<{ Bindings: Env }>()
 webhooksApp.use('*', authMiddleware)
 
 // Get webhooks list
-webhooksApp.get('/', async (c) => {
+webhooksApp.get('/', checkPermission('settings:view'), async (c) => {
   const db = getDb(c.env.DB)
   
   try {
@@ -23,7 +24,7 @@ webhooksApp.get('/', async (c) => {
 })
 
 // Create new Webhook
-webhooksApp.post('/', async (c) => {
+webhooksApp.post('/', checkPermission('settings:edit'), async (c) => {
   const db = getDb(c.env.DB)
   
   try {
@@ -46,7 +47,7 @@ webhooksApp.post('/', async (c) => {
 })
 
 // Update Webhook
-webhooksApp.put('/:id', async (c) => {
+webhooksApp.put('/:id', checkPermission('settings:edit'), async (c) => {
   const db = getDb(c.env.DB)
   const id = c.req.param('id')
   
@@ -72,7 +73,7 @@ webhooksApp.put('/:id', async (c) => {
 })
 
 // Delete Webhook
-webhooksApp.delete('/:id', async (c) => {
+webhooksApp.delete('/:id', checkPermission('settings:edit'), async (c) => {
   const db = getDb(c.env.DB)
   const id = c.req.param('id')
   

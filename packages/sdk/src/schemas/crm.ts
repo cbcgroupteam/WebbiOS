@@ -72,7 +72,7 @@ export const ProductSchema = z.object({
   video_url: z.string().optional().nullable().or(z.literal('')),
   videos: z.array(z.string()).optional().default([]),
   video_meta: z.array(VideoMetaSchema).optional().default([]),
-  channels: z.array(z.string()).optional().default(['coolmom.vn']),
+  channels: z.array(z.string()).optional().default(['default']),
   channel_id: z.string().optional().default('default'),
   display_flags: z.object({
     is_visible: z.boolean().optional().default(true),

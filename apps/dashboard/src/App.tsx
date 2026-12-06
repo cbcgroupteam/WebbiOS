@@ -36,17 +36,20 @@ export const PublicSettingsContext = createContext<any>({});
 
 import MenusPage from './pages/system/MenusPage';
 import PermissionsPage from './pages/system/PermissionsPage';
-import { lazy, Suspense } from 'react';
 import RolesPage from './pages/system/RolesPage';
 import RoleFormPage from './pages/system/RoleFormPage';
 import { UpdatesPage } from './pages/WebbiOS/UpdatesPage';
 import { BackupRestorePage } from './pages/WebbiOS/BackupRestorePage';
 import { CloudflareQuotasPage } from './pages/WebbiOS/CloudflareQuotasPage';
 
-// Remote Modules
-const PlatformShopsPage = lazy(() => import('platformSuite/ShopsPage'));
-const PlatformLicensesPage = lazy(() => import('platformSuite/LicensesPage'));
-const PlatformVersionsPage = lazy(() => import('platformSuite/VersionsPage'));
+const PlatformModuleUnavailable = ({ moduleName }: { moduleName: string }) => (
+  <div className="p-8 text-center">
+    <h2 className="text-xl font-semibold text-gray-900 dark:text-white mb-2">{moduleName} Unavailable</h2>
+    <p className="text-sm text-gray-500 dark:text-slate-400">
+      Static external Platform MFE remotes are disabled. Configure an approved dynamic app integration to access this module.
+    </p>
+  </div>
+);
 import MediaPage from './pages/media/MediaPage';
 import AppsPage from './pages/apps/AppsPage';
 import AppsStorePage from './pages/apps/AppsStorePage';
@@ -64,12 +67,23 @@ import { NotificationsPage } from './pages/notifications/NotificationsPage';
 import ThemesPage from './pages/themes/ThemesPage';
 import ThemeBuilderPage from './pages/themes/ThemeBuilderPage';
 
-const ProtectedRoute = ({ children }: { children: React.ReactNode }) => {
-  const { isAuthenticated, user } = useAuth();
+export function hasRouteAccess(
+  user: { role?: string | null } | null,
+  permissions: string[],
+  requiredPermission?: string
+): boolean {
+  if (!user) return false;
+  if (!requiredPermission) return true;
+  if (user.role === 'owner') return true;
+  return Array.isArray(permissions) && permissions.includes(requiredPermission);
+}
+
+const ProtectedRoute = ({ children, requiredPermission }: { children: React.ReactNode; requiredPermission?: string }) => {
+  const { isAuthenticated, user, permissions } = useAuth();
   const settings = useContext(PublicSettingsContext);
   const location = useLocation();
 
-  if (!isAuthenticated) return <Navigate to="/login" state={{ from: location }} replace />;
+  if (!isAuthenticated || !user) return <Navigate to="/login" state={{ from: location }} replace />;
 
   if (settings['site.maintenance'] === true || settings['site.maintenance'] === 'true') {
      if (user?.role !== 'owner' && user?.role !== 'admin') {
@@ -90,20 +104,35 @@ const ProtectedRoute = ({ children }: { children: React.ReactNode }) => {
      }
   }
 
+  if (!hasRouteAccess(user, permissions, requiredPermission)) {
+    return (
+      <DashboardLayout>
+        <div className="p-8 text-center">
+          <h2 className="text-xl font-semibold text-gray-900 dark:text-white mb-2">403 — Access Denied</h2>
+          <p className="text-sm text-gray-500 dark:text-slate-400">You do not have permission to access this section.</p>
+        </div>
+      </DashboardLayout>
+    );
+  }
+
   return <DashboardLayout>{children}</DashboardLayout>;
 };
 
-const FullScreenProtectedRoute = ({ children }: { children: React.ReactNode }) => {
-  const { isAuthenticated, user } = useAuth();
+const FullScreenProtectedRoute = ({ children, requiredPermission }: { children: React.ReactNode; requiredPermission?: string }) => {
+  const { isAuthenticated, user, permissions } = useAuth();
   const settings = useContext(PublicSettingsContext);
   const location = useLocation();
 
-  if (!isAuthenticated) return <Navigate to="/login" state={{ from: location }} replace />;
+  if (!isAuthenticated || !user) return <Navigate to="/login" state={{ from: location }} replace />;
 
   if (settings['site.maintenance'] === true || settings['site.maintenance'] === 'true') {
      if (user?.role !== 'owner' && user?.role !== 'admin') {
         return <Navigate to="/login" state={{ from: location }} replace />;
      }
+  }
+
+  if (!hasRouteAccess(user, permissions, requiredPermission)) {
+    return <Navigate to="/" replace />;
   }
 
   return <>{children}</>;
@@ -316,7 +345,7 @@ function App() {
           <Route 
             path="/system/menus" 
             element={
-              <ProtectedRoute>
+              <ProtectedRoute requiredPermission="menus:view">
                 <MenusPage />
               </ProtectedRoute>
             } 
@@ -324,7 +353,7 @@ function App() {
           <Route 
             path="/system/permissions" 
             element={
-              <ProtectedRoute>
+              <ProtectedRoute requiredPermission="permissions:view">
                 <PermissionsPage />
               </ProtectedRoute>
             } 
@@ -332,7 +361,7 @@ function App() {
           <Route 
             path="/system/roles" 
             element={
-              <ProtectedRoute>
+              <ProtectedRoute requiredPermission="roles:view">
                 <RolesPage />
               </ProtectedRoute>
             } 
@@ -340,7 +369,7 @@ function App() {
           <Route 
             path="/system/roles/create" 
             element={
-              <ProtectedRoute>
+              <ProtectedRoute requiredPermission="roles:manage">
                 <RoleFormPage />
               </ProtectedRoute>
             } 
@@ -348,7 +377,7 @@ function App() {
           <Route 
             path="/system/roles/:id" 
             element={
-              <ProtectedRoute>
+              <ProtectedRoute requiredPermission="roles:manage">
                 <RoleFormPage />
               </ProtectedRoute>
             } 
@@ -356,72 +385,60 @@ function App() {
           <Route 
             path="/platform/licenses" 
             element={
-              <ProtectedRoute>
-                <Suspense fallback={<Loading className="py-20" text={t('common.messages.loadingData', 'Loading data...')} />}>
-                  <div id="remote-platform" className="h-full">
-                    <PlatformLicensesPage />
-                  </div>
-                </Suspense>
+              <ProtectedRoute requiredPermission="settings:view">
+                <PlatformModuleUnavailable moduleName="Platform Licenses" />
               </ProtectedRoute>
             } 
           />
           <Route 
             path="/platform/shops" 
             element={
-              <ProtectedRoute>
-                <Suspense fallback={<Loading className="py-20" text={t('common.messages.loadingData', 'Loading data...')} />}>
-                  <div id="remote-platform" className="h-full">
-                    <PlatformShopsPage />
-                  </div>
-                </Suspense>
+              <ProtectedRoute requiredPermission="settings:view">
+                <PlatformModuleUnavailable moduleName="Platform Shops" />
               </ProtectedRoute>
             } 
           />
           <Route 
             path="/platform/versions" 
             element={
-              <ProtectedRoute>
-                <Suspense fallback={<Loading className="py-20" text={t('common.messages.loadingData', 'Loading data...')} />}>
-                  <div id="remote-platform" className="h-full">
-                    <PlatformVersionsPage />
-                  </div>
-                </Suspense>
+              <ProtectedRoute requiredPermission="settings:view">
+                <PlatformModuleUnavailable moduleName="Platform Versions" />
               </ProtectedRoute>
             } 
           />
           <Route 
             path="/webbios/updates" 
             element={
-              <ProtectedRoute>
+              <ProtectedRoute requiredPermission="settings:edit">
                 <UpdatesPage />
               </ProtectedRoute>
             } 
           />
           <Route 
             path="/webbios/backup-restore" 
-            element={<ProtectedRoute><BackupRestorePage /></ProtectedRoute>} 
+            element={<ProtectedRoute requiredPermission="settings:edit"><BackupRestorePage /></ProtectedRoute>} 
           />
           <Route 
             path="/webbios/cloudflare-quotas" 
-            element={<ProtectedRoute><CloudflareQuotasPage /></ProtectedRoute>} 
+            element={<ProtectedRoute requiredPermission="settings:view"><CloudflareQuotasPage /></ProtectedRoute>} 
           />
-          <Route path="/media" element={<ProtectedRoute><MediaPage /></ProtectedRoute>} />
-          <Route path="/apps" element={<ProtectedRoute><AppsPage /></ProtectedRoute>} />
-          <Route path="/apps/store" element={<ProtectedRoute><AppsStorePage /></ProtectedRoute>} />
-          <Route path="/apps/:appSlug/*" element={<ProtectedRoute><AppContainer /></ProtectedRoute>} />
-          <Route path="/users" element={<ProtectedRoute><UsersPage /></ProtectedRoute>} />
-          <Route path="/users/create" element={<ProtectedRoute><UserFormPage /></ProtectedRoute>} />
-          <Route path="/users/:id/edit" element={<ProtectedRoute><UserFormPage /></ProtectedRoute>} />
-          <Route path="/audit" element={<ProtectedRoute><AuditLogsPage /></ProtectedRoute>} />
-          <Route path="/system/cron-jobs" element={<ProtectedRoute><CronJobsPage /></ProtectedRoute>} />
-          <Route path="/settings" element={<ProtectedRoute><SettingsPage /></ProtectedRoute>} />
-          <Route path="/settings/domains" element={<ProtectedRoute><DomainsPage /></ProtectedRoute>} />
-          <Route path="/settings/webhooks" element={<ProtectedRoute><WebhooksPage /></ProtectedRoute>} />
-          <Route path="/api-keys" element={<ProtectedRoute><ApiKeysPage /></ProtectedRoute>} />
+          <Route path="/media" element={<ProtectedRoute requiredPermission="media:view"><MediaPage /></ProtectedRoute>} />
+          <Route path="/apps" element={<ProtectedRoute requiredPermission="apps:view"><AppsPage /></ProtectedRoute>} />
+          <Route path="/apps/store" element={<ProtectedRoute requiredPermission="apps:view"><AppsStorePage /></ProtectedRoute>} />
+          <Route path="/apps/:appSlug/*" element={<ProtectedRoute requiredPermission="apps:view"><AppContainer /></ProtectedRoute>} />
+          <Route path="/users" element={<ProtectedRoute requiredPermission="users:view"><UsersPage /></ProtectedRoute>} />
+          <Route path="/users/create" element={<ProtectedRoute requiredPermission="users:manage"><UserFormPage /></ProtectedRoute>} />
+          <Route path="/users/:id/edit" element={<ProtectedRoute requiredPermission="users:manage"><UserFormPage /></ProtectedRoute>} />
+          <Route path="/audit" element={<ProtectedRoute requiredPermission="audit:view"><AuditLogsPage /></ProtectedRoute>} />
+          <Route path="/system/cron-jobs" element={<ProtectedRoute requiredPermission="settings:view"><CronJobsPage /></ProtectedRoute>} />
+          <Route path="/settings" element={<ProtectedRoute requiredPermission="settings:view"><SettingsPage /></ProtectedRoute>} />
+          <Route path="/settings/domains" element={<ProtectedRoute requiredPermission="settings:view"><DomainsPage /></ProtectedRoute>} />
+          <Route path="/settings/webhooks" element={<ProtectedRoute requiredPermission="settings:view"><WebhooksPage /></ProtectedRoute>} />
+          <Route path="/api-keys" element={<ProtectedRoute requiredPermission="api_keys:view"><ApiKeysPage /></ProtectedRoute>} />
           <Route path="/account" element={<ProtectedRoute><AccountPage /></ProtectedRoute>} />
           <Route path="/notifications" element={<ProtectedRoute><NotificationsPage /></ProtectedRoute>} />
-          <Route path="/themes" element={<ProtectedRoute><ThemesPage /></ProtectedRoute>} />
-          <Route path="/themes/:themeId/builder" element={<FullScreenProtectedRoute><ThemeBuilderPage /></FullScreenProtectedRoute>} />
+          <Route path="/themes" element={<ProtectedRoute requiredPermission="settings:view"><ThemesPage /></ProtectedRoute>} />
+          <Route path="/themes/:themeId/builder" element={<FullScreenProtectedRoute requiredPermission="settings:edit"><ThemeBuilderPage /></FullScreenProtectedRoute>} />
 
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>

@@ -16,7 +16,6 @@ import { wbAiProviders, wbAiModelConfigs } from '@webbios/db/src/schema';
 import { encryptSecret, decryptSecret } from '../../utils/encryption';
 import { CloudflareLLMAdapter, CloudflareEmbeddingAdapter } from './adapters/cloudflare.adapter';
 import { GeminiLLMAdapter, GeminiEmbeddingAdapter } from './adapters/gemini.adapter';
-import type { KVNamespace } from '@cloudflare/workers-types';
 import type {
   ILLMAdapter,
   IEmbeddingAdapter,
