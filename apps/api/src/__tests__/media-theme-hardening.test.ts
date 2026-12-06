@@ -1270,7 +1270,8 @@ test('Batch A (F-R11-01): preserves D1 metadata on R2 delete failure (single & b
   assert.equal((fix.raw.prepare(`SELECT COUNT(*) AS cnt FROM wb_media`).get() as { cnt: number }).cnt, 0);
   assert.equal(fix.r2.objects.size, 0);
 
-  // 5. Upload R2 success + definite D1 insert failure -> best-effort R2 cleanup deletes orphan object!
+  // 5. F-R12-02A Safe Cleanup Policy: Upload R2 success + definite D1 insert failure -> retain R2 object, 0 R2 deletes, reconciliation_required: true!
+  const deletesBeforeUploadFails = fix.r2.getDeleteCalls();
   fix.raw.exec(`
     CREATE TRIGGER trg_fail_media_insert
     BEFORE INSERT ON wb_media
@@ -1279,7 +1280,7 @@ test('Batch A (F-R11-01): preserves D1 metadata on R2 delete failure (single & b
     END;
   `);
   const fdFailD1 = new FormData();
-  fdFailD1.append('file', new File([VALID_PNG_BYTES], 'orphan-clean.png', { type: 'image/png' }));
+  fdFailD1.append('file', new File([VALID_PNG_BYTES], 'orphan-retain.png', { type: 'image/png' }));
   const uploadDefiniteFailRes = await mediaApp.fetch(
     new Request('https://api.example.com/upload', {
       method: 'POST',
@@ -1289,10 +1290,16 @@ test('Batch A (F-R11-01): preserves D1 metadata on R2 delete failure (single & b
     fix.env
   );
   assert.equal(uploadDefiniteFailRes.status, 500);
-  assert.equal(fix.r2.objects.size, 0, 'Orphan R2 object must be cleaned up when D1 absence is confirmed');
+  const definiteFailJson = (await uploadDefiniteFailRes.json()) as any;
+  assert.equal(definiteFailJson.error_code, 'MEDIA_METADATA_WRITE_FAILED');
+  assert.equal(definiteFailJson.cleanup_outcome, 'retained_for_reconciliation');
+  assert.equal(definiteFailJson.reconciliation_required, true);
+  assert.ok(!String(definiteFailJson.error || '').includes('INJECTED_D1_INSERT_FAIL'), '500 error must stay sanitized');
+  assert.equal(fix.r2.getDeleteCalls(), deletesBeforeUploadFails, 'Must NOT call unconditional R2 delete on upload D1 failure');
+  assert.equal(fix.r2.objects.size, 1, 'R2 object must be retained for reconciliation on definite D1 failure');
   fix.raw.exec(`DROP TRIGGER trg_fail_media_insert;`);
 
-  // 6. Upload R2 success + uncertain/indeterminate D1 commit outcome (both INSERT and absence probe fail) -> DO NOT delete R2 object!
+  // 6. Upload R2 success + uncertain/indeterminate D1 commit outcome -> retain R2 object, 0 R2 deletes, reconciliation_required: true!
   const deletesBeforeUncertain = fix.r2.getDeleteCalls();
   const uncertainDb = {
     prepare(query: string) {
@@ -1333,12 +1340,16 @@ test('Batch A (F-R11-01): preserves D1 metadata on R2 delete failure (single & b
     { ...fix.env, DB: uncertainDb }
   );
   assert.equal(uploadUncertainRes.status, 500);
+  const uncertainJson = (await uploadUncertainRes.json()) as any;
+  assert.equal(uncertainJson.cleanup_outcome, 'retained_for_reconciliation');
+  assert.equal(uncertainJson.reconciliation_required, true);
+  assert.ok(!String(uncertainJson.error || '').includes('D1_NETWORK_TIMEOUT_UNCERTAIN'), '500 error must stay sanitized');
   assert.equal(
     fix.r2.getDeleteCalls(),
     deletesBeforeUncertain,
     'Must NOT delete R2 object when D1 commit outcome is uncertain'
   );
-  assert.equal(fix.r2.objects.size, 1);
+  assert.equal(fix.r2.objects.size, 2);
 });
 
 // ============================================================================
@@ -1550,9 +1561,9 @@ test('R12-A1 (F-R12-01): preserves original AbortSignal on buffered Request, abo
 });
 
 // ============================================================================
-// Suite 7: R12-A1 (F-R12-02) Atomic R2 Conditional Create, Collision, Concurrent Create, Ownership & Cleanup Safety
+// Suite 7: R12-A1/A2 (F-R12-02 / F-R12-02A) Atomic R2 Conditional Create, Collision, Concurrent Create & Safe Retain Policy
 // ============================================================================
-test('R12-A1 (F-R12-02): enforces atomic R2 conditional create (onlyIf), prevents overwrite on collision/concurrent create, verifies ownership before cleanup, and retains object on mismatch/uncertain/failed cleanup', async () => {
+test('R12-A1/A2 (F-R12-02 / F-R12-02A): enforces atomic R2 conditional create (onlyIf), prevents overwrite on collision/concurrent create, retains object with zero R2 delete on all upload failures, and preserves legitimate DELETE', async () => {
   // Pure unit checks for ownership matcher
   assert.equal(
     doesR2ObjectMatchUploadOwnership(
@@ -1703,88 +1714,121 @@ test('R12-A1 (F-R12-02): enforces atomic R2 conditional create (onlyIf), prevent
     assert.equal((fix.raw.prepare(`SELECT COUNT(*) AS cnt FROM wb_media`).get() as { cnt: number }).cnt, 1);
   }
 
-  // 3. Ownership mismatch on failed D1 insert -> MUST NOT delete foreign object; reports reconciliation_required!
+  // 3. Matching ownership + D1 absent on failed D1 insert -> F-R12-02A STILL retains object (0 R2 deletes, never treats HEAD/probe as CAS)!
   {
-    let replaced = false;
-    const fix = await setupMediaFixture({
-      onBeforeHead(key) {
-        if (!replaced) {
-          replaced = true;
-          const entry = fix.r2.objects.get(key);
-          if (entry) {
-            // Simulate object at key replaced by another entity with different etag & uploadToken
-            fix.r2.objects.set(key, {
-              ...entry,
-              etag: 'etag-foreign-999',
-              httpEtag: '"etag-foreign-999"',
-              version: 'ver-foreign-999',
-              customMetadata: { uploadId: 'foreign-id', uploadToken: 'foreign-token' },
-            });
-          }
+    const fix = await setupMediaFixture();
+    const ownerJwt = await fix.makeJwt('usr-owner', 'sid-owner', 'owner');
+    fix.raw.exec(`
+      CREATE TRIGGER trg_fail_insert_match_retain
+      BEFORE INSERT ON wb_media
+      BEGIN
+        SELECT RAISE(ABORT, 'INJECTED_DEFINITE_D1_FAIL');
+      END;
+    `);
+
+    const fd = new FormData();
+    fd.append('file', new File([VALID_PNG_BYTES], 'matching-owner-retain.png', { type: 'image/png' }));
+    const res = await mediaApp.fetch(
+      new Request('https://api.example.com/upload', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ownerJwt}` },
+        body: fd,
+      }),
+      fix.env
+    );
+    assert.equal(res.status, 500);
+    const json = (await res.json()) as any;
+    assert.equal(json.error_code, 'MEDIA_METADATA_WRITE_FAILED');
+    assert.equal(json.cleanup_outcome, 'retained_for_reconciliation');
+    assert.equal(json.reconciliation_required, true);
+    assert.ok(typeof json.reconciliation?.mediaId === 'string' && json.reconciliation.mediaId.length > 0);
+    assert.ok(typeof json.reconciliation?.objectEtag === 'string' && json.reconciliation.objectEtag.length > 0);
+    assert.ok(!String(json.error || '').includes('INJECTED_DEFINITE_D1_FAIL'), '500 error must stay sanitized');
+    assert.equal(fix.r2.getDeleteCalls(), 0, 'Must NEVER execute unconditional R2 delete even when ownership matches');
+    assert.equal(fix.r2.objects.size, 1);
+    const [retainedKey, retainedObj] = Array.from(fix.r2.objects.entries())[0];
+    assert.equal(retainedObj.customMetadata?.uploadId, json.reconciliation.mediaId);
+    // Confirm via independent head() that ownership matches yet object was safely retained (0 deletes)
+    const headCheck = await fix.r2.bucket.head(retainedKey);
+    assert.equal(
+      doesR2ObjectMatchUploadOwnership(
+        headCheck,
+        { etag: retainedObj.etag, version: retainedObj.version },
+        retainedObj.customMetadata!.uploadId,
+        retainedObj.customMetadata!.uploadToken
+      ),
+      true
+    );
+    fix.raw.exec(`DROP TRIGGER trg_fail_insert_match_retain;`);
+  }
+
+  // 4. Simulated external replacement / ownership mismatch during D1 failure -> 0 R2 deletes, foreign object preserved!
+  {
+    const fix = await setupMediaFixture();
+    const ownerJwt = await fix.makeJwt('usr-owner', 'sid-owner', 'owner');
+    const foreignBytes = new Uint8Array([...VALID_PNG_BYTES, 0xde, 0xad, 0xbe, 0xef]);
+    const replaceDuringInsertDb = {
+      prepare(query: string) {
+        if (/INSERT INTO [`"]?wb_media[`"]?/i.test(query)) {
+          const failStmt: any = {
+            bind() {
+              return failStmt;
+            },
+            async run() {
+              // Simulate an external writer replacing the R2 object before upload error handling runs
+              for (const [k, entry] of fix.r2.objects.entries()) {
+                fix.r2.objects.set(k, {
+                  ...entry,
+                  bytes: foreignBytes,
+                  etag: 'etag-external-999',
+                  httpEtag: '"etag-external-999"',
+                  version: 'ver-external-999',
+                  customMetadata: { uploadId: 'external-id', uploadToken: 'external-tok' },
+                });
+              }
+              throw new Error('INJECTED_INSERT_FAIL_EXTERNAL_REPLACE');
+            },
+            async all() {
+              return this.run();
+            },
+            async raw() {
+              return this.run();
+            },
+            async first() {
+              return this.run();
+            },
+          };
+          return failStmt;
         }
+        return fix.db.prepare(query);
       },
-    });
-    const ownerJwt = await fix.makeJwt('usr-owner', 'sid-owner', 'owner');
-    fix.raw.exec(`
-      CREATE TRIGGER trg_fail_insert_mismatch
-      BEFORE INSERT ON wb_media
-      BEGIN
-        SELECT RAISE(ABORT, 'INJECTED_INSERT_FAIL');
-      END;
-    `);
+      batch: (stmts: any[]) => fix.db.batch(stmts),
+      exec: (s: string) => fix.db.exec(s),
+    } as unknown as D1Database;
 
     const fd = new FormData();
-    fd.append('file', new File([VALID_PNG_BYTES], 'mismatch.png', { type: 'image/png' }));
+    fd.append('file', new File([VALID_PNG_BYTES], 'external-replace.png', { type: 'image/png' }));
     const res = await mediaApp.fetch(
       new Request('https://api.example.com/upload', {
         method: 'POST',
         headers: { Authorization: `Bearer ${ownerJwt}` },
         body: fd,
       }),
-      fix.env
+      { ...fix.env, DB: replaceDuringInsertDb }
     );
     assert.equal(res.status, 500);
     const json = (await res.json()) as any;
-    assert.equal(json.cleanup_outcome, 'retained_ownership_mismatch');
+    assert.equal(json.cleanup_outcome, 'retained_for_reconciliation');
     assert.equal(json.reconciliation_required, true);
-    assert.equal(fix.r2.getHeadCalls(), 1);
-    assert.equal(fix.r2.getDeleteCalls(), 0, 'Ownership mismatch MUST block R2 deletion');
+    assert.ok(!String(json.error || '').includes('INJECTED_INSERT_FAIL_EXTERNAL_REPLACE'));
+    assert.equal(fix.r2.getDeleteCalls(), 0, 'External replacement must NEVER be deleted on upload failure');
     assert.equal(fix.r2.objects.size, 1);
-    fix.raw.exec(`DROP TRIGGER trg_fail_insert_mismatch;`);
+    const [, survivingObj] = Array.from(fix.r2.objects.entries())[0];
+    assert.deepEqual(survivingObj.bytes, foreignBytes, 'Externally replaced object bytes must remain intact');
+    assert.equal(survivingObj.etag, 'etag-external-999');
   }
 
-  // 4. Ownership unverified (R2 head() throws) -> MUST NOT delete object; reports reconciliation_required!
-  {
-    const fix = await setupMediaFixture({ failAllHeads: true });
-    const ownerJwt = await fix.makeJwt('usr-owner', 'sid-owner', 'owner');
-    fix.raw.exec(`
-      CREATE TRIGGER trg_fail_insert_head_err
-      BEFORE INSERT ON wb_media
-      BEGIN
-        SELECT RAISE(ABORT, 'INJECTED_INSERT_FAIL');
-      END;
-    `);
-
-    const fd = new FormData();
-    fd.append('file', new File([VALID_PNG_BYTES], 'head-fail.png', { type: 'image/png' }));
-    const res = await mediaApp.fetch(
-      new Request('https://api.example.com/upload', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${ownerJwt}` },
-        body: fd,
-      }),
-      fix.env
-    );
-    assert.equal(res.status, 500);
-    const json = (await res.json()) as any;
-    assert.equal(json.cleanup_outcome, 'retained_ownership_unverified');
-    assert.equal(json.reconciliation_required, true);
-    assert.equal(fix.r2.getDeleteCalls(), 0, 'Unverified ownership MUST block R2 deletion');
-    assert.equal(fix.r2.objects.size, 1);
-    fix.raw.exec(`DROP TRIGGER trg_fail_insert_head_err;`);
-  }
-
-  // 5. D1 insert throws AFTER actually committing (D1 probe finds metadata row!) -> MUST NOT delete R2 object!
+  // 5. D1 insert throws AFTER actually committing (post-commit transport error) -> 0 R2 deletes, committed D1 row & R2 object both preserved!
   {
     const fix = await setupMediaFixture();
     const ownerJwt = await fix.makeJwt('usr-owner', 'sid-owner', 'owner');
@@ -1792,10 +1836,8 @@ test('R12-A1 (F-R12-02): enforces atomic R2 conditional create (onlyIf), prevent
       prepare(query: string) {
         const inner = fix.db.prepare(query);
         if (/INSERT INTO [`"]?wb_media[`"]?/i.test(query)) {
-          let boundArgs: unknown[] = [];
           const wrapped: any = {
             bind(...args: unknown[]) {
-              boundArgs = args;
               inner.bind(...args);
               return wrapped;
             },
@@ -1816,7 +1858,6 @@ test('R12-A1 (F-R12-02): enforces atomic R2 conditional create (onlyIf), prevent
               throw new Error('INJECTED_POST_COMMIT_TRANSPORT_ERR');
             },
           };
-          void boundArgs;
           return wrapped;
         }
         return inner;
@@ -1837,26 +1878,25 @@ test('R12-A1 (F-R12-02): enforces atomic R2 conditional create (onlyIf), prevent
     );
     assert.equal(res.status, 500);
     const json = (await res.json()) as any;
-    assert.equal(json.cleanup_outcome, 'retained_metadata_present');
+    assert.equal(json.cleanup_outcome, 'retained_for_reconciliation');
     assert.equal(json.reconciliation_required, true);
-    assert.equal(fix.r2.getDeleteCalls(), 0, 'Must NOT delete R2 object when D1 probe finds committed metadata');
+    assert.ok(!String(json.error || '').includes('INJECTED_POST_COMMIT_TRANSPORT_ERR'));
+    assert.equal(fix.r2.getDeleteCalls(), 0, 'Must NOT delete R2 object on post-commit D1 transport error');
     assert.equal(fix.r2.objects.size, 1);
+    assert.equal((fix.raw.prepare(`SELECT COUNT(*) AS cnt FROM wb_media`).get() as { cnt: number }).cnt, 1);
   }
 
-  // 6. Cleanup failure (D1 absent & ownership verified, but R2 delete() throws) -> sanitized 500 + reconciliation_required!
+  // 6. Uncertain R2 put failure (STORAGE.put throws) -> sanitized 500 + reconciliation_required, 0 D1 inserts, 0 R2 deletes!
   {
-    const fix = await setupMediaFixture({ failAllDeletes: true });
+    const fix = await setupMediaFixture({
+      onBeforePut() {
+        throw new Error('INJECTED_R2_PUT_UNCERTAIN_NETWORK');
+      },
+    });
     const ownerJwt = await fix.makeJwt('usr-owner', 'sid-owner', 'owner');
-    fix.raw.exec(`
-      CREATE TRIGGER trg_fail_insert_cleanup_err
-      BEFORE INSERT ON wb_media
-      BEGIN
-        SELECT RAISE(ABORT, 'INJECTED_INSERT_FAIL');
-      END;
-    `);
 
     const fd = new FormData();
-    fd.append('file', new File([VALID_PNG_BYTES], 'cleanup-fail.png', { type: 'image/png' }));
+    fd.append('file', new File([VALID_PNG_BYTES], 'put-uncertain.png', { type: 'image/png' }));
     const res = await mediaApp.fetch(
       new Request('https://api.example.com/upload', {
         method: 'POST',
@@ -1867,16 +1907,15 @@ test('R12-A1 (F-R12-02): enforces atomic R2 conditional create (onlyIf), prevent
     );
     assert.equal(res.status, 500);
     const json = (await res.json()) as any;
-    assert.equal(json.cleanup_outcome, 'cleanup_failed');
+    assert.equal(json.error_code, 'MEDIA_STORAGE_WRITE_FAILED');
+    assert.equal(json.cleanup_outcome, 'retained_for_reconciliation');
     assert.equal(json.reconciliation_required, true);
-    assert.ok(!String(json.error || '').includes('Injected R2 delete failure'), '500 error must stay sanitized');
-    assert.equal(fix.r2.getHeadCalls(), 1);
-    assert.equal(fix.r2.getDeleteCalls(), 1);
-    assert.equal(fix.r2.objects.size, 1);
-    fix.raw.exec(`DROP TRIGGER trg_fail_insert_cleanup_err;`);
+    assert.ok(!String(json.error || '').includes('INJECTED_R2_PUT_UNCERTAIN_NETWORK'), '500 error must stay sanitized');
+    assert.equal(fix.r2.getDeleteCalls(), 0, 'Uncertain R2 put must NEVER trigger R2 delete');
+    assert.equal((fix.raw.prepare(`SELECT COUNT(*) AS cnt FROM wb_media`).get() as { cnt: number }).cnt, 0);
   }
 
-  // 7. Successful upload positive control: conditional create stores ownership customMetadata & default private row
+  // 7. Successful upload positive control + legitimate authorized DELETE /:id still removes both R2 & D1 cleanly!
   {
     const fix = await setupMediaFixture();
     const ownerJwt = await fix.makeJwt('usr-owner', 'sid-owner', 'owner');
@@ -1900,5 +1939,18 @@ test('R12-A1 (F-R12-02): enforces atomic R2 conditional create (onlyIf), prevent
     assert.ok(stored);
     assert.equal(stored?.customMetadata?.uploadId, json.data.id);
     assert.ok(typeof stored?.customMetadata?.uploadToken === 'string' && stored.customMetadata.uploadToken.length > 0);
+
+    // Legitimate authorized single DELETE /:id remains fully enabled
+    const delRes = await mediaApp.fetch(
+      new Request(`https://api.example.com/${json.data.id}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${ownerJwt}` },
+      }),
+      fix.env
+    );
+    assert.equal(delRes.status, 200);
+    assert.equal(fix.r2.getDeleteCalls(), 1);
+    assert.equal(fix.r2.objects.size, 0);
+    assert.equal((fix.raw.prepare(`SELECT COUNT(*) AS cnt FROM wb_media`).get() as { cnt: number }).cnt, 0);
   }
 });

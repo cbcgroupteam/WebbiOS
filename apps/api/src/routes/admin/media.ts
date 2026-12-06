@@ -296,17 +296,23 @@ async function runWithBoundedConcurrency<T, R>(
   return results
 }
 
-export type UploadCleanupOutcome =
-  | 'cleaned_best_effort'
-  | 'already_absent'
-  | 'retained_uncertain_d1'
-  | 'retained_metadata_present'
-  | 'retained_ownership_unverified'
-  | 'retained_ownership_mismatch'
-  | 'cleanup_failed'
+export type UploadCleanupOutcome = 'retained_for_reconciliation'
+
+export interface UploadReconciliationMetadata {
+  cleanup_outcome: UploadCleanupOutcome
+  reconciliation_required: true
+  reconciliation: {
+    mediaId: string
+    objectEtag: string | null
+  }
+}
 
 /**
- * Verify that an R2 head object still matches the exact object atomically created by this upload attempt.
+ * Pure metadata helper to inspect whether an R2 head object matches the ownership tags
+ * written by a specific upload attempt.
+ * NOTE (F-R12-02A): This helper is for inspection/reconciliation only and does NOT authorize
+ * unconditional `R2Bucket.delete(key)` during upload failure handling, because Cloudflare
+ * Workers `R2Bucket.delete` does not support CAS (`onlyIf`) and HEAD+DELETE has a TOCTOU window.
  */
 export function doesR2ObjectMatchUploadOwnership(
   currentHead: Pick<R2Object, 'etag' | 'version' | 'customMetadata'> | null | undefined,
@@ -324,79 +330,27 @@ export function doesR2ObjectMatchUploadOwnership(
 }
 
 /**
- * F-R11-01 + F-R12-02 ownership-verified cleanup for an upload whose D1 metadata insert failed.
- * - Never deletes if D1 commit outcome is uncertain or if a D1 row exists for `r2Key`.
- * - Never deletes unless `STORAGE.head(r2Key)` confirms the current R2 object matches the exact
- *   object (`etag`, `version`, `customMetadata.uploadId`, `customMetadata.uploadToken`) created by
- *   this request via atomic `onlyIf: { etagDoesNotMatch: '*' }`.
- * - Does NOT assume Cloudflare Workers `R2Bucket.delete(key)` supports CAS/conditional delete
- *   (`R2Bucket.delete` only accepts `keys: string | string[]`). Under Core-only writers (which all use
- *   conditional create `etagDoesNotMatch: '*'` and D1-backed deletes), no Core route can delete or
- *   recreate `r2Key` while D1 has no row; any out-of-band external writer race or cleanup failure
- *   remains a documented reconciliation residual (neither atomic D1/R2 nor exactly-once).
+ * F-R12-02A Safe Cleanup Policy (data-preservation first):
+ * Cloudflare Workers `R2Bucket.delete(keys: string | string[])` does not expose CAS/conditional
+ * delete, and neither a D1 probe nor an R2 HEAD check eliminates the TOCTOU window before an
+ * unconditional delete. When R2 conditional create succeeds but D1 metadata persistence fails
+ * (or commit outcome is uncertain), NEVER call unconditional `STORAGE.delete(r2Key)` on upload
+ * failure paths — retain the R2 object and return minimal, sanitized, non-secret/non-PII
+ * reconciliation metadata for offline reconciliation.
  */
-async function cleanupUncommittedUploadObject(
-  d1: D1Database,
-  storage: R2Bucket,
-  params: {
-    r2Key: string
-    mediaId: string
-    uploadToken: string
-    createdObject: Pick<R2Object, 'etag' | 'version'>
-  }
-): Promise<{ outcome: UploadCleanupOutcome; reconciliationRequired: boolean }> {
-  // 1. Confirm via D1 probe that NO metadata row exists for r2Key
-  let probeRow: Record<string, unknown> | null
-  try {
-    probeRow = await d1
-      .prepare(`SELECT id FROM wb_media WHERE r2_key = ?1 LIMIT 1`)
-      .bind(params.r2Key)
-      .first()
-  } catch {
-    return { outcome: 'retained_uncertain_d1', reconciliationRequired: true }
-  }
-
-  if (probeRow !== null) {
-    return { outcome: 'retained_metadata_present', reconciliationRequired: true }
-  }
-
-  // 2. Verify R2 object ownership before any cleanup attempt
-  if (
-    typeof params.createdObject.etag !== 'string' ||
-    !params.createdObject.etag ||
-    typeof storage.head !== 'function'
-  ) {
-    return { outcome: 'retained_ownership_unverified', reconciliationRequired: true }
-  }
-
-  let currentHead: R2Object | null
-  try {
-    currentHead = await storage.head(params.r2Key)
-  } catch {
-    return { outcome: 'retained_ownership_unverified', reconciliationRequired: true }
-  }
-
-  if (currentHead === null) {
-    return { outcome: 'already_absent', reconciliationRequired: false }
-  }
-
-  if (
-    !doesR2ObjectMatchUploadOwnership(
-      currentHead,
-      params.createdObject,
-      params.mediaId,
-      params.uploadToken
-    )
-  ) {
-    return { outcome: 'retained_ownership_mismatch', reconciliationRequired: true }
-  }
-
-  // 3. Best-effort delete (Cloudflare Workers R2Bucket.delete does not expose CAS options)
-  try {
-    await storage.delete(params.r2Key)
-    return { outcome: 'cleaned_best_effort', reconciliationRequired: false }
-  } catch {
-    return { outcome: 'cleanup_failed', reconciliationRequired: true }
+function buildRetainedUploadReconciliation(params: {
+  mediaId: string
+  createdObject?: Pick<R2Object, 'etag'> | null
+}): UploadReconciliationMetadata {
+  const rawEtag = params.createdObject?.etag
+  const objectEtag = typeof rawEtag === 'string' && rawEtag.trim().length > 0 ? rawEtag : null
+  return {
+    cleanup_outcome: 'retained_for_reconciliation',
+    reconciliation_required: true,
+    reconciliation: {
+      mediaId: params.mediaId,
+      objectEtag,
+    },
   }
 }
 
@@ -805,7 +759,7 @@ mediaApp.post('/upload', checkPermission('media:upload'), uploadBodyLimit, async
           success: false,
           error_code: 'MEDIA_STORAGE_WRITE_FAILED',
           error: 'Failed to store media object',
-          reconciliation_required: true,
+          ...buildRetainedUploadReconciliation({ mediaId, createdObject: null }),
         },
         500
       )
@@ -842,21 +796,14 @@ mediaApp.post('/upload', checkPermission('media:upload'), uploadBodyLimit, async
         uploadedBy: uploadedByUserId,
       })
     } catch {
-      // F-R11-01 + F-R12-02: Probe D1 absence AND verify exact R2 ownership before best-effort cleanup
-      const cleanup = await cleanupUncommittedUploadObject(c.env.DB, c.env.STORAGE, {
-        r2Key,
-        mediaId,
-        uploadToken,
-        createdObject,
-      })
-
+      // F-R12-02A Safe Cleanup Policy: NEVER call unconditional STORAGE.delete on upload D1 failure.
+      // Retain R2 object (tagged with uploadId/uploadToken customMetadata) and report reconciliation_required.
       return c.json(
         {
           success: false,
           error_code: 'MEDIA_METADATA_WRITE_FAILED',
-          error: 'Failed to persist media metadata',
-          cleanup_outcome: cleanup.outcome,
-          reconciliation_required: cleanup.reconciliationRequired,
+          error: 'Failed to persist media metadata; storage object retained for reconciliation',
+          ...buildRetainedUploadReconciliation({ mediaId, createdObject }),
         },
         500
       )
