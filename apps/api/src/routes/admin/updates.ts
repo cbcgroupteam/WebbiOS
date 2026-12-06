@@ -186,7 +186,7 @@ app.post('/upgrade-db', async (c) => {
     // Seed default rows into D1 if empty
     await db.run(sql`
       INSERT OR IGNORE INTO \`crm_shops\` (id, name, slug, website) VALUES
-      ('shop_0', 'Gian hàng mặc định', 'default', 'default'),
+      ('shop_0', 'Gian hàng mặc định', 'default', 'default');
     `);
 
     await db.run(sql`

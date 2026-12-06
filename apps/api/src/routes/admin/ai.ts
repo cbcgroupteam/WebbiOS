@@ -132,7 +132,7 @@ aiApp.post('/providers', checkPermission('settings:edit'), zValidator('json', Cr
     const body = c.req.valid('json');
     const id = ulid();
 
-    const provider = await aiService.createProvider(id, body);
+    const provider = await aiService.createProvider(id, body as any);
 
     const user = c.get('user') as { id?: string } | undefined;
     await logAuditAction(c, {
@@ -156,7 +156,7 @@ aiApp.put('/providers/:id', checkPermission('settings:edit'), zValidator('json',
     const providerId = c.req.param('id');
     const body = c.req.valid('json');
 
-    const provider = await aiService.updateProvider(providerId, body);
+    const provider = await aiService.updateProvider(providerId, body as any);
     if (!provider) {
       return c.json({ success: false, error_code: 'PROVIDER_NOT_FOUND', message: 'Provider not found.' }, 404);
     }
@@ -232,7 +232,7 @@ aiApp.post('/models', checkPermission('settings:edit'), zValidator('json', Creat
     const body = c.req.valid('json');
     const id = ulid();
 
-    const modelConfig = await aiService.createModelConfig(id, body);
+    const modelConfig = await aiService.createModelConfig(id, body as any);
 
     const user = c.get('user') as { id?: string } | undefined;
     await logAuditAction(c, {
@@ -323,7 +323,7 @@ aiApp.post('/chat', checkPermission('dashboard:view'), zValidator('json', ChatSc
     const aiService = getAiService(c.env);
     const { modelConfigId, messages, options } = c.req.valid('json');
 
-    const response = await aiService.chat(modelConfigId, messages, options);
+    const response = await aiService.chat(modelConfigId, messages as any, options);
     return c.json({ success: true, data: response });
   } catch (err: unknown) {
     const errorMessage = err instanceof Error ? err.message : 'Unknown error';
@@ -336,7 +336,7 @@ aiApp.post('/chat/stream', checkPermission('dashboard:view'), zValidator('json',
     const aiService = getAiService(c.env);
     const { modelConfigId, messages, options } = c.req.valid('json');
 
-    const stream = await aiService.chatStream(modelConfigId, messages, options);
+    const stream = await aiService.chatStream(modelConfigId, messages as any, options);
 
     return new Response(stream, {
       headers: {

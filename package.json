@@ -6,9 +6,10 @@
     "build": "turbo run build",
     "dev": "turbo run dev",
     "lint": "turbo run lint",
+    "typecheck": "turbo run typecheck",
     "format": "prettier --write \"**/*.{ts,tsx,md}\"",
     "deploy:api": "turbo run deploy --filter=@webbios/api",
-    "deploy:dashboard": "turbo run build --filter=@webbios/dashboard --force && npx wrangler pages deploy apps/dashboard/dist --project-name webbios-dashboard-webbios-platform --branch main"
+    "deploy:dashboard": "node -e \"const p = process.env.WEBBIOS_DASHBOARD_PAGES_PROJECT; if (!p || p === 'webbios-dashboard-webbios-platform') { console.error('Blocked: set explicit WEBBIOS_DASHBOARD_PAGES_PROJECT (hardcoded legacy Pages target is forbidden).'); process.exit(1); }\" && turbo run build --filter=@webbios/dashboard --force && npx wrangler pages deploy apps/dashboard/dist --project-name \"$WEBBIOS_DASHBOARD_PAGES_PROJECT\" --branch main"
   },
   "devDependencies": {
     "@types/adm-zip": "^0.5.5",

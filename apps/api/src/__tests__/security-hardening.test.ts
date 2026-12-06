@@ -529,3 +529,32 @@ test('Regression: login/refresh fail-closed without JWT_SECRET & work with valid
   })
   assert.equal(resWikiResolve.status, 200)
 })
+
+test('R2-B SQL & anti-recreation: updates.ts SQL has no trailing comma; wrangler.toml & deploy scripts fail closed', async () => {
+  const { readFileSync } = await import('node:fs')
+  const { resolve } = await import('node:path')
+
+  const updatesSrc = readFileSync(resolve('apps/api/src/routes/admin/updates.ts'), 'utf8')
+  assert.equal(updatesSrc.includes("('shop_0', 'Gian hàng mặc định', 'default', 'default'),"), false)
+  assert.equal(updatesSrc.includes("('shop_0', 'Gian hàng mặc định', 'default', 'default');"), true)
+
+  const wranglerSrc = readFileSync(resolve('apps/api/wrangler.toml'), 'utf8')
+  assert.equal(wranglerSrc.includes('name = "webbios-api"'), false)
+  assert.equal(wranglerSrc.includes('crons ='), false)
+  assert.equal(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.test(wranglerSrc), false)
+  assert.equal(/\bid\s*=\s*"[0-9a-f]{32}"/i.test(wranglerSrc), false)
+
+  const apiPkg = JSON.parse(readFileSync(resolve('apps/api/package.json'), 'utf8'))
+  assert.ok(apiPkg.scripts.typecheck)
+  assert.ok(apiPkg.scripts.deploy.includes('WEBBIOS_API_WORKER_NAME'))
+
+  const rootPkg = JSON.parse(readFileSync(resolve('package.json'), 'utf8'))
+  assert.ok(rootPkg.scripts.typecheck)
+  assert.ok(rootPkg.scripts['deploy:dashboard'].includes('WEBBIOS_DASHBOARD_PAGES_PROJECT'))
+
+  const releaseYml = readFileSync(resolve('.github/workflows/release-core.yml'), 'utf8')
+  assert.ok(releaseYml.includes('permissions:'))
+  assert.ok(releaseYml.includes('contents: read'))
+  assert.ok(releaseYml.includes('--fail-with-body'))
+  assert.ok(releaseYml.includes('jq -n'))
+})

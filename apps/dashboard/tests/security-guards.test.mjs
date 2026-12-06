@@ -131,4 +131,22 @@ test('App ProtectedRoute: fail-closed when user is null or lacks requiredPermiss
   const src = readFileSync(resolve('apps/dashboard/src/App.tsx'), 'utf8');
   assert.equal(src.includes('hasRouteAccess'), true);
   assert.equal(src.includes('requiredPermission="users:manage"'), true);
+  assert.equal(src.includes('platformSuite/'), false, 'Static platformSuite MFE imports must be removed');
+});
+
+test('R2-B public-boundary, static MFE & mock hygiene checks', () => {
+  const viteCfg = readFileSync(resolve('apps/dashboard/vite.config.ts'), 'utf8');
+  assert.equal(viteCfg.includes('platformSuite'), false);
+  assert.equal(viteCfg.includes('god-platform-suite-ui'), false);
+
+  const apiIdx = readFileSync(resolve('apps/dashboard/src/api/index.ts'), 'utf8');
+  assert.equal(/\.workers\.dev/i.test(apiIdx), false);
+
+  const themesSrc = readFileSync(resolve('apps/dashboard/src/pages/themes/ThemesPage.tsx'), 'utf8');
+  assert.equal(themesSrc.includes('127.0.0.1:8787'), false);
+  assert.equal(themesSrc.includes('(MOCK)'), false);
+  assert.equal(themesSrc.includes('WEBBIOS_PLATFORM'), false);
+
+  const cliPack = readFileSync(resolve('packages/cli/src/commands/pack.ts'), 'utf8');
+  assert.equal(cliPack.includes('../WebbiPlatform'), false);
 });

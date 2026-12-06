@@ -16,4 +16,19 @@ export interface Env {
   VECTOR_INDEX: VectorizeIndex;
   // Cloudflare Queues - Event Bus
   EVENTS_QUEUE?: Queue;
+  INSTANCE_TYPE?: string;
+  ALLOWED_ORIGINS?: string;
+}
+
+declare module 'hono' {
+  interface ContextVariableMap {
+    user: {
+      sub: string;
+      sid?: string;
+      role?: string | null;
+      authType?: 'jwt' | 'api_key';
+      scopes?: string[];
+      [key: string]: any;
+    };
+  }
 }

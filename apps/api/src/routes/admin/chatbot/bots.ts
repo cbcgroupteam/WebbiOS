@@ -55,7 +55,7 @@ botsApp.post('/', checkPermission('settings:edit'), zValidator('json', CreateBot
     const user = c.get('user') as { id?: string } | undefined;
 
     const profile = await service.createProfile({
-      ...body,
+      ...(body as any),
       createdBy: user?.id,
     });
 

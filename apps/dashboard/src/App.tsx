@@ -36,17 +36,20 @@ export const PublicSettingsContext = createContext<any>({});
 
 import MenusPage from './pages/system/MenusPage';
 import PermissionsPage from './pages/system/PermissionsPage';
-import { lazy, Suspense } from 'react';
 import RolesPage from './pages/system/RolesPage';
 import RoleFormPage from './pages/system/RoleFormPage';
 import { UpdatesPage } from './pages/WebbiOS/UpdatesPage';
 import { BackupRestorePage } from './pages/WebbiOS/BackupRestorePage';
 import { CloudflareQuotasPage } from './pages/WebbiOS/CloudflareQuotasPage';
 
-// Remote Modules
-const PlatformShopsPage = lazy(() => import('platformSuite/ShopsPage'));
-const PlatformLicensesPage = lazy(() => import('platformSuite/LicensesPage'));
-const PlatformVersionsPage = lazy(() => import('platformSuite/VersionsPage'));
+const PlatformModuleUnavailable = ({ moduleName }: { moduleName: string }) => (
+  <div className="p-8 text-center">
+    <h2 className="text-xl font-semibold text-gray-900 dark:text-white mb-2">{moduleName} Unavailable</h2>
+    <p className="text-sm text-gray-500 dark:text-slate-400">
+      Static external Platform MFE remotes are disabled. Configure an approved dynamic app integration to access this module.
+    </p>
+  </div>
+);
 import MediaPage from './pages/media/MediaPage';
 import AppsPage from './pages/apps/AppsPage';
 import AppsStorePage from './pages/apps/AppsStorePage';
@@ -382,36 +385,24 @@ function App() {
           <Route 
             path="/platform/licenses" 
             element={
-              <ProtectedRoute>
-                <Suspense fallback={<Loading className="py-20" text={t('common.messages.loadingData', 'Loading data...')} />}>
-                  <div id="remote-platform" className="h-full">
-                    <PlatformLicensesPage />
-                  </div>
-                </Suspense>
+              <ProtectedRoute requiredPermission="settings:view">
+                <PlatformModuleUnavailable moduleName="Platform Licenses" />
               </ProtectedRoute>
             } 
           />
           <Route 
             path="/platform/shops" 
             element={
-              <ProtectedRoute>
-                <Suspense fallback={<Loading className="py-20" text={t('common.messages.loadingData', 'Loading data...')} />}>
-                  <div id="remote-platform" className="h-full">
-                    <PlatformShopsPage />
-                  </div>
-                </Suspense>
+              <ProtectedRoute requiredPermission="settings:view">
+                <PlatformModuleUnavailable moduleName="Platform Shops" />
               </ProtectedRoute>
             } 
           />
           <Route 
             path="/platform/versions" 
             element={
-              <ProtectedRoute>
-                <Suspense fallback={<Loading className="py-20" text={t('common.messages.loadingData', 'Loading data...')} />}>
-                  <div id="remote-platform" className="h-full">
-                    <PlatformVersionsPage />
-                  </div>
-                </Suspense>
+              <ProtectedRoute requiredPermission="settings:view">
+                <PlatformModuleUnavailable moduleName="Platform Versions" />
               </ProtectedRoute>
             } 
           />

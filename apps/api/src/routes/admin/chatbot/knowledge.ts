@@ -46,7 +46,7 @@ knowledgeApp.post('/', checkPermission('settings:edit'), zValidator('json', Crea
     const service = getService(c.env);
     const body = c.req.valid('json');
 
-    const source = await service.addKnowledge(body);
+    const source = await service.addKnowledge(body as any);
 
     const user = c.get('user') as { id?: string } | undefined;
     await logAuditAction(c, {

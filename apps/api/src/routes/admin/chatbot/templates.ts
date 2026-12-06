@@ -1,5 +1,5 @@
 import { Hono } from 'hono';
-import { Env } from '../../../../bindings';
+import { Env } from '../../../bindings';
 import { drizzle } from 'drizzle-orm/d1';
 import { wbChatbotTemplates } from '@webbios/db';
 import { eq } from 'drizzle-orm';

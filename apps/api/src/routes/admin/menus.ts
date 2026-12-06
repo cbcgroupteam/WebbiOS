@@ -49,7 +49,7 @@ menusApp.get('/', async (c) => {
   // Explicitly ensure isCategory is a boolean
   const allMenusResult = allMenusResultRaw.map(m => ({
     ...m,
-    isCategory: m.isCategory === true || m.isCategory === 1 || (m as any).is_category === 1 || (m as any).is_category === true
+    isCategory: Boolean(m.isCategory) || (m as any).is_category === 1 || (m as any).is_category === true
   }))
 
   let allowedMenus = allMenusResult;

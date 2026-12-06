@@ -2,7 +2,7 @@ import { Hono } from 'hono';
 import { Env } from '../../bindings';
 import { getDb } from '../../db';
 import { wbInstalledApps, wbMenus, wbSettings, wbStats } from '@webbios/db/src/schema';
-import { eq, inArray } from 'drizzle-orm';
+import { eq, inArray, sql } from 'drizzle-orm';
 import { authMiddleware } from '../../middlewares/auth';
 import { checkPermission } from '../../middlewares/rbac';
 

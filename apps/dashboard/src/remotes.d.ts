@@ -1,4 +1,2 @@
-declare module 'platformSuite/ShopsPage';
-declare module 'platformSuite/LicensesPage';
-declare module 'platformSuite/VersionsPage';
-declare module 'webbiosCrm/CreateShopPage';
+// Static external platformSuite remote declarations removed in favor of registry-driven RemoteAppLoader.
+export {};

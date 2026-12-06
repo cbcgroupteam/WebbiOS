@@ -274,8 +274,8 @@ mediaApp.post('/upload', checkPermission('media:upload'), async (c) => {
     }
 
     const validation = validateMediaUpload(file)
-    if (!validation.ok) {
-      return c.json({ error: validation.error }, validation.status)
+    if (validation.ok === false) {
+      return c.json({ error: (validation as { error: string }).error }, (validation as { status: 400 | 413 | 415 }).status)
     }
 
     // Strict folder sanitization (blocks path traversal & reserved platform prefixes)
