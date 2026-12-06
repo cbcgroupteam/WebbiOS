@@ -1,7 +1,23 @@
 import { Context, Next } from 'hono';
+import { DELEGATION_CONTEXT_KEY, DELEGATION_HEADER_NAME } from './delegation';
 
+/**
+ * Legacy shared-D1 RBAC middleware.
+ * Refuses fail-closed any request carrying a Foundation Delegation context or header
+ * so delegation flows can NEVER downgrade to legacy shared-D1 / `owner` / `*` checks.
+ */
 export function checkPermission(requiredPermission: string) {
   return async (c: Context<any>, next: Next) => {
+    if (c.get(DELEGATION_CONTEXT_KEY) !== undefined || c.req.header(DELEGATION_HEADER_NAME)?.trim()) {
+      return c.json(
+        {
+          success: false,
+          error: 'Forbidden: Delegation requests must use requireDelegatedScopes (no legacy RBAC downgrade)',
+        },
+        403
+      );
+    }
+
     const userPayload = c.get('user');
 
     if (!userPayload) {

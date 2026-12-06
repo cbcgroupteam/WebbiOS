@@ -1,5 +1,6 @@
 import { Context, Next } from 'hono';
 import { verify } from 'hono/jwt';
+import { DELEGATION_HEADER_NAME, DELEGATION_JWT_TYP } from './delegation';
 
 async function sha256(message: string) {
   const msgBuffer = new TextEncoder().encode(message);
@@ -8,7 +9,41 @@ async function sha256(message: string) {
   return hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
+function isDelegationJwtHeader(token: string): boolean {
+  const dotIdx = token.indexOf('.');
+  if (dotIdx <= 0) return false;
+  try {
+    const b64 = token.slice(0, dotIdx).replace(/-/g, '+').replace(/_/g, '/');
+    const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+    const parsed = JSON.parse(atob(padded)) as Record<string, unknown>;
+    return parsed?.typ === DELEGATION_JWT_TYP || parsed?.alg === 'ES256';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Legacy HS256 JWT + shared-D1 API Key authentication middleware.
+ *
+ * Isolation & known limitation notice (WP-P2-03):
+ * - Retained strictly for backward compatibility with legacy shared-DB App consumers
+ *   and existing baseline contracts. Does NOT perform Core `wb_sessions` revocation lookup
+ *   (changing this would break legacy consumers/tests issuing HS256 JWTs without `sid` / `wb_sessions`).
+ * - Refuses fail-closed any `X-WebbiOS-Delegation` header or ES256 `wb-delegation+jwt` token
+ *   to prevent silent downgrade from Foundation Delegation Auth to legacy HS256 auth.
+ * - New isolated App Workers MUST use `createDelegationAuthMiddleware` + `requireDelegatedScopes`.
+ */
 export async function authMiddleware(c: Context<any>, next: Next) {
+  if (c.req.header(DELEGATION_HEADER_NAME)?.trim()) {
+    return c.json(
+      {
+        success: false,
+        error: 'Unauthorized: Delegation requests must use createDelegationAuthMiddleware (no legacy downgrade)',
+      },
+      401
+    );
+  }
+
   const authHeader = c.req.header('Authorization');
 
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
@@ -18,6 +53,16 @@ export async function authMiddleware(c: Context<any>, next: Next) {
   const token = authHeader.slice(7).trim();
   if (!token) {
     return c.json({ success: false, error: 'Unauthorized: Missing or invalid token' }, 401);
+  }
+
+  if (isDelegationJwtHeader(token)) {
+    return c.json(
+      {
+        success: false,
+        error: 'Unauthorized: ES256 delegation tokens cannot be verified by legacy HS256 authMiddleware',
+      },
+      401
+    );
   }
 
   // Dual Auth: API Key Logic (fail-closed, authoritative D1 lookup — no KV authorization cache)
