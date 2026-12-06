@@ -692,7 +692,9 @@ test('WP-P2-02A Public anonymous routes: GET/HEAD allowlist, no implicit HEAD fa
     fx.baseEnv as any
   );
   assert.equal(pubGet.status, 200);
-  assert.equal(pubGet.headers.get('cache-control'), 'public, max-age=120, must-revalidate');
+  // F-R6-03: Public App Gateway ALWAYS forces Cache-Control: no-store regardless of upstream cache headers
+  assert.equal(pubGet.headers.get('cache-control'), 'no-store');
+  assert.equal(pubGet.headers.get('pragma'), 'no-cache');
   assert.equal(captured.length, 1);
   assert.equal(captured[0].url, 'https://app-sample.example.com/v1/public/catalog?limit=10');
 
@@ -1266,4 +1268,425 @@ test('WP-P2-02A Route precedence & legacy continuity via workerDefault.fetch(): 
     {} as any
   );
   assert.equal(seedRes.status, 403);
+});
+
+test('R6-REV1-A1 (F-R6-01): Single shared I/O deadline across inbound body, upstream headers/body, injectable transport & client abort (no remaining-budget re-clamp, no truncated 200)', async () => {
+  const fx = await setupGatewayFixture();
+
+  // 1. Stalled inbound request body hits shared 1000ms deadline -> 504 with ZERO upstream calls and inbound cancel invoked
+  let upstreamCalls = 0;
+  let inboundCancelCalled = false;
+  const app1 = createGatewayApp({
+    fetchImpl: async () => {
+      upstreamCalls++;
+      return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+    },
+    nowMs: fx.nowMs,
+  });
+  const stalledInbound = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('{"partial":'));
+    },
+    cancel() {
+      inboundCancelCalled = true;
+    },
+  });
+  const inboundTimeoutInit: any = {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${fx.tokens.ownerJwt}`, 'Content-Type': 'application/json' },
+    body: stalledInbound,
+    duplex: 'half',
+  };
+  const tStart1 = Date.now();
+  const inboundTimeoutRes = await app1.fetch(
+    new Request('https://api.example.com/v1/apps/sample-app/v1/items', inboundTimeoutInit),
+    { ...fx.baseEnv, GATEWAY_REQUEST_TIMEOUT_MS: '1000' } as any
+  );
+  const elapsed1 = Date.now() - tStart1;
+  assert.equal(inboundTimeoutRes.status, 504);
+  assert.equal((await inboundTimeoutRes.json() as any).error_code, 'GATEWAY_TIMEOUT');
+  assert.equal(upstreamCalls, 0);
+  assert.equal(inboundCancelCalled, true);
+  assert.ok(elapsed1 < 2500, `Inbound timeout took too long: ${elapsed1}ms`);
+
+  // 2. Shared budget across phases (NO reset / NO re-clamp upward of remaining budget!):
+  //    Inbound body ~450ms + upstream headers ~350ms + upstream body ~450ms = ~1250ms > 1000ms total budget -> 504!
+  const makeDelayedStream = (delayMs: number, payload: string, onCancel?: () => void) =>
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(payload.slice(0, 2)));
+        setTimeout(() => {
+          try {
+            controller.enqueue(new TextEncoder().encode(payload.slice(2)));
+            controller.close();
+          } catch {
+            // Stream may already be cancelled on timeout
+          }
+        }, delayMs);
+      },
+      cancel() {
+        onCancel?.();
+      },
+    });
+
+  let sharedBodyCancelled = false;
+  const appShared = createGatewayApp({
+    fetchImpl: async (_input, init) => {
+      await new Promise<void>((resolve, reject) => {
+        const t = setTimeout(resolve, 350);
+        init?.signal?.addEventListener('abort', () => {
+          clearTimeout(t);
+          const e = new Error('aborted');
+          e.name = 'AbortError';
+          reject(e);
+        });
+      });
+      return new Response(makeDelayedStream(450, '{"done":true}', () => { sharedBodyCancelled = true; }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    },
+    nowMs: fx.nowMs,
+  });
+
+  const sharedInit: any = {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${fx.tokens.ownerJwt}`, 'Content-Type': 'application/json' },
+    body: makeDelayedStream(450, '{"name":"slow"}'),
+    duplex: 'half',
+  };
+  const tStartShared = Date.now();
+  const sharedRes = await appShared.fetch(
+    new Request('https://api.example.com/v1/apps/sample-app/v1/items', sharedInit),
+    { ...fx.baseEnv, GATEWAY_REQUEST_TIMEOUT_MS: '1000' } as any
+  );
+  const elapsedShared = Date.now() - tStartShared;
+  assert.equal(sharedRes.status, 504);
+  assert.equal((await sharedRes.json() as any).error_code, 'GATEWAY_TIMEOUT');
+  assert.equal(sharedBodyCancelled, true);
+  // Must terminate near the single 1000ms total budget (NOT 450 + 1000 = 1450ms+ from re-clamping!)
+  assert.ok(elapsedShared < 1400, `Shared budget appeared re-clamped/extended: ${elapsedShared}ms`);
+
+  // 3. Injectable custom AppTransport ignoring timeoutMs & signal:
+  //    a) invoke() hangs forever -> still times out at 1000ms with 504
+  const hangingInjectedApp = createGatewayApp({
+    transport: {
+      invoke: () => new Promise<Response>(() => {}),
+    },
+    nowMs: fx.nowMs,
+  });
+  const tStartInjA = Date.now();
+  const injARes = await hangingInjectedApp.fetch(
+    new Request('https://api.example.com/v1/apps/sample-app/v1/items', {
+      headers: { Authorization: `Bearer ${fx.tokens.ownerJwt}` },
+    }),
+    { ...fx.baseEnv, GATEWAY_REQUEST_TIMEOUT_MS: '1000' } as any
+  );
+  assert.equal(injARes.status, 504);
+  assert.ok(Date.now() - tStartInjA < 2000);
+
+  //    b) Injected transport resolves immediately with streaming body that stalls -> sanitizeUpstreamResponse enforces shared deadline -> 504 (NO truncated 200!)
+  let injectedStreamCancelled = false;
+  const streamingInjectedApp = createGatewayApp({
+    transport: {
+      invoke: async () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode('{"partial":'));
+            },
+            cancel() {
+              injectedStreamCancelled = true;
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        ),
+    },
+    nowMs: fx.nowMs,
+  });
+  const injBRes = await streamingInjectedApp.fetch(
+    new Request('https://api.example.com/v1/apps/sample-app/v1/items', {
+      headers: { Authorization: `Bearer ${fx.tokens.ownerJwt}` },
+    }),
+    { ...fx.baseEnv, GATEWAY_REQUEST_TIMEOUT_MS: '1000' } as any
+  );
+  assert.equal(injBRes.status, 504);
+  assert.equal(injectedStreamCancelled, true);
+
+  // 4. Client abort propagation:
+  //    a) Client aborts during inbound read -> 499 CLIENT_ABORTED and ZERO upstream calls
+  let abortUpstreamCalls = 0;
+  const abortClientCtrlA = new AbortController();
+  const abortAppA = createGatewayApp({
+    fetchImpl: async () => {
+      abortUpstreamCalls++;
+      return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+    },
+    nowMs: fx.nowMs,
+  });
+  setTimeout(() => abortClientCtrlA.abort(), 50);
+  const abortReqAInit: any = {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${fx.tokens.ownerJwt}`, 'Content-Type': 'application/json' },
+    body: new ReadableStream<Uint8Array>({ start() {} }),
+    duplex: 'half',
+    signal: abortClientCtrlA.signal,
+  };
+  const abortResA = await abortAppA.fetch(
+    new Request('https://api.example.com/v1/apps/sample-app/v1/items', abortReqAInit),
+    { ...fx.baseEnv, GATEWAY_REQUEST_TIMEOUT_MS: '8000' } as any
+  );
+  assert.equal(abortResA.status, 499);
+  assert.equal((await abortResA.json() as any).error_code, 'CLIENT_ABORTED');
+  assert.equal(abortUpstreamCalls, 0);
+
+  //    b) Client aborts during upstream fetch -> upstream AbortSignal immediately aborted, returns 499 well before 8s timeout
+  let upstreamAbortedByClient = false;
+  const abortClientCtrlB = new AbortController();
+  const abortAppB = createGatewayApp({
+    fetchImpl: (_input, init) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          upstreamAbortedByClient = true;
+          const e = new Error('aborted');
+          e.name = 'AbortError';
+          reject(e);
+        });
+      }),
+    nowMs: fx.nowMs,
+  });
+  setTimeout(() => abortClientCtrlB.abort(), 50);
+  const tAbortB = Date.now();
+  const abortResB = await abortAppB.fetch(
+    new Request('https://api.example.com/v1/apps/sample-app/v1/items', {
+      headers: { Authorization: `Bearer ${fx.tokens.ownerJwt}` },
+      signal: abortClientCtrlB.signal,
+    }),
+    { ...fx.baseEnv, GATEWAY_REQUEST_TIMEOUT_MS: '8000' } as any
+  );
+  assert.equal(abortResB.status, 499);
+  assert.equal(upstreamAbortedByClient, true);
+  assert.ok(Date.now() - tAbortB < 1000);
+});
+
+test('R6-REV1-A1 (F-R6-02): Bounded best-effort cancellation on stalled/rejecting cancel() promises, late fetch response cleanup & zero unhandledRejection', async () => {
+  const fx = await setupGatewayFixture();
+  const unhandledErrors: unknown[] = [];
+  const onUnhandled = (reason: unknown) => {
+    unhandledErrors.push(reason);
+  };
+  process.on('unhandledRejection', onUnhandled);
+
+  const makeHangingCancelStream = (opts: {
+    chunks?: Uint8Array[];
+    neverClose?: boolean;
+    rejectCancel?: boolean;
+    onCancel: () => void;
+  }) => {
+    let idx = 0;
+    return new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (opts.chunks && idx < opts.chunks.length) {
+          controller.enqueue(opts.chunks[idx++]);
+        } else if (!opts.neverClose) {
+          controller.close();
+        }
+      },
+      cancel() {
+        opts.onCancel();
+        if (opts.rejectCancel) {
+          return new Promise((_, reject) => setTimeout(() => reject(new Error('cancel-rejected-late')), 5));
+        }
+        return new Promise(() => {}); // Intentionally never settles!
+      },
+    });
+  };
+
+  try {
+    // 1. Inbound request overflow (413) with NEVER-SETTLING cancel() completes promptly
+    let c1 = false;
+    const appNoop = createGatewayApp({
+      fetchImpl: async () => new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } }),
+      nowMs: fx.nowMs,
+    });
+    const reqOverChunks = Array.from({ length: 6 }, () => new Uint8Array(64 * 1024));
+    const t1 = Date.now();
+    const r1Init: any = {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${fx.tokens.ownerJwt}`, 'Content-Type': 'application/json' },
+      body: makeHangingCancelStream({ chunks: reqOverChunks, onCancel: () => { c1 = true; } }),
+      duplex: 'half',
+    };
+    const r1 = await appNoop.fetch(new Request('https://api.example.com/v1/apps/sample-app/v1/items', r1Init), fx.baseEnv as any);
+    assert.equal(r1.status, 413);
+    assert.equal(c1, true);
+    assert.ok(Date.now() - t1 < 500, 'Overflow cancel hung!');
+
+    // 2. Upstream response overflow (502) with NEVER-SETTLING cancel() completes promptly
+    let c2 = false;
+    const respOverChunks = Array.from({ length: 6 }, () => new Uint8Array(512 * 1024));
+    const appRespOver = createGatewayApp({
+      fetchImpl: async () =>
+        new Response(makeHangingCancelStream({ chunks: respOverChunks, onCancel: () => { c2 = true; } }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/octet-stream' },
+        }),
+      nowMs: fx.nowMs,
+    });
+    const t2 = Date.now();
+    const r2 = await appRespOver.fetch(
+      new Request('https://api.example.com/v1/apps/sample-app/v1/items', {
+        headers: { Authorization: `Bearer ${fx.tokens.ownerJwt}` },
+      }),
+      fx.baseEnv as any
+    );
+    assert.equal(r2.status, 502);
+    assert.equal(c2, true);
+    assert.ok(Date.now() - t2 < 500);
+
+    // 3. Upstream 302 redirect (502) with NEVER-SETTLING cancel() completes promptly
+    let c3 = false;
+    const appRedir = createGatewayApp({
+      fetchImpl: async () =>
+        new Response(makeHangingCancelStream({ chunks: [new Uint8Array([1])], onCancel: () => { c3 = true; } }), {
+          status: 302,
+          headers: { Location: 'https://evil.example.com' },
+        }),
+      nowMs: fx.nowMs,
+    });
+    const t3 = Date.now();
+    const r3 = await appRedir.fetch(
+      new Request('https://api.example.com/v1/apps/sample-app/v1/items', {
+        headers: { Authorization: `Bearer ${fx.tokens.ownerJwt}` },
+      }),
+      fx.baseEnv as any
+    );
+    assert.equal(r3.status, 502);
+    assert.equal(c3, true);
+    assert.ok(Date.now() - t3 < 500);
+
+    // 4. Unsafe MIME text/html (502) with REJECTING cancel() completes promptly with 0 unhandledRejection
+    let c4 = false;
+    const appUnsafe = createGatewayApp({
+      fetchImpl: async () =>
+        new Response(makeHangingCancelStream({ chunks: [new Uint8Array([60])], rejectCancel: true, onCancel: () => { c4 = true; } }), {
+          status: 200,
+          headers: { 'Content-Type': 'text/html' },
+        }),
+      nowMs: fx.nowMs,
+    });
+    const t4 = Date.now();
+    const r4 = await appUnsafe.fetch(
+      new Request('https://api.example.com/v1/apps/sample-app/v1/items', {
+        headers: { Authorization: `Bearer ${fx.tokens.ownerJwt}` },
+      }),
+      fx.baseEnv as any
+    );
+    assert.equal(r4.status, 502);
+    assert.equal(c4, true);
+    assert.ok(Date.now() - t4 < 500);
+
+    // 5. Suppressed body (HEAD) with NEVER-SETTLING cancel() completes promptly
+    let c5 = false;
+    const appHead = createGatewayApp({
+      fetchImpl: async () =>
+        new Response(makeHangingCancelStream({ chunks: [new Uint8Array([1, 2])], onCancel: () => { c5 = true; } }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      nowMs: fx.nowMs,
+    });
+    const t5 = Date.now();
+    const r5 = await appHead.fetch(
+      new Request('https://api.example.com/v1/public/apps/sample-app/v1/public/status', { method: 'HEAD' }),
+      fx.baseEnv as any
+    );
+    assert.equal(r5.status, 200);
+    assert.equal(c5, true);
+    assert.ok(Date.now() - t5 < 500);
+
+    // 6. Late fetch response arriving AFTER client abort: cancels late body cleanly with 0 unhandledRejection
+    let lateBodyCancelled = false;
+    const lateAbortCtrl = new AbortController();
+    const appLate = createGatewayApp({
+      fetchImpl: () =>
+        new Promise<Response>((resolve) => {
+          // Ignores signal and resolves late with a streaming body
+          setTimeout(() => {
+            resolve(
+              new Response(
+                makeHangingCancelStream({
+                  chunks: [new Uint8Array([1, 2, 3])],
+                  rejectCancel: true,
+                  onCancel: () => { lateBodyCancelled = true; },
+                }),
+                { status: 200, headers: { 'Content-Type': 'application/json' } }
+              )
+            );
+          }, 80);
+        }),
+      nowMs: fx.nowMs,
+    });
+    setTimeout(() => lateAbortCtrl.abort(), 20);
+    const r6 = await appLate.fetch(
+      new Request('https://api.example.com/v1/apps/sample-app/v1/items', {
+        headers: { Authorization: `Bearer ${fx.tokens.ownerJwt}` },
+        signal: lateAbortCtrl.signal,
+      }),
+      fx.baseEnv as any
+    );
+    assert.equal(r6.status, 499);
+    // Allow late fetch resolution + late cancel rejection timers to settle
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(lateBodyCancelled, true);
+    assert.equal(unhandledErrors.length, 0);
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+});
+
+test('R6-REV1-A1 (F-R6-03): Public App Gateway ALWAYS forces Cache-Control: no-store regardless of upstream; Auth private,no-store & JWKS max-age=30 unchanged', async () => {
+  const fx = await setupGatewayFixture();
+
+  for (const upstreamCache of [
+    'public, max-age=3600, immutable',
+    'public, s-maxage=600, max-age=300',
+    'public, max-age=60',
+    'max-age=120',
+  ]) {
+    const app = createGatewayApp({
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/json',
+            'Cache-Control': upstreamCache,
+          },
+        }),
+      nowMs: fx.nowMs,
+    });
+
+    const pubRes = await app.fetch(
+      new Request('https://api.example.com/v1/public/apps/sample-app/v1/public/catalog'),
+      fx.baseEnv as any
+    );
+    assert.equal(pubRes.status, 200);
+    assert.equal(pubRes.headers.get('cache-control'), 'no-store', `Failed to force no-store for upstream "${upstreamCache}"`);
+    assert.equal(pubRes.headers.get('pragma'), 'no-cache');
+
+    const authRes = await app.fetch(
+      new Request('https://api.example.com/v1/apps/sample-app/v1/items', {
+        headers: { Authorization: `Bearer ${fx.tokens.ownerJwt}` },
+      }),
+      fx.baseEnv as any
+    );
+    assert.equal(authRes.status, 200);
+    assert.equal(authRes.headers.get('cache-control'), 'private, no-store');
+    assert.equal(authRes.headers.get('vary'), 'Authorization');
+  }
+
+  const jwksApp = createGatewayApp({ nowMs: fx.nowMs });
+  const jwksRes = await jwksApp.fetch(new Request('https://api.example.com/v1/public/jwks'), fx.baseEnv as any);
+  assert.equal(jwksRes.status, 200);
+  assert.equal(jwksRes.headers.get('cache-control'), 'public, max-age=30, must-revalidate');
 });

@@ -40,7 +40,9 @@ import {
   HttpsCustomDomainTransport,
   MAX_GATEWAY_REQUEST_BYTES,
   MAX_GATEWAY_RESPONSE_BYTES,
+  bestEffortCancel,
   buildSanitizedUpstreamRequestHeaders,
+  createGatewayDeadlineBudget,
   readBoundedStreamBytes,
   resolveGatewayTimeoutMs,
   sanitizeUpstreamResponse,
@@ -93,7 +95,7 @@ function resolveCorrelationId(rawHeader: string | undefined): string {
 }
 
 function sanitizedJsonError(
-  status: 400 | 401 | 403 | 404 | 405 | 413 | 502 | 503 | 504,
+  status: 400 | 401 | 403 | 404 | 405 | 413 | 499 | 502 | 503 | 504,
   code: string,
   message: string,
   correlationId: string,
@@ -452,106 +454,178 @@ export function createGatewayApp(options: CreateGatewayAppOptions = {}) {
       }
     }
 
-    // Enforce bounded actual streamed request body bytes (256 KiB default) for non-GET/HEAD methods
-    let requestBodyBytes: Uint8Array | undefined;
-    if (method !== 'GET' && method !== 'HEAD') {
+    // Single shared I/O deadline budget (F-R6-01): begins BEFORE inbound request body read and spans
+    // upstream fetch/headers and response body read/sanitization (including injectable transports).
+    const totalBudgetMs = resolveGatewayTimeoutMs(c.env.GATEWAY_REQUEST_TIMEOUT_MS);
+    const budget = createGatewayDeadlineBudget({
+      totalBudgetMs,
+      clientSignal: c.req.raw.signal,
+    });
+
+    try {
+      // Enforce bounded actual streamed request body bytes (256 KiB default) under shared I/O deadline
+      let requestBodyBytes: Uint8Array | undefined;
+      if (method !== 'GET' && method !== 'HEAD') {
+        try {
+          requestBodyBytes = await readBoundedStreamBytes({
+            stream: c.req.raw.body,
+            declaredContentLength: c.req.header('content-length') ?? null,
+            maxBytes: maxRequestBytes,
+            overflowStatus: 413,
+            overflowCode: 'PAYLOAD_TOO_LARGE',
+            signal: budget.signal,
+            abortErrorFactory: () => budget.toAbortError(),
+          });
+        } catch (err: unknown) {
+          if (err instanceof GatewayTransportError) {
+            return sanitizedJsonError(err.status, err.code, err.message, correlationId, isAuthenticated);
+          }
+          return sanitizedJsonError(400, 'INVALID_REQUEST_BODY', 'Failed to read request body', correlationId, isAuthenticated);
+        }
+      } else if (c.req.raw.body) {
+        void bestEffortCancel(c.req.raw.body, 'safe_method_no_body', 0);
+      }
+
+      // Fail closed before minting/calling upstream if budget expired or client aborted during inbound I/O
+      if (budget.signal.aborted || budget.remainingMs() <= 0) {
+        const abortErr = budget.toAbortError();
+        return sanitizedJsonError(abortErr.status, abortErr.code, abortErr.message, correlationId, isAuthenticated);
+      }
+
+      // Mint Foundation ES256 Delegation JWT (default 45s, max 60s) verified against D1 active public key
+      const tJwtStart = nowMs();
+      const coreIssuer = c.env.CORE_ISSUER?.trim() || `wb-inst:${coreInstanceId}`;
+      const mintRes = await mintVerifiedDelegationToken({
+        db: c.env.DB,
+        privateKeyJwkRaw: c.env.CORE_SIGNING_PRIVATE_KEY_JWK,
+        configuredKeyId: c.env.CORE_SIGNING_KEY_ID,
+        principal,
+        issuer: coreIssuer,
+        instanceId: coreInstanceId,
+        targetSlug: activeTarget.slug,
+        targetAudience: activeTarget.originHost,
+        requestedScopes: grantedScopes,
+        revocationEpoch: activeTarget.revocationEpoch,
+        ttlSeconds: delegationTtlSeconds,
+        nowMs: nowMs(),
+      });
+      const jwtDurMs = Math.max(0, nowMs() - tJwtStart);
+
+      if (!mintRes.ok) {
+        const fail = mintRes as { ok: false; code: string; message: string };
+        return sanitizedJsonError(503, fail.code, fail.message, correlationId, isAuthenticated);
+      }
+
+      const remainingForUpstream = budget.remainingMs();
+      if (budget.signal.aborted || remainingForUpstream <= 0) {
+        const abortErr = budget.toAbortError();
+        return sanitizedJsonError(abortErr.status, abortErr.code, abortErr.message, correlationId, isAuthenticated);
+      }
+
+      const upstreamHeaders = buildSanitizedUpstreamRequestHeaders({
+        inboundHeaders: c.req.raw.headers,
+        delegationJwt: (mintRes as { ok: true; token: string }).token,
+        instanceId: coreInstanceId,
+        correlationId,
+      });
+
+      const upstreamUrl = `https://${activeTarget.originHost}${canonicalTarget}`;
+      const upstreamInit: RequestInit = {
+        method,
+        headers: upstreamHeaders,
+        redirect: 'manual',
+      };
+      if (requestBodyBytes !== undefined && requestBodyBytes.byteLength > 0) {
+        upstreamInit.body = requestBodyBytes as BodyInit;
+      }
+      const upstreamRequest = new Request(upstreamUrl, upstreamInit);
+
+      const transportTarget: AppTransportTarget = {
+        appSlug: activeTarget.slug,
+        instanceId: activeTarget.instanceId,
+        releaseVersion: activeTarget.observedVersion,
+        transportType: 'https-custom-domain',
+        endpoint: activeTarget.originHost,
+      };
+
+      const transport = getTransport(c.env);
+
+      // Invoke transport under shared budget.signal (also guards injectable transports ignoring signal/timeout)
+      const tUpStart = nowMs();
+      let upstreamResponse: Response;
+      let settledByBudget = false;
+      let onInvokeAbort: (() => void) | null = null;
+
       try {
-        requestBodyBytes = await readBoundedStreamBytes({
-          stream: c.req.raw.body,
-          declaredContentLength: c.req.header('content-length') ?? null,
-          maxBytes: maxRequestBytes,
-          overflowStatus: 413,
-          overflowCode: 'PAYLOAD_TOO_LARGE',
+        const invokeAbortPromise = new Promise<never>((_, reject) => {
+          if (budget.signal.aborted) {
+            settledByBudget = true;
+            reject(budget.toAbortError());
+            return;
+          }
+          onInvokeAbort = () => {
+            settledByBudget = true;
+            reject(budget.toAbortError());
+          };
+          budget.signal.addEventListener('abort', onInvokeAbort, { once: true });
+        });
+
+        const invokePromise = Promise.resolve().then(() =>
+          transport.invoke(transportTarget, upstreamRequest, remainingForUpstream, budget.signal)
+        );
+        // Late response cleanup & rejection absorption for injectable/non-cooperative transports (F-R6-02)
+        invokePromise.then(
+          (lateRes) => {
+            if (settledByBudget || budget.signal.aborted) {
+              void bestEffortCancel(lateRes?.body, 'late_transport_response_after_abort', 0);
+            }
+          },
+          () => undefined
+        );
+
+        upstreamResponse = await Promise.race([invokePromise, invokeAbortPromise]);
+      } catch (err: unknown) {
+        if (err instanceof GatewayTransportError) {
+          return sanitizedJsonError(err.status, err.code, err.message, correlationId, isAuthenticated);
+        }
+        if (budget.signal.aborted) {
+          const abortErr = budget.toAbortError();
+          return sanitizedJsonError(abortErr.status, abortErr.code, abortErr.message, correlationId, isAuthenticated);
+        }
+        return sanitizedJsonError(502, 'BAD_GATEWAY', 'Upstream transport error', correlationId, isAuthenticated);
+      } finally {
+        if (onInvokeAbort) {
+          budget.signal.removeEventListener('abort', onInvokeAbort);
+          onInvokeAbort = null;
+        }
+      }
+      const upDurMs = Math.max(0, nowMs() - tUpStart);
+
+      const serverTiming = `reg;dur=${regDurMs.toFixed(1)}, jwt;dur=${jwtDurMs.toFixed(1)}, up;dur=${upDurMs.toFixed(1)}`;
+
+      try {
+        return await sanitizeUpstreamResponse({
+          upstreamResponse,
+          method,
+          isAuthenticated,
+          correlationId,
+          serverTiming,
+          maxResponseBytes,
+          signal: budget.signal,
+          abortErrorFactory: () => budget.toAbortError(),
         });
       } catch (err: unknown) {
         if (err instanceof GatewayTransportError) {
           return sanitizedJsonError(err.status, err.code, err.message, correlationId, isAuthenticated);
         }
-        return sanitizedJsonError(400, 'INVALID_REQUEST_BODY', 'Failed to read request body', correlationId, isAuthenticated);
+        if (budget.signal.aborted) {
+          const abortErr = budget.toAbortError();
+          return sanitizedJsonError(abortErr.status, abortErr.code, abortErr.message, correlationId, isAuthenticated);
+        }
+        return sanitizedJsonError(502, 'BAD_GATEWAY', 'Invalid upstream response', correlationId, isAuthenticated);
       }
-    }
-
-    // Mint Foundation ES256 Delegation JWT (default 45s, max 60s) verified against D1 active public key
-    const tJwtStart = nowMs();
-    const coreIssuer = c.env.CORE_ISSUER?.trim() || `wb-inst:${coreInstanceId}`;
-    const mintRes = await mintVerifiedDelegationToken({
-      db: c.env.DB,
-      privateKeyJwkRaw: c.env.CORE_SIGNING_PRIVATE_KEY_JWK,
-      configuredKeyId: c.env.CORE_SIGNING_KEY_ID,
-      principal,
-      issuer: coreIssuer,
-      instanceId: coreInstanceId,
-      targetSlug: activeTarget.slug,
-      targetAudience: activeTarget.originHost,
-      requestedScopes: grantedScopes,
-      revocationEpoch: activeTarget.revocationEpoch,
-      ttlSeconds: delegationTtlSeconds,
-      nowMs: nowMs(),
-    });
-    const jwtDurMs = Math.max(0, nowMs() - tJwtStart);
-
-    if (!mintRes.ok) {
-      const fail = mintRes as { ok: false; code: string; message: string };
-      return sanitizedJsonError(503, fail.code, fail.message, correlationId, isAuthenticated);
-    }
-
-    const upstreamHeaders = buildSanitizedUpstreamRequestHeaders({
-      inboundHeaders: c.req.raw.headers,
-      delegationJwt: (mintRes as { ok: true; token: string }).token,
-      instanceId: coreInstanceId,
-      correlationId,
-    });
-
-    const upstreamUrl = `https://${activeTarget.originHost}${canonicalTarget}`;
-    const upstreamInit: RequestInit = {
-      method,
-      headers: upstreamHeaders,
-      redirect: 'manual',
-    };
-    if (requestBodyBytes !== undefined && requestBodyBytes.byteLength > 0) {
-      upstreamInit.body = requestBodyBytes as BodyInit;
-    }
-    const upstreamRequest = new Request(upstreamUrl, upstreamInit);
-
-    const transportTarget: AppTransportTarget = {
-      appSlug: activeTarget.slug,
-      instanceId: activeTarget.instanceId,
-      releaseVersion: activeTarget.observedVersion,
-      transportType: 'https-custom-domain',
-      endpoint: activeTarget.originHost,
-    };
-
-    const timeoutMs = resolveGatewayTimeoutMs(c.env.GATEWAY_REQUEST_TIMEOUT_MS);
-    const transport = getTransport(c.env);
-
-    const tUpStart = nowMs();
-    let upstreamResponse: Response;
-    try {
-      upstreamResponse = await transport.invoke(transportTarget, upstreamRequest, timeoutMs);
-    } catch (err: unknown) {
-      if (err instanceof GatewayTransportError) {
-        return sanitizedJsonError(err.status, err.code, err.message, correlationId, isAuthenticated);
-      }
-      return sanitizedJsonError(502, 'BAD_GATEWAY', 'Upstream transport error', correlationId, isAuthenticated);
-    }
-    const upDurMs = Math.max(0, nowMs() - tUpStart);
-
-    const serverTiming = `reg;dur=${regDurMs.toFixed(1)}, jwt;dur=${jwtDurMs.toFixed(1)}, up;dur=${upDurMs.toFixed(1)}`;
-
-    try {
-      return await sanitizeUpstreamResponse({
-        upstreamResponse,
-        method,
-        isAuthenticated,
-        correlationId,
-        serverTiming,
-        maxResponseBytes,
-      });
-    } catch (err: unknown) {
-      if (err instanceof GatewayTransportError) {
-        return sanitizedJsonError(err.status, err.code, err.message, correlationId, isAuthenticated);
-      }
-      return sanitizedJsonError(502, 'BAD_GATEWAY', 'Invalid upstream response', correlationId, isAuthenticated);
+    } finally {
+      budget.cleanup();
     }
   };
 

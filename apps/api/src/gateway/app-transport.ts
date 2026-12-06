@@ -1,17 +1,21 @@
 /**
  * Generic App Transport Abstraction & Authenticated HTTPS Custom Domain Transport (WP-P2-02A).
  *
- * Security invariants (ADR-TRANSPORT-001 & F-R5-06):
+ * Security & Resilience Invariants (ADR-TRANSPORT-001, F-R5-06, F-R6-01..03):
  * - Target hostnames MUST pass strict provisioned DNS hostname validation (no raw client/manifest host,
  *   no IP literals, no localhost, no *.workers.dev / *.pages.dev, no port/scheme).
+ * - Single shared I/O deadline budget (default 8s, total budget clamped 1-15s) spans inbound body read,
+ *   upstream fetch/headers, and upstream response body read/sanitization (including injectable transports),
+ *   without ever re-clamping remaining budget upward; propagates client abort cleanly.
+ * - Bounded best-effort stream/reader cancellation: never awaits stream/reader.cancel() indefinitely on
+ *   overflow, redirect, unsafe MIME, body suppression, error, abort, or late fetch response paths, and
+ *   absorbs late rejections so no unhandledRejection can occur.
+ * - Note: aborting an upstream request on timeout/client-abort aborts outbound I/O at Core Gateway only;
+ *   it does NOT guarantee rollback of an already-delivered upstream mutation.
  * - Outbound requests ALWAYS use `redirect: 'manual'` and fail closed (502) on any 3xx redirect.
- * - Outbound headers use a strict allowlist (never forward Authorization, Cookie, Host, X-Forwarded-*,
- *   hop-by-hop headers, or client-supplied identity/delegation headers).
- * - Enforces actual streamed byte caps (256 KiB request, 2 MiB response) even when Content-Length is
- *   absent or spoofed, with a single deadline covering both headers and body read + active cancellation.
- * - Blocks executable HTML/SVG/XML/script content types on the Core API origin, filters response
- *   headers through an explicit allowlist, enforces `nosniff`, `CSP`, and `Cache-Control: private, no-store`
- *   on authenticated responses.
+ * - Outbound & response headers use strict allowlists; blocks executable HTML/SVG/XML/script content types
+ *   on the Core API origin; sets `nosniff`, `CSP`, `Cache-Control: private, no-store` on authenticated
+ *   routes, and `Cache-Control: no-store` on Public App Gateway routes regardless of upstream headers.
  */
 
 import { isValidProvisionedOriginHost } from '../foundation/registry-repo';
@@ -21,6 +25,7 @@ export const MAX_GATEWAY_RESPONSE_BYTES = 2 * 1024 * 1024; // 2 MiB
 export const DEFAULT_GATEWAY_TIMEOUT_MS = 8_000;
 export const MIN_GATEWAY_TIMEOUT_MS = 1_000;
 export const MAX_GATEWAY_TIMEOUT_MS = 15_000;
+export const MAX_CANCEL_WAIT_MS = 25;
 
 export const GATEWAY_DELEGATION_HEADER = 'X-WebbiOS-Delegation';
 export const GATEWAY_INSTANCE_HEADER = 'X-WebbiOS-Instance';
@@ -64,9 +69,7 @@ const UNSAFE_EXECUTABLE_MIME_TYPES = new Set([
   'application/x-httpd-php',
 ]);
 
-const SAFE_PUBLIC_CACHE_CONTROL_RE = /^(?:no-store|no-cache|public,\s*max-age=(\d{1,3})(?:,\s*must-revalidate)?)$/i;
-
-export type GatewayTransportErrorStatus = 400 | 413 | 502 | 504;
+export type GatewayTransportErrorStatus = 400 | 413 | 499 | 502 | 504;
 
 export class GatewayTransportError extends Error {
   readonly status: GatewayTransportErrorStatus;
@@ -89,9 +92,29 @@ export interface AppTransportTarget {
 }
 
 export interface AppTransport {
-  invoke(target: AppTransportTarget, request: Request, timeoutMs: number): Promise<Response>;
+  invoke(
+    target: AppTransportTarget,
+    request: Request,
+    timeoutMs: number,
+    signal?: AbortSignal
+  ): Promise<Response>;
 }
 
+export type GatewayAbortKind = 'timeout' | 'client_abort' | null;
+
+export interface GatewayDeadlineBudget {
+  readonly signal: AbortSignal;
+  readonly totalBudgetMs: number;
+  remainingMs(): number;
+  getAbortKind(): GatewayAbortKind;
+  toAbortError(): GatewayTransportError;
+  cleanup(): void;
+}
+
+/**
+ * Clamp the configured TOTAL Gateway I/O timeout budget (default 8s, strictly 1s..15s).
+ * Used ONLY when creating the top-level request budget — never used to re-clamp remaining time.
+ */
 export function resolveGatewayTimeoutMs(rawValue?: string): number {
   if (!rawValue || !rawValue.trim()) {
     return DEFAULT_GATEWAY_TIMEOUT_MS;
@@ -102,6 +125,124 @@ export function resolveGatewayTimeoutMs(rawValue?: string): number {
   }
   const rounded = Math.floor(parsed);
   return Math.max(MIN_GATEWAY_TIMEOUT_MS, Math.min(MAX_GATEWAY_TIMEOUT_MS, rounded));
+}
+
+/**
+ * Create a single shared I/O deadline budget + linked AbortSignal covering inbound request body,
+ * upstream fetch/headers, and upstream response body read/sanitization, plus client abort cleanup.
+ */
+export function createGatewayDeadlineBudget(params: {
+  totalBudgetMs: number;
+  clientSignal?: AbortSignal | null;
+}): GatewayDeadlineBudget {
+  const totalBudgetMs = Math.max(
+    MIN_GATEWAY_TIMEOUT_MS,
+    Math.min(MAX_GATEWAY_TIMEOUT_MS, Math.floor(params.totalBudgetMs || DEFAULT_GATEWAY_TIMEOUT_MS))
+  );
+  const deadlineAt = Date.now() + totalBudgetMs;
+  const controller = new AbortController();
+  let abortKind: GatewayAbortKind = null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let cleanedUp = false;
+
+  const clientSignal = params.clientSignal ?? undefined;
+  const onClientAbort = () => {
+    if (!controller.signal.aborted) {
+      abortKind = 'client_abort';
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      controller.abort(new GatewayTransportError(499, 'CLIENT_ABORTED', 'Client aborted gateway request'));
+    }
+  };
+
+  if (clientSignal?.aborted) {
+    abortKind = 'client_abort';
+    controller.abort(new GatewayTransportError(499, 'CLIENT_ABORTED', 'Client aborted gateway request'));
+  } else {
+    if (clientSignal) {
+      clientSignal.addEventListener('abort', onClientAbort, { once: true });
+    }
+    timer = setTimeout(() => {
+      timer = undefined;
+      if (!controller.signal.aborted) {
+        abortKind = 'timeout';
+        controller.abort(new GatewayTransportError(504, 'GATEWAY_TIMEOUT', 'Gateway request timed out'));
+      }
+    }, totalBudgetMs);
+  }
+
+  const toAbortError = (): GatewayTransportError => {
+    if (abortKind === 'client_abort') {
+      return new GatewayTransportError(499, 'CLIENT_ABORTED', 'Client aborted gateway request');
+    }
+    return new GatewayTransportError(504, 'GATEWAY_TIMEOUT', 'Gateway request timed out');
+  };
+
+  const cleanup = () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    if (clientSignal) {
+      clientSignal.removeEventListener('abort', onClientAbort);
+    }
+  };
+
+  return {
+    signal: controller.signal,
+    totalBudgetMs,
+    remainingMs: () => Math.max(0, deadlineAt - Date.now()),
+    getAbortKind: () => abortKind,
+    toAbortError,
+    cleanup,
+  };
+}
+
+/**
+ * Bounded best-effort stream/reader cancellation (F-R6-02).
+ * - Initiates `.cancel(reason)` immediately.
+ * - Absorbs any synchronous throw or asynchronous rejection so no unhandledRejection can escape.
+ * - Never awaits a stalled cancel() promise beyond `maxWaitMs` (default 25ms) and clears its timer.
+ */
+export async function bestEffortCancel(
+  cancellable: { cancel: (reason?: unknown) => Promise<unknown> } | null | undefined,
+  reason: string,
+  maxWaitMs: number = MAX_CANCEL_WAIT_MS
+): Promise<void> {
+  if (!cancellable) return;
+  let cancelPromise: Promise<unknown>;
+  try {
+    cancelPromise = Promise.resolve(cancellable.cancel(reason));
+  } catch {
+    return;
+  }
+
+  const absorbed = cancelPromise.then(
+    () => undefined,
+    () => undefined
+  );
+
+  if (maxWaitMs <= 0) {
+    return;
+  }
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      absorbed,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, maxWaitMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
 }
 
 export function isUnsafeExecutableContentType(contentType: string | null): boolean {
@@ -117,9 +258,22 @@ export function isUnsafeExecutableContentType(contentType: string | null): boole
   return false;
 }
 
+function resolveAbortError(
+  signal?: AbortSignal,
+  abortErrorFactory?: () => GatewayTransportError
+): GatewayTransportError {
+  if (abortErrorFactory) {
+    return abortErrorFactory();
+  }
+  if (signal?.reason instanceof GatewayTransportError) {
+    return signal.reason;
+  }
+  return new GatewayTransportError(504, 'GATEWAY_TIMEOUT', 'Gateway request timed out');
+}
+
 /**
  * Read a ReadableStream with strict enforcement of actual streamed bytes (regardless of missing or
- * falsified Content-Length) AND active cancellation on byte-limit overflow or AbortSignal timeout.
+ * falsified Content-Length) AND bounded best-effort cancellation on byte-limit overflow or abort.
  */
 export async function readBoundedStreamBytes(params: {
   stream: ReadableStream<Uint8Array> | null;
@@ -128,15 +282,27 @@ export async function readBoundedStreamBytes(params: {
   overflowStatus: 413 | 502;
   overflowCode: string;
   signal?: AbortSignal;
+  abortErrorFactory?: () => GatewayTransportError;
 }): Promise<Uint8Array> {
-  const { stream, declaredContentLength, maxBytes, overflowStatus, overflowCode, signal } = params;
+  const {
+    stream,
+    declaredContentLength,
+    maxBytes,
+    overflowStatus,
+    overflowCode,
+    signal,
+    abortErrorFactory,
+  } = params;
+
+  if (signal?.aborted) {
+    await bestEffortCancel(stream, 'aborted', 0);
+    throw resolveAbortError(signal, abortErrorFactory);
+  }
 
   if (declaredContentLength !== null && declaredContentLength.trim() !== '') {
     const trimmed = declaredContentLength.trim();
     if (!/^\d+$/.test(trimmed)) {
-      if (stream) {
-        await stream.cancel('invalid_content_length').catch(() => {});
-      }
+      await bestEffortCancel(stream, 'invalid_content_length');
       throw new GatewayTransportError(
         overflowStatus === 413 ? 400 : 502,
         'INVALID_CONTENT_LENGTH',
@@ -145,9 +311,7 @@ export async function readBoundedStreamBytes(params: {
     }
     const declared = Number(trimmed);
     if (!Number.isSafeInteger(declared) || declared > maxBytes) {
-      if (stream) {
-        await stream.cancel('content_length_exceeded').catch(() => {});
-      }
+      await bestEffortCancel(stream, 'content_length_exceeded');
       throw new GatewayTransportError(
         overflowStatus,
         overflowCode,
@@ -160,11 +324,6 @@ export async function readBoundedStreamBytes(params: {
     return new Uint8Array(0);
   }
 
-  if (signal?.aborted) {
-    await stream.cancel('aborted').catch(() => {});
-    throw new GatewayTransportError(504, 'GATEWAY_TIMEOUT', 'Gateway request timed out');
-  }
-
   const reader = stream.getReader();
   const chunks: Uint8Array[] = [];
   let totalBytes = 0;
@@ -172,9 +331,14 @@ export async function readBoundedStreamBytes(params: {
   let onAbort: (() => void) | null = null;
   const abortPromise = signal
     ? new Promise<never>((_, reject) => {
+        if (signal.aborted) {
+          reject(resolveAbortError(signal, abortErrorFactory));
+          void bestEffortCancel(reader, 'aborted', 0);
+          return;
+        }
         onAbort = () => {
-          reject(new GatewayTransportError(504, 'GATEWAY_TIMEOUT', 'Gateway request timed out'));
-          void reader.cancel('aborted').catch(() => {});
+          reject(resolveAbortError(signal, abortErrorFactory));
+          void bestEffortCancel(reader, 'aborted', 0);
         };
         signal.addEventListener('abort', onAbort, { once: true });
       })
@@ -182,13 +346,20 @@ export async function readBoundedStreamBytes(params: {
 
   try {
     while (true) {
+      const readPromise = reader.read();
+      // Absorb late rejection from readPromise if abortPromise wins the race
+      readPromise.then(
+        () => undefined,
+        () => undefined
+      );
+
       const readResult = abortPromise
-        ? await Promise.race([reader.read(), abortPromise])
-        : await reader.read();
+        ? await Promise.race([readPromise, abortPromise])
+        : await readPromise;
 
       if (signal?.aborted) {
-        await reader.cancel('aborted').catch(() => {});
-        throw new GatewayTransportError(504, 'GATEWAY_TIMEOUT', 'Gateway request timed out');
+        void bestEffortCancel(reader, 'aborted', 0);
+        throw resolveAbortError(signal, abortErrorFactory);
       }
 
       if (readResult.done) {
@@ -199,7 +370,7 @@ export async function readBoundedStreamBytes(params: {
       if (chunk && chunk.byteLength > 0) {
         totalBytes += chunk.byteLength;
         if (totalBytes > maxBytes) {
-          await reader.cancel('limit_exceeded').catch(() => {});
+          await bestEffortCancel(reader, 'limit_exceeded');
           throw new GatewayTransportError(
             overflowStatus,
             overflowCode,
@@ -209,6 +380,12 @@ export async function readBoundedStreamBytes(params: {
         chunks.push(chunk);
       }
     }
+
+    // Final abort check before returning success (never return truncated bytes on abort race)
+    if (signal?.aborted) {
+      void bestEffortCancel(reader, 'aborted', 0);
+      throw resolveAbortError(signal, abortErrorFactory);
+    }
   } finally {
     if (signal && onAbort) {
       signal.removeEventListener('abort', onAbort);
@@ -216,7 +393,7 @@ export async function readBoundedStreamBytes(params: {
     try {
       reader.releaseLock();
     } catch {
-      // Lock may already be released after cancel
+      // Reader lock may already be released after cancel
     }
   }
 
@@ -255,25 +432,6 @@ export function buildSanitizedUpstreamRequestHeaders(params: {
   return out;
 }
 
-function sanitizePublicCacheControl(rawValue: string | null): string {
-  if (!rawValue) {
-    return 'no-store';
-  }
-  const trimmed = rawValue.trim();
-  const match = SAFE_PUBLIC_CACHE_CONTROL_RE.exec(trimmed);
-  if (!match) {
-    return 'no-store';
-  }
-  if (match[1] !== undefined) {
-    const maxAge = Number(match[1]);
-    if (!Number.isInteger(maxAge) || maxAge < 0 || maxAge > 300) {
-      return 'no-store';
-    }
-    return `public, max-age=${maxAge}, must-revalidate`;
-  }
-  return trimmed.toLowerCase();
-}
-
 export async function sanitizeUpstreamResponse(params: {
   upstreamResponse: Response;
   method: string;
@@ -282,18 +440,32 @@ export async function sanitizeUpstreamResponse(params: {
   serverTiming: string;
   maxResponseBytes?: number;
   signal?: AbortSignal;
+  abortErrorFactory?: () => GatewayTransportError;
 }): Promise<Response> {
-  const { upstreamResponse, method, isAuthenticated, correlationId, serverTiming, signal } = params;
+  const {
+    upstreamResponse,
+    method,
+    isAuthenticated,
+    correlationId,
+    serverTiming,
+    signal,
+    abortErrorFactory,
+  } = params;
   const maxResponseBytes = params.maxResponseBytes ?? MAX_GATEWAY_RESPONSE_BYTES;
 
+  if (signal?.aborted) {
+    void bestEffortCancel(upstreamResponse.body, 'aborted', 0);
+    throw resolveAbortError(signal, abortErrorFactory);
+  }
+
   if (upstreamResponse.status >= 300 && upstreamResponse.status <= 399) {
-    await upstreamResponse.body?.cancel('redirect_blocked').catch(() => {});
+    await bestEffortCancel(upstreamResponse.body, 'redirect_blocked');
     throw new GatewayTransportError(502, 'GATEWAY_REDIRECT_BLOCKED', 'Upstream redirect response blocked');
   }
 
   const upstreamContentType = upstreamResponse.headers.get('content-type');
   if (isUnsafeExecutableContentType(upstreamContentType)) {
-    await upstreamResponse.body?.cancel('unsafe_content_type').catch(() => {});
+    await bestEffortCancel(upstreamResponse.body, 'unsafe_content_type');
     throw new GatewayTransportError(
       502,
       'UNSAFE_UPSTREAM_CONTENT_TYPE',
@@ -306,7 +478,7 @@ export async function sanitizeUpstreamResponse(params: {
 
   let bodyBytes: Uint8Array | null = null;
   if (suppressBody) {
-    await upstreamResponse.body?.cancel('body_suppressed').catch(() => {});
+    await bestEffortCancel(upstreamResponse.body, 'body_suppressed');
   } else {
     bodyBytes = await readBoundedStreamBytes({
       stream: upstreamResponse.body,
@@ -315,7 +487,12 @@ export async function sanitizeUpstreamResponse(params: {
       overflowStatus: 502,
       overflowCode: 'UPSTREAM_RESPONSE_TOO_LARGE',
       signal,
+      abortErrorFactory,
     });
+  }
+
+  if (signal?.aborted) {
+    throw resolveAbortError(signal, abortErrorFactory);
   }
 
   const safeHeaders = new Headers();
@@ -342,7 +519,9 @@ export async function sanitizeUpstreamResponse(params: {
     safeHeaders.set('Pragma', 'no-cache');
     safeHeaders.set('Vary', 'Authorization');
   } else {
-    safeHeaders.set('Cache-Control', sanitizePublicCacheControl(upstreamResponse.headers.get('cache-control')));
+    // F-R6-03: Public App Gateway ALWAYS forces Cache-Control: no-store regardless of upstream headers
+    safeHeaders.set('Cache-Control', 'no-store');
+    safeHeaders.set('Pragma', 'no-cache');
   }
 
   return new Response(suppressBody ? null : (bodyBytes as BodyInit), {
@@ -360,6 +539,7 @@ export interface HttpsCustomDomainTransportOptions {
 /**
  * Default Foundation AppTransport (ADR-TRANSPORT-001):
  * Authenticated HTTPS to per-App Worker Custom Domains resolved exclusively from Local Registry.
+ * Respects external shared AbortSignal & exact remaining timeoutMs without re-clamping remaining time upward.
  */
 export class HttpsCustomDomainTransport implements AppTransport {
   private readonly fetchImpl: typeof fetch;
@@ -372,9 +552,18 @@ export class HttpsCustomDomainTransport implements AppTransport {
     this.maxResponseBytes = options.maxResponseBytes ?? MAX_GATEWAY_RESPONSE_BYTES;
   }
 
-  async invoke(target: AppTransportTarget, request: Request, timeoutMs: number): Promise<Response> {
+  async invoke(
+    target: AppTransportTarget,
+    request: Request,
+    timeoutMs: number,
+    externalSignal?: AbortSignal
+  ): Promise<Response> {
     if (target.transportType !== 'https-custom-domain') {
       throw new GatewayTransportError(502, 'UNSUPPORTED_TRANSPORT', 'Unsupported AppTransport type');
+    }
+
+    if (externalSignal?.aborted) {
+      throw resolveAbortError(externalSignal);
     }
 
     const hostCheck = isValidProvisionedOriginHost(target.endpoint, this.allowedZoneSuffix);
@@ -395,14 +584,31 @@ export class HttpsCustomDomainTransport implements AppTransport {
       throw new GatewayTransportError(502, 'INVALID_UPSTREAM_HOST', 'Upstream URL authority mismatch');
     }
 
-    const effectiveTimeout = Math.max(
-      MIN_GATEWAY_TIMEOUT_MS,
-      Math.min(MAX_GATEWAY_TIMEOUT_MS, Math.floor(timeoutMs || DEFAULT_GATEWAY_TIMEOUT_MS))
-    );
+    // Do NOT re-clamp remaining timeout upward to MIN_GATEWAY_TIMEOUT_MS (F-R6-01)
+    const rawBudget = Number.isFinite(timeoutMs) ? Math.floor(timeoutMs) : DEFAULT_GATEWAY_TIMEOUT_MS;
+    if (rawBudget <= 0) {
+      throw new GatewayTransportError(504, 'GATEWAY_TIMEOUT', 'Gateway deadline budget exhausted');
+    }
+    const effectiveTimeout = Math.min(MAX_GATEWAY_TIMEOUT_MS, rawBudget);
 
     const controller = new AbortController();
-    const timer = setTimeout(() => {
-      controller.abort(new Error('GATEWAY_TIMEOUT'));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onExternalAbort: (() => void) | null = null;
+
+    if (externalSignal) {
+      onExternalAbort = () => {
+        if (!controller.signal.aborted) {
+          controller.abort(resolveAbortError(externalSignal));
+        }
+      };
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+
+    timer = setTimeout(() => {
+      timer = undefined;
+      if (!controller.signal.aborted) {
+        controller.abort(new GatewayTransportError(504, 'GATEWAY_TIMEOUT', 'Upstream request timed out'));
+      }
     }, effectiveTimeout);
 
     let onFetchAbort: (() => void) | null = null;
@@ -419,38 +625,54 @@ export class HttpsCustomDomainTransport implements AppTransport {
         });
       }
 
+      if (controller.signal.aborted) {
+        throw resolveAbortError(controller.signal);
+      }
+
+      let settledByAbort = false;
       const fetchAbortPromise = new Promise<never>((_, reject) => {
         if (controller.signal.aborted) {
-          reject(new GatewayTransportError(504, 'GATEWAY_TIMEOUT', 'Upstream request timed out'));
+          settledByAbort = true;
+          reject(resolveAbortError(controller.signal));
           return;
         }
         onFetchAbort = () => {
-          reject(new GatewayTransportError(504, 'GATEWAY_TIMEOUT', 'Upstream request timed out'));
+          settledByAbort = true;
+          reject(resolveAbortError(controller.signal));
         };
         controller.signal.addEventListener('abort', onFetchAbort, { once: true });
       });
 
+      const init: RequestInit = {
+        method: request.method,
+        headers: request.headers,
+        redirect: 'manual',
+        signal: controller.signal,
+      };
+      if (outboundBody !== undefined && outboundBody.byteLength > 0) {
+        init.body = outboundBody as BodyInit;
+      }
+
+      const fetchPromise = Promise.resolve().then(() => this.fetchImpl(upstreamUrl.toString(), init));
+      // Late fetch response cleanup & rejection absorption (F-R6-02)
+      fetchPromise.then(
+        (lateRes) => {
+          if (settledByAbort || controller.signal.aborted) {
+            void bestEffortCancel(lateRes?.body, 'late_fetch_after_abort', 0);
+          }
+        },
+        () => undefined
+      );
+
       let upstreamResponse: Response;
       try {
-        const init: RequestInit = {
-          method: request.method,
-          headers: request.headers,
-          redirect: 'manual',
-          signal: controller.signal,
-        };
-        if (outboundBody !== undefined && outboundBody.byteLength > 0) {
-          init.body = outboundBody as BodyInit;
-        }
-        upstreamResponse = await Promise.race([
-          this.fetchImpl(upstreamUrl.toString(), init),
-          fetchAbortPromise,
-        ]);
+        upstreamResponse = await Promise.race([fetchPromise, fetchAbortPromise]);
       } catch (err: unknown) {
         if (err instanceof GatewayTransportError) {
           throw err;
         }
         if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
-          throw new GatewayTransportError(504, 'GATEWAY_TIMEOUT', 'Upstream request timed out');
+          throw resolveAbortError(controller.signal);
         }
         throw new GatewayTransportError(502, 'UPSTREAM_FETCH_FAILED', 'Upstream transport error');
       } finally {
@@ -460,13 +682,18 @@ export class HttpsCustomDomainTransport implements AppTransport {
         }
       }
 
+      if (controller.signal.aborted) {
+        void bestEffortCancel(upstreamResponse.body, 'aborted', 0);
+        throw resolveAbortError(controller.signal);
+      }
+
       if (upstreamResponse.status >= 300 && upstreamResponse.status <= 399) {
-        await upstreamResponse.body?.cancel('redirect_blocked').catch(() => {});
+        await bestEffortCancel(upstreamResponse.body, 'redirect_blocked');
         throw new GatewayTransportError(502, 'GATEWAY_REDIRECT_BLOCKED', 'Upstream redirect response blocked');
       }
 
       if (isUnsafeExecutableContentType(upstreamResponse.headers.get('content-type'))) {
-        await upstreamResponse.body?.cancel('unsafe_content_type').catch(() => {});
+        await bestEffortCancel(upstreamResponse.body, 'unsafe_content_type');
         throw new GatewayTransportError(
           502,
           'UNSAFE_UPSTREAM_CONTENT_TYPE',
@@ -478,14 +705,14 @@ export class HttpsCustomDomainTransport implements AppTransport {
         request.method === 'HEAD' || upstreamResponse.status === 204 || upstreamResponse.status === 304;
 
       if (suppressBody) {
-        await upstreamResponse.body?.cancel('body_suppressed').catch(() => {});
+        await bestEffortCancel(upstreamResponse.body, 'body_suppressed');
         return new Response(null, {
           status: upstreamResponse.status,
           headers: upstreamResponse.headers,
         });
       }
 
-      // Enforce actual streamed response byte limit AND timeout cancellation during body read
+      // Enforce actual streamed response byte limit AND shared deadline during body read
       const bodyBytes = await readBoundedStreamBytes({
         stream: upstreamResponse.body,
         declaredContentLength: upstreamResponse.headers.get('content-length'),
@@ -495,12 +722,21 @@ export class HttpsCustomDomainTransport implements AppTransport {
         signal: controller.signal,
       });
 
+      if (controller.signal.aborted) {
+        throw resolveAbortError(controller.signal);
+      }
+
       return new Response(bodyBytes as BodyInit, {
         status: upstreamResponse.status,
         headers: upstreamResponse.headers,
       });
     } finally {
-      clearTimeout(timer);
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+      if (externalSignal && onExternalAbort) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
     }
   }
 }
