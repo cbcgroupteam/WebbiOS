@@ -1,14 +1,14 @@
 # WebbiOS App Runtime, Gateway & Transport Specification
 
-> **STATUS: `v1.1.0 — OFFICIAL — EFFECTIVE` (Effective `06/12/2026`)**
-> Technical specification **`v1.1.0`** — officially effective Target Architecture specification (superseding `v1.0.0` preserved at `main` commit `f6e87a5ff318e98adc673ee534510a2f3bb41325`, `05/12/2026`).
-> The default candidate transport (**Authenticated HTTPS to per-App Worker Custom Domains**) remains **`TARGET / PENDING POC`** and has not yet been runtime-verified on Cloudflare Free and Paid profiles.
+> **BASELINE STATUS: `v1.1.0 — OFFICIAL — EFFECTIVE` (Effective `06/12/2026`)**
+> Technical specification **`v1.1.0`** — officially effective Target Architecture baseline (superseding `v1.0.0` preserved at `main` commit `f6e87a5ff318e98adc673ee534510a2f3bb41325`, `05/12/2026`).
+> **TRANSPORT ADDENDUM STATUS (`ADR-TRANSPORT-001 v1.0.0-draft`): `DRAFT / PENDING RATIFICATION`** — Updates in Section 5.1 and Section 5.3–5.4 reflect the prepared Foundation transport decision (**Registry-driven Authenticated HTTPS to per-App Worker Custom Domains**, Free-first `$0`, no Workers for Platforms) and isolated Free-tier PoC findings/limitations. This addendum remains **`DRAFT / PENDING RATIFICATION`** pending independent review and formal maintainer ratification, does **not** alter runtime code, does **not** claim production readiness or a production SLA, and keeps **As-Built** vs **Target** strictly separated.
 
 ---
 
 ## 1. As-Built vs Target Runtime Summary
 
-| Capability | As-Built (`@webbios/api` & `@webbios/dashboard`) | Target Architecture (`v1.0.0`) |
+| Capability | As-Built (`@webbios/api` & `@webbios/dashboard` — Unchanged) | Target Architecture (`v1.1.0` + `ADR-TRANSPORT-001` `DRAFT / PENDING RATIFICATION`) |
 | :--- | :--- | :--- |
 | **Backend Routing** | App-specific gateway routes hardcoded in `apps/api/src/index.ts` forwarding via static `[[services]]` bindings in `wrangler.toml`. | Generic registry-driven Gateway (`/v1/apps/:slug/*`) using an `AppTransport` interface — **zero Core source changes and zero Core redeploy per App**. |
 | **App Installer** | Writes `active` state early in installation flow; embeds app-specific menu/migration branches. | 3-phase **Planner → Approval → Executor/Reconciler** with immutable plans, per-instance lock, operation journal, and readiness gate before activation. |
@@ -81,15 +81,15 @@ export interface AppTransport {
 }
 ```
 
-### 5.1. Transport Comparison (`TARGET / PENDING POC` — Public Cloudflare Docs Retrieved `2026-12-04`)
+### 5.1. Transport Comparison (`ADR-TRANSPORT-001` `DRAFT / PENDING RATIFICATION` — Public Cloudflare Docs Retrieved `2026-12-04`)
 
-> *Note:* Platform quotas (hard limits), base included usage, and overage billing are distinct; published base tier prices do not represent total account invoices. Actual billing and Free-tier CPU headroom remain unverified pending isolated PoC execution.
+> *Note:* Platform quotas (hard limits), base included usage, and overage billing are distinct; published base tier prices do not represent total account invoices. Isolated Free-tier PoC findings are summarized in Section 5.3; **Workers Paid (`$5/mo`) runtime, live 3rd physical App hostname routing, per-scenario Edge wall-time targets, pure transport overhead targets, and production SLAs remain `NOT VERIFIED`**.
 
 | Transport Option | Meets Zero Core Redeploy? | Infrastructure Profile | Status | Notes & Mandatory Controls |
 | :--- | :---: | :--- | :---: | :--- |
-| **A. Registry-Driven Authenticated HTTPS to Worker Custom Domains** | **YES** | **Free-First (`$0` base) & Standard (`$5/mo` Workers Paid base + usage overages)** | **Default Candidate (`Pending PoC`)** | Cloudflare docs (`2026-12-04`) confirm same-zone `fetch()` to Worker Custom Domains works without static Service Bindings (unlike Routes), with a `100` Custom Domains/zone quota. Requires strict host allowlist, `redirect: 'manual'`, disabled `*.workers.dev`/preview URLs, target fail-closed auth, replay protection, and **no reliance on same-zone WAF**. |
+| **A. Registry-Driven Authenticated HTTPS to Worker Custom Domains** | **YES** | **Free-First (`$0` base) & Standard (`$5/mo` Workers Paid base + usage overages)** | **Foundation Default (`DRAFT / PENDING RATIFICATION` — Isolated Free PoC Accepted with Limitations)** | Cloudflare docs (`2026-12-04`) confirm same-zone `fetch()` to Worker Custom Domains works without static Service Bindings (unlike Routes), with a `100` Custom Domains/zone quota. Requires strict host allowlist, `redirect: 'manual'`, disabled `*.workers.dev`/preview URLs, target fail-closed auth, replay protection, **`OBS-01..04` hardening**, **Pre-Production Gate**, and **no reliance on same-zone WAF**. |
 | **B. Static Service Bindings** | **NO** *(requires Core `wrangler` update & redeploy)* | Free / Standard | **Rejected as App default** | Allowed only for stable, fixed internal Core services where zero-hop binding is explicitly justified. |
-| **C. Workers for Platforms (WfP) Dynamic Dispatch** | **YES** | **Scale (Optional — `$25/mo` WfP component + other resource/overage charges)** | **Optional Future Profile** | Useful if untrusted third-party code isolation or >100 dynamic Apps per zone becomes a hard requirement; **not** required for Foundation. |
+| **C. Workers for Platforms (WfP) Dynamic Dispatch** | **YES** | **Scale (Optional — `$25/mo` WfP component + other resource/overage charges)** | **Optional Future Profile (Not Used in Foundation)** | Useful only if untrusted third-party code isolation or >100 dynamic Apps per zone becomes a hard requirement; **not** used in Foundation. |
 
 ### 5.2. Hard Security Invariants for HTTPS Custom Domains
 1. **Exact Provisioned Host Allowlist:** Target hostname comes strictly from the Local Installation Registry (provisioned by approved installer); never constructed from untrusted request input or raw manifest URLs.
@@ -97,6 +97,32 @@ export interface AppTransport {
 3. **Disable Alternate Entrypoints:** App Workers set `workers_dev = false` and disable preview URLs so traffic cannot bypass documented custom-domain policies.
 4. **Target-Side Fail-Closed Verification:** Every App Worker independently verifies the short-lived canonical delegation token (`iss`, `aud`, `inst`, `sub`, `caller_service`, `auth_ctx`, `scope`, `exp`, `jti`) — including `anonymous_public` calls on public routes — because same-zone calls do not evaluate target WAF rules.
 5. **Bounded Latency & Replay Controls:** Enforce strict per-call timeouts, bounded retries for safe reads only, and `Idempotency-Key` / `jti` replay protection for mutations.
+
+### 5.3. Isolated Free-Tier PoC Verification Status & Known Limitations (`ADR-TRANSPORT-001` — `DRAFT / PENDING RATIFICATION`)
+
+> **Honesty & Scope Notice:** The summary below reflects isolated Free-tier (`$0` base, no WfP) technical PoC verification against a synthetic 3-Worker / 2-D1 sandbox. It **does not** represent production SLA compliance, **does not** alter `As-Built` Core runtime code, and remains **`DRAFT / PENDING RATIFICATION`** until formal maintainer ratification.
+
+| Area | Target / Criterion | PoC Status & Explicit Limitations |
+| :--- | :--- | :--- |
+| **Zero Core Redeploy** | `100%` immutable Core Deployment & Version ID across App lifecycle | **Verified on sandbox** (App upgrades, lifecycle toggles, dynamic registry host table); **live HTTPS to a 3rd physical App hostname remains `NOT VERIFIED`**. |
+| **Negative Security, SSRF & Replay Controls** | `100%` fail-closed denial, `redirect: 'manual'`, `*.workers.dev` disabled, atomic idempotency/replay protection | **Verified on sandbox (`100%` negative tests pass)**, including separate asymmetric client assertions for inter-app broker calls and concurrent idempotency contention. |
+| **Per-Worker CPU (`Free 10ms` Limit)** | `p95 ≤ 7 ms` per Worker & `0` CPU limit errors (`Error 1102`) | **Verified on sandbox sample** (`p95 ≤ 7 ms` per Worker, `0` errors); must be re-measured under real application workloads (no production SLA extrapolation). |
+| **Client E2E Latency (`p95`)** | 1-hop `≤ 250 ms` / 2-hop `≤ 450 ms` | **`FAIL` (Recorded Exception — Targets NOT Lowered):** Client E2E `p95` exceeded `250 ms / 450 ms` during PoC and is explicitly retained as `FAIL` under an approved exception. No ISP root-cause attribution or production SLA is assumed. |
+| **Per-Scenario Edge Wall-Time & Pure Transport Overhead** | Proposed: Edge wall-time `≤ 250 ms` (1-hop) / `≤ 450 ms` (2-hop); pure transport overhead `≤ 100 ms` | **`PROPOSED / NOT VERIFIED`:** Aggregate Edge wall-time alone does not prove individual scenario compliance; scenario-separated telemetry is mandatory before production. |
+| **Workers Paid (`$5/mo`) Runtime** | Standard profile runtime behavior & cost verification | **`NOT VERIFIED`** (Cloudflare public documentation comparison only). |
+
+### 5.4. Mandatory Pre-Implementation Hardening (`OBS-01..04`) & Pre-Production Gate (`DRAFT / PENDING RATIFICATION`)
+
+Before Foundation runtime implementation and before any production rollout, the following controls are mandatory:
+
+1. **`OBS-01` — Trusted Provisioned Host Verification:** The Local Registry `provisioned_hosts` table must only accept host-to-worker mappings verified from **Signed Release Descriptors and an Operator-Approved Deployment Adapter** (binding `slug`, `instance_id`, `origin_host`, and `worker_script_id`), never raw request input or unapproved manifest fields.
+2. **`OBS-02` — Monotonic `revocation_epoch`:** Enforce strictly increasing `revocation_epoch` (`next_epoch > current_epoch`) at both application and SQL/D1 layers (guarded updates and database constraints/triggers) so revoked tokens can never be re-enabled by epoch rollback.
+3. **`OBS-03` — Key Lifecycle/Rotation & Broker Assertion Replay Protection:** Implement controlled `kid` key rotation (with bounded overlap and emergency revocation) for both Core signing keys and per-App client keys, plus `jti` replay protection (`TTL ≤ 30s`) on inter-app `broker_client_assertion` tokens (mandatory for all broker mutations).
+4. **`OBS-04` — Fail-Closed Real Auth/RBAC:** Remove all test-subject stubs and integrate fail-closed Core Identity/Session/API-key authentication and deny-by-default Core RBAC verifying active user state and real scopes before minting `gateway_delegation` tokens; never trust client-supplied `sub` claims or headers.
+5. **Pre-Production Verification Gate:**
+   - Measure **scenario-separated latency** (1-hop read, 2-hop broker, write; cold vs warm; sequential vs concurrent; separate Edge wall-time vs Client E2E; `p50/p95/p99` pure transport overhead) and evaluate D1 query optimization or bounded caching with multi-isolate invalidation security proof.
+   - Verify **quota amplification, D1 daily limit enforcement, and actual billing/cost** (distinguishing invocations vs billed requests and settled D1 analytics).
+   - Complete an **independent security audit** covering `OBS-01..04` and live HTTPS verification of onboarding a **3rd physical App** with zero Core redeploy.
 
 ---
 
