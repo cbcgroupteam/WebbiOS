@@ -17,7 +17,9 @@ import {
   BROKER_ASSERTION_HEADER,
   BROKER_USER_PROOF_HEADER,
   BROKER_USER_PROOF_TYP,
+  BrokerSourceGrantBinding,
   buildIsolatedProofReplayKey,
+  computeBrokerGrantFingerprint,
   mintBrokerUserProof,
 } from '../gateway/broker-proof';
 import {
@@ -27,6 +29,7 @@ import {
   mintDelegationJwt,
   parseCompactJwtUnverified,
   signBrokerClientAssertion,
+  signEs256CompactJwt,
   verifyDelegationJwt,
 } from '../foundation/delegation-jwt';
 import {
@@ -56,6 +59,36 @@ const MIGRATION_0018_PATH = path.resolve(process.cwd(), 'apps/api/migrations/001
 const TEST_JWT_SECRET = 'test-only-broker-jwt-secret-32-chars-min';
 const TEST_INSTANCE_ID = 'inst-brk-01';
 const TEST_ISSUER = `wb-inst:${TEST_INSTANCE_ID}`;
+
+const SHOP_CHECKOUT_SOURCE_GRANT: BrokerSourceGrantBinding = {
+  sourceMethod: 'POST',
+  sourceRoutePattern: '/v1/checkout',
+  sourceRequiredScopes: ['shop-app.checkout.write'],
+  grantTarget: 'billing-app',
+  grantMethod: 'POST',
+  grantPath: '/v1/orders',
+  grantScopes: ['billing-app.orders.write'],
+};
+
+const SHOP_ORDERS_VIEW_SOURCE_GRANT: BrokerSourceGrantBinding = {
+  sourceMethod: 'GET',
+  sourceRoutePattern: '/v1/orders-view',
+  sourceRequiredScopes: ['shop-app.checkout.read'],
+  grantTarget: 'billing-app',
+  grantMethod: 'GET',
+  grantPath: '/v1/orders/:id',
+  grantScopes: ['billing-app.orders.read'],
+};
+
+const SHOP_AUDIT_SOURCE_GRANT: BrokerSourceGrantBinding = {
+  sourceMethod: 'POST',
+  sourceRoutePattern: '/v1/audit-action',
+  sourceRequiredScopes: ['shop-app.checkout.write'],
+  grantTarget: 'core',
+  grantMethod: 'POST',
+  grantPath: '/audit/events',
+  grantScopes: ['core.audit.write'],
+};
 
 function createBrokerTestSqliteD1(): { db: D1Database; raw: DatabaseSync } {
   const raw = new DatabaseSync(':memory:');
@@ -788,6 +821,10 @@ test('Broker E2E: Gateway issues proof ONLY for Core Session JWT + explicit gran
   assert.equal(parsedProof?.header.typ, BROKER_USER_PROOF_TYP);
   assert.equal(parsedProof?.payload.auth_src, 'core-session-jwt');
   assert.equal(parsedProof?.payload.caller, 'shop-app');
+  assert.equal(parsedProof?.payload.src_method, 'POST');
+  assert.equal(parsedProof?.payload.src_route, '/v1/checkout');
+  const expectedCheckoutFp = await computeBrokerGrantFingerprint('shop-app', SHOP_CHECKOUT_SOURCE_GRANT);
+  assert.equal(parsedProof?.payload.grant_fp, expectedCheckoutFp.fingerprint);
   assert.equal(parsedProof?.payload.target, 'billing-app');
   assert.equal(parsedProof?.payload.target_method, 'POST');
   assert.equal(parsedProof?.payload.target_route, '/v1/orders');
@@ -894,20 +931,34 @@ test('Broker F-R8-01: rejects forged/substituted/mismatched proof, spoofed heade
 
   const body = new TextEncoder().encode(JSON.stringify({ amount: 99 }));
 
-  const mintValidCoreProof = async (overrides: Partial<Parameters<typeof mintBrokerUserProof>[0]> = {}) =>
-    (
+  const mintValidCoreProof = async (overrides: Partial<Parameters<typeof mintBrokerUserProof>[0]> = {}) => {
+    const targetSlug = overrides.targetSlug ?? 'billing-app';
+    const targetMethod = overrides.targetMethod ?? 'POST';
+    const targetRoutePattern = overrides.targetRoutePattern ?? '/v1/orders';
+    const scopes = overrides.scopes ?? ['billing-app.orders.write'];
+    const sourceGrant: BrokerSourceGrantBinding = overrides.sourceGrant ?? {
+      sourceMethod: 'POST',
+      sourceRoutePattern: '/v1/checkout',
+      sourceRequiredScopes: ['shop-app.checkout.write'],
+      grantTarget: targetSlug,
+      grantMethod: targetMethod,
+      grantPath: targetRoutePattern,
+      grantScopes: scopes,
+    };
+    return (
       await mintBrokerUserProof({
         issuer: TEST_ISSUER,
         instanceId: TEST_INSTANCE_ID,
         callerSlug: 'shop-app',
         callerEpoch: 1,
-        targetSlug: 'billing-app',
-        targetMethod: 'POST',
-        targetRoutePattern: '/v1/orders',
+        sourceGrant,
+        targetSlug,
+        targetMethod,
+        targetRoutePattern,
         userId: 'usr-editor',
         sessionId: 'sid-editor',
         sessionExpiresAtIso: new Date(fix.nowMs() + 3_600_000).toISOString(),
-        scopes: ['billing-app.orders.write'],
+        scopes,
         kid: 'core-k1',
         privateKey: fix.coreK1.privateKey,
         activePublicKey: fix.coreK1.publicKey,
@@ -916,6 +967,7 @@ test('Broker F-R8-01: rejects forged/substituted/mismatched proof, spoofed heade
         ...overrides,
       })
     ).token;
+  };
 
   const sendPostOrder = async (proofHeader: string | null, extraHeaders: Record<string, string> = {}, caller: 'shop' | 'rogue' = 'shop') => {
     const assertion = await fix.signShopAssertion({
@@ -990,6 +1042,7 @@ test('Broker F-R8-01: rejects forged/substituted/mismatched proof, spoofed heade
     instanceId: TEST_INSTANCE_ID,
     callerSlug: 'shop-app',
     callerEpoch: 1,
+    sourceGrant: SHOP_CHECKOUT_SOURCE_GRANT,
     targetSlug: 'billing-app',
     targetMethod: 'POST',
     targetRoutePattern: '/v1/orders',
@@ -1098,6 +1151,7 @@ test('Broker F-R8-02: clamps outbound user-delegated TTL to min(45s, proof, sess
     instanceId: TEST_INSTANCE_ID,
     callerSlug: 'shop-app',
     callerEpoch: 1,
+    sourceGrant: SHOP_ORDERS_VIEW_SOURCE_GRANT,
     targetSlug: 'billing-app',
     targetMethod: 'GET',
     targetRoutePattern: '/v1/orders/:id',
@@ -1137,6 +1191,7 @@ test('Broker F-R8-02: clamps outbound user-delegated TTL to min(45s, proof, sess
     instanceId: TEST_INSTANCE_ID,
     callerSlug: 'shop-app',
     callerEpoch: 1,
+    sourceGrant: SHOP_ORDERS_VIEW_SOURCE_GRANT,
     targetSlug: 'billing-app',
     targetMethod: 'GET',
     targetRoutePattern: '/v1/orders/:id',
@@ -1193,6 +1248,7 @@ test('Broker F-R8-02: clamps outbound user-delegated TTL to min(45s, proof, sess
     instanceId: TEST_INSTANCE_ID,
     callerSlug: 'shop-app',
     callerEpoch: 1,
+    sourceGrant: SHOP_ORDERS_VIEW_SOURCE_GRANT,
     targetSlug: 'billing-app',
     targetMethod: 'GET',
     targetRoutePattern: '/v1/orders/:id',
@@ -1509,6 +1565,7 @@ test('Broker F-R8-03: concurrent mutation proof allows at most 1 side effect; ad
     instanceId: TEST_INSTANCE_ID,
     callerSlug: 'shop-app',
     callerEpoch: 1,
+    sourceGrant: SHOP_CHECKOUT_SOURCE_GRANT,
     targetSlug: 'billing-app',
     targetMethod: 'POST',
     targetRoutePattern: '/v1/orders',
@@ -1556,6 +1613,7 @@ test('Broker F-R8-03: concurrent mutation proof allows at most 1 side effect; ad
     instanceId: TEST_INSTANCE_ID,
     callerSlug: 'shop-app',
     callerEpoch: 1,
+    sourceGrant: SHOP_CHECKOUT_SOURCE_GRANT,
     targetSlug: 'billing-app',
     targetMethod: 'POST',
     targetRoutePattern: '/v1/orders',
@@ -1645,6 +1703,7 @@ test('Broker F-R8-03: concurrent mutation proof allows at most 1 side effect; ad
     instanceId: TEST_INSTANCE_ID,
     callerSlug: 'shop-app',
     callerEpoch: 1,
+    sourceGrant: SHOP_ORDERS_VIEW_SOURCE_GRANT,
     targetSlug: 'billing-app',
     targetMethod: 'GET',
     targetRoutePattern: '/v1/orders/:id',
@@ -1716,22 +1775,18 @@ test('Broker F-R8-05: POST /v1/broker/core/audit/events enforces actor, namespac
   const fix = await setupBrokerFixture();
   const broker = createBrokerApp({ nowMs: fix.nowMs });
 
-  // 1. service_only audit write with embedded secrets/JWT/API-key/PII -> 201 & deep redaction
-  const secretPayload = new TextEncoder().encode(
+  // 1. service_only structured audit write (F-R9-03 minimal allowlist) -> 201, resource_title === null
+  const structuredPayload = new TextEncoder().encode(
     JSON.stringify({
-      action: 'order.synced',
-      resourceType: 'order',
+      action: 'sync.completed',
+      resourceType: 'record',
       resourceId: 'ord-777',
-      resourceTitle: 'Customer alice@example.com bearer Bearer supersecrettoken12345',
       metadata: {
-        status: 'ok',
-        password: 'plain-password',
-        apiKey: 'wb_sk_live_999999',
-        note: 'token eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ1c3IifQ.signature12345678 and wb_sk_abc12345',
-        nested: {
-          email: 'bob@example.com',
-          safeCount: 42,
-        },
+        outcome: 'success',
+        reasonCode: 'OK',
+        httpStatus: 200,
+        durationMs: 42,
+        itemCount: 3,
       },
     })
   );
@@ -1746,10 +1801,10 @@ test('Broker F-R8-05: POST /v1/broker/core/audit/events enforces actor, namespac
           targetSlug: 'core',
           method: 'POST',
           path: '/audit/events',
-          bodyBytes: secretPayload,
+          bodyBytes: structuredPayload,
         }),
       },
-      body: secretPayload,
+      body: structuredPayload,
     }),
     fix.env
   );
@@ -1757,27 +1812,22 @@ test('Broker F-R8-05: POST /v1/broker/core/audit/events enforces actor, namespac
   assert.equal(svcAuditRes.headers.get('cache-control'), 'private, no-store');
   const svcAuditJson = (await svcAuditRes.json()) as any;
   assert.equal(svcAuditJson.event_source, 'app_declared');
-  assert.equal(svcAuditJson.resource_type, 'app:shop-app:order');
-  assert.equal(svcAuditJson.action, 'app_event:order.synced');
+  assert.equal(svcAuditJson.resource_type, 'app:shop-app:record');
+  assert.equal(svcAuditJson.action, 'app_event:sync.completed');
 
   const row1 = fix.raw
-    .prepare(`SELECT user_id, action, resource_type, resource_title, changes FROM wb_audit_logs WHERE id = ?1`)
+    .prepare(`SELECT user_id, action, resource_type, resource_id, resource_title, changes FROM wb_audit_logs WHERE id = ?1`)
     .get(svcAuditJson.event_id) as Record<string, any>;
   assert.equal(row1.user_id, null);
-  assert.equal(row1.action, 'app_event:order.synced');
-  assert.equal(row1.resource_type, 'app:shop-app:order');
-  assert.ok(!String(row1.resource_title).includes('alice@example.com'));
-  assert.ok(!String(row1.resource_title).includes('supersecrettoken12345'));
-  const storedChanges1 = String(row1.changes);
-  assert.ok(!storedChanges1.includes('plain-password'));
-  assert.ok(!storedChanges1.includes('wb_sk_live_999999'));
-  assert.ok(!storedChanges1.includes('wb_sk_abc12345'));
-  assert.ok(!storedChanges1.includes('eyJhbGciOiJFUzI1NiJ9'));
-  assert.ok(!storedChanges1.includes('bob@example.com'));
-  const parsedChanges1 = JSON.parse(storedChanges1);
+  assert.equal(row1.action, 'app_event:sync.completed');
+  assert.equal(row1.resource_type, 'app:shop-app:record');
+  assert.equal(row1.resource_id, 'ord-777');
+  assert.equal(row1.resource_title, null);
+  const parsedChanges1 = JSON.parse(String(row1.changes));
   assert.equal(parsedChanges1.event_source, 'app_declared');
   assert.equal(parsedChanges1.auth_ctx, 'service_only');
-  assert.equal(parsedChanges1.metadata.nested.safeCount, 42);
+  assert.equal(parsedChanges1.metadata.outcome, 'success');
+  assert.equal(parsedChanges1.metadata.itemCount, 3);
 
   // 2. user_delegated audit write -> Core sets user_id from verified proof + single-use replay blocks 2nd write
   const auditProof = await mintBrokerUserProof({
@@ -1785,6 +1835,7 @@ test('Broker F-R8-05: POST /v1/broker/core/audit/events enforces actor, namespac
     instanceId: TEST_INSTANCE_ID,
     callerSlug: 'shop-app',
     callerEpoch: 1,
+    sourceGrant: SHOP_AUDIT_SOURCE_GRANT,
     targetSlug: 'core',
     targetMethod: 'POST',
     targetRoutePattern: '/audit/events',
@@ -1798,7 +1849,7 @@ test('Broker F-R8-05: POST /v1/broker/core/audit/events enforces actor, namespac
     nowMs: fix.nowMs(),
   });
   const userAuditPayload = new TextEncoder().encode(
-    JSON.stringify({ action: 'invoice.exported', resourceType: 'invoice', resourceId: 'inv-1' })
+    JSON.stringify({ action: 'record.exported', resourceType: 'export', resourceId: 'inv-1' })
   );
 
   const userAudit1 = await broker.fetch(
@@ -2322,4 +2373,889 @@ test('Broker full worker mount: browser CORS never exposes broker headers; Wiki/
     mockCtx
   );
   assert.equal(setupRes.status, 403);
+});
+
+// ============================================================================
+// Suite 9: F-R9-01 Exact Source Admin Route & Grant Fingerprint Binding Regression
+// ============================================================================
+test('Broker F-R9-01: binds proof to exact source admin route & grant_fp; blocks Route A drift even when Route B holds identical grant, plus missing/forged binding', async () => {
+  // Build shop-app manifest with TWO admin routes (Route A: /v1/checkout, Route B: /v1/checkout-alt)
+  // declaring the EXACT SAME billing-app grant, and TWO audit routes (Route A: /v1/audit-action, Route B: /v1/audit-alt)
+  const dualRouteShop = makeShopAppManifest();
+  dualRouteShop.backend.routes.admin.push(
+    {
+      method: 'POST',
+      path: '/v1/checkout-alt',
+      requiredScopes: ['shop-app.checkout.write'],
+      delegatedBrokerGrants: [
+        {
+          target: 'billing-app',
+          method: 'POST',
+          path: '/v1/orders',
+          scopes: ['billing-app.orders.write'],
+        },
+      ],
+    },
+    {
+      method: 'POST',
+      path: '/v1/audit-alt',
+      requiredScopes: ['shop-app.checkout.write'],
+      delegatedBrokerGrants: [
+        {
+          target: 'core',
+          method: 'POST',
+          path: '/audit/events',
+          scopes: ['core.audit.write'],
+        },
+      ],
+    }
+  );
+
+  const fix = await setupBrokerFixture({ shopManifest: dualRouteShop });
+  let upstreamCalls = 0;
+  const capturedGwProofs: string[] = [];
+
+  const gateway = createGatewayApp({
+    nowMs: fix.nowMs,
+    fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input : new Request(input, init);
+      const p = req.headers.get(BROKER_USER_PROOF_HEADER);
+      if (p) capturedGwProofs.push(p);
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch,
+  });
+
+  const broker = createBrokerApp({
+    nowMs: fix.nowMs,
+    fetchImpl: (async () => {
+      upstreamCalls += 1;
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 201,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch,
+  });
+
+  const editorJwt = await fix.makeSessionJwt('usr-editor', 'sid-editor', 'editor');
+  const orderBody = new TextEncoder().encode(JSON.stringify({ item: 'r9-01' }));
+
+  const issueGatewayProofForRoute = async (adminPath: string) => {
+    const before = capturedGwProofs.length;
+    const res = await gateway.fetch(
+      new Request(`https://api.example.com/v1/apps/shop-app${adminPath}`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${editorJwt}`, 'Content-Type': 'application/json' },
+        body: '{}',
+      }),
+      fix.env
+    );
+    assert.equal(res.status, 200);
+    assert.equal(capturedGwProofs.length, before + 1);
+    return capturedGwProofs[before];
+  };
+
+  const callBillingWithProof = async (proofJwt: string) =>
+    broker.fetch(
+      new Request('https://api.example.com/v1/broker/apps/billing-app/v1/orders', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Idempotency-Key': `idem-r901-${crypto.randomUUID()}`,
+          [BROKER_ASSERTION_HEADER]: await fix.signShopAssertion({
+            targetSlug: 'billing-app',
+            method: 'POST',
+            path: '/v1/orders',
+            bodyBytes: orderBody,
+          }),
+          [BROKER_USER_PROOF_HEADER]: proofJwt,
+        },
+        body: orderBody,
+      }),
+      fix.env
+    );
+
+  // 1. Positive control: proof minted for Route A (/v1/checkout) succeeds while policy is unchanged
+  const validProofA = await issueGatewayProofForRoute('/v1/checkout');
+  const parsedValidA = parseCompactJwtUnverified(validProofA);
+  assert.equal(parsedValidA?.payload.src_method, 'POST');
+  assert.equal(parsedValidA?.payload.src_route, '/v1/checkout');
+  const okRes = await callBillingWithProof(validProofA);
+  assert.equal(okRes.status, 201);
+  assert.equal(upstreamCalls, 1);
+
+  // 2. Mint fresh proof for Route A (/v1/checkout), then REMOVE Route A's grant while Route B (/v1/checkout-alt)
+  //    KEEPS the identical grant (WITHOUT bumping revocation_epoch!) -> MUST fail closed 403!
+  const proofA2 = await issueGatewayProofForRoute('/v1/checkout');
+  const routeAGrantRemoved = JSON.parse(JSON.stringify(dualRouteShop));
+  delete routeAGrantRemoved.backend.routes.admin[0].delegatedBrokerGrants;
+  fix.raw
+    .prepare(`UPDATE wb_local_installations SET manifest_json = ?1, routes_allowlist_json = ?2 WHERE slug = 'shop-app'`)
+    .run(JSON.stringify(routeAGrantRemoved), JSON.stringify(routeAGrantRemoved.backend.routes));
+
+  const resRouteARemoved = await callBillingWithProof(proofA2);
+  assert.equal(resRouteARemoved.status, 403);
+  assert.equal(((await resRouteARemoved.json()) as any).error_code, 'CALLER_DELEGATION_GRANT_REVOKED');
+
+  // 3. Route A's requiredScopes drifted (added shop-app.checkout.read) while Route B still unchanged -> 403 FINGERPRINT DRIFT
+  const routeAScopeDrifted = JSON.parse(JSON.stringify(dualRouteShop));
+  routeAScopeDrifted.backend.routes.admin[0].requiredScopes = ['shop-app.checkout.read', 'shop-app.checkout.write'];
+  fix.raw
+    .prepare(`UPDATE wb_local_installations SET manifest_json = ?1, routes_allowlist_json = ?2 WHERE slug = 'shop-app'`)
+    .run(JSON.stringify(routeAScopeDrifted), JSON.stringify(routeAScopeDrifted.backend.routes));
+
+  const resScopeDrift = await callBillingWithProof(proofA2);
+  assert.equal(resScopeDrift.status, 403);
+  assert.equal(((await resScopeDrift.json()) as any).error_code, 'CALLER_GRANT_FINGERPRINT_DRIFT');
+
+  // 4. Route A's grant.scopes drifted (widened to include read) -> 403 FINGERPRINT DRIFT
+  const routeAGrantScopeDrifted = JSON.parse(JSON.stringify(dualRouteShop));
+  routeAGrantScopeDrifted.backend.routes.admin[0].delegatedBrokerGrants[0].scopes = [
+    'billing-app.orders.read',
+    'billing-app.orders.write',
+  ];
+  fix.raw
+    .prepare(`UPDATE wb_local_installations SET manifest_json = ?1, routes_allowlist_json = ?2 WHERE slug = 'shop-app'`)
+    .run(JSON.stringify(routeAGrantScopeDrifted), JSON.stringify(routeAGrantScopeDrifted.backend.routes));
+
+  const resGrantScopeDrift = await callBillingWithProof(proofA2);
+  assert.equal(resGrantScopeDrift.status, 403);
+  assert.equal(((await resGrantScopeDrift.json()) as any).error_code, 'CALLER_GRANT_FINGERPRINT_DRIFT');
+
+  // Restore original dualRouteShop for forged/missing binding tests
+  fix.raw
+    .prepare(`UPDATE wb_local_installations SET manifest_json = ?1, routes_allowlist_json = ?2 WHERE slug = 'shop-app'`)
+    .run(JSON.stringify(dualRouteShop), JSON.stringify(dualRouteShop.backend.routes));
+
+  // 5. Missing src_method / src_route / grant_fp in Core-signed JWT -> fail closed 403 PROOF_MISSING_SOURCE_BINDING
+  const parsedA2 = parseCompactJwtUnverified(proofA2)!;
+  const { src_method: _m, src_route: _r, grant_fp: _f, ...unboundClaims } = parsedA2.payload;
+  const missingBindingJwt = await signEs256CompactJwt(
+    { alg: 'ES256', typ: BROKER_USER_PROOF_TYP, kid: 'core-k1' },
+    { ...unboundClaims, jti: `jti-missing-${crypto.randomUUID()}` },
+    fix.coreK1.privateKey
+  );
+  const resMissingBinding = await callBillingWithProof(missingBindingJwt);
+  assert.equal(resMissingBinding.status, 403);
+  assert.equal(((await resMissingBinding.json()) as any).error_code, 'PROOF_MISSING_SOURCE_BINDING');
+
+  // 6. Forged grant_fp (using Route B's fingerprint while claiming src_route = Route A) -> 403 CALLER_GRANT_FINGERPRINT_DRIFT
+  const routeBFp = await computeBrokerGrantFingerprint('shop-app', {
+    ...SHOP_CHECKOUT_SOURCE_GRANT,
+    sourceRoutePattern: '/v1/checkout-alt',
+  });
+  const forgedFpJwt = await signEs256CompactJwt(
+    { alg: 'ES256', typ: BROKER_USER_PROOF_TYP, kid: 'core-k1' },
+    { ...parsedA2.payload, grant_fp: routeBFp.fingerprint, jti: `jti-forged-${crypto.randomUUID()}` },
+    fix.coreK1.privateKey
+  );
+  const resForgedFp = await callBillingWithProof(forgedFpJwt);
+  assert.equal(resForgedFp.status, 403);
+  assert.equal(((await resForgedFp.json()) as any).error_code, 'CALLER_GRANT_FINGERPRINT_DRIFT');
+
+  // 7. Same Route A vs Route B isolation on Core Audit capability: remove Route A audit grant while Route B keeps it -> 403, 0 audit rows!
+  const auditProofA = await issueGatewayProofForRoute('/v1/audit-action');
+  const auditRouteADrifted = JSON.parse(JSON.stringify(dualRouteShop));
+  delete auditRouteADrifted.backend.routes.admin[2].delegatedBrokerGrants;
+  fix.raw
+    .prepare(`UPDATE wb_local_installations SET manifest_json = ?1, routes_allowlist_json = ?2 WHERE slug = 'shop-app'`)
+    .run(JSON.stringify(auditRouteADrifted), JSON.stringify(auditRouteADrifted.backend.routes));
+
+  const auditBody = new TextEncoder().encode(JSON.stringify({ action: 'record.created', resourceType: 'record' }));
+  const auditDriftRes = await broker.fetch(
+    new Request('https://api.example.com/v1/broker/core/audit/events', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Idempotency-Key': 'idem-r901-audit-drift',
+        [BROKER_ASSERTION_HEADER]: await fix.signShopAssertion({
+          targetSlug: 'core',
+          method: 'POST',
+          path: '/audit/events',
+          bodyBytes: auditBody,
+        }),
+        [BROKER_USER_PROOF_HEADER]: auditProofA,
+      },
+      body: auditBody,
+    }),
+    fix.env
+  );
+  assert.equal(auditDriftRes.status, 403);
+  assert.equal(((await auditDriftRes.json()) as any).error_code, 'CALLER_DELEGATION_GRANT_REVOKED');
+
+  const auditCount = (fix.raw.prepare(`SELECT COUNT(*) AS cnt FROM wb_audit_logs`).get() as { cnt: number }).cnt;
+  assert.equal(auditCount, 0);
+  assert.equal(upstreamCalls, 1, 'Only the unchanged positive-control request may reach upstream');
+});
+
+// ============================================================================
+// Suite 10: F-R9-02 Deterministic Post-Consumption Expiry/Session/Deadline/Cancel Rechecks
+// ============================================================================
+test('Broker F-R9-02: rechecks proof/session/outbound expiry, client abort & deadline AFTER atomic proof consumption; zero side effects while preserving replay record', async () => {
+  /**
+   * Deterministic D1 wrapper triggering `onAfterProofConsume` immediately after
+   * `INSERT INTO wb_broker_jti_replay` for `__wb_user_proof__:` commits inside consumeSingleUseBrokerProof.
+   */
+  const wrapDbWithPostConsumeHook = (
+    baseDb: D1Database,
+    onAfterProofConsume: () => Promise<void> | void
+  ): D1Database =>
+    ({
+      prepare(query: string) {
+        const inner = baseDb.prepare(query);
+        let boundArgs: unknown[] = [];
+        let boundStmt: any = inner;
+        const proxy: any = {
+          bind(...args: unknown[]) {
+            boundArgs = args;
+            boundStmt = inner.bind(...args);
+            return proxy;
+          },
+          first() {
+            return boundStmt.first();
+          },
+          all() {
+            return boundStmt.all();
+          },
+          raw() {
+            return boundStmt.raw();
+          },
+          async run() {
+            const res = await boundStmt.run();
+            if (
+              /INSERT INTO wb_broker_jti_replay/i.test(query) &&
+              typeof boundArgs[0] === 'string' &&
+              boundArgs[0].startsWith('__wb_user_proof__:')
+            ) {
+              await onAfterProofConsume();
+            }
+            return res;
+          },
+          _execSync() {
+            return boundStmt._execSync();
+          },
+        };
+        return proxy;
+      },
+      batch(stmts: any[]) {
+        return baseDb.batch(stmts);
+      },
+      exec(sqlText: string) {
+        return baseDb.exec(sqlText);
+      },
+    }) as unknown as D1Database;
+
+  const orderBody = new TextEncoder().encode(JSON.stringify({ amount: 250 }));
+  const auditBody = new TextEncoder().encode(JSON.stringify({ action: 'record.created', resourceType: 'record' }));
+
+  // Case 1: Inter-App mutation — Proof expires DURING consumeSingleUseBrokerProof -> 401, 0 upstream calls, replay row RETAINED!
+  {
+    const fix = await setupBrokerFixture();
+    let upstreamCalls = 0;
+    const broker = createBrokerApp({
+      nowMs: fix.nowMs,
+      fetchImpl: (async () => {
+        upstreamCalls += 1;
+        return new Response(JSON.stringify({ ok: true }), { status: 201, headers: { 'Content-Type': 'application/json' } });
+      }) as typeof fetch,
+    });
+
+    const proof = await mintBrokerUserProof({
+      issuer: TEST_ISSUER,
+      instanceId: TEST_INSTANCE_ID,
+      callerSlug: 'shop-app',
+      callerEpoch: 1,
+      sourceGrant: SHOP_CHECKOUT_SOURCE_GRANT,
+      targetSlug: 'billing-app',
+      targetMethod: 'POST',
+      targetRoutePattern: '/v1/orders',
+      userId: 'usr-editor',
+      sessionId: 'sid-editor',
+      sessionExpiresAtIso: new Date(fix.nowMs() + 3_600_000).toISOString(),
+      scopes: ['billing-app.orders.write'],
+      kid: 'core-k1',
+      privateKey: fix.coreK1.privateKey,
+      ttlSeconds: 5,
+      nowMs: fix.nowMs(),
+    });
+
+    const envWithHook = {
+      ...fix.env,
+      DB: wrapDbWithPostConsumeHook(fix.db, () => {
+        // Advance clock by 6s DURING proof consumption -> proof & outbound token now expired!
+        fix.advanceMs(6_000);
+      }),
+    };
+
+    const res = await broker.fetch(
+      new Request('https://api.example.com/v1/broker/apps/billing-app/v1/orders', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Idempotency-Key': 'idem-r902-proof-exp',
+          [BROKER_ASSERTION_HEADER]: await fix.signShopAssertion({
+            targetSlug: 'billing-app',
+            method: 'POST',
+            path: '/v1/orders',
+            bodyBytes: orderBody,
+          }),
+          [BROKER_USER_PROOF_HEADER]: proof.token,
+        },
+        body: orderBody,
+      }),
+      envWithHook
+    );
+    assert.equal(res.status, 401);
+    assert.equal(((await res.json()) as any).error_code, 'SESSION_OR_PROOF_EXPIRED');
+    assert.equal(upstreamCalls, 0, 'Must NOT dispatch upstream when proof expired during consume');
+
+    // Replay record MUST remain persisted in wb_broker_jti_replay (no reset/retry!)
+    const replayRow = fix.raw
+      .prepare(`SELECT caller_service, jti FROM wb_broker_jti_replay WHERE caller_service = ?1 AND jti = ?2`)
+      .get(buildIsolatedProofReplayKey('shop-app'), proof.claims.jti);
+    assert.ok(replayRow, 'Consumed proof replay record must remain persisted after post-consume failure');
+
+    // Rewinding clock to prove replay record itself blocks reuse with 409 PROOF_REPLAY_DETECTED
+    fix.advanceMs(-5_000);
+    const retryRes = await broker.fetch(
+      new Request('https://api.example.com/v1/broker/apps/billing-app/v1/orders', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Idempotency-Key': 'idem-r902-proof-retry',
+          [BROKER_ASSERTION_HEADER]: await fix.signShopAssertion({
+            targetSlug: 'billing-app',
+            method: 'POST',
+            path: '/v1/orders',
+            bodyBytes: orderBody,
+          }),
+          [BROKER_USER_PROOF_HEADER]: proof.token,
+        },
+        body: orderBody,
+      }),
+      fix.env
+    );
+    assert.equal(retryRes.status, 409);
+    assert.equal(((await retryRes.json()) as any).error_code, 'PROOF_REPLAY_DETECTED');
+    assert.equal(upstreamCalls, 0);
+  }
+
+  // Case 2: Inter-App mutation — Authoritative session expires DURING consumeSingleUseBrokerProof -> 401, 0 upstream calls, replay row RETAINED!
+  {
+    const fix = await setupBrokerFixture({ shortSessionSeconds: 6 });
+    let upstreamCalls = 0;
+    const broker = createBrokerApp({
+      nowMs: fix.nowMs,
+      fetchImpl: (async () => {
+        upstreamCalls += 1;
+        return new Response(JSON.stringify({ ok: true }), { status: 201, headers: { 'Content-Type': 'application/json' } });
+      }) as typeof fetch,
+    });
+
+    const proof = await mintBrokerUserProof({
+      issuer: TEST_ISSUER,
+      instanceId: TEST_INSTANCE_ID,
+      callerSlug: 'shop-app',
+      callerEpoch: 1,
+      sourceGrant: SHOP_CHECKOUT_SOURCE_GRANT,
+      targetSlug: 'billing-app',
+      targetMethod: 'POST',
+      targetRoutePattern: '/v1/orders',
+      userId: 'usr-editor',
+      sessionId: 'sid-editor-short',
+      sessionExpiresAtIso: new Date(fix.nowMs() + 6_000).toISOString(),
+      scopes: ['billing-app.orders.write'],
+      kid: 'core-k1',
+      privateKey: fix.coreK1.privateKey,
+      ttlSeconds: 25,
+      nowMs: fix.nowMs(),
+    });
+
+    const envWithHook = {
+      ...fix.env,
+      DB: wrapDbWithPostConsumeHook(fix.db, () => {
+        fix.advanceMs(7_000);
+      }),
+    };
+
+    const res = await broker.fetch(
+      new Request('https://api.example.com/v1/broker/apps/billing-app/v1/orders', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Idempotency-Key': 'idem-r902-sess-exp',
+          [BROKER_ASSERTION_HEADER]: await fix.signShopAssertion({
+            targetSlug: 'billing-app',
+            method: 'POST',
+            path: '/v1/orders',
+            bodyBytes: orderBody,
+          }),
+          [BROKER_USER_PROOF_HEADER]: proof.token,
+        },
+        body: orderBody,
+      }),
+      envWithHook
+    );
+    assert.equal(res.status, 401);
+    assert.equal(upstreamCalls, 0);
+    const replayRow = fix.raw
+      .prepare(`SELECT jti FROM wb_broker_jti_replay WHERE caller_service = ?1 AND jti = ?2`)
+      .get(buildIsolatedProofReplayKey('shop-app'), proof.claims.jti);
+    assert.ok(replayRow);
+  }
+
+  // Case 3: Inter-App mutation — Client cancellation AND shared I/O deadline expiry DURING consumeSingleUseBrokerProof -> 499 / 504, 0 upstream calls, replay row RETAINED!
+  {
+    const fix = await setupBrokerFixture();
+    let upstreamCalls = 0;
+    const broker = createBrokerApp({
+      nowMs: fix.nowMs,
+      fetchImpl: (async () => {
+        upstreamCalls += 1;
+        return new Response(JSON.stringify({ ok: true }), { status: 201, headers: { 'Content-Type': 'application/json' } });
+      }) as typeof fetch,
+    });
+
+    // 3a. Client abort during consume -> 499 CLIENT_ABORTED
+    const abortCtrl = new AbortController();
+    const proofAbort = await mintBrokerUserProof({
+      issuer: TEST_ISSUER,
+      instanceId: TEST_INSTANCE_ID,
+      callerSlug: 'shop-app',
+      callerEpoch: 1,
+      sourceGrant: SHOP_CHECKOUT_SOURCE_GRANT,
+      targetSlug: 'billing-app',
+      targetMethod: 'POST',
+      targetRoutePattern: '/v1/orders',
+      userId: 'usr-editor',
+      sessionId: 'sid-editor',
+      sessionExpiresAtIso: new Date(fix.nowMs() + 3_600_000).toISOString(),
+      scopes: ['billing-app.orders.write'],
+      kid: 'core-k1',
+      privateKey: fix.coreK1.privateKey,
+      ttlSeconds: 25,
+      nowMs: fix.nowMs(),
+    });
+    const resAbort = await broker.fetch(
+      new Request('https://api.example.com/v1/broker/apps/billing-app/v1/orders', {
+        method: 'POST',
+        signal: abortCtrl.signal,
+        headers: {
+          'Content-Type': 'application/json',
+          'Idempotency-Key': 'idem-r902-client-abort',
+          [BROKER_ASSERTION_HEADER]: await fix.signShopAssertion({
+            targetSlug: 'billing-app',
+            method: 'POST',
+            path: '/v1/orders',
+            bodyBytes: orderBody,
+          }),
+          [BROKER_USER_PROOF_HEADER]: proofAbort.token,
+        },
+        body: orderBody,
+      }),
+      {
+        ...fix.env,
+        DB: wrapDbWithPostConsumeHook(fix.db, () => {
+          abortCtrl.abort();
+        }),
+      }
+    );
+    assert.equal(resAbort.status, 499);
+    assert.equal(upstreamCalls, 0);
+    assert.ok(
+      fix.raw
+        .prepare(`SELECT jti FROM wb_broker_jti_replay WHERE caller_service = ?1 AND jti = ?2`)
+        .get(buildIsolatedProofReplayKey('shop-app'), proofAbort.claims.jti)
+    );
+
+    // 3b. Shared I/O deadline expires during consume (mock D1 delay > 1000ms min budget) -> 504 GATEWAY_TIMEOUT
+    const proofTimeout = await mintBrokerUserProof({
+      issuer: TEST_ISSUER,
+      instanceId: TEST_INSTANCE_ID,
+      callerSlug: 'shop-app',
+      callerEpoch: 1,
+      sourceGrant: SHOP_CHECKOUT_SOURCE_GRANT,
+      targetSlug: 'billing-app',
+      targetMethod: 'POST',
+      targetRoutePattern: '/v1/orders',
+      userId: 'usr-editor',
+      sessionId: 'sid-editor',
+      sessionExpiresAtIso: new Date(fix.nowMs() + 3_600_000).toISOString(),
+      scopes: ['billing-app.orders.write'],
+      kid: 'core-k1',
+      privateKey: fix.coreK1.privateKey,
+      ttlSeconds: 25,
+      nowMs: fix.nowMs(),
+    });
+    const resDeadline = await broker.fetch(
+      new Request('https://api.example.com/v1/broker/apps/billing-app/v1/orders', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Idempotency-Key': 'idem-r902-deadline-exp',
+          [BROKER_ASSERTION_HEADER]: await fix.signShopAssertion({
+            targetSlug: 'billing-app',
+            method: 'POST',
+            path: '/v1/orders',
+            bodyBytes: orderBody,
+          }),
+          [BROKER_USER_PROOF_HEADER]: proofTimeout.token,
+        },
+        body: orderBody,
+      }),
+      {
+        ...fix.env,
+        GATEWAY_REQUEST_TIMEOUT_MS: '1000',
+        DB: wrapDbWithPostConsumeHook(fix.db, async () => {
+          await new Promise((resolve) => setTimeout(resolve, 1100));
+        }),
+      }
+    );
+    assert.equal(resDeadline.status, 504);
+    assert.equal(upstreamCalls, 0);
+    assert.ok(
+      fix.raw
+        .prepare(`SELECT jti FROM wb_broker_jti_replay WHERE caller_service = ?1 AND jti = ?2`)
+        .get(buildIsolatedProofReplayKey('shop-app'), proofTimeout.claims.jti)
+    );
+  }
+
+  // Case 4: Core Audit flow — proof expires AND client aborts DURING consumeSingleUseBrokerProof -> 401/499, ZERO rows inserted into wb_audit_logs, replay row RETAINED!
+  {
+    const fix = await setupBrokerFixture();
+    const broker = createBrokerApp({ nowMs: fix.nowMs });
+
+    const auditProofExp = await mintBrokerUserProof({
+      issuer: TEST_ISSUER,
+      instanceId: TEST_INSTANCE_ID,
+      callerSlug: 'shop-app',
+      callerEpoch: 1,
+      sourceGrant: SHOP_AUDIT_SOURCE_GRANT,
+      targetSlug: 'core',
+      targetMethod: 'POST',
+      targetRoutePattern: '/audit/events',
+      userId: 'usr-editor',
+      sessionId: 'sid-editor',
+      sessionExpiresAtIso: new Date(fix.nowMs() + 3_600_000).toISOString(),
+      scopes: ['core.audit.write'],
+      kid: 'core-k1',
+      privateKey: fix.coreK1.privateKey,
+      ttlSeconds: 5,
+      nowMs: fix.nowMs(),
+    });
+    const auditExpRes = await broker.fetch(
+      new Request('https://api.example.com/v1/broker/core/audit/events', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Idempotency-Key': 'idem-r902-audit-exp',
+          [BROKER_ASSERTION_HEADER]: await fix.signShopAssertion({
+            targetSlug: 'core',
+            method: 'POST',
+            path: '/audit/events',
+            bodyBytes: auditBody,
+          }),
+          [BROKER_USER_PROOF_HEADER]: auditProofExp.token,
+        },
+        body: auditBody,
+      }),
+      {
+        ...fix.env,
+        DB: wrapDbWithPostConsumeHook(fix.db, () => {
+          fix.advanceMs(6_000);
+        }),
+      }
+    );
+    assert.equal(auditExpRes.status, 401);
+    assert.ok(
+      fix.raw
+        .prepare(`SELECT jti FROM wb_broker_jti_replay WHERE caller_service = ?1 AND jti = ?2`)
+        .get(buildIsolatedProofReplayKey('shop-app'), auditProofExp.claims.jti)
+    );
+
+    const auditAbortCtrl = new AbortController();
+    const auditProofAbort = await mintBrokerUserProof({
+      issuer: TEST_ISSUER,
+      instanceId: TEST_INSTANCE_ID,
+      callerSlug: 'shop-app',
+      callerEpoch: 1,
+      sourceGrant: SHOP_AUDIT_SOURCE_GRANT,
+      targetSlug: 'core',
+      targetMethod: 'POST',
+      targetRoutePattern: '/audit/events',
+      userId: 'usr-editor',
+      sessionId: 'sid-editor',
+      sessionExpiresAtIso: new Date(fix.nowMs() + 3_600_000).toISOString(),
+      scopes: ['core.audit.write'],
+      kid: 'core-k1',
+      privateKey: fix.coreK1.privateKey,
+      ttlSeconds: 25,
+      nowMs: fix.nowMs(),
+    });
+    const auditAbortRes = await broker.fetch(
+      new Request('https://api.example.com/v1/broker/core/audit/events', {
+        method: 'POST',
+        signal: auditAbortCtrl.signal,
+        headers: {
+          'Content-Type': 'application/json',
+          'Idempotency-Key': 'idem-r902-audit-abort',
+          [BROKER_ASSERTION_HEADER]: await fix.signShopAssertion({
+            targetSlug: 'core',
+            method: 'POST',
+            path: '/audit/events',
+            bodyBytes: auditBody,
+          }),
+          [BROKER_USER_PROOF_HEADER]: auditProofAbort.token,
+        },
+        body: auditBody,
+      }),
+      {
+        ...fix.env,
+        DB: wrapDbWithPostConsumeHook(fix.db, () => {
+          auditAbortCtrl.abort();
+        }),
+      }
+    );
+    assert.equal(auditAbortRes.status, 499);
+    assert.ok(
+      fix.raw
+        .prepare(`SELECT jti FROM wb_broker_jti_replay WHERE caller_service = ?1 AND jti = ?2`)
+        .get(buildIsolatedProofReplayKey('shop-app'), auditProofAbort.claims.jti)
+    );
+
+    const totalAuditRows = (fix.raw.prepare(`SELECT COUNT(*) AS cnt FROM wb_audit_logs`).get() as { cnt: number }).cnt;
+    assert.equal(totalAuditRows, 0, 'Zero audit rows may be written after post-consume expiry or client abort');
+
+    // Case 5: Positive controls — valid post-consume clock succeeds cleanly in BOTH Inter-App and Audit flows
+    let positiveUpstream = 0;
+    const brokerPos = createBrokerApp({
+      nowMs: fix.nowMs,
+      fetchImpl: (async () => {
+        positiveUpstream += 1;
+        return new Response(JSON.stringify({ ok: true }), { status: 201, headers: { 'Content-Type': 'application/json' } });
+      }) as typeof fetch,
+    });
+    const posOrderProof = await mintBrokerUserProof({
+      issuer: TEST_ISSUER,
+      instanceId: TEST_INSTANCE_ID,
+      callerSlug: 'shop-app',
+      callerEpoch: 1,
+      sourceGrant: SHOP_CHECKOUT_SOURCE_GRANT,
+      targetSlug: 'billing-app',
+      targetMethod: 'POST',
+      targetRoutePattern: '/v1/orders',
+      userId: 'usr-editor',
+      sessionId: 'sid-editor',
+      sessionExpiresAtIso: new Date(fix.nowMs() + 3_600_000).toISOString(),
+      scopes: ['billing-app.orders.write'],
+      kid: 'core-k1',
+      privateKey: fix.coreK1.privateKey,
+      ttlSeconds: 20,
+      nowMs: fix.nowMs(),
+    });
+    const posOrderRes = await brokerPos.fetch(
+      new Request('https://api.example.com/v1/broker/apps/billing-app/v1/orders', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Idempotency-Key': 'idem-r902-pos-order',
+          [BROKER_ASSERTION_HEADER]: await fix.signShopAssertion({
+            targetSlug: 'billing-app',
+            method: 'POST',
+            path: '/v1/orders',
+            bodyBytes: orderBody,
+          }),
+          [BROKER_USER_PROOF_HEADER]: posOrderProof.token,
+        },
+        body: orderBody,
+      }),
+      {
+        ...fix.env,
+        DB: wrapDbWithPostConsumeHook(fix.db, () => {
+          fix.advanceMs(1_000); // still well within 20s TTL
+        }),
+      }
+    );
+    assert.equal(posOrderRes.status, 201);
+    assert.equal(positiveUpstream, 1);
+
+    const posAuditProof = await mintBrokerUserProof({
+      issuer: TEST_ISSUER,
+      instanceId: TEST_INSTANCE_ID,
+      callerSlug: 'shop-app',
+      callerEpoch: 1,
+      sourceGrant: SHOP_AUDIT_SOURCE_GRANT,
+      targetSlug: 'core',
+      targetMethod: 'POST',
+      targetRoutePattern: '/audit/events',
+      userId: 'usr-editor',
+      sessionId: 'sid-editor',
+      sessionExpiresAtIso: new Date(fix.nowMs() + 3_600_000).toISOString(),
+      scopes: ['core.audit.write'],
+      kid: 'core-k1',
+      privateKey: fix.coreK1.privateKey,
+      ttlSeconds: 20,
+      nowMs: fix.nowMs(),
+    });
+    const posAuditRes = await brokerPos.fetch(
+      new Request('https://api.example.com/v1/broker/core/audit/events', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Idempotency-Key': 'idem-r902-pos-audit',
+          [BROKER_ASSERTION_HEADER]: await fix.signShopAssertion({
+            targetSlug: 'core',
+            method: 'POST',
+            path: '/audit/events',
+            bodyBytes: auditBody,
+          }),
+          [BROKER_USER_PROOF_HEADER]: posAuditProof.token,
+        },
+        body: auditBody,
+      }),
+      {
+        ...fix.env,
+        DB: wrapDbWithPostConsumeHook(fix.db, () => {
+          fix.advanceMs(1_000);
+        }),
+      }
+    );
+    assert.equal(posAuditRes.status, 201);
+    assert.equal((fix.raw.prepare(`SELECT COUNT(*) AS cnt FROM wb_audit_logs`).get() as { cnt: number }).cnt, 1);
+  }
+});
+
+// ============================================================================
+// Suite 11: F-R9-03 Minimal Structured Audit Events DRAFT Contract Regression
+// ============================================================================
+test('Broker F-R9-03: enforces strict minimal Audit Events allowlist (enums, opaque resourceId, flat bounded technical metadata, no free-form resourceTitle/PII/nested fields)', async () => {
+  const fix = await setupBrokerFixture();
+  const broker = createBrokerApp({ nowMs: fix.nowMs });
+
+  const postAudit = async (payloadObj: unknown) => {
+    const bytes = new TextEncoder().encode(JSON.stringify(payloadObj));
+    return broker.fetch(
+      new Request('https://api.example.com/v1/broker/core/audit/events', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Idempotency-Key': `idem-r903-${crypto.randomUUID()}`,
+          [BROKER_ASSERTION_HEADER]: await fix.signShopAssertion({
+            targetSlug: 'core',
+            method: 'POST',
+            path: '/audit/events',
+            bodyBytes: bytes,
+          }),
+        },
+        body: bytes,
+      }),
+      fix.env
+    );
+  };
+
+  // 1. Valid minimal event (action + resourceType only) -> 201
+  const minRes = await postAudit({ action: 'record.created', resourceType: 'record' });
+  assert.equal(minRes.status, 201);
+  const minJson = (await minRes.json()) as any;
+  const minRow = fix.raw
+    .prepare(`SELECT user_id, action, resource_type, resource_id, resource_title, changes FROM wb_audit_logs WHERE id = ?1`)
+    .get(minJson.event_id) as Record<string, any>;
+  assert.equal(minRow.user_id, null);
+  assert.equal(minRow.action, 'app_event:record.created');
+  assert.equal(minRow.resource_type, 'app:shop-app:record');
+  assert.equal(minRow.resource_id, null);
+  assert.equal(minRow.resource_title, null);
+
+  // 2. Valid full technical event with all explicit finite allowlisted metadata keys -> 201
+  const fullRes = await postAudit({
+    action: 'job.completed',
+    resourceType: 'batch',
+    resourceId: 'batch_2026-001',
+    metadata: {
+      outcome: 'partial',
+      reasonCode: 'RATE_LIMITED',
+      httpStatus: 429,
+      durationMs: 1250,
+      itemCount: 15,
+      retryCount: 2,
+      dryRun: true,
+    },
+  });
+  assert.equal(fullRes.status, 201);
+
+  // 3. Reject free-form resourceTitle & unexpected/actor-spoof top-level fields -> 400 INVALID_AUDIT_FIELD
+  for (const badTop of [
+    { action: 'record.created', resourceType: 'record', resourceTitle: 'Free form title' },
+    { action: 'record.created', resourceType: 'record', userId: 'usr-owner' },
+    { action: 'record.created', resourceType: 'record', actor: 'owner@example.com' },
+    { action: 'record.created', resourceType: 'record', event_source: 'core_security' },
+    { action: 'record.created', resourceType: 'record', notes: 'Customer John Doe phone 0901234567' },
+  ]) {
+    const res = await postAudit(badTop);
+    assert.equal(res.status, 400);
+    assert.equal(((await res.json()) as any).error_code, 'INVALID_AUDIT_FIELD');
+  }
+
+  // 4. Reject non-enum action & resourceType -> 400; reject Core security actions -> 403
+  for (const badAction of ['order.custom', 'customer.emailed', 'free_text_action']) {
+    const res = await postAudit({ action: badAction, resourceType: 'record' });
+    assert.equal(res.status, 400);
+    assert.equal(((await res.json()) as any).error_code, 'INVALID_AUDIT_ACTION');
+  }
+  for (const reservedAction of ['auth.login', 'session.revoked', 'key.rotate', 'revoke', 'app_event:record.created']) {
+    const res = await postAudit({ action: reservedAction, resourceType: 'record' });
+    assert.equal(res.status, 403);
+    assert.equal(((await res.json()) as any).error_code, 'RESERVED_SECURITY_ACTION');
+  }
+  for (const badType of ['customer_pii', 'order.freeform', 'user_credentials']) {
+    const res = await postAudit({ action: 'record.created', resourceType: badType });
+    assert.equal(res.status, 400);
+    assert.equal(((await res.json()) as any).error_code, 'INVALID_RESOURCE_TYPE');
+  }
+
+  // 5. Reject PII/credential/free-form resourceId -> 400 INVALID_RESOURCE_ID
+  for (const badId of [
+    'alice@example.com',
+    'free text with spaces',
+    'eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ1In0.sig',
+    'wb_sk_live_99999',
+    'a'.repeat(49),
+    'inv:123/456',
+  ]) {
+    const res = await postAudit({ action: 'record.created', resourceType: 'record', resourceId: badId });
+    assert.equal(res.status, 400);
+    assert.equal(((await res.json()) as any).error_code, 'INVALID_RESOURCE_ID');
+  }
+
+  // 6. Reject nested metadata, arrays, PII/secret/unknown metadata keys, and invalid/out-of-range values -> 400 INVALID_AUDIT_METADATA
+  for (const badMeta of [
+    { email: 'bob@example.com' },
+    { phone: '+84901234567' },
+    { password: 'secret' },
+    { apiKey: 'wb_sk_12345' },
+    { token: 'Bearer abc' },
+    { note: 'Customer address 123 Main St' },
+    { nested: { outcome: 'success' } },
+    { outcome: ['success'] },
+    { outcome: 'custom_outcome' },
+    { reasonCode: 'ARBITRARY_TEXT' },
+    { httpStatus: 999 },
+    { httpStatus: 200.5 },
+    { durationMs: -1 },
+    { durationMs: 9_999_999 },
+    { itemCount: -5 },
+    { retryCount: 101 },
+    { dryRun: 'true' },
+    { outcome: null },
+  ]) {
+    const res = await postAudit({ action: 'record.created', resourceType: 'record', metadata: badMeta });
+    assert.equal(res.status, 400);
+    assert.equal(((await res.json()) as any).error_code, 'INVALID_AUDIT_METADATA');
+  }
+
+  // Verify ONLY the 2 valid events were persisted across all 30+ negative probes
+  const persistedCount = (fix.raw.prepare(`SELECT COUNT(*) AS cnt FROM wb_audit_logs`).get() as { cnt: number }).cnt;
+  assert.equal(persistedCount, 2);
 });

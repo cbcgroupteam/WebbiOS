@@ -23,9 +23,15 @@ import { getActiveCoreSigningKey } from '../foundation/key-lifecycle';
 import {
   AppManifestV2,
   DelegatedBrokerGrantV2,
+  GatewayAdminHttpMethod,
   ManifestDependencyV2,
 } from '../foundation/manifest-validator';
 import { resolveActiveRouteTarget } from '../foundation/registry-repo';
+import {
+  BrokerUserProofClaims,
+  computeBrokerGrantFingerprint,
+  constantTimeEqualAscii,
+} from './broker-proof';
 import {
   CompiledBrokerRoute,
   VerifiedGatewayPolicyV2,
@@ -42,7 +48,72 @@ export const CORE_DECLARED_PERMISSIONS: ReadonlySet<string> = new Set([CORE_AUDI
 
 const IDEMPOTENCY_KEY_RE = /^[a-zA-Z0-9._-]{8,128}$/;
 const SCOPE_TOKEN_RE = /^[a-z][a-z0-9-]{1,31}\.[a-z0-9._-]{1,96}$/;
-const AUDIT_TOKEN_RE = /^[a-z][a-z0-9_.-]{1,63}$/;
+// F-R9-03: Opaque technical identifier only (alphanumeric + hyphen/underscore, max 48 chars; no spaces, dots, @, slashes, =, +)
+const OPAQUE_AUDIT_RESOURCE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$/;
+const FORBIDDEN_RESOURCE_ID_PREFIX_RE = /^(?:wb_sk_|eyJ)/i;
+
+export const ALLOWED_APP_AUDIT_ACTIONS = [
+  'record.created',
+  'record.updated',
+  'record.deleted',
+  'record.archived',
+  'record.restored',
+  'record.exported',
+  'job.started',
+  'job.completed',
+  'job.failed',
+  'sync.completed',
+  'sync.failed',
+  'webhook.dispatched',
+  'webhook.failed',
+  'config.updated',
+] as const;
+
+export const ALLOWED_APP_AUDIT_RESOURCE_TYPES = [
+  'record',
+  'document',
+  'item',
+  'batch',
+  'job',
+  'sync',
+  'webhook',
+  'config',
+  'export',
+  'attachment',
+] as const;
+
+export const ALLOWED_APP_AUDIT_OUTCOMES = [
+  'success',
+  'failure',
+  'denied',
+  'partial',
+  'queued',
+] as const;
+
+export const ALLOWED_APP_AUDIT_REASON_CODES = [
+  'OK',
+  'CREATED',
+  'UPDATED',
+  'DELETED',
+  'NO_OP',
+  'VALIDATION_FAILED',
+  'CONFLICT',
+  'NOT_FOUND',
+  'RATE_LIMITED',
+  'UPSTREAM_ERROR',
+  'TIMEOUT',
+  'POLICY_DENIED',
+] as const;
+
+export type AppAuditAction = (typeof ALLOWED_APP_AUDIT_ACTIONS)[number];
+export type AppAuditResourceType = (typeof ALLOWED_APP_AUDIT_RESOURCE_TYPES)[number];
+export type AppAuditOutcome = (typeof ALLOWED_APP_AUDIT_OUTCOMES)[number];
+export type AppAuditReasonCode = (typeof ALLOWED_APP_AUDIT_REASON_CODES)[number];
+
+const ALLOWED_AUDIT_ACTION_SET = new Set<string>(ALLOWED_APP_AUDIT_ACTIONS);
+const ALLOWED_AUDIT_RESOURCE_TYPE_SET = new Set<string>(ALLOWED_APP_AUDIT_RESOURCE_TYPES);
+const ALLOWED_AUDIT_OUTCOME_SET = new Set<string>(ALLOWED_APP_AUDIT_OUTCOMES);
+const ALLOWED_AUDIT_REASON_CODE_SET = new Set<string>(ALLOWED_APP_AUDIT_REASON_CODES);
 
 const FORBIDDEN_BROKER_INBOUND_HEADERS = new Set([
   'x-webbios-delegation',
@@ -59,12 +130,23 @@ const FORBIDDEN_BROKER_INBOUND_HEADERS = new Set([
   'x-forwarded-user',
 ]);
 
+// F-R9-03: Minimal structured Audit Events DRAFT top-level keys (free-form resourceTitle removed)
 const ALLOWED_AUDIT_TOP_KEYS = new Set([
   'action',
   'resourceType',
   'resourceId',
-  'resourceTitle',
   'metadata',
+]);
+
+// F-R9-03: Explicit finite flat technical metadata allowlist
+const ALLOWED_AUDIT_METADATA_KEYS = new Set([
+  'outcome',
+  'reasonCode',
+  'httpStatus',
+  'durationMs',
+  'itemCount',
+  'retryCount',
+  'dryRun',
 ]);
 
 const RESERVED_SECURITY_AUDIT_PREFIXES = [
@@ -95,13 +177,6 @@ const RESERVED_SECURITY_AUDIT_EXACT = new Set([
   'key_revoke',
 ]);
 
-const SENSITIVE_KEY_RE =
-  /token|secret|password|passwd|auth|cookie|jwk|private|key|email|phone|mobile|ssn|card|iban|address|ip|session|sid|bearer|credential/i;
-const JWT_LIKE_RE = /eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g;
-const API_KEY_LIKE_RE = /\bwb_sk_[A-Za-z0-9_-]{4,}\b/g;
-const BEARER_LIKE_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi;
-const EMAIL_LIKE_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
-
 export interface VerifiedActiveSigningMaterial {
   kid: string;
   privateKey: CryptoKey;
@@ -116,14 +191,23 @@ export interface AuthoritativeUserSessionInfo {
   remainingSessionSeconds: number;
 }
 
+export interface StructuredAppAuditMetadata {
+  outcome?: AppAuditOutcome;
+  reasonCode?: AppAuditReasonCode;
+  httpStatus?: number;
+  durationMs?: number;
+  itemCount?: number;
+  retryCount?: number;
+  dryRun?: boolean;
+}
+
 export interface ValidatedAppAuditEvent {
-  action: string;
+  action: AppAuditAction;
   storedAction: string;
-  resourceType: string;
+  resourceType: AppAuditResourceType;
   storedResourceType: string;
   resourceId: string | null;
-  resourceTitle: string | null;
-  metadata: Record<string, unknown>;
+  metadata: StructuredAppAuditMetadata;
 }
 
 export function assertNoUntrustedBrokerHeaders(
@@ -497,38 +581,84 @@ export function authorizeServiceOnlyScopes(params: {
 }
 
 /**
- * Policy-drift guard (F-R8-01):
- * Verifies at Broker execution time that the caller's authoritative D1 Manifest v2 DRAFT still declares
- * an explicit `delegatedBrokerGrants` rule authorizing `(targetSlug, method, targetRoutePattern)` and
- * covering all `requiredScopes` (fails closed immediately if caller policy drifted even without epoch bump).
+ * F-R9-01 exact source admin route & grant fingerprint revalidation:
+ * Revalidates the EXACT current source admin route identified by `(proof.src_method, proof.src_route)`
+ * in authoritative D1 caller policy, NEVER falls back to searching alternate routes, and verifies
+ * canonical `grant_fp` parity (detects grant removal, scope drift, or method/route drift even when
+ * caller `revocation_epoch` has not changed).
  */
-export function callerManifestStillGrantsDelegatedBrokerCall(params: {
+export async function revalidateExactCallerSourceGrant(params: {
   callerPolicy: VerifiedGatewayPolicyV2;
+  proof: BrokerUserProofClaims;
   targetSlug: string;
-  method: string;
+  method: GatewayAdminHttpMethod;
   targetRoutePattern: string;
   requiredScopes: readonly string[];
-}): { ok: true } | { ok: false; code: string; error: string } {
-  for (const route of params.callerPolicy.adminRoutes) {
-    if (!route.delegatedBrokerGrants || route.delegatedBrokerGrants.length === 0) {
-      continue;
-    }
-    for (const grant of route.delegatedBrokerGrants) {
-      if (
-        grant.target === params.targetSlug &&
-        grant.method === params.method &&
-        grant.path === params.targetRoutePattern &&
-        params.requiredScopes.every((req) => grant.scopes.includes(req))
-      ) {
-        return { ok: true };
-      }
-    }
+}): Promise<{ ok: true } | { ok: false; code: string; error: string }> {
+  const { callerPolicy, proof, targetSlug, method, targetRoutePattern, requiredScopes } = params;
+
+  const matchingSourceRoutes = callerPolicy.adminRoutes.filter(
+    (r) => r.method === proof.src_method && r.path === proof.src_route
+  );
+  if (matchingSourceRoutes.length !== 1) {
+    return {
+      ok: false,
+      code: 'CALLER_SOURCE_ROUTE_MISSING_OR_AMBIGUOUS',
+      error: 'Caller source admin route bound in user proof no longer exists uniquely in active manifest policy',
+    };
   }
-  return {
-    ok: false,
-    code: 'CALLER_DELEGATION_GRANT_REVOKED',
-    error: 'Caller manifest no longer authorizes delegated broker access for this target route and scopes',
-  };
+
+  const sourceRoute = matchingSourceRoutes[0];
+  if (!sourceRoute.delegatedBrokerGrants || sourceRoute.delegatedBrokerGrants.length !== 1) {
+    return {
+      ok: false,
+      code: 'CALLER_DELEGATION_GRANT_REVOKED',
+      error: 'Bound caller source admin route no longer declares an active delegatedBrokerGrant',
+    };
+  }
+
+  const grant = sourceRoute.delegatedBrokerGrants[0];
+  if (
+    grant.target !== targetSlug ||
+    grant.method !== method ||
+    grant.path !== targetRoutePattern ||
+    !requiredScopes.every((req) => grant.scopes.includes(req))
+  ) {
+    return {
+      ok: false,
+      code: 'CALLER_DELEGATION_GRANT_MISMATCH',
+      error: 'Bound caller source route grant no longer authorizes this target route or required scopes',
+    };
+  }
+
+  let currentFp: { canonicalSourceRoute: string; canonicalGrantPath: string; fingerprint: string };
+  try {
+    currentFp = await computeBrokerGrantFingerprint(callerPolicy.slug, {
+      sourceMethod: sourceRoute.method as GatewayAdminHttpMethod,
+      sourceRoutePattern: sourceRoute.path,
+      sourceRequiredScopes: sourceRoute.requiredScopes,
+      grantTarget: grant.target,
+      grantMethod: grant.method,
+      grantPath: grant.path,
+      grantScopes: grant.scopes,
+    });
+  } catch {
+    return {
+      ok: false,
+      code: 'CALLER_GRANT_POLICY_INVALID',
+      error: 'Failed to recompute canonical grant fingerprint for bound caller source route',
+    };
+  }
+
+  if (!constantTimeEqualAscii(currentFp.fingerprint, proof.grant_fp)) {
+    return {
+      ok: false,
+      code: 'CALLER_GRANT_FINGERPRINT_DRIFT',
+      error: 'Caller source admin route or delegated grant policy drifted since proof issuance',
+    };
+  }
+
+  return { ok: true };
 }
 
 /**
@@ -649,51 +779,17 @@ export async function resolveGatewayBrokerProofGrant(params: {
   };
 }
 
-function redactStringValue(raw: string): string {
-  return raw
-    .replace(JWT_LIKE_RE, '[REDACTED]')
-    .replace(API_KEY_LIKE_RE, '[REDACTED]')
-    .replace(BEARER_LIKE_RE, 'Bearer [REDACTED]')
-    .replace(EMAIL_LIKE_RE, '[REDACTED]')
-    .slice(0, 512);
-}
-
-function redactAuditValue(value: unknown, depth: number): unknown {
-  if (depth > 3) {
-    return '[TRUNCATED]';
-  }
-  if (value === null || value === undefined) {
-    return null;
-  }
-  if (typeof value === 'boolean' || typeof value === 'number') {
-    return Number.isFinite(Number(value)) ? value : null;
-  }
-  if (typeof value === 'string') {
-    return redactStringValue(value);
-  }
-  if (Array.isArray(value)) {
-    return value.slice(0, 20).map((item) => redactAuditValue(item, depth + 1));
-  }
-  if (typeof value === 'object') {
-    const out: Record<string, unknown> = {};
-    const entries = Object.entries(value as Record<string, unknown>).slice(0, 20);
-    for (const [k, v] of entries) {
-      if (SENSITIVE_KEY_RE.test(k)) {
-        out[k] = '[REDACTED]';
-      } else {
-        out[k] = redactAuditValue(v, depth + 1);
-      }
-    }
-    return out;
-  }
-  return '[UNSUPPORTED]';
-}
-
 /**
- * F-R8-05: Strict validation, namespace enforcement, security-action protection, and PII/token redaction
- * for `POST /v1/broker/core/audit/events`.
+ * F-R8-05 & F-R9-03: Strict minimal structured Audit Events DRAFT validation for
+ * `POST /v1/broker/core/audit/events`.
+ *
+ * Enforces explicit finite enums for `action`, `resourceType`, `metadata.outcome`, and
+ * `metadata.reasonCode`; removes free-form `resourceTitle`; constrains `resourceId` to an
+ * opaque technical identifier; requires flat bounded technical `metadata` only; rejects unknown
+ * keys, nested objects/arrays, free-form business content, and reserved Core security actions
+ * fail-closed rather than relying on regex redaction.
  */
-export function validateAndRedactAppAuditEvent(params: {
+export function validateStructuredAppAuditEvent(params: {
   bodyBytes: Uint8Array;
   callerSlug: string;
 }):
@@ -734,11 +830,11 @@ export function validateAndRedactAppAuditEvent(params: {
     }
   }
 
-  const action = obj.action;
-  if (typeof action !== 'string' || !AUDIT_TOKEN_RE.test(action)) {
-    return { ok: false, status: 400, code: 'INVALID_AUDIT_ACTION', error: 'Invalid audit action identifier' };
+  const rawAction = obj.action;
+  if (typeof rawAction !== 'string' || !rawAction.trim()) {
+    return { ok: false, status: 400, code: 'INVALID_AUDIT_ACTION', error: 'Audit action is required' };
   }
-  const actionLower = action.toLowerCase();
+  const actionLower = rawAction.toLowerCase();
   if (
     RESERVED_SECURITY_AUDIT_EXACT.has(actionLower) ||
     RESERVED_SECURITY_AUDIT_PREFIXES.some((prefix) => actionLower.startsWith(prefix))
@@ -750,34 +846,131 @@ export function validateAndRedactAppAuditEvent(params: {
       error: 'App audit events cannot spoof or overwrite reserved Core security audit actions',
     };
   }
-
-  const resourceType = obj.resourceType;
-  if (typeof resourceType !== 'string' || !AUDIT_TOKEN_RE.test(resourceType)) {
-    return { ok: false, status: 400, code: 'INVALID_RESOURCE_TYPE', error: 'Invalid audit resourceType identifier' };
+  if (!ALLOWED_AUDIT_ACTION_SET.has(rawAction)) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'INVALID_AUDIT_ACTION',
+      error: 'Audit action must be a member of the explicit App Audit Events allowlist enum',
+    };
   }
+  const action = rawAction as AppAuditAction;
+
+  const rawResourceType = obj.resourceType;
+  if (typeof rawResourceType !== 'string' || !ALLOWED_AUDIT_RESOURCE_TYPE_SET.has(rawResourceType)) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'INVALID_RESOURCE_TYPE',
+      error: 'Audit resourceType must be a member of the explicit App Audit Events allowlist enum',
+    };
+  }
+  const resourceType = rawResourceType as AppAuditResourceType;
 
   let resourceId: string | null = null;
   if (obj.resourceId !== undefined && obj.resourceId !== null) {
-    if (typeof obj.resourceId !== 'string' || obj.resourceId.length > 128) {
-      return { ok: false, status: 400, code: 'INVALID_RESOURCE_ID', error: 'resourceId must be a string <= 128 chars' };
+    if (
+      typeof obj.resourceId !== 'string' ||
+      !OPAQUE_AUDIT_RESOURCE_ID_RE.test(obj.resourceId) ||
+      FORBIDDEN_RESOURCE_ID_PREFIX_RE.test(obj.resourceId)
+    ) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'INVALID_RESOURCE_ID',
+        error: 'resourceId must be an opaque technical identifier (1-48 chars: a-zA-Z0-9_-; no spaces, punctuation, or credential prefixes)',
+      };
     }
-    resourceId = redactStringValue(obj.resourceId).slice(0, 128);
+    resourceId = obj.resourceId;
   }
 
-  let resourceTitle: string | null = null;
-  if (obj.resourceTitle !== undefined && obj.resourceTitle !== null) {
-    if (typeof obj.resourceTitle !== 'string' || obj.resourceTitle.length > 160) {
-      return { ok: false, status: 400, code: 'INVALID_RESOURCE_TITLE', error: 'resourceTitle must be a string <= 160 chars' };
-    }
-    resourceTitle = redactStringValue(obj.resourceTitle).slice(0, 160);
-  }
-
-  let metadata: Record<string, unknown> = {};
+  const metadata: StructuredAppAuditMetadata = {};
   if (obj.metadata !== undefined && obj.metadata !== null) {
     if (typeof obj.metadata !== 'object' || Array.isArray(obj.metadata)) {
-      return { ok: false, status: 400, code: 'INVALID_AUDIT_METADATA', error: 'metadata must be a plain JSON object' };
+      return { ok: false, status: 400, code: 'INVALID_AUDIT_METADATA', error: 'metadata must be a flat JSON object' };
     }
-    metadata = redactAuditValue(obj.metadata, 0) as Record<string, unknown>;
+    const rawMeta = obj.metadata as Record<string, unknown>;
+    for (const [k, v] of Object.entries(rawMeta)) {
+      if (!ALLOWED_AUDIT_METADATA_KEYS.has(k)) {
+        return {
+          ok: false,
+          status: 400,
+          code: 'INVALID_AUDIT_METADATA',
+          error: `Unexpected or forbidden audit metadata key "${k}"`,
+        };
+      }
+      if (v === null || v === undefined) {
+        return {
+          ok: false,
+          status: 400,
+          code: 'INVALID_AUDIT_METADATA',
+          error: `Audit metadata key "${k}" must not be null`,
+        };
+      }
+      if (typeof v === 'object') {
+        return {
+          ok: false,
+          status: 400,
+          code: 'INVALID_AUDIT_METADATA',
+          error: `Nested objects or arrays are forbidden in audit metadata key "${k}"`,
+        };
+      }
+
+      switch (k) {
+        case 'outcome': {
+          if (typeof v !== 'string' || !ALLOWED_AUDIT_OUTCOME_SET.has(v)) {
+            return { ok: false, status: 400, code: 'INVALID_AUDIT_METADATA', error: 'metadata.outcome must be an allowlisted enum value' };
+          }
+          metadata.outcome = v as AppAuditOutcome;
+          break;
+        }
+        case 'reasonCode': {
+          if (typeof v !== 'string' || !ALLOWED_AUDIT_REASON_CODE_SET.has(v)) {
+            return { ok: false, status: 400, code: 'INVALID_AUDIT_METADATA', error: 'metadata.reasonCode must be an allowlisted enum value' };
+          }
+          metadata.reasonCode = v as AppAuditReasonCode;
+          break;
+        }
+        case 'httpStatus': {
+          if (typeof v !== 'number' || !Number.isInteger(v) || v < 100 || v > 599) {
+            return { ok: false, status: 400, code: 'INVALID_AUDIT_METADATA', error: 'metadata.httpStatus must be an integer between 100 and 599' };
+          }
+          metadata.httpStatus = v;
+          break;
+        }
+        case 'durationMs': {
+          if (typeof v !== 'number' || !Number.isInteger(v) || v < 0 || v > 3_600_000) {
+            return { ok: false, status: 400, code: 'INVALID_AUDIT_METADATA', error: 'metadata.durationMs must be an integer between 0 and 3600000' };
+          }
+          metadata.durationMs = v;
+          break;
+        }
+        case 'itemCount': {
+          if (typeof v !== 'number' || !Number.isInteger(v) || v < 0 || v > 1_000_000) {
+            return { ok: false, status: 400, code: 'INVALID_AUDIT_METADATA', error: 'metadata.itemCount must be an integer between 0 and 1000000' };
+          }
+          metadata.itemCount = v;
+          break;
+        }
+        case 'retryCount': {
+          if (typeof v !== 'number' || !Number.isInteger(v) || v < 0 || v > 100) {
+            return { ok: false, status: 400, code: 'INVALID_AUDIT_METADATA', error: 'metadata.retryCount must be an integer between 0 and 100' };
+          }
+          metadata.retryCount = v;
+          break;
+        }
+        case 'dryRun': {
+          if (typeof v !== 'boolean') {
+            return { ok: false, status: 400, code: 'INVALID_AUDIT_METADATA', error: 'metadata.dryRun must be a boolean' };
+          }
+          metadata.dryRun = v;
+          break;
+        }
+        default: {
+          return { ok: false, status: 400, code: 'INVALID_AUDIT_METADATA', error: `Unsupported metadata key "${k}"` };
+        }
+      }
+    }
   }
 
   return {
@@ -788,7 +981,6 @@ export function validateAndRedactAppAuditEvent(params: {
       resourceType,
       storedResourceType: `app:${params.callerSlug}:${resourceType}`,
       resourceId,
-      resourceTitle,
       metadata,
     },
   };

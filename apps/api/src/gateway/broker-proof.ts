@@ -19,6 +19,7 @@ import {
   MAX_CLOCK_SKEW_SECONDS,
   importEs256PublicKey,
   parseCompactJwtUnverified,
+  sha256HexString,
   signEs256CompactJwt,
   verifyEs256Signature,
 } from '../foundation/delegation-jwt';
@@ -39,7 +40,18 @@ export const BROKER_PROOF_REPLAY_PREFIX = '__wb_user_proof__:';
 const APP_SLUG_RE = /^[a-z][a-z0-9-]{1,31}$/;
 const SCOPE_TOKEN_RE = /^[a-z][a-z0-9-]{1,31}\.[a-z0-9._-]{1,96}$/;
 const CONTROL_OR_WHITESPACE_RE = /[\s\u0000-\u001f\u007f]/;
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
 const ADMIN_METHOD_SET = new Set<string>(GATEWAY_ADMIN_HTTP_METHODS);
+
+export interface BrokerSourceGrantBinding {
+  sourceMethod: GatewayAdminHttpMethod;
+  sourceRoutePattern: string;
+  sourceRequiredScopes: readonly string[];
+  grantTarget: string;
+  grantMethod: GatewayAdminHttpMethod;
+  grantPath: string;
+  grantScopes: readonly string[];
+}
 
 export interface BrokerUserProofHeader {
   alg: 'ES256';
@@ -53,6 +65,9 @@ export interface BrokerUserProofClaims {
   inst: string;
   caller: string;
   caller_epoch: number;
+  src_method: GatewayAdminHttpMethod;
+  src_route: string;
+  grant_fp: string;
   target: string;
   target_method: GatewayAdminHttpMethod;
   target_route: string;
@@ -70,6 +85,7 @@ export interface MintBrokerUserProofOptions {
   instanceId: string;
   callerSlug: string;
   callerEpoch: number;
+  sourceGrant: BrokerSourceGrantBinding;
   targetSlug: string;
   targetMethod: GatewayAdminHttpMethod;
   targetRoutePattern: string;
@@ -98,6 +114,7 @@ export interface VerifyBrokerUserProofOptions {
   expectedTargetSlug: string;
   expectedMethod: GatewayAdminHttpMethod;
   expectedTargetRoutePattern: string;
+  expectedSourceGrant?: BrokerSourceGrantBinding;
   resolveCorePublicKey: (kid: string) => Promise<Es256PublicJwk | null>;
   nowMs?: number;
 }
@@ -105,6 +122,106 @@ export interface VerifyBrokerUserProofOptions {
 function isUniqueConstraintError(err: unknown): boolean {
   const msg = String((err as { message?: unknown })?.message || err || '').toLowerCase();
   return msg.includes('unique') || msg.includes('primary key') || msg.includes('constraint');
+}
+
+function normalizeUniqueSortedScopes(
+  rawScopes: readonly string[],
+  expectedPrefix: string,
+  label: string
+): string[] {
+  if (!Array.isArray(rawScopes) || rawScopes.length === 0) {
+    throw new Error(`${label} requires at least one explicit scope`);
+  }
+  const unique = new Set<string>();
+  for (const s of rawScopes) {
+    if (
+      typeof s !== 'string' ||
+      !SCOPE_TOKEN_RE.test(s) ||
+      s.includes('*') ||
+      !s.startsWith(expectedPrefix)
+    ) {
+      throw new Error(`Invalid, wildcard, or foreign scope "${String(s)}" in ${label}`);
+    }
+    unique.add(s);
+  }
+  return Array.from(unique).sort();
+}
+
+/**
+ * Compute deterministic 64-hex SHA-256 fingerprint binding the exact source admin route
+ * (method, canonical path, sorted required scopes) and exact delegatedBrokerGrant
+ * (target, method, canonical path, sorted grant scopes) for F-R9-01 fail-closed revalidation.
+ */
+export async function computeBrokerGrantFingerprint(
+  callerSlug: string,
+  binding: BrokerSourceGrantBinding
+): Promise<{ canonicalSourceRoute: string; canonicalGrantPath: string; fingerprint: string }> {
+  if (!APP_SLUG_RE.test(callerSlug) || RESERVED_APP_SLUGS.has(callerSlug)) {
+    throw new Error(`Invalid callerSlug for grant fingerprint: "${callerSlug}"`);
+  }
+  if (!binding || typeof binding !== 'object') {
+    throw new Error('Broker sourceGrant binding is required');
+  }
+  if (!ADMIN_METHOD_SET.has(binding.sourceMethod)) {
+    throw new Error(`Unsupported sourceMethod: "${String(binding.sourceMethod)}"`);
+  }
+  const srcRouteRes = parseCanonicalRoutePattern(binding.sourceRoutePattern);
+  if (!srcRouteRes.ok) {
+    throw new Error(`Invalid canonical sourceRoutePattern: ${(srcRouteRes as { ok: false; error: string }).error}`);
+  }
+  const canonicalSourceRoute = (srcRouteRes as { ok: true; canonicalPath: string }).canonicalPath;
+
+  if (
+    !APP_SLUG_RE.test(binding.grantTarget) ||
+    binding.grantTarget === callerSlug ||
+    (binding.grantTarget !== 'core' && RESERVED_APP_SLUGS.has(binding.grantTarget))
+  ) {
+    throw new Error(`Invalid grantTarget: "${String(binding.grantTarget)}"`);
+  }
+  if (!ADMIN_METHOD_SET.has(binding.grantMethod)) {
+    throw new Error(`Unsupported grantMethod: "${String(binding.grantMethod)}"`);
+  }
+  const grantRouteRes = parseCanonicalRoutePattern(binding.grantPath);
+  if (!grantRouteRes.ok) {
+    throw new Error(`Invalid canonical grantPath: ${(grantRouteRes as { ok: false; error: string }).error}`);
+  }
+  const canonicalGrantPath = (grantRouteRes as { ok: true; canonicalPath: string }).canonicalPath;
+
+  const sortedSrcScopes = normalizeUniqueSortedScopes(
+    binding.sourceRequiredScopes,
+    `${callerSlug}.`,
+    'sourceRequiredScopes'
+  );
+  const sortedGrantScopes = normalizeUniqueSortedScopes(
+    binding.grantScopes,
+    `${binding.grantTarget}.`,
+    'grantScopes'
+  );
+
+  const canonicalPayload = JSON.stringify({
+    v: 1,
+    src_method: binding.sourceMethod,
+    src_route: canonicalSourceRoute,
+    src_scopes: sortedSrcScopes,
+    grant_target: binding.grantTarget,
+    grant_method: binding.grantMethod,
+    grant_route: canonicalGrantPath,
+    grant_scopes: sortedGrantScopes,
+  });
+
+  const fingerprint = await sha256HexString(canonicalPayload);
+  return { canonicalSourceRoute, canonicalGrantPath, fingerprint };
+}
+
+export function constantTimeEqualAscii(a: string, b: string): boolean {
+  if (a.length !== b.length) {
+    return false;
+  }
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
 }
 
 export function buildIsolatedProofReplayKey(callerSlug: string): string {
@@ -144,6 +261,19 @@ export async function mintBrokerUserProof(opts: MintBrokerUserProofOptions): Pro
   }
   const canonicalTargetRoute = (routeRes as { ok: true; canonicalPath: string }).canonicalPath;
 
+  // F-R9-01: Mandatory canonical source admin route & exact grant fingerprint binding (no optional bypass)
+  if (!opts.sourceGrant) {
+    throw new Error('Broker user proof requires mandatory sourceGrant binding (F-R9-01)');
+  }
+  const fpRes = await computeBrokerGrantFingerprint(opts.callerSlug, opts.sourceGrant);
+  if (
+    opts.sourceGrant.grantTarget !== opts.targetSlug ||
+    opts.sourceGrant.grantMethod !== opts.targetMethod ||
+    fpRes.canonicalGrantPath !== canonicalTargetRoute
+  ) {
+    throw new Error('Broker user proof sourceGrant does not match targetSlug/targetMethod/targetRoutePattern');
+  }
+
   const userId = opts.userId.trim();
   const sessionId = opts.sessionId.trim();
   if (!userId || CONTROL_OR_WHITESPACE_RE.test(userId) || !sessionId || CONTROL_OR_WHITESPACE_RE.test(sessionId)) {
@@ -153,6 +283,7 @@ export async function mintBrokerUserProof(opts: MintBrokerUserProofOptions): Pro
   if (!Array.isArray(opts.scopes) || opts.scopes.length === 0) {
     throw new Error('Broker user proof requires at least one explicit scope');
   }
+  const grantScopeSet = new Set(opts.sourceGrant.grantScopes);
   const cleanScopes: string[] = [];
   for (const s of opts.scopes) {
     if (
@@ -162,6 +293,9 @@ export async function mintBrokerUserProof(opts: MintBrokerUserProofOptions): Pro
       !s.startsWith(`${opts.targetSlug}.`)
     ) {
       throw new Error(`Invalid, wildcard, or foreign scope "${String(s)}" for target "${opts.targetSlug}"`);
+    }
+    if (!grantScopeSet.has(s)) {
+      throw new Error(`Proof scope "${s}" is not authorized by sourceGrant.grantScopes`);
     }
     if (!cleanScopes.includes(s)) {
       cleanScopes.push(s);
@@ -206,6 +340,9 @@ export async function mintBrokerUserProof(opts: MintBrokerUserProofOptions): Pro
     inst: opts.instanceId,
     caller: opts.callerSlug,
     caller_epoch: opts.callerEpoch,
+    src_method: opts.sourceGrant.sourceMethod,
+    src_route: fpRes.canonicalSourceRoute,
+    grant_fp: fpRes.fingerprint,
     target: opts.targetSlug,
     target_method: opts.targetMethod,
     target_route: canonicalTargetRoute,
@@ -330,6 +467,72 @@ export async function verifyBrokerUserProof(
   if (payload.target_route !== opts.expectedTargetRoutePattern) {
     return { ok: false, status: 403, code: 'PROOF_ROUTE_MISMATCH', error: 'Broker user proof route policy mismatch' };
   }
+
+  // F-R9-01: Mandatory source admin route & grant fingerprint claims (fail-closed by default; zero optional bypass)
+  if (typeof payload.src_method !== 'string' || !ADMIN_METHOD_SET.has(payload.src_method)) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'PROOF_MISSING_SOURCE_BINDING',
+      error: 'Broker user proof missing or invalid canonical src_method binding',
+    };
+  }
+  const verifiedSrcMethod = payload.src_method as GatewayAdminHttpMethod;
+  if (typeof payload.src_route !== 'string' || !payload.src_route.trim()) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'PROOF_MISSING_SOURCE_BINDING',
+      error: 'Broker user proof missing canonical src_route binding',
+    };
+  }
+  const parsedSrcRoute = parseCanonicalRoutePattern(payload.src_route);
+  if (!parsedSrcRoute.ok || (parsedSrcRoute as { ok: true; canonicalPath: string }).canonicalPath !== payload.src_route) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'PROOF_MISSING_SOURCE_BINDING',
+      error: 'Broker user proof src_route is not canonical',
+    };
+  }
+  const verifiedSrcRoute = (parsedSrcRoute as { ok: true; canonicalPath: string }).canonicalPath;
+
+  if (typeof payload.grant_fp !== 'string' || !SHA256_HEX_RE.test(payload.grant_fp)) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'PROOF_MISSING_SOURCE_BINDING',
+      error: 'Broker user proof missing or malformed grant_fp fingerprint',
+    };
+  }
+  const verifiedGrantFp = payload.grant_fp;
+
+  if (opts.expectedSourceGrant) {
+    let expectedFp: { canonicalSourceRoute: string; canonicalGrantPath: string; fingerprint: string };
+    try {
+      expectedFp = await computeBrokerGrantFingerprint(opts.expectedCallerSlug, opts.expectedSourceGrant);
+    } catch {
+      return {
+        ok: false,
+        status: 403,
+        code: 'PROOF_SOURCE_GRANT_MISMATCH',
+        error: 'Expected source grant policy is invalid',
+      };
+    }
+    if (
+      verifiedSrcMethod !== opts.expectedSourceGrant.sourceMethod ||
+      verifiedSrcRoute !== expectedFp.canonicalSourceRoute ||
+      !constantTimeEqualAscii(verifiedGrantFp, expectedFp.fingerprint)
+    ) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'PROOF_SOURCE_GRANT_MISMATCH',
+        error: 'Broker user proof source route or grant fingerprint does not match current policy',
+      };
+    }
+  }
+
   if (payload.auth_src !== 'core-session-jwt') {
     return {
       ok: false,
@@ -383,6 +586,9 @@ export async function verifyBrokerUserProof(
     inst: payload.inst,
     caller: payload.caller,
     caller_epoch: opts.expectedCallerEpoch,
+    src_method: verifiedSrcMethod,
+    src_route: verifiedSrcRoute,
+    grant_fp: verifiedGrantFp,
     target: opts.expectedTargetSlug,
     target_method: opts.expectedMethod,
     target_route: opts.expectedTargetRoutePattern,

@@ -47,6 +47,7 @@ import {
 import {
   GATEWAY_ADMIN_HTTP_METHODS,
   GATEWAY_PUBLIC_HTTP_METHODS,
+  GatewayAdminHttpMethod,
 } from '../foundation/manifest-validator';
 import {
   BROKER_USER_PROOF_HEADER,
@@ -510,6 +511,15 @@ export function createGatewayApp(options: CreateGatewayAppOptions = {}) {
               instanceId: coreInstanceId,
               callerSlug: activeTarget.slug,
               callerEpoch: activeTarget.revocationEpoch,
+              sourceGrant: {
+                sourceMethod: matchedRoute.method as GatewayAdminHttpMethod,
+                sourceRoutePattern: matchedRoute.path,
+                sourceRequiredScopes: matchedRoute.requiredScopes,
+                grantTarget: grant.target,
+                grantMethod: grant.method,
+                grantPath: grant.path,
+                grantScopes: grant.scopes,
+              },
               targetSlug: grant.target,
               targetMethod: grant.method,
               targetRoutePattern: grant.path,

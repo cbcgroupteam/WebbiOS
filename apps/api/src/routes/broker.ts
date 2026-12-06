@@ -76,13 +76,13 @@ import {
   VerifiedActiveSigningMaterial,
   assertNoUntrustedBrokerHeaders,
   authorizeServiceOnlyScopes,
-  callerManifestStillGrantsDelegatedBrokerCall,
   computeClampedUserDelegatedTtlSeconds,
   findMatchingCallerDependencies,
   loadVerifiedActiveSigningKeyMaterial,
   resolveAuthoritativeUserScopesForTarget,
-  validateAndRedactAppAuditEvent,
+  revalidateExactCallerSourceGrant,
   validateIdempotencyKeyHeader,
+  validateStructuredAppAuditEvent,
   verifyAuthoritativeUserSessionInD1,
 } from '../gateway/broker-policy';
 import {
@@ -329,8 +329,10 @@ export function createBrokerApp(options: CreateBrokerAppOptions = {}) {
         }
         const proof = (proofVer as { ok: true; claims: BrokerUserProofClaims; remainingSeconds: number }).claims;
 
-        const callerGrantCheck = callerManifestStillGrantsDelegatedBrokerCall({
+        // F-R9-01: Revalidate EXACT bound source admin route & grant fingerprint (never fallback to alternate route)
+        const callerGrantCheck = await revalidateExactCallerSourceGrant({
           callerPolicy,
+          proof,
           targetSlug: 'core',
           method: 'POST',
           targetRoutePattern: CORE_AUDIT_ROUTE_PATH,
@@ -351,6 +353,7 @@ export function createBrokerApp(options: CreateBrokerAppOptions = {}) {
           return brokerError(fail.status, fail.code, fail.error, correlationId);
         }
         const session = (sessionVer as { ok: true; session: AuthoritativeUserSessionInfo }).session;
+        const sessionExpMs = Date.parse(session.sessionExpiresAtIso);
 
         const userScopes = await resolveAuthoritativeUserScopesForTarget(c.env.DB, {
           userId: session.userId,
@@ -361,10 +364,11 @@ export function createBrokerApp(options: CreateBrokerAppOptions = {}) {
           return brokerError(403, 'INSUFFICIENT_SCOPE', 'Delegated user lacks core.audit.write scope', correlationId);
         }
 
-        // Re-check expiry before consuming & writing side effect
+        // Re-check live proof & session expiry after awaited D1 lookups (never reuse stale remaining seconds)
+        const postAuthzMs = nowMs();
         const ttlCheck = computeClampedUserDelegatedTtlSeconds({
-          remainingProofSeconds: proof.exp - Math.floor(nowMs() / 1000),
-          remainingSessionSeconds: session.remainingSessionSeconds,
+          remainingProofSeconds: proof.exp - Math.floor(postAuthzMs / 1000),
+          remainingSessionSeconds: Math.floor((sessionExpMs - postAuthzMs) / 1000),
         });
         if (!ttlCheck.ok) {
           return brokerError(401, 'SESSION_OR_PROOF_EXPIRED', 'User proof or session has expired', correlationId);
@@ -372,7 +376,7 @@ export function createBrokerApp(options: CreateBrokerAppOptions = {}) {
 
         authCtx = 'user_delegated';
         verifiedUserId = session.userId;
-        verifiedAuditSessionExpMs = Date.parse(session.sessionExpiresAtIso);
+        verifiedAuditSessionExpMs = sessionExpMs;
         proofToConsume = proof;
       } else {
         const svcAuthz = authorizeServiceOnlyScopes({
@@ -386,7 +390,7 @@ export function createBrokerApp(options: CreateBrokerAppOptions = {}) {
         authCtx = 'service_only';
       }
 
-      const auditVal = validateAndRedactAppAuditEvent({ bodyBytes, callerSlug });
+      const auditVal = validateStructuredAppAuditEvent({ bodyBytes, callerSlug });
       if (!auditVal.ok) {
         const fail = auditVal as { ok: false; status: 400 | 403 | 413; code: string; error: string };
         return brokerError(fail.status, fail.code, fail.error, correlationId);
@@ -398,7 +402,9 @@ export function createBrokerApp(options: CreateBrokerAppOptions = {}) {
         return brokerError(abortErr.status, abortErr.code, abortErr.message, correlationId);
       }
 
-      // F-R8-02 + F-R8-03: Re-check expiry & atomically consume single-use proof BEFORE side effect
+      // F-R8-02 + F-R8-03 + F-R9-02: Re-check expiry before consume, atomically consume single-use proof,
+      // and IMMEDIATELY re-verify proof expiry, session expiry, client abort & shared deadline AFTER
+      // awaited consumption and BEFORE audit INSERT (preserving replay record on fail-closed abort/expiry).
       if (proofToConsume) {
         const preConsumeMs = nowMs();
         if (
@@ -420,6 +426,27 @@ export function createBrokerApp(options: CreateBrokerAppOptions = {}) {
         if (!consumeRes.ok) {
           return brokerError(409, 'PROOF_REPLAY_DETECTED', 'User delegation proof already consumed', correlationId);
         }
+
+        // F-R9-02: Post-consumption mandatory recheck BEFORE audit write (replay record intentionally retained!)
+        if (budget.signal.aborted || budget.remainingMs() <= 0) {
+          const abortErr = budget.toAbortError();
+          return brokerError(abortErr.status, abortErr.code, abortErr.message, correlationId);
+        }
+        const postConsumeMs = nowMs();
+        if (
+          Math.floor(postConsumeMs / 1000) >= proofToConsume.exp ||
+          (verifiedAuditSessionExpMs !== null && postConsumeMs >= verifiedAuditSessionExpMs)
+        ) {
+          return brokerError(
+            401,
+            'SESSION_OR_PROOF_EXPIRED',
+            'User proof or session expired during atomic proof consumption',
+            correlationId
+          );
+        }
+      } else if (budget.signal.aborted || budget.remainingMs() <= 0) {
+        const abortErr = budget.toAbortError();
+        return brokerError(abortErr.status, abortErr.code, abortErr.message, correlationId);
       }
 
       const eventId = ulid();
@@ -443,7 +470,7 @@ export function createBrokerApp(options: CreateBrokerAppOptions = {}) {
           event.storedAction,
           event.storedResourceType,
           event.resourceId,
-          event.resourceTitle,
+          null, // F-R9-03: free-form resourceTitle removed from App Audit Events DRAFT contract
           changesEnvelope,
           '/v1/broker/core/audit/events',
           'POST',
@@ -737,9 +764,10 @@ export function createBrokerApp(options: CreateBrokerAppOptions = {}) {
         const proofOk = proofVer as { ok: true; claims: BrokerUserProofClaims; remainingSeconds: number };
         const proof = proofOk.claims;
 
-        // Detect caller delegatedBrokerGrants policy drift even without caller revocation_epoch bump
-        const callerGrantCheck = callerManifestStillGrantsDelegatedBrokerCall({
+        // F-R9-01: Revalidate EXACT bound source admin route & grant fingerprint (never fallback to alternate route)
+        const callerGrantCheck = await revalidateExactCallerSourceGrant({
           callerPolicy,
+          proof,
           targetSlug,
           method,
           targetRoutePattern: matchedBrokerRoute.path,
@@ -760,6 +788,7 @@ export function createBrokerApp(options: CreateBrokerAppOptions = {}) {
           return brokerError(fail.status, fail.code, fail.error, correlationId);
         }
         const session = (sessionVer as { ok: true; session: AuthoritativeUserSessionInfo }).session;
+        const sessionExpMs = Date.parse(session.sessionExpiresAtIso);
 
         const userScopes = await resolveAuthoritativeUserScopesForTarget(c.env.DB, {
           userId: session.userId,
@@ -778,10 +807,11 @@ export function createBrokerApp(options: CreateBrokerAppOptions = {}) {
           }
         }
 
-        // F-R8-02: Clamp outbound user-delegated JWT TTL <= min(45s, remaining proof, remaining session)
+        // F-R8-02 + F-R9-02: Compute fresh clamped TTL using live nowMs() (never stale pre-await remaining seconds)
+        const postAuthzMs = nowMs();
         const ttlRes = computeClampedUserDelegatedTtlSeconds({
-          remainingProofSeconds: proof.exp - Math.floor(nowMs() / 1000),
-          remainingSessionSeconds: session.remainingSessionSeconds,
+          remainingProofSeconds: proof.exp - Math.floor(postAuthzMs / 1000),
+          remainingSessionSeconds: Math.floor((sessionExpMs - postAuthzMs) / 1000),
           defaultTtlSeconds: DEFAULT_BROKER_DELEGATION_TTL_SECONDS,
         });
         if (!ttlRes.ok) {
@@ -790,14 +820,14 @@ export function createBrokerApp(options: CreateBrokerAppOptions = {}) {
 
         outboundTtlSeconds = ttlRes.ttlSeconds;
         verifiedProof = proof;
-        verifiedSessionExpMs = Date.parse(session.sessionExpiresAtIso);
+        verifiedSessionExpMs = sessionExpMs;
         proofToConsume = isMutation ? proof : null;
         principal = createVerifiedUserPrincipal({
           userId: session.userId,
           grantedScopes: matchedBrokerRoute.requiredScopes,
           source: 'core-session-jwt',
           callerService: callerSlug,
-          authenticatedAtSec: Math.floor(nowMs() / 1000),
+          authenticatedAtSec: Math.floor(postAuthzMs / 1000),
         });
       } else {
         if (!matchedBrokerRoute.authModes.includes('service_only')) {
@@ -833,11 +863,18 @@ export function createBrokerApp(options: CreateBrokerAppOptions = {}) {
       }
       const material = (matRes as { ok: true; material: VerifiedActiveSigningMaterial }).material;
 
-      // Re-verify remaining proof & session TTL right before minting (F-R8-02 — applies to both reads & mutations)
+      if (budget.signal.aborted || budget.remainingMs() <= 0) {
+        const abortErr = budget.toAbortError();
+        return brokerError(abortErr.status, abortErr.code, abortErr.message, correlationId);
+      }
+
+      // F-R8-02 + F-R9-02: Capture ONE atomic mint timestamp so outbound TTL can never extend privilege
+      // beyond proof.exp or authoritative session expiry due to clock progression across awaits.
+      const mintNowMs = nowMs();
+      const mintNowSec = Math.floor(mintNowMs / 1000);
       if (verifiedProof && verifiedSessionExpMs !== null) {
-        const mintNowMs = nowMs();
         const recheckTtl = computeClampedUserDelegatedTtlSeconds({
-          remainingProofSeconds: verifiedProof.exp - Math.floor(mintNowMs / 1000),
+          remainingProofSeconds: verifiedProof.exp - mintNowSec,
           remainingSessionSeconds: Math.floor((verifiedSessionExpMs - mintNowMs) / 1000),
           defaultTtlSeconds: DEFAULT_BROKER_DELEGATION_TTL_SECONDS,
         });
@@ -861,11 +898,18 @@ export function createBrokerApp(options: CreateBrokerAppOptions = {}) {
           kid: material.kid,
           privateKey: material.privateKey,
           ttlSeconds: outboundTtlSeconds,
-          nowSec: Math.floor(nowMs() / 1000),
+          nowSec: mintNowSec,
         });
         const parsedOut = parseCompactJwtUnverified(minted.token);
         if (!parsedOut || !(await verifyEs256Signature(parsedOut.signingInput, parsedOut.signatureBytes, material.activePublicKey))) {
           return brokerError(503, 'SIGNING_KEY_MISMATCH', 'Runtime private key failed verification against active public key', correlationId);
+        }
+        if (
+          verifiedProof &&
+          (minted.claims.exp > verifiedProof.exp ||
+            (verifiedSessionExpMs !== null && minted.claims.exp * 1000 > verifiedSessionExpMs))
+        ) {
+          return brokerError(401, 'SESSION_OR_PROOF_EXPIRED', 'Minted delegation token exceeds proof or session lifetime', correlationId);
         }
         outboundToken = minted.token;
         outboundExpSec = minted.claims.exp;
@@ -874,19 +918,17 @@ export function createBrokerApp(options: CreateBrokerAppOptions = {}) {
       }
       const jwtDurMs = Math.max(0, nowMs() - tJwtStart);
 
-      // F-R8-02: Re-check expiration & budget right before atomic consume & upstream dispatch
-      const dispatchNowMs = nowMs();
-      const dispatchNowSec = Math.floor(dispatchNowMs / 1000);
+      // F-R8-02 + F-R9-02: Pre-consumption expiry & deadline check
+      const preConsumeMs = nowMs();
+      const preConsumeSec = Math.floor(preConsumeMs / 1000);
       if (
-        dispatchNowSec >= outboundExpSec ||
-        (verifiedProof && dispatchNowSec >= verifiedProof.exp) ||
-        (verifiedSessionExpMs !== null && dispatchNowMs >= verifiedSessionExpMs)
+        preConsumeSec >= outboundExpSec ||
+        (verifiedProof && preConsumeSec >= verifiedProof.exp) ||
+        (verifiedSessionExpMs !== null && preConsumeMs >= verifiedSessionExpMs)
       ) {
         return brokerError(401, 'SESSION_OR_PROOF_EXPIRED', 'Delegation token, proof, or session expired prior to dispatch', correlationId);
       }
-
-      const remainingForUpstream = budget.remainingMs();
-      if (budget.signal.aborted || remainingForUpstream <= 0) {
+      if (budget.signal.aborted || budget.remainingMs() <= 0) {
         const abortErr = budget.toAbortError();
         return brokerError(abortErr.status, abortErr.code, abortErr.message, correlationId);
       }
@@ -901,11 +943,34 @@ export function createBrokerApp(options: CreateBrokerAppOptions = {}) {
           pathHash: assertion.claims.path_hash,
           bodySha256: assertion.claims.body_sha256 || '',
           proofExpSec: proofToConsume.exp,
-          nowMs: nowMs(),
+          nowMs: preConsumeMs,
         });
         if (!consumeRes.ok) {
           return brokerError(409, 'PROOF_REPLAY_DETECTED', 'User delegation proof already consumed for mutation', correlationId);
         }
+      }
+
+      // F-R9-02: Mandatory post-consumption recheck of proof expiry, authoritative session expiry,
+      // outbound token expiry, client cancellation, and fresh remaining shared I/O budget IMMEDIATELY
+      // BEFORE upstream dispatch (preserving any consumed replay record on fail-closed abort/expiry!).
+      const postConsumeMs = nowMs();
+      const postConsumeSec = Math.floor(postConsumeMs / 1000);
+      const remainingForUpstream = budget.remainingMs();
+      if (budget.signal.aborted || remainingForUpstream <= 0) {
+        const abortErr = budget.toAbortError();
+        return brokerError(abortErr.status, abortErr.code, abortErr.message, correlationId);
+      }
+      if (
+        postConsumeSec >= outboundExpSec ||
+        (verifiedProof && postConsumeSec >= verifiedProof.exp) ||
+        (verifiedSessionExpMs !== null && postConsumeMs >= verifiedSessionExpMs)
+      ) {
+        return brokerError(
+          401,
+          'SESSION_OR_PROOF_EXPIRED',
+          'Delegation token, proof, or session expired during atomic proof consumption',
+          correlationId
+        );
       }
 
       // Phase 5: Sanitized outbound forward (strips X-WebbiOS-Broker-Assertion & X-WebbiOS-Broker-Proof!)

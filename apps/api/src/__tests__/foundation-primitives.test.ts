@@ -47,7 +47,9 @@ import {
 import {
   BROKER_PROOF_REPLAY_PREFIX,
   BROKER_USER_PROOF_TYP,
+  BrokerSourceGrantBinding,
   buildIsolatedProofReplayKey,
+  computeBrokerGrantFingerprint,
   consumeSingleUseBrokerProof,
   mintBrokerUserProof,
   verifyBrokerUserProof,
@@ -2601,12 +2603,23 @@ test('WP-P2-02B Commit 1: Manifest v2.0.0 DRAFT Broker extensions, wb-broker-use
   await registerAppClientKey(db, { slug: 'sample-app', kid: 'app-k1', publicJwk: appKp.publicJwk, nowMs: baseMs });
   await activateAppClientKey(db, { slug: 'sample-app', kid: 'app-k1', nowMs: baseMs });
 
-  // Clamp TTL to remaining session lifetime (12s < 30s)
+  const coreAuditSourceGrant: BrokerSourceGrantBinding = {
+    sourceMethod: 'POST',
+    sourceRoutePattern: '/v1/items',
+    sourceRequiredScopes: ['sample-app.items.write'],
+    grantTarget: 'core',
+    grantMethod: 'POST',
+    grantPath: '/audit/events',
+    grantScopes: ['core.audit.write'],
+  };
+
+  // Clamp TTL to remaining session lifetime (12s < 30s) with mandatory F-R9-01 canonical sourceGrant binding
   const mintedClamped = await mintBrokerUserProof({
     issuer: 'wb-inst:inst-01',
     instanceId: 'inst-01',
     callerSlug: 'sample-app',
     callerEpoch: 1,
+    sourceGrant: coreAuditSourceGrant,
     targetSlug: 'core',
     targetMethod: 'POST',
     targetRoutePattern: '/audit/events',
@@ -2621,6 +2634,33 @@ test('WP-P2-02B Commit 1: Manifest v2.0.0 DRAFT Broker extensions, wb-broker-use
     nowMs: baseMs,
   });
   assert.equal(mintedClamped.claims.exp - mintedClamped.claims.iat, 12);
+  assert.equal(mintedClamped.claims.src_method, 'POST');
+  assert.equal(mintedClamped.claims.src_route, '/v1/items');
+  const expectedFp = await computeBrokerGrantFingerprint('sample-app', coreAuditSourceGrant);
+  assert.equal(mintedClamped.claims.grant_fp, expectedFp.fingerprint);
+
+  // Missing sourceGrant refuses to mint (F-R9-01 fail-closed)
+  await assert.rejects(
+    () =>
+      mintBrokerUserProof({
+        issuer: 'wb-inst:inst-01',
+        instanceId: 'inst-01',
+        callerSlug: 'sample-app',
+        callerEpoch: 1,
+        sourceGrant: undefined as unknown as BrokerSourceGrantBinding,
+        targetSlug: 'core',
+        targetMethod: 'POST',
+        targetRoutePattern: '/audit/events',
+        userId: 'usr-1',
+        sessionId: 'sid-1',
+        sessionExpiresAtIso: new Date(baseMs + 12_000).toISOString(),
+        scopes: ['core.audit.write'],
+        kid: 'core-k1',
+        privateKey: coreKp.privateKey,
+        nowMs: baseMs,
+      }),
+    /sourceGrant/i
+  );
 
   // Expired session refuses to mint
   await assert.rejects(
@@ -2630,6 +2670,7 @@ test('WP-P2-02B Commit 1: Manifest v2.0.0 DRAFT Broker extensions, wb-broker-use
         instanceId: 'inst-01',
         callerSlug: 'sample-app',
         callerEpoch: 1,
+        sourceGrant: coreAuditSourceGrant,
         targetSlug: 'core',
         targetMethod: 'POST',
         targetRoutePattern: '/audit/events',
@@ -2644,9 +2685,38 @@ test('WP-P2-02B Commit 1: Manifest v2.0.0 DRAFT Broker extensions, wb-broker-use
     /expired session/i
   );
 
-  // Valid verification passes
+  // Valid verification passes (including exact expectedSourceGrant verification)
   const verOk = await verifyBrokerUserProof({
     proofJwt: mintedClamped.token,
+    expectedIssuer: 'wb-inst:inst-01',
+    expectedInstanceId: 'inst-01',
+    expectedCallerSlug: 'sample-app',
+    expectedCallerEpoch: 1,
+    expectedTargetSlug: 'core',
+    expectedMethod: 'POST',
+    expectedTargetRoutePattern: '/audit/events',
+    expectedSourceGrant: coreAuditSourceGrant,
+    resolveCorePublicKey: (kid) => resolveVerifiableCoreKey(db, kid, baseMs),
+    nowMs: baseMs + 2000,
+  });
+  assert.equal(verOk.ok, true);
+  if (verOk.ok) {
+    assert.equal(verOk.remainingSeconds, 10);
+    assert.equal(verOk.claims.auth_src, 'core-session-jwt');
+    assert.equal(verOk.claims.src_method, 'POST');
+    assert.equal(verOk.claims.src_route, '/v1/items');
+    assert.equal(verOk.claims.grant_fp, expectedFp.fingerprint);
+  }
+
+  // F-R9-01: Proof missing src_method / src_route / grant_fp MUST fail closed by default
+  const { src_method: _sm, src_route: _sr, grant_fp: _gf, ...unboundClaims } = mintedClamped.claims;
+  const missingBindingToken = await signEs256CompactJwt(
+    { alg: 'ES256', typ: BROKER_USER_PROOF_TYP, kid: 'core-k1' },
+    unboundClaims as unknown as Record<string, unknown>,
+    coreKp.privateKey
+  );
+  const missingBindingRes = await verifyBrokerUserProof({
+    proofJwt: missingBindingToken,
     expectedIssuer: 'wb-inst:inst-01',
     expectedInstanceId: 'inst-01',
     expectedCallerSlug: 'sample-app',
@@ -2657,10 +2727,33 @@ test('WP-P2-02B Commit 1: Manifest v2.0.0 DRAFT Broker extensions, wb-broker-use
     resolveCorePublicKey: (kid) => resolveVerifiableCoreKey(db, kid, baseMs),
     nowMs: baseMs + 2000,
   });
-  assert.equal(verOk.ok, true);
-  if (verOk.ok) {
-    assert.equal(verOk.remainingSeconds, 10);
-    assert.equal(verOk.claims.auth_src, 'core-session-jwt');
+  assert.equal(missingBindingRes.ok, false);
+  if (!missingBindingRes.ok) {
+    assert.equal(missingBindingRes.status, 403);
+    assert.equal(missingBindingRes.code, 'PROOF_MISSING_SOURCE_BINDING');
+  }
+
+  // F-R9-01: Forged grant_fp or drifted expectedSourceGrant MUST fail closed
+  const driftedGrantRes = await verifyBrokerUserProof({
+    proofJwt: mintedClamped.token,
+    expectedIssuer: 'wb-inst:inst-01',
+    expectedInstanceId: 'inst-01',
+    expectedCallerSlug: 'sample-app',
+    expectedCallerEpoch: 1,
+    expectedTargetSlug: 'core',
+    expectedMethod: 'POST',
+    expectedTargetRoutePattern: '/audit/events',
+    expectedSourceGrant: {
+      ...coreAuditSourceGrant,
+      sourceRequiredScopes: ['sample-app.items.read', 'sample-app.items.write'],
+    },
+    resolveCorePublicKey: (kid) => resolveVerifiableCoreKey(db, kid, baseMs),
+    nowMs: baseMs + 2000,
+  });
+  assert.equal(driftedGrantRes.ok, false);
+  if (!driftedGrantRes.ok) {
+    assert.equal(driftedGrantRes.status, 403);
+    assert.equal(driftedGrantRes.code, 'PROOF_SOURCE_GRANT_MISMATCH');
   }
 
   // Token substitution: wb-delegation+jwt rejected as INVALID_PROOF_TYP
