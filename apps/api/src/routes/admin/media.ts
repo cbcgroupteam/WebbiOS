@@ -296,6 +296,110 @@ async function runWithBoundedConcurrency<T, R>(
   return results
 }
 
+export type UploadCleanupOutcome =
+  | 'cleaned_best_effort'
+  | 'already_absent'
+  | 'retained_uncertain_d1'
+  | 'retained_metadata_present'
+  | 'retained_ownership_unverified'
+  | 'retained_ownership_mismatch'
+  | 'cleanup_failed'
+
+/**
+ * Verify that an R2 head object still matches the exact object atomically created by this upload attempt.
+ */
+export function doesR2ObjectMatchUploadOwnership(
+  currentHead: Pick<R2Object, 'etag' | 'version' | 'customMetadata'> | null | undefined,
+  createdObject: Pick<R2Object, 'etag' | 'version'>,
+  expectedUploadId: string,
+  expectedUploadToken: string
+): boolean {
+  if (!currentHead) return false
+  if (typeof createdObject.etag !== 'string' || !createdObject.etag) return false
+  if (typeof currentHead.etag !== 'string' || currentHead.etag !== createdObject.etag) return false
+  if (createdObject.version && currentHead.version !== createdObject.version) return false
+  if (currentHead.customMetadata?.uploadId !== expectedUploadId) return false
+  if (currentHead.customMetadata?.uploadToken !== expectedUploadToken) return false
+  return true
+}
+
+/**
+ * F-R11-01 + F-R12-02 ownership-verified cleanup for an upload whose D1 metadata insert failed.
+ * - Never deletes if D1 commit outcome is uncertain or if a D1 row exists for `r2Key`.
+ * - Never deletes unless `STORAGE.head(r2Key)` confirms the current R2 object matches the exact
+ *   object (`etag`, `version`, `customMetadata.uploadId`, `customMetadata.uploadToken`) created by
+ *   this request via atomic `onlyIf: { etagDoesNotMatch: '*' }`.
+ * - Does NOT assume Cloudflare Workers `R2Bucket.delete(key)` supports CAS/conditional delete
+ *   (`R2Bucket.delete` only accepts `keys: string | string[]`). Under Core-only writers (which all use
+ *   conditional create `etagDoesNotMatch: '*'` and D1-backed deletes), no Core route can delete or
+ *   recreate `r2Key` while D1 has no row; any out-of-band external writer race or cleanup failure
+ *   remains a documented reconciliation residual (neither atomic D1/R2 nor exactly-once).
+ */
+async function cleanupUncommittedUploadObject(
+  d1: D1Database,
+  storage: R2Bucket,
+  params: {
+    r2Key: string
+    mediaId: string
+    uploadToken: string
+    createdObject: Pick<R2Object, 'etag' | 'version'>
+  }
+): Promise<{ outcome: UploadCleanupOutcome; reconciliationRequired: boolean }> {
+  // 1. Confirm via D1 probe that NO metadata row exists for r2Key
+  let probeRow: Record<string, unknown> | null
+  try {
+    probeRow = await d1
+      .prepare(`SELECT id FROM wb_media WHERE r2_key = ?1 LIMIT 1`)
+      .bind(params.r2Key)
+      .first()
+  } catch {
+    return { outcome: 'retained_uncertain_d1', reconciliationRequired: true }
+  }
+
+  if (probeRow !== null) {
+    return { outcome: 'retained_metadata_present', reconciliationRequired: true }
+  }
+
+  // 2. Verify R2 object ownership before any cleanup attempt
+  if (
+    typeof params.createdObject.etag !== 'string' ||
+    !params.createdObject.etag ||
+    typeof storage.head !== 'function'
+  ) {
+    return { outcome: 'retained_ownership_unverified', reconciliationRequired: true }
+  }
+
+  let currentHead: R2Object | null
+  try {
+    currentHead = await storage.head(params.r2Key)
+  } catch {
+    return { outcome: 'retained_ownership_unverified', reconciliationRequired: true }
+  }
+
+  if (currentHead === null) {
+    return { outcome: 'already_absent', reconciliationRequired: false }
+  }
+
+  if (
+    !doesR2ObjectMatchUploadOwnership(
+      currentHead,
+      params.createdObject,
+      params.mediaId,
+      params.uploadToken
+    )
+  ) {
+    return { outcome: 'retained_ownership_mismatch', reconciliationRequired: true }
+  }
+
+  // 3. Best-effort delete (Cloudflare Workers R2Bucket.delete does not expose CAS options)
+  try {
+    await storage.delete(params.r2Key)
+    return { outcome: 'cleaned_best_effort', reconciliationRequired: false }
+  } catch {
+    return { outcome: 'cleanup_failed', reconciliationRequired: true }
+  }
+}
+
 type Bindings = {
   DB: D1Database
   JWT_SECRET: string
@@ -661,19 +765,67 @@ mediaApp.post('/upload', checkPermission('media:upload'), uploadBodyLimit, async
       )
     }
 
-    const safeSub = String(userPayload.sub).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32) || 'user'
-    const r2Key = `${folder}/${safeSub}-${Date.now()}-${ulid().slice(-6)}.${validation.extension}`
+    if (c.req.raw.signal?.aborted) {
+      return new Response(
+        JSON.stringify({ success: false, error_code: 'CLIENT_ABORTED', error: 'Client aborted request' }),
+        {
+          status: 499,
+          headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            'X-Content-Type-Options': 'nosniff',
+            'Cache-Control': 'private, no-store',
+          },
+        }
+      )
+    }
 
-    // Single Private Bucket (STORAGE) — preserve key layout
-    await c.env.STORAGE.put(r2Key, fileBytes, {
-      httpMetadata: {
-        contentType: validation.mimeType,
-      },
-    })
+    const safeSub = String(userPayload.sub).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32) || 'user'
+    // Preserve existing R2 key layout; generate unique ownership markers per upload attempt (F-R12-02)
+    const r2Key = `${folder}/${safeSub}-${Date.now()}-${ulid().slice(-6)}.${validation.extension}`
+    const mediaId = ulid()
+    const uploadToken = ulid()
+
+    // Single Private Bucket (STORAGE) — atomic conditional create (no HEAD-then-unconditional PUT)
+    let createdObject: R2Object | null
+    try {
+      createdObject = await c.env.STORAGE.put(r2Key, fileBytes, {
+        onlyIf: { etagDoesNotMatch: '*' },
+        httpMetadata: {
+          contentType: validation.mimeType,
+        },
+        customMetadata: {
+          uploadId: mediaId,
+          uploadToken,
+        },
+      })
+    } catch {
+      // Do NOT insert metadata and do NOT delete any R2 object when create fails or outcome is uncertain
+      return c.json(
+        {
+          success: false,
+          error_code: 'MEDIA_STORAGE_WRITE_FAILED',
+          error: 'Failed to store media object',
+          reconciliation_required: true,
+        },
+        500
+      )
+    }
+
+    if (createdObject === null) {
+      // Precondition failed (existing object at r2Key): never overwrite, insert metadata, or delete
+      return c.json(
+        {
+          success: false,
+          error_code: 'STORAGE_KEY_COLLISION',
+          error: 'Storage key collision detected; please retry upload',
+          retryable: true,
+        },
+        409
+      )
+    }
 
     const db = getDb(c.env.DB)
     const url = `/${r2Key}`
-    const mediaId = ulid()
 
     const uploadedByUserId = userPayload?.authType === 'jwt' ? userPayload.sub : null
 
@@ -690,28 +842,21 @@ mediaApp.post('/upload', checkPermission('media:upload'), uploadBodyLimit, async
         uploadedBy: uploadedByUserId,
       })
     } catch {
-      // F-R11-01: Verify commit absence in D1 BEFORE best-effort R2 cleanup.
-      // Never delete the R2 object if D1 commit outcome is uncertain (e.g., probe also fails).
-      let confirmedAbsent = false
-      try {
-        const probe = await c.env.DB
-          .prepare(`SELECT id FROM wb_media WHERE r2_key = ?1 LIMIT 1`)
-          .bind(r2Key)
-          .first()
-        confirmedAbsent = probe === null
-      } catch {
-        confirmedAbsent = false
-      }
-
-      if (confirmedAbsent) {
-        await c.env.STORAGE.delete(r2Key).catch(() => {})
-      }
+      // F-R11-01 + F-R12-02: Probe D1 absence AND verify exact R2 ownership before best-effort cleanup
+      const cleanup = await cleanupUncommittedUploadObject(c.env.DB, c.env.STORAGE, {
+        r2Key,
+        mediaId,
+        uploadToken,
+        createdObject,
+      })
 
       return c.json(
         {
           success: false,
           error_code: 'MEDIA_METADATA_WRITE_FAILED',
           error: 'Failed to persist media metadata',
+          cleanup_outcome: cleanup.outcome,
+          reconciliation_required: cleanup.reconciliationRequired,
         },
         500
       )

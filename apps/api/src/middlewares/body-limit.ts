@@ -15,6 +15,7 @@
 import { Context, MiddlewareHandler } from 'hono';
 import {
   DEFAULT_GATEWAY_TIMEOUT_MS,
+  GatewayDeadlineBudget,
   GatewayTransportError,
   createGatewayDeadlineBudget,
   readBoundedStreamBytes,
@@ -113,26 +114,44 @@ export function checkJsonNestingDepth(
 
 /**
  * Reconstruct a clean buffered Request so downstream Hono parsers (`c.req.json()`,
- * `c.req.parseBody()`, `@hono/zod-validator`) read the already-bounded bytes identically.
+ * `c.req.parseBody()`, `@hono/zod-validator`) read the already-bounded bytes identically
+ * while preserving the original client request AbortSignal (F-R12-01).
  */
 function attachBufferedRequest(c: Context, bytes: Uint8Array): void {
   const orig = c.req.raw;
   const headers = new Headers(orig.headers);
   headers.delete('transfer-encoding');
   headers.set('content-length', String(bytes.byteLength));
-  // Preserve exact method, URL, headers (including multipart boundary), and bounded bytes
+  // Preserve exact method, URL, headers (including multipart boundary), original signal, and bounded bytes
   const bufferedReq = new Request(orig.url, {
     method: orig.method,
     headers,
     body: bytes.byteLength > 0 ? (bytes as BodyInit) : undefined,
+    signal: orig.signal,
   });
   const reqMutable = c.req as unknown as { raw: Request; bodyCache: Record<string, unknown> };
   reqMutable.raw = bufferedReq;
   reqMutable.bodyCache = {};
 }
 
+function checkPreHandoffCancellation(
+  origSignal: AbortSignal | undefined,
+  budget: GatewayDeadlineBudget
+): Response | null {
+  if (origSignal?.aborted || budget.getAbortKind() === 'client_abort') {
+    return bodyGuardErrorResponse(499, 'CLIENT_ABORTED', 'Client aborted request');
+  }
+  if (budget.signal.aborted || budget.remainingMs() <= 0) {
+    return bodyGuardErrorResponse(504, 'GATEWAY_TIMEOUT', 'Request body read timed out');
+  }
+  return null;
+}
+
 /**
  * Shared pre-parser bounded body middleware.
+ * Enforces read budget ONLY during request body buffering and pre-parser validation,
+ * cleans up timers/listeners in `finally` before calling `next()`, and preserves
+ * the original client AbortSignal on the reconstructed Request for downstream handlers.
  */
 export function createBodyLimitMiddleware(options: BodyLimitOptions): MiddlewareHandler {
   const maxBytes = Math.max(1, Math.floor(options.maxBytes));
@@ -147,9 +166,14 @@ export function createBodyLimitMiddleware(options: BodyLimitOptions): Middleware
       return;
     }
 
+    const origSignal = c.req.raw.signal;
+    if (origSignal?.aborted) {
+      return bodyGuardErrorResponse(499, 'CLIENT_ABORTED', 'Client aborted request');
+    }
+
     const budget = createGatewayDeadlineBudget({
       totalBudgetMs: timeoutMs,
-      clientSignal: c.req.raw.signal,
+      clientSignal: origSignal,
     });
 
     try {
@@ -165,22 +189,22 @@ export function createBodyLimitMiddleware(options: BodyLimitOptions): Middleware
           abortErrorFactory: () => budget.toAbortError(),
         });
       } catch (err: unknown) {
+        if (origSignal?.aborted || budget.getAbortKind() === 'client_abort') {
+          return bodyGuardErrorResponse(499, 'CLIENT_ABORTED', 'Client aborted request');
+        }
         if (err instanceof GatewayTransportError) {
           const status = err.status === 502 ? 400 : err.status;
           return bodyGuardErrorResponse(status, err.code, err.message);
         }
-        if (budget.signal.aborted) {
-          const abortErr = budget.toAbortError();
-          const status = abortErr.status === 502 ? 400 : abortErr.status;
-          return bodyGuardErrorResponse(status, abortErr.code, abortErr.message);
+        if (budget.signal.aborted || budget.remainingMs() <= 0) {
+          return bodyGuardErrorResponse(504, 'GATEWAY_TIMEOUT', 'Request body read timed out');
         }
         return bodyGuardErrorResponse(400, 'INVALID_REQUEST_BODY', 'Failed to read request body');
       }
 
-      if (budget.signal.aborted || budget.remainingMs() <= 0) {
-        const abortErr = budget.toAbortError();
-        const status = abortErr.status === 502 ? 400 : abortErr.status;
-        return bodyGuardErrorResponse(status, abortErr.code, abortErr.message);
+      const postReadCancel = checkPreHandoffCancellation(origSignal, budget);
+      if (postReadCancel) {
+        return postReadCancel;
       }
 
       if (options.mode === 'json') {
@@ -213,9 +237,21 @@ export function createBodyLimitMiddleware(options: BodyLimitOptions): Middleware
         }
       }
 
+      // F-R12-01: Re-check client cancellation & remaining read budget AFTER JSON validation and BEFORE handoff
+      const preHandoffCancel = checkPreHandoffCancellation(origSignal, budget);
+      if (preHandoffCancel) {
+        return preHandoffCancel;
+      }
+
       attachBufferedRequest(c, bytes);
     } finally {
+      // Always clean up read-budget timer and abort listener BEFORE handing off to downstream,
+      // so the body-read budget never turns into a whole-request hard wall-clock timeout.
       budget.cleanup();
+    }
+
+    if (origSignal?.aborted) {
+      return bodyGuardErrorResponse(499, 'CLIENT_ABORTED', 'Client aborted request');
     }
 
     await next();

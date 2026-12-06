@@ -11,6 +11,7 @@ import mediaApp, {
   MAX_BULK_DELETE_IDS,
   MAX_UPLOAD_MULTIPART_BYTES,
   MEDIA_DELETE_CONCURRENCY,
+  doesR2ObjectMatchUploadOwnership,
   verifyFileMagicBytes,
 } from '../routes/admin/media';
 import {
@@ -199,19 +200,67 @@ function createMediaTestSqliteD1(): { db: D1Database; raw: DatabaseSync } {
   return { db, raw };
 }
 
-function createMockR2Bucket(opts?: {
+type MockR2Entry = {
+  bytes: Uint8Array;
+  contentType: string;
+  etag: string;
+  httpEtag: string;
+  version: string;
+  uploaded: Date;
+  customMetadata?: Record<string, string>;
+};
+
+type MockR2Options = {
   failDeleteKeys?: Set<string>;
+  failAllDeletes?: boolean;
+  failHeadKeys?: Set<string>;
+  failAllHeads?: boolean;
+  failPutKeys?: Set<string>;
   deleteDelayMs?: number;
-}) {
-  const objects = new Map<string, { bytes: Uint8Array; contentType: string; etag: string }>();
+  onBeforePut?: (key: string, options?: R2PutOptions) => Promise<void> | void;
+  onBeforeHead?: (key: string) => Promise<void> | void;
+};
+
+/**
+ * Isolated mock R2 bucket reflecting Cloudflare Workers R2 conditional `put` (`onlyIf`),
+ * `head`, `get`, and unconditional `delete(key)` semantics (NOTE: local mock only — live
+ * Cloudflare R2 runtime remains NOT VERIFIED).
+ */
+function createMockR2Bucket(opts?: MockR2Options) {
+  const objects = new Map<string, MockR2Entry>();
   const failDeleteKeys = opts?.failDeleteKeys ?? new Set<string>();
+  const failHeadKeys = opts?.failHeadKeys ?? new Set<string>();
+  const failPutKeys = opts?.failPutKeys ?? new Set<string>();
+  let failAllDeletes = opts?.failAllDeletes ?? false;
+  let failAllHeads = opts?.failAllHeads ?? false;
+  let versionSeq = 0;
   let putCalls = 0;
+  let conditionalPutCalls = 0;
+  let headCalls = 0;
   let deleteCalls = 0;
   let inFlightDeletes = 0;
   let maxConcurrentDeletes = 0;
 
+  const toR2ObjectMeta = (key: string, entry: MockR2Entry) => ({
+    key,
+    version: entry.version,
+    size: entry.bytes.byteLength,
+    etag: entry.etag,
+    httpEtag: entry.httpEtag,
+    uploaded: entry.uploaded,
+    httpMetadata: { contentType: entry.contentType },
+    customMetadata: entry.customMetadata ? { ...entry.customMetadata } : undefined,
+    writeHttpMetadata(h: Headers) {
+      h.set('content-type', entry.contentType);
+    },
+  });
+
   const bucket = {
-    async put(key: string, value: ArrayBuffer | Uint8Array | ReadableStream, options?: { httpMetadata?: { contentType?: string } }) {
+    async put(
+      key: string,
+      value: ArrayBuffer | Uint8Array | ReadableStream,
+      options?: R2PutOptions
+    ) {
       putCalls += 1;
       let bytes: Uint8Array;
       if (value instanceof Uint8Array) {
@@ -234,26 +283,72 @@ function createMockR2Bucket(opts?: {
           off += c.byteLength;
         }
       }
-      objects.set(key, {
+
+      if (opts?.onBeforePut) {
+        await opts.onBeforePut(key, options);
+      }
+      if (failPutKeys.has(key)) {
+        throw new Error(`Injected R2 put failure for ${key}`);
+      }
+
+      // Atomic conditional check reflecting Cloudflare R2 `onlyIf` semantics
+      const onlyIf = options?.onlyIf;
+      if (onlyIf && !(onlyIf instanceof Headers)) {
+        conditionalPutCalls += 1;
+        const existing = objects.get(key);
+        if (onlyIf.etagDoesNotMatch === '*' && existing) {
+          return null;
+        }
+        if (onlyIf.etagDoesNotMatch && onlyIf.etagDoesNotMatch !== '*' && existing?.etag === onlyIf.etagDoesNotMatch) {
+          return null;
+        }
+        if (onlyIf.etagMatches && (!existing || existing.etag !== onlyIf.etagMatches)) {
+          return null;
+        }
+      }
+
+      versionSeq += 1;
+      const etag = `etag-${versionSeq}`;
+      const httpEtag = `"${etag}"`;
+      const contentType =
+        options?.httpMetadata && !(options.httpMetadata instanceof Headers) && options.httpMetadata.contentType
+          ? options.httpMetadata.contentType
+          : 'application/octet-stream';
+      const entry: MockR2Entry = {
         bytes,
-        contentType: options?.httpMetadata?.contentType || 'application/octet-stream',
-        etag: `"etag-${key}"`,
-      });
+        contentType,
+        etag,
+        httpEtag,
+        version: `ver-${versionSeq}`,
+        uploaded: new Date(),
+        customMetadata: options?.customMetadata ? { ...options.customMetadata } : undefined,
+      };
+      objects.set(key, entry);
+      return toR2ObjectMeta(key, entry);
+    },
+    async head(key: string) {
+      headCalls += 1;
+      if (opts?.onBeforeHead) {
+        await opts.onBeforeHead(key);
+      }
+      if (failAllHeads || failHeadKeys.has(key)) {
+        throw new Error(`Injected R2 head failure for ${key}`);
+      }
+      const entry = objects.get(key);
+      if (!entry) return null;
+      return toR2ObjectMeta(key, entry);
     },
     async get(key: string) {
       const entry = objects.get(key);
       if (!entry) return null;
       return {
+        ...toR2ObjectMeta(key, entry),
         body: new ReadableStream<Uint8Array>({
           start(ctrl) {
             ctrl.enqueue(entry.bytes);
             ctrl.close();
           },
         }),
-        httpEtag: entry.etag,
-        writeHttpMetadata(h: Headers) {
-          h.set('content-type', entry.contentType);
-        },
       };
     },
     async delete(key: string) {
@@ -266,7 +361,7 @@ function createMockR2Bucket(opts?: {
         if (opts?.deleteDelayMs) {
           await new Promise((r) => setTimeout(r, opts.deleteDelayMs));
         }
-        if (failDeleteKeys.has(key)) {
+        if (failAllDeletes || failDeleteKeys.has(key)) {
           throw new Error(`Injected R2 delete failure for ${key}`);
         }
         objects.delete(key);
@@ -280,13 +375,23 @@ function createMockR2Bucket(opts?: {
     bucket,
     objects,
     failDeleteKeys,
+    failHeadKeys,
+    failPutKeys,
+    setFailAllDeletes: (v: boolean) => {
+      failAllDeletes = v;
+    },
+    setFailAllHeads: (v: boolean) => {
+      failAllHeads = v;
+    },
     getPutCalls: () => putCalls,
+    getConditionalPutCalls: () => conditionalPutCalls,
+    getHeadCalls: () => headCalls,
     getDeleteCalls: () => deleteCalls,
     getMaxConcurrentDeletes: () => maxConcurrentDeletes,
   };
 }
 
-async function setupMediaFixture(r2Opts?: { failDeleteKeys?: Set<string>; deleteDelayMs?: number }) {
+async function setupMediaFixture(r2Opts?: MockR2Options) {
   const { db, raw } = createMediaTestSqliteD1();
   const r2 = createMockR2Bucket(r2Opts);
 
@@ -1234,4 +1339,566 @@ test('Batch A (F-R11-01): preserves D1 metadata on R2 delete failure (single & b
     'Must NOT delete R2 object when D1 commit outcome is uncertain'
   );
   assert.equal(fix.r2.objects.size, 1);
+});
+
+// ============================================================================
+// Suite 6: R12-A1 (F-R12-01) Original AbortSignal Preservation, Pre-Handoff Re-Checks & Read-Only Budget Cleanup
+// ============================================================================
+test('R12-A1 (F-R12-01): preserves original AbortSignal on buffered Request, aborts pre-handoff with zero side effects, cleans up read budget before downstream, and preserves parser semantics', async () => {
+  // 1. Client aborts AFTER stream buffering completes / BEFORE downstream handoff -> 499 + zero downstream execution
+  let postBufferDownstreamCalls = 0;
+  const app = new Hono();
+  app.post('/json', createBodyLimitMiddleware({ maxBytes: 4096, mode: 'json', timeoutMs: 1000 }), async (c) => {
+    postBufferDownstreamCalls += 1;
+    const parsed = await c.req.json();
+    return c.json({ ok: true, parsed });
+  });
+
+  const abortAfterBufferCtrl = new AbortController();
+  const abortAfterBufferStream = new ReadableStream<Uint8Array>({
+    start(ctrl) {
+      ctrl.enqueue(new TextEncoder().encode(JSON.stringify({ action: 'create' })));
+      ctrl.close();
+      // Client aborts immediately after final bytes are buffered, before middleware hands off to downstream
+      abortAfterBufferCtrl.abort();
+    },
+  });
+  const resAbortAfterBuffer = await app.fetch(
+    new Request('https://api.example.com/json', {
+      method: 'POST',
+      signal: abortAfterBufferCtrl.signal,
+      headers: { 'Content-Type': 'application/json' },
+      body: abortAfterBufferStream,
+      // @ts-expect-error Node fetch duplex
+      duplex: 'half',
+    })
+  );
+  assert.equal(resAbortAfterBuffer.status, 499);
+  assert.equal(postBufferDownstreamCalls, 0, 'Downstream must NOT execute when client aborts before handoff');
+
+  // 2. Remaining read budget exhausted AFTER JSON validation / BEFORE downstream handoff -> 504 + zero downstream execution
+  const origDateNow = Date.now;
+  let fakeNowOffset = 0;
+  try {
+    Date.now = () => origDateNow() + fakeNowOffset;
+    const expireDuringBufferStream = new ReadableStream<Uint8Array>({
+      pull(ctrl) {
+        ctrl.enqueue(new TextEncoder().encode(JSON.stringify({ ok: 1 })));
+        ctrl.close();
+        // Advance wall clock past the 1000ms read budget before JSON validation finishes / handoff occurs
+        fakeNowOffset = 1500;
+      },
+    });
+    const resBudgetExhausted = await app.fetch(
+      new Request('https://api.example.com/json', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: expireDuringBufferStream,
+        // @ts-expect-error Node fetch duplex
+        duplex: 'half',
+      })
+    );
+    assert.equal(resBudgetExhausted.status, 504);
+    assert.equal(postBufferDownstreamCalls, 0, 'Downstream must NOT execute when read budget is exhausted before handoff');
+  } finally {
+    Date.now = origDateNow;
+  }
+
+  // 3. Signal propagation AFTER handoff + read budget cleanup (must NOT turn body-read timeout into whole-request wall-clock kill!)
+  let downstreamObservedInitialAborted: boolean | null = null;
+  let downstreamAbortEventFired = false;
+  let downstreamSignalRef: AbortSignal | null = null;
+  let releaseDownstream!: () => void;
+  const downstreamReady = new Promise<void>((resolve) => {
+    releaseDownstream = resolve;
+  });
+
+  const propagationApp = new Hono();
+  propagationApp.post(
+    '/propagate',
+    createBodyLimitMiddleware({ maxBytes: 4096, mode: 'json', timeoutMs: 1000 }),
+    async (c) => {
+      const body = await c.req.json();
+      downstreamSignalRef = c.req.raw.signal;
+      downstreamObservedInitialAborted = c.req.raw.signal.aborted;
+      c.req.raw.signal.addEventListener('abort', () => {
+        downstreamAbortEventFired = true;
+      });
+      releaseDownstream();
+      // Wait for abort to arrive after handoff (bounded wait)
+      await new Promise<void>((resolve) => {
+        if (c.req.raw.signal.aborted) {
+          resolve();
+          return;
+        }
+        c.req.raw.signal.addEventListener('abort', () => resolve(), { once: true });
+        setTimeout(resolve, 500);
+      });
+      return c.json({ ok: true, body, aborted: c.req.raw.signal.aborted });
+    }
+  );
+
+  // Spy on the Request's AbortSignal listener registration to prove body-limit cleans up its listener before downstream
+  const postHandoffCtrl = new AbortController();
+  const propRequest = new Request('https://api.example.com/propagate', {
+    method: 'POST',
+    signal: postHandoffCtrl.signal,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ step: 'propagate' }),
+  });
+  const addedListeners = new Set<unknown>();
+  const removedListeners = new Set<unknown>();
+  const origAdd = propRequest.signal.addEventListener.bind(propRequest.signal);
+  const origRemove = propRequest.signal.removeEventListener.bind(propRequest.signal);
+  propRequest.signal.addEventListener = ((type: string, listener: any, options?: any) => {
+    if (type === 'abort') addedListeners.add(listener);
+    return origAdd(type, listener, options);
+  }) as any;
+  propRequest.signal.removeEventListener = ((type: string, listener: any, options?: any) => {
+    if (type === 'abort') removedListeners.add(listener);
+    return origRemove(type, listener, options);
+  }) as any;
+
+  const propPromise = propagationApp.fetch(propRequest);
+  await downstreamReady;
+  assert.equal(downstreamObservedInitialAborted, false);
+  // Read-budget listener was registered and that exact listener was removed in `finally` before downstream started
+  assert.ok(addedListeners.size >= 1, 'Middleware must register abort listener during body read');
+  assert.equal(removedListeners.size, 1, 'Middleware must clean up its abort listener before handoff');
+  for (const fn of removedListeners) {
+    assert.ok(addedListeners.has(fn), 'Removed listener must match a previously registered abort listener');
+  }
+
+  // Now abort the ORIGINAL client controller AFTER handoff -> downstream c.req.raw.signal MUST observe abort!
+  postHandoffCtrl.abort();
+  const propRes = await propPromise;
+  assert.equal(propRes.status, 200);
+  const propJson = (await propRes.json()) as any;
+  assert.deepEqual(propJson.body, { step: 'propagate' });
+  assert.equal(propJson.aborted, true, 'Original AbortSignal must propagate to downstream c.req.raw.signal');
+  assert.equal(downstreamAbortEventFired, true, 'Downstream abort event must fire when original signal aborts');
+  assert.equal(downstreamSignalRef?.aborted, true);
+
+  // 4. Positive control: read budget (1000ms) does NOT kill a slow downstream handler (1150ms) after fast body read!
+  const slowDownstreamApp = new Hono();
+  slowDownstreamApp.post(
+    '/slow-downstream',
+    createBodyLimitMiddleware({ maxBytes: 4096, mode: 'json', timeoutMs: 1000 }),
+    async (c) => {
+      const payload = await c.req.json();
+      await new Promise((r) => setTimeout(r, 1150));
+      return c.json({ ok: true, payload, aborted: c.req.raw.signal.aborted });
+    }
+  );
+  const slowDownstreamRes = await slowDownstreamApp.fetch(
+    new Request('https://api.example.com/slow-downstream', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ slow: true }),
+    })
+  );
+  assert.equal(slowDownstreamRes.status, 200);
+  const slowDownstreamJson = (await slowDownstreamRes.json()) as any;
+  assert.deepEqual(slowDownstreamJson, { ok: true, payload: { slow: true }, aborted: false });
+
+  // 5. Real mediaApp zero-side-effect proof when aborted BEFORE handoff (POST /folders & POST /upload)
+  const fix = await setupMediaFixture();
+  const ownerJwt = await fix.makeJwt('usr-owner', 'sid-owner', 'owner');
+
+  const preAbortedCtrl = new AbortController();
+  preAbortedCtrl.abort();
+  const abortedFolderRes = await mediaApp.fetch(
+    new Request('https://api.example.com/folders', {
+      method: 'POST',
+      signal: preAbortedCtrl.signal,
+      headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'ShouldNotExist' }),
+    }),
+    fix.env
+  );
+  assert.equal(abortedFolderRes.status, 499);
+  assert.equal((fix.raw.prepare(`SELECT COUNT(*) AS cnt FROM wb_media`).get() as { cnt: number }).cnt, 0);
+
+  const fdAborted = new FormData();
+  fdAborted.append('file', new File([VALID_PNG_BYTES], 'aborted.png', { type: 'image/png' }));
+  const abortedUploadRes = await mediaApp.fetch(
+    new Request('https://api.example.com/upload', {
+      method: 'POST',
+      signal: preAbortedCtrl.signal,
+      headers: { Authorization: `Bearer ${ownerJwt}` },
+      body: fdAborted,
+    }),
+    fix.env
+  );
+  assert.equal(abortedUploadRes.status, 499);
+  assert.equal(fix.r2.getPutCalls(), 0, 'Aborted upload before handoff must perform zero R2 puts');
+  assert.equal((fix.raw.prepare(`SELECT COUNT(*) AS cnt FROM wb_media`).get() as { cnt: number }).cnt, 0);
+
+  // 6. Valid multipart positive control on mediaApp confirms parser semantics preserved
+  const fdOk = new FormData();
+  fdOk.append('file', new File([VALID_PNG_BYTES], 'ok-signal.png', { type: 'image/png' }));
+  const okUploadRes = await mediaApp.fetch(
+    new Request('https://api.example.com/upload', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerJwt}` },
+      body: fdOk,
+    }),
+    fix.env
+  );
+  assert.equal(okUploadRes.status, 200);
+  assert.equal((fix.raw.prepare(`SELECT COUNT(*) AS cnt FROM wb_media`).get() as { cnt: number }).cnt, 1);
+});
+
+// ============================================================================
+// Suite 7: R12-A1 (F-R12-02) Atomic R2 Conditional Create, Collision, Concurrent Create, Ownership & Cleanup Safety
+// ============================================================================
+test('R12-A1 (F-R12-02): enforces atomic R2 conditional create (onlyIf), prevents overwrite on collision/concurrent create, verifies ownership before cleanup, and retains object on mismatch/uncertain/failed cleanup', async () => {
+  // Pure unit checks for ownership matcher
+  assert.equal(
+    doesR2ObjectMatchUploadOwnership(
+      { etag: 'e1', version: 'v1', customMetadata: { uploadId: 'id1', uploadToken: 'tok1' } },
+      { etag: 'e1', version: 'v1' },
+      'id1',
+      'tok1'
+    ),
+    true
+  );
+  assert.equal(
+    doesR2ObjectMatchUploadOwnership(
+      { etag: 'e2', version: 'v1', customMetadata: { uploadId: 'id1', uploadToken: 'tok1' } },
+      { etag: 'e1', version: 'v1' },
+      'id1',
+      'tok1'
+    ),
+    false
+  );
+  assert.equal(
+    doesR2ObjectMatchUploadOwnership(
+      { etag: 'e1', version: 'v1', customMetadata: { uploadId: 'id1', uploadToken: 'other-tok' } },
+      { etag: 'e1', version: 'v1' },
+      'id1',
+      'tok1'
+    ),
+    false
+  );
+
+  // Helper to force deterministic r2Key collision across real POST /upload calls WITHOUT changing key layout
+  const withDeterministicKeyCollision = async <T>(fn: () => Promise<T>): Promise<T> => {
+    const origNow = Date.now;
+    const origGetRandomValues = crypto.getRandomValues.bind(crypto);
+    let randomCallIdx = 0;
+    try {
+      Date.now = () => 1700000000000;
+      (crypto as any).getRandomValues = (arr: Uint8Array) => {
+        // Each ulid() invokes getRandomValues 16 times; every upload calls ulid() 3 times (r2Key, mediaId, uploadToken).
+        // Make the 1st ulid() (r2Key suffix) deterministic ('000000') while keeping mediaId & uploadToken unique!
+        const posInUpload = randomCallIdx % 48;
+        randomCallIdx += 1;
+        if (posInUpload < 16) {
+          arr.fill(0);
+          return arr;
+        }
+        return origGetRandomValues(arr);
+      };
+      return await fn();
+    } finally {
+      Date.now = origNow;
+      (crypto as any).getRandomValues = origGetRandomValues;
+    }
+  };
+
+  // 1. Pre-existing object collision: atomic conditional create MUST return 409 without overwriting, inserting D1, or deleting existing object!
+  {
+    const fix = await setupMediaFixture();
+    const ownerJwt = await fix.makeJwt('usr-owner', 'sid-owner', 'owner');
+    const collidingKey = 'Uploads/usr-owner-1700000000000-000000.png';
+    const existingBytes = new Uint8Array([...VALID_PNG_BYTES, 0xaa, 0xbb, 0xcc]);
+    await fix.r2.bucket.put(collidingKey, existingBytes, {
+      httpMetadata: { contentType: 'image/png' },
+      customMetadata: { uploadId: 'foreign-existing', uploadToken: 'foreign-tok' },
+    });
+    const deletesBefore = fix.r2.getDeleteCalls();
+
+    await withDeterministicKeyCollision(async () => {
+      const fd = new FormData();
+      fd.append('file', new File([VALID_PNG_BYTES], 'collide.png', { type: 'image/png' }));
+      const res = await mediaApp.fetch(
+        new Request('https://api.example.com/upload', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${ownerJwt}` },
+          body: fd,
+        }),
+        fix.env
+      );
+      assert.equal(res.status, 409);
+      const json = (await res.json()) as any;
+      assert.equal(json.error_code, 'STORAGE_KEY_COLLISION');
+      assert.equal(json.retryable, true);
+    });
+
+    assert.equal(fix.r2.getConditionalPutCalls(), 1, 'Upload must use atomic R2 conditional put (onlyIf)');
+    assert.equal(fix.r2.getDeleteCalls(), deletesBefore, 'Collision must NEVER delete pre-existing R2 object');
+    assert.deepEqual(fix.r2.objects.get(collidingKey)?.bytes, existingBytes, 'Existing R2 object bytes must NOT be overwritten');
+    assert.equal(fix.r2.objects.get(collidingKey)?.customMetadata?.uploadId, 'foreign-existing');
+    assert.equal((fix.raw.prepare(`SELECT COUNT(*) AS cnt FROM wb_media`).get() as { cnt: number }).cnt, 0);
+  }
+
+  // 2. Concurrent create race on the exact same r2Key -> deterministic [200, 409], winner preserved, zero overwrite/delete!
+  {
+    let arrivedAtPut = 0;
+    let releasePutBarrier!: () => void;
+    const putBarrier = new Promise<void>((resolve) => {
+      releasePutBarrier = resolve;
+    });
+    const fix = await setupMediaFixture({
+      async onBeforePut() {
+        arrivedAtPut += 1;
+        if (arrivedAtPut >= 2) {
+          releasePutBarrier();
+        } else {
+          await putBarrier;
+        }
+      },
+    });
+    const ownerJwt = await fix.makeJwt('usr-owner', 'sid-owner', 'owner');
+
+    const bytesA = new Uint8Array([...VALID_PNG_BYTES, 0x11]);
+    const bytesB = new Uint8Array([...VALID_PNG_BYTES, 0x22]);
+
+    const [resA, resB] = await withDeterministicKeyCollision(async () => {
+      const fdA = new FormData();
+      fdA.append('file', new File([bytesA], 'race-a.png', { type: 'image/png' }));
+      const fdB = new FormData();
+      fdB.append('file', new File([bytesB], 'race-b.png', { type: 'image/png' }));
+      return Promise.all([
+        mediaApp.fetch(
+          new Request('https://api.example.com/upload', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${ownerJwt}` },
+            body: fdA,
+          }),
+          fix.env
+        ),
+        mediaApp.fetch(
+          new Request('https://api.example.com/upload', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${ownerJwt}` },
+            body: fdB,
+          }),
+          fix.env
+        ),
+      ]);
+    });
+
+    const statuses = [resA.status, resB.status].sort((a, b) => a - b);
+    assert.deepEqual(statuses, [200, 409], 'Concurrent conditional create must yield exactly one 200 and one 409');
+    assert.equal(fix.r2.getDeleteCalls(), 0, 'Loser of concurrent create must NEVER delete winner object');
+    assert.equal(fix.r2.objects.size, 1);
+
+    const winnerRes = resA.status === 200 ? resA : resB;
+    const winnerJson = (await winnerRes.json()) as any;
+    const storedEntry = fix.r2.objects.get(winnerJson.data.r2Key);
+    assert.ok(storedEntry, 'Winner R2 object must remain intact');
+    assert.equal(storedEntry?.customMetadata?.uploadId, winnerJson.data.id);
+    assert.equal((fix.raw.prepare(`SELECT COUNT(*) AS cnt FROM wb_media`).get() as { cnt: number }).cnt, 1);
+  }
+
+  // 3. Ownership mismatch on failed D1 insert -> MUST NOT delete foreign object; reports reconciliation_required!
+  {
+    let replaced = false;
+    const fix = await setupMediaFixture({
+      onBeforeHead(key) {
+        if (!replaced) {
+          replaced = true;
+          const entry = fix.r2.objects.get(key);
+          if (entry) {
+            // Simulate object at key replaced by another entity with different etag & uploadToken
+            fix.r2.objects.set(key, {
+              ...entry,
+              etag: 'etag-foreign-999',
+              httpEtag: '"etag-foreign-999"',
+              version: 'ver-foreign-999',
+              customMetadata: { uploadId: 'foreign-id', uploadToken: 'foreign-token' },
+            });
+          }
+        }
+      },
+    });
+    const ownerJwt = await fix.makeJwt('usr-owner', 'sid-owner', 'owner');
+    fix.raw.exec(`
+      CREATE TRIGGER trg_fail_insert_mismatch
+      BEFORE INSERT ON wb_media
+      BEGIN
+        SELECT RAISE(ABORT, 'INJECTED_INSERT_FAIL');
+      END;
+    `);
+
+    const fd = new FormData();
+    fd.append('file', new File([VALID_PNG_BYTES], 'mismatch.png', { type: 'image/png' }));
+    const res = await mediaApp.fetch(
+      new Request('https://api.example.com/upload', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ownerJwt}` },
+        body: fd,
+      }),
+      fix.env
+    );
+    assert.equal(res.status, 500);
+    const json = (await res.json()) as any;
+    assert.equal(json.cleanup_outcome, 'retained_ownership_mismatch');
+    assert.equal(json.reconciliation_required, true);
+    assert.equal(fix.r2.getHeadCalls(), 1);
+    assert.equal(fix.r2.getDeleteCalls(), 0, 'Ownership mismatch MUST block R2 deletion');
+    assert.equal(fix.r2.objects.size, 1);
+    fix.raw.exec(`DROP TRIGGER trg_fail_insert_mismatch;`);
+  }
+
+  // 4. Ownership unverified (R2 head() throws) -> MUST NOT delete object; reports reconciliation_required!
+  {
+    const fix = await setupMediaFixture({ failAllHeads: true });
+    const ownerJwt = await fix.makeJwt('usr-owner', 'sid-owner', 'owner');
+    fix.raw.exec(`
+      CREATE TRIGGER trg_fail_insert_head_err
+      BEFORE INSERT ON wb_media
+      BEGIN
+        SELECT RAISE(ABORT, 'INJECTED_INSERT_FAIL');
+      END;
+    `);
+
+    const fd = new FormData();
+    fd.append('file', new File([VALID_PNG_BYTES], 'head-fail.png', { type: 'image/png' }));
+    const res = await mediaApp.fetch(
+      new Request('https://api.example.com/upload', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ownerJwt}` },
+        body: fd,
+      }),
+      fix.env
+    );
+    assert.equal(res.status, 500);
+    const json = (await res.json()) as any;
+    assert.equal(json.cleanup_outcome, 'retained_ownership_unverified');
+    assert.equal(json.reconciliation_required, true);
+    assert.equal(fix.r2.getDeleteCalls(), 0, 'Unverified ownership MUST block R2 deletion');
+    assert.equal(fix.r2.objects.size, 1);
+    fix.raw.exec(`DROP TRIGGER trg_fail_insert_head_err;`);
+  }
+
+  // 5. D1 insert throws AFTER actually committing (D1 probe finds metadata row!) -> MUST NOT delete R2 object!
+  {
+    const fix = await setupMediaFixture();
+    const ownerJwt = await fix.makeJwt('usr-owner', 'sid-owner', 'owner');
+    const commitThenThrowDb = {
+      prepare(query: string) {
+        const inner = fix.db.prepare(query);
+        if (/INSERT INTO [`"]?wb_media[`"]?/i.test(query)) {
+          let boundArgs: unknown[] = [];
+          const wrapped: any = {
+            bind(...args: unknown[]) {
+              boundArgs = args;
+              inner.bind(...args);
+              return wrapped;
+            },
+            async run() {
+              await inner.run();
+              throw new Error('INJECTED_POST_COMMIT_TRANSPORT_ERR');
+            },
+            async all() {
+              await inner.all();
+              throw new Error('INJECTED_POST_COMMIT_TRANSPORT_ERR');
+            },
+            async raw() {
+              await inner.raw();
+              throw new Error('INJECTED_POST_COMMIT_TRANSPORT_ERR');
+            },
+            async first() {
+              await inner.first();
+              throw new Error('INJECTED_POST_COMMIT_TRANSPORT_ERR');
+            },
+          };
+          void boundArgs;
+          return wrapped;
+        }
+        return inner;
+      },
+      batch: (stmts: any[]) => fix.db.batch(stmts),
+      exec: (s: string) => fix.db.exec(s),
+    } as unknown as D1Database;
+
+    const fd = new FormData();
+    fd.append('file', new File([VALID_PNG_BYTES], 'post-commit-err.png', { type: 'image/png' }));
+    const res = await mediaApp.fetch(
+      new Request('https://api.example.com/upload', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ownerJwt}` },
+        body: fd,
+      }),
+      { ...fix.env, DB: commitThenThrowDb }
+    );
+    assert.equal(res.status, 500);
+    const json = (await res.json()) as any;
+    assert.equal(json.cleanup_outcome, 'retained_metadata_present');
+    assert.equal(json.reconciliation_required, true);
+    assert.equal(fix.r2.getDeleteCalls(), 0, 'Must NOT delete R2 object when D1 probe finds committed metadata');
+    assert.equal(fix.r2.objects.size, 1);
+  }
+
+  // 6. Cleanup failure (D1 absent & ownership verified, but R2 delete() throws) -> sanitized 500 + reconciliation_required!
+  {
+    const fix = await setupMediaFixture({ failAllDeletes: true });
+    const ownerJwt = await fix.makeJwt('usr-owner', 'sid-owner', 'owner');
+    fix.raw.exec(`
+      CREATE TRIGGER trg_fail_insert_cleanup_err
+      BEFORE INSERT ON wb_media
+      BEGIN
+        SELECT RAISE(ABORT, 'INJECTED_INSERT_FAIL');
+      END;
+    `);
+
+    const fd = new FormData();
+    fd.append('file', new File([VALID_PNG_BYTES], 'cleanup-fail.png', { type: 'image/png' }));
+    const res = await mediaApp.fetch(
+      new Request('https://api.example.com/upload', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ownerJwt}` },
+        body: fd,
+      }),
+      fix.env
+    );
+    assert.equal(res.status, 500);
+    const json = (await res.json()) as any;
+    assert.equal(json.cleanup_outcome, 'cleanup_failed');
+    assert.equal(json.reconciliation_required, true);
+    assert.ok(!String(json.error || '').includes('Injected R2 delete failure'), '500 error must stay sanitized');
+    assert.equal(fix.r2.getHeadCalls(), 1);
+    assert.equal(fix.r2.getDeleteCalls(), 1);
+    assert.equal(fix.r2.objects.size, 1);
+    fix.raw.exec(`DROP TRIGGER trg_fail_insert_cleanup_err;`);
+  }
+
+  // 7. Successful upload positive control: conditional create stores ownership customMetadata & default private row
+  {
+    const fix = await setupMediaFixture();
+    const ownerJwt = await fix.makeJwt('usr-owner', 'sid-owner', 'owner');
+    const fd = new FormData();
+    fd.append('file', new File([VALID_PNG_BYTES], 'clean-success.png', { type: 'image/png' }));
+    const res = await mediaApp.fetch(
+      new Request('https://api.example.com/upload', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ownerJwt}` },
+        body: fd,
+      }),
+      fix.env
+    );
+    assert.equal(res.status, 200);
+    const json = (await res.json()) as any;
+    assert.equal(json.success, true);
+    assert.equal(json.data.visibility, 'private');
+    assert.equal(fix.r2.getConditionalPutCalls(), 1);
+    assert.equal(fix.r2.getDeleteCalls(), 0);
+    const stored = fix.r2.objects.get(json.data.r2Key);
+    assert.ok(stored);
+    assert.equal(stored?.customMetadata?.uploadId, json.data.id);
+    assert.ok(typeof stored?.customMetadata?.uploadToken === 'string' && stored.customMetadata.uploadToken.length > 0);
+  }
 });
