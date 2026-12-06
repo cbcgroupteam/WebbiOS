@@ -12,45 +12,403 @@ const FORBIDDEN_DASHBOARD_TARGETS = new Set([
   'webbios-dashboard-webbios-platform',
 ]);
 
-const FORBIDDEN_API_ARG_FLAGS = new Set([
-  '--name',
-  '-n',
-  '--config',
-  '-c',
-  '--env',
-  '-e',
+// Strict CLI extra-argument allowlists (fail-closed: reject all unknown flags and overrides)
+const ALLOWED_API_EXTRA_ARGS = new Set([
+  '--dry-run',
 ]);
 
-const FORBIDDEN_DASHBOARD_ARG_FLAGS = new Set([
-  '--project-name',
+const ALLOWED_DASHBOARD_EXTRA_ARGS = new Set([
+  '--commit-dirty=true',
+  '--commit-dirty=false',
 ]);
 
-function hasForbiddenOverrideArg(args, forbiddenFlags, forbiddenValues) {
+function validateStrictExtraArgs(args, allowedArgs, forbiddenValues) {
   for (const raw of args) {
-    const arg = String(raw || '').trim();
-    const flagPart = arg.includes('=') ? arg.slice(0, arg.indexOf('=')) : arg;
-    if (forbiddenFlags.has(flagPart)) {
-      return `CLI override flag "${flagPart}" is forbidden by deploy guard`;
+    const arg = String(raw ?? '').trim();
+    if (!arg) {
+      return 'Empty CLI argument is forbidden by deploy guard';
     }
+    const lower = arg.toLowerCase();
     for (const bad of forbiddenValues) {
-      if (arg === bad || arg.endsWith(`=${bad}`)) {
-        return `CLI argument referencing legacy target "${bad}" is forbidden`;
+      if (lower === bad || lower.endsWith(`=${bad}`) || lower.includes(bad)) {
+        return `CLI argument referencing forbidden target "${bad}" is blocked`;
       }
+    }
+    if (!allowedArgs.has(arg)) {
+      return `CLI argument "${arg}" is not in the deploy guard strict allowlist`;
     }
   }
   return null;
 }
 
 /**
+ * Strip TOML comments while respecting single-quoted, double-quoted,
+ * and triple-quoted multiline strings.
+ */
+function stripTomlCommentsPreserveStrings(source) {
+  let out = '';
+  let i = 0;
+  const n = source.length;
+  let quoteMode = null; // '"' | "'" | '"""' | "'''"
+
+  while (i < n) {
+    const ch = source[i];
+    const tri = source.slice(i, i + 3);
+
+    if (quoteMode === null) {
+      if (tri === '"""' || tri === "'''") {
+        quoteMode = tri;
+        out += tri;
+        i += 3;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        quoteMode = ch;
+        out += ch;
+        i += 1;
+        continue;
+      }
+      if (ch === '#') {
+        while (i < n && source[i] !== '\n') i += 1;
+        continue;
+      }
+      out += ch;
+      i += 1;
+    } else if (quoteMode === '"""' || quoteMode === "'''") {
+      if (quoteMode === '"""' && ch === '\\' && i + 1 < n) {
+        out += source.slice(i, i + 2);
+        i += 2;
+        continue;
+      }
+      if (tri === quoteMode) {
+        quoteMode = null;
+        out += tri;
+        i += 3;
+        continue;
+      }
+      out += ch;
+      i += 1;
+    } else {
+      if (quoteMode === '"' && ch === '\\' && i + 1 < n) {
+        out += source.slice(i, i + 2);
+        i += 2;
+        continue;
+      }
+      if (ch === quoteMode) {
+        quoteMode = null;
+      }
+      out += ch;
+      i += 1;
+    }
+  }
+  return out;
+}
+
+function unquoteTomlKeySegment(seg) {
+  const s = seg.trim();
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    return s.slice(1, -1);
+  }
+  return s;
+}
+
+function splitTomlPath(rawPath) {
+  const parts = [];
+  let cur = '';
+  let quote = null;
+  for (let i = 0; i < rawPath.length; i++) {
+    const ch = rawPath[i];
+    if (quote) {
+      cur += ch;
+      if (ch === quote && rawPath[i - 1] !== '\\') quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+      cur += ch;
+    } else if (ch === '.') {
+      if (cur.trim()) parts.push(unquoteTomlKeySegment(cur));
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.trim()) parts.push(unquoteTomlKeySegment(cur));
+  return parts;
+}
+
+function extractTomlStringValue(rawValue) {
+  const v = rawValue.trim();
+  if (v.startsWith('"""') && v.endsWith('"""') && v.length >= 6) {
+    return v.slice(3, -3).replace(/^\r?\n/, '').trim();
+  }
+  if (v.startsWith("'''") && v.endsWith("'''") && v.length >= 6) {
+    return v.slice(3, -3).replace(/^\r?\n/, '').trim();
+  }
+  if (v.startsWith('"') && v.endsWith('"') && v.length >= 2) {
+    try {
+      return JSON.parse(v);
+    } catch {
+      return v.slice(1, -1);
+    }
+  }
+  if (v.startsWith("'") && v.endsWith("'") && v.length >= 2) {
+    return v.slice(1, -1);
+  }
+  return null;
+}
+
+/**
+ * Split comment-stripped TOML text into logical statements (balancing [], {}, and multiline strings).
+ */
+function splitTomlStatements(cleanSource) {
+  const stmts = [];
+  let cur = '';
+  let bracketDepth = 0;
+  let braceDepth = 0;
+  let quoteMode = null;
+
+  for (let i = 0; i < cleanSource.length; i++) {
+    const ch = cleanSource[i];
+    const tri = cleanSource.slice(i, i + 3);
+
+    if (quoteMode === null) {
+      if (tri === '"""' || tri === "'''") {
+        quoteMode = tri;
+        cur += tri;
+        i += 2;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        quoteMode = ch;
+        cur += ch;
+        continue;
+      }
+      if (ch === '[') bracketDepth += 1;
+      else if (ch === ']') bracketDepth = Math.max(0, bracketDepth - 1);
+      else if (ch === '{') braceDepth += 1;
+      else if (ch === '}') braceDepth = Math.max(0, braceDepth - 1);
+
+      if ((ch === '\n' || ch === '\r') && bracketDepth === 0 && braceDepth === 0) {
+        if (cur.trim()) stmts.push(cur.trim());
+        cur = '';
+        continue;
+      }
+      cur += ch;
+    } else if (quoteMode === '"""' || quoteMode === "'''") {
+      if (quoteMode === '"""' && ch === '\\' && i + 1 < cleanSource.length) {
+        cur += cleanSource.slice(i, i + 2);
+        i += 1;
+        continue;
+      }
+      if (tri === quoteMode) {
+        quoteMode = null;
+        cur += tri;
+        i += 2;
+        continue;
+      }
+      cur += ch;
+    } else {
+      if (quoteMode === '"' && ch === '\\' && i + 1 < cleanSource.length) {
+        cur += cleanSource.slice(i, i + 2);
+        i += 1;
+        continue;
+      }
+      if (ch === quoteMode) quoteMode = null;
+      cur += ch;
+    }
+  }
+  if (cur.trim()) stmts.push(cur.trim());
+  return stmts;
+}
+
+/**
+ * Inspect TOML or JSON/JSONC Wrangler config fail-closed for:
+ * - top-level worker name & any env.<name>.name overrides
+ * - any triggers / crons blocks (tables, dotted keys, inline tables, env triggers)
+ * - any REPLACE_WITH_YOUR_* placeholders
+ */
+export function inspectWranglerConfigContent(content, filePath = 'wrangler.toml') {
+  if (typeof content !== 'string' || !content.trim()) {
+    return { ok: false, error: 'Wrangler config file is empty' };
+  }
+
+  if (content.includes('REPLACE_WITH_YOUR_')) {
+    return { ok: false, error: 'Wrangler config still contains REPLACE_WITH_YOUR_* placeholder values' };
+  }
+
+  const lowerPath = String(filePath).toLowerCase();
+  if (lowerPath.endsWith('.json') || lowerPath.endsWith('.jsonc')) {
+    return inspectJsonWranglerConfig(content);
+  }
+
+  const clean = stripTomlCommentsPreserveStrings(content);
+  const statements = splitTomlStatements(clean);
+
+  let currentSection = [];
+  let topLevelName = '';
+  const allWorkerNames = [];
+  let hasForbiddenTrigger = false;
+
+  for (const stmt of statements) {
+    // Table header: [table] or [[array_of_tables]]
+    if (stmt.startsWith('[')) {
+      const isArrayTable = stmt.startsWith('[[') && stmt.endsWith(']]');
+      const isSingleTable = !isArrayTable && stmt.endsWith(']');
+      if (!isArrayTable && !isSingleTable) {
+        return { ok: false, error: `Malformed TOML table header: ${stmt}` };
+      }
+      const inner = isArrayTable ? stmt.slice(2, -2) : stmt.slice(1, -1);
+      currentSection = splitTomlPath(inner).map((s) => s.toLowerCase());
+      if (currentSection.includes('triggers')) {
+        hasForbiddenTrigger = true;
+      }
+      continue;
+    }
+
+    // Key = Value statement (find first '=' outside quotes)
+    let eqIdx = -1;
+    let q = null;
+    for (let i = 0; i < stmt.length; i++) {
+      const ch = stmt[i];
+      if (q) {
+        if (ch === q && stmt[i - 1] !== '\\') q = null;
+      } else if (ch === '"' || ch === "'") {
+        q = ch;
+      } else if (ch === '=') {
+        eqIdx = i;
+        break;
+      }
+    }
+    if (eqIdx === -1) {
+      return { ok: false, error: `Malformed TOML statement: ${stmt}` };
+    }
+
+    const keyParts = splitTomlPath(stmt.slice(0, eqIdx)).map((s) => s.toLowerCase());
+    const fullPath = [...currentSection, ...keyParts];
+    const rawValue = stmt.slice(eqIdx + 1).trim();
+
+    if (
+      fullPath.includes('triggers') ||
+      fullPath.includes('crons') ||
+      /(?:^|[{,\s])(?:["']?crons["']?\s*=)/.test(rawValue.toLowerCase()) ||
+      rawValue.includes('* * * * *')
+    ) {
+      hasForbiddenTrigger = true;
+    }
+
+    // Capture top-level name and env.<envName>.name
+    if (fullPath.length === 1 && fullPath[0] === 'name') {
+      const val = extractTomlStringValue(rawValue);
+      if (val === null) {
+        return { ok: false, error: 'Top-level Wrangler name must be a valid TOML string' };
+      }
+      topLevelName = val.trim();
+      allWorkerNames.push(topLevelName);
+    } else if (fullPath.length === 3 && fullPath[0] === 'env' && fullPath[2] === 'name') {
+      const val = extractTomlStringValue(rawValue);
+      if (val !== null) {
+        allWorkerNames.push(val.trim());
+      }
+    }
+  }
+
+  if (hasForbiddenTrigger) {
+    return {
+      ok: false,
+      error: 'Wrangler config contains forbidden triggers/crons configuration (blocked by anti-recreation guard)',
+    };
+  }
+
+  return { ok: true, topLevelName, allWorkerNames };
+}
+
+function inspectJsonWranglerConfig(content) {
+  // Strip JSONC comments safely while respecting double-quoted strings
+  let stripped = '';
+  let inStr = false;
+  for (let i = 0; i < content.length; i++) {
+    const ch = content[i];
+    const next = content[i + 1];
+    if (inStr) {
+      stripped += ch;
+      if (ch === '\\' && i + 1 < content.length) {
+        stripped += next;
+        i += 1;
+      } else if (ch === '"') {
+        inStr = false;
+      }
+    } else if (ch === '"') {
+      inStr = true;
+      stripped += ch;
+    } else if (ch === '/' && next === '/') {
+      while (i < content.length && content[i] !== '\n') i += 1;
+      stripped += '\n';
+    } else if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < content.length && !(content[i] === '*' && content[i + 1] === '/')) i += 1;
+      i += 1;
+    } else {
+      stripped += ch;
+    }
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(stripped);
+  } catch {
+    return { ok: false, error: 'Malformed JSON/JSONC Wrangler config' };
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false, error: 'Wrangler JSON config must be an object' };
+  }
+
+  const allWorkerNames = [];
+  const topLevelName = typeof parsed.name === 'string' ? parsed.name.trim() : '';
+  if (topLevelName) allWorkerNames.push(topLevelName);
+
+  let hasForbiddenTrigger = false;
+  function walk(node, keyName = '') {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item);
+      return;
+    }
+    for (const [k, v] of Object.entries(node)) {
+      const kl = k.toLowerCase();
+      if (kl === 'triggers' || kl === 'crons') {
+        hasForbiddenTrigger = true;
+      }
+      if (keyName === 'env' && v && typeof v === 'object' && typeof v.name === 'string') {
+        allWorkerNames.push(v.name.trim());
+      }
+      if (typeof v === 'string' && v.includes('* * * * *')) {
+        hasForbiddenTrigger = true;
+      }
+      walk(v, kl);
+    }
+  }
+  walk(parsed);
+
+  if (hasForbiddenTrigger) {
+    return {
+      ok: false,
+      error: 'Wrangler config contains forbidden triggers/crons configuration (blocked by anti-recreation guard)',
+    };
+  }
+
+  return { ok: true, topLevelName, allWorkerNames };
+}
+
+/**
  * Validate API deploy environment, explicit wrangler config content, and extra CLI args.
- * Fail-closed against legacy webbios-api, template config, placeholders, legacy crons, and CLI overrides.
+ * Fail-closed against legacy webbios-api, template config, placeholders, triggers/crons, and CLI overrides.
  */
 export function validateApiDeployGuard({
   env = process.env,
   extraArgs = [],
   repoRoot = process.cwd(),
 } = {}) {
-  const argErr = hasForbiddenOverrideArg(extraArgs, FORBIDDEN_API_ARG_FLAGS, FORBIDDEN_API_TARGETS);
+  const argErr = validateStrictExtraArgs(extraArgs, ALLOWED_API_EXTRA_ARGS, FORBIDDEN_API_TARGETS);
   if (argErr) {
     return { ok: false, error: argErr };
   }
@@ -88,36 +446,26 @@ export function validateApiDeployGuard({
   }
 
   const content = fs.readFileSync(resolvedConfig, 'utf8');
-
-  if (content.includes('REPLACE_WITH_YOUR_')) {
-    return { ok: false, error: 'Wrangler config still contains REPLACE_WITH_YOUR_* placeholder values' };
+  const inspected = inspectWranglerConfigContent(content, resolvedConfig);
+  if (!inspected.ok) {
+    return { ok: false, error: inspected.error };
   }
 
-  // Extract effective top-level name = "..." from config
-  const nameMatch = content.match(/^\s*name\s*=\s*["']([^"']+)["']/m);
-  const configWorkerName = nameMatch ? nameMatch[1].trim() : '';
-  if (!configWorkerName) {
-    return { ok: false, error: 'Wrangler config must declare an explicit non-empty worker name' };
+  if (!inspected.topLevelName) {
+    return { ok: false, error: 'Wrangler config must declare an explicit non-empty top-level worker name' };
   }
-  if (FORBIDDEN_API_TARGETS.has(configWorkerName.toLowerCase())) {
-    return { ok: false, error: `Wrangler config targets forbidden worker name: "${configWorkerName}"` };
+
+  for (const declaredName of inspected.allWorkerNames) {
+    if (FORBIDDEN_API_TARGETS.has(declaredName.toLowerCase())) {
+      return { ok: false, error: `Wrangler config targets forbidden worker name: "${declaredName}"` };
+    }
   }
-  if (configWorkerName !== workerName) {
+
+  if (inspected.topLevelName !== workerName) {
     return {
       ok: false,
-      error: `Target mismatch: WEBBIOS_API_WORKER_NAME ("${workerName}") !== config name ("${configWorkerName}")`,
+      error: `Target mismatch: WEBBIOS_API_WORKER_NAME ("${workerName}") !== config name ("${inspected.topLevelName}")`,
     };
-  }
-
-  // Reject legacy cron triggers (uncommented [triggers] or crons = [...])
-  const uncommentedLines = content
-    .split(/\r?\n/)
-    .map((l) => l.replace(/#.*$/, '').trim())
-    .filter(Boolean);
-  for (const line of uncommentedLines) {
-    if (/^\[triggers\]$/i.test(line) || /^crons\s*=/i.test(line) || line.includes('* * * * *')) {
-      return { ok: false, error: 'Wrangler config contains legacy cron trigger (blocked by anti-recreation guard)' };
-    }
   }
 
   return {
@@ -135,9 +483,9 @@ export function validateDashboardDeployGuard({
   env = process.env,
   extraArgs = [],
 } = {}) {
-  const argErr = hasForbiddenOverrideArg(
+  const argErr = validateStrictExtraArgs(
     extraArgs,
-    FORBIDDEN_DASHBOARD_ARG_FLAGS,
+    ALLOWED_DASHBOARD_EXTRA_ARGS,
     FORBIDDEN_DASHBOARD_TARGETS
   );
   if (argErr) {
@@ -208,7 +556,9 @@ function runCli() {
 }
 
 const isDirectExecution =
-  process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  !process.env.NODE_TEST_CONTEXT &&
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isDirectExecution) {
   runCli();
 }
