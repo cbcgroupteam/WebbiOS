@@ -82,7 +82,6 @@ import cloudflareApp from './routes/admin/cloudflare'
 import aiApp from './routes/admin/ai'
 import chatbotApp from './routes/admin/chatbot'
 
-import storefrontConfigApp from './routes/storefront/config'
 import publicApp from './routes/public'
 
 app.route('/v1/public', publicApp)
@@ -134,9 +133,6 @@ app.all('/v1/admin/crm/*', async (c) => {
 
   return c.json({ success: false, error: 'CRM App Service Binding not bound' }, 404);
 });
-
-// Storefront routes
-app.route('/v1/storefront/config', storefrontConfigApp)
 
 import { ragSyncHandler } from './cron/rag-sync';
 

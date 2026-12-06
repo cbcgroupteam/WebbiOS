@@ -46,8 +46,6 @@ WebbiOS Core is organized as a **Monorepo** (`pnpm` + `Turborepo`) separating Co
    - **`@webbios/ui`** (`packages/ui`): Shared UI components for the Dashboard.
    - **`@webbios/sdk`** (`packages/sdk`): TypeScript SDK and middlewares for interacting with WebbiOS Core services.
    - **`@webbios/cli`** (`packages/cli`): Developer CLI and packaging utilities.
-3. **Legacy Storefront Packages (Preserved for Active Site Continuity)**:
-   - **`webbios-storefront-engine`** (`apps/storefront-engine`) & **`@webbios/storefront-ui`** (`packages/storefront-ui`): Legacy React Server Streaming storefront packages retained while dependent sites migrate to independent, framework-agnostic frontends.
 
 ### Technologies
 - **Compute**: Cloudflare Workers (and Cloudflare Pages for independent frontends)

@@ -21,11 +21,9 @@
 
 - `apps/api` (`@webbios/api`): Cloudflare Worker API built with Hono + Drizzle ORM (D1).
 - `apps/dashboard` (`@webbios/dashboard`): Vite + React + Tailwind admin shell with Module Federation host support.
-- `apps/storefront-engine` (`webbios-storefront-engine`): Legacy edge storefront renderer *(do not remove or break without verified migration of dependent sites)*.
 - `packages/db` (`@webbios/db`): Core Drizzle D1 schema (`wb_*`).
 - `packages/sdk` (`@webbios/sdk`): Shared TypeScript SDK and Hono middlewares.
 - `packages/ui` (`@webbios/ui`): Shared Dashboard UI components.
-- `packages/storefront-ui` (`@webbios/storefront-ui`): Legacy storefront UI components.
 - `packages/cli` (`@webbios/cli`): Developer CLI tooling.
 - `architecture/`: Target technical architecture specifications (`v1.0.0 — OFFICIAL — EFFECTIVE`, effective `05/12/2026`; distinguishes As-Built codebase from Target specifications).
 
@@ -35,7 +33,7 @@
 
 1. **Read Before Editing:** Inspect `package.json`, `pnpm-workspace.yaml`, `turbo.json`, and target source files before proposing changes. Distinguish clearly between **As-Built** code and **Target** architecture specifications.
 2. **Minimal, Scoped Changes:** Modify only files explicitly approved for the current task. Never run `git add .` or `git add -A` when untracked files exist; stage explicit paths only.
-3. **Preserve Critical Files:** Never delete or alter `LICENSE` (AGPLv3), `apps/dashboard/public/robots.txt`, or `apps/storefront-engine/public/robots.txt` without explicit approval.
+3. **Preserve Critical Files:** Never delete or alter `LICENSE` (AGPLv3) or `apps/dashboard/public/robots.txt` without explicit approval.
 4. **Security & Verification:**
    - Enforce fail-closed authentication and deny-by-default authorization on all new or updated endpoints.
    - Never add hardcoded secrets, fallback JWT keys, or destructive default database migrations (`DROP TABLE`).
