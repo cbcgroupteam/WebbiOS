@@ -377,15 +377,16 @@ test('Media upload & public serving: strict folder/MIME/size validation, blocks 
   assert.equal(isValidPublicMediaKey('private', 'secret.pdf'), false)
   assert.equal(isValidPublicMediaKey('Uploads', '../secret.txt'), false)
 
-  // Public media route (SEC-R2A-03):
+  // Public media route (SEC-R2A-03 + F-R5-04 PA-B strict visibility):
   // - reserved prefix -> 403
   // - unregistered key -> 404
   // - registered wb_media under Uploads/ without explicit public authorization -> 403 (deny-by-default)
-  // - registered wb_media under Public/ -> 200 with revocable Cache-Control (max-age=300), nosniff, CSP, attachment
-  // - registered wb_media referenced by site.logo -> 200 with revocable Cache-Control
+  // - registered wb_media under Public/ with visibility='private' or missing visibility -> 403 (no fallback)
+  // - registered wb_media under Public/ with visibility='public' -> 200 with Cache-Control: no-store, nosniff, CSP, attachment
+  // - registered wb_media referenced by site.logo with visibility='public' -> 200 with Cache-Control: no-store
   const mockStorage = {
     async get(key: string) {
-      if (key === 'Public/doc.pdf') {
+      if (key === 'Public/doc.pdf' || key === 'Public/private-doc.pdf' || key === 'Public/missing-vis.pdf') {
         return {
           body: new ReadableStream(),
           httpEtag: '"etag-1"',
@@ -410,13 +411,19 @@ test('Media upload & public serving: strict folder/MIME/size validation, blocks 
     onQuery(sql, params) {
       if (sql.includes('wb_media')) {
         if (params.includes('Public/doc.pdf')) {
-          return [{ id: 'm_1', filename: 'doc.pdf', mimeType: 'application/pdf' }]
+          return [{ id: 'm_1', filename: 'doc.pdf', mimeType: 'application/pdf', visibility: 'public' }]
+        }
+        if (params.includes('Public/private-doc.pdf')) {
+          return [{ id: 'm_1p', filename: 'private-doc.pdf', mimeType: 'application/pdf', visibility: 'private' }]
+        }
+        if (params.includes('Public/missing-vis.pdf')) {
+          return [{ id: 'm_1m', filename: 'missing-vis.pdf', mimeType: 'application/pdf' }]
         }
         if (params.includes('Uploads/internal-note.pdf')) {
-          return [{ id: 'm_2', filename: 'internal-note.pdf', mimeType: 'application/pdf' }]
+          return [{ id: 'm_2', filename: 'internal-note.pdf', mimeType: 'application/pdf', visibility: 'private' }]
         }
         if (params.includes('Uploads/logo.png')) {
-          return [{ id: 'm_3', filename: 'logo.png', mimeType: 'image/png' }]
+          return [{ id: 'm_3', filename: 'logo.png', mimeType: 'image/png', visibility: 'public' }]
         }
       }
       if (sql.includes('wb_settings')) {
@@ -445,7 +452,20 @@ test('Media upload & public serving: strict folder/MIME/size validation, blocks 
   })
   assert.equal(resUnconfirmedPrivate.status, 403)
 
-  // Registered in wb_media under Public/ -> 200 with short revocable cache + security headers
+  // F-R5-04 PA-B: Private or missing visibility even under Public/ MUST fail closed 403 (zero fallback)
+  const resPublicFolderPrivate = await publicApp.fetch(new Request('https://api.webbios.dev/Public/private-doc.pdf'), {
+    DB: db,
+    STORAGE: mockStorage,
+  })
+  assert.equal(resPublicFolderPrivate.status, 403)
+
+  const resPublicFolderMissingVis = await publicApp.fetch(new Request('https://api.webbios.dev/Public/missing-vis.pdf'), {
+    DB: db,
+    STORAGE: mockStorage,
+  })
+  assert.equal(resPublicFolderMissingVis.status, 403)
+
+  // Registered in wb_media under Public/ with visibility='public' -> 200 with no-store + security headers
   const resPdf = await publicApp.fetch(new Request('https://api.webbios.dev/Public/doc.pdf'), {
     DB: db,
     STORAGE: mockStorage,
@@ -454,15 +474,15 @@ test('Media upload & public serving: strict folder/MIME/size validation, blocks 
   assert.equal(resPdf.headers.get('X-Content-Type-Options'), 'nosniff')
   assert.ok(resPdf.headers.get('Content-Security-Policy')?.includes('sandbox'))
   assert.ok(resPdf.headers.get('Content-Disposition')?.includes('attachment'))
-  assert.equal(resPdf.headers.get('Cache-Control'), 'public, max-age=300, must-revalidate')
+  assert.equal(resPdf.headers.get('Cache-Control'), 'no-store')
 
-  // Registered in wb_media and referenced by site.logo -> 200 with short revocable cache
+  // Registered in wb_media referenced by site.logo with visibility='public' -> 200 with no-store
   const resLogo = await publicApp.fetch(new Request('https://api.webbios.dev/Uploads/logo.png'), {
     DB: db,
     STORAGE: mockStorage,
   })
   assert.equal(resLogo.status, 200)
-  assert.equal(resLogo.headers.get('Cache-Control'), 'public, max-age=300, must-revalidate')
+  assert.equal(resLogo.headers.get('Cache-Control'), 'no-store')
 })
 
 test('Regression: login/refresh fail-closed without JWT_SECRET & work with valid secret; public wiki-data/wiki-resolve intact', async () => {
