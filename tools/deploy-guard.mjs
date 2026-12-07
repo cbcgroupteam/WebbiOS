@@ -247,6 +247,8 @@ export function inspectWranglerConfigContent(content, filePath = 'wrangler.toml'
   let currentSection = [];
   let topLevelName = '';
   const allWorkerNames = [];
+  let topLevelAccountId = '';
+  const allAccountIds = [];
   let hasForbiddenTrigger = false;
 
   for (const stmt of statements) {
@@ -296,7 +298,7 @@ export function inspectWranglerConfigContent(content, filePath = 'wrangler.toml'
       hasForbiddenTrigger = true;
     }
 
-    // Capture top-level name and env.<envName>.name
+    // Capture top-level name, env.<envName>.name, top-level account_id, and env.<envName>.account_id
     if (fullPath.length === 1 && fullPath[0] === 'name') {
       const val = extractTomlStringValue(rawValue);
       if (val === null) {
@@ -309,6 +311,19 @@ export function inspectWranglerConfigContent(content, filePath = 'wrangler.toml'
       if (val !== null) {
         allWorkerNames.push(val.trim());
       }
+    } else if (fullPath.length === 1 && fullPath[0] === 'account_id') {
+      const val = extractTomlStringValue(rawValue);
+      if (val === null) {
+        return { ok: false, error: 'Top-level Wrangler account_id must be a valid TOML string' };
+      }
+      topLevelAccountId = val.trim();
+      allAccountIds.push(topLevelAccountId);
+    } else if (fullPath.length === 3 && fullPath[0] === 'env' && fullPath[2] === 'account_id') {
+      const val = extractTomlStringValue(rawValue);
+      if (val === null) {
+        return { ok: false, error: 'Wrangler env account_id override must be a valid TOML string' };
+      }
+      allAccountIds.push(val.trim());
     }
   }
 
@@ -319,7 +334,7 @@ export function inspectWranglerConfigContent(content, filePath = 'wrangler.toml'
     };
   }
 
-  return { ok: true, topLevelName, allWorkerNames };
+  return { ok: true, topLevelName, allWorkerNames, topLevelAccountId, allAccountIds };
 }
 
 function inspectJsonWranglerConfig(content) {
@@ -367,6 +382,17 @@ function inspectJsonWranglerConfig(content) {
   const topLevelName = typeof parsed.name === 'string' ? parsed.name.trim() : '';
   if (topLevelName) allWorkerNames.push(topLevelName);
 
+  const allAccountIds = [];
+  let topLevelAccountId = '';
+  let invalidAccountField = false;
+  if ('account_id' in parsed) {
+    if (typeof parsed.account_id !== 'string') {
+      invalidAccountField = true;
+    } else {
+      topLevelAccountId = parsed.account_id.trim();
+    }
+  }
+
   let hasForbiddenTrigger = false;
   function walk(node, keyName = '') {
     if (!node || typeof node !== 'object') return;
@@ -379,6 +405,13 @@ function inspectJsonWranglerConfig(content) {
       if (kl === 'triggers' || kl === 'crons') {
         hasForbiddenTrigger = true;
       }
+      if (kl === 'account_id') {
+        if (typeof v !== 'string') {
+          invalidAccountField = true;
+        } else {
+          allAccountIds.push(v.trim());
+        }
+      }
       if (keyName === 'env' && v && typeof v === 'object' && typeof v.name === 'string') {
         allWorkerNames.push(v.name.trim());
       }
@@ -390,6 +423,10 @@ function inspectJsonWranglerConfig(content) {
   }
   walk(parsed);
 
+  if (invalidAccountField) {
+    return { ok: false, error: 'Wrangler JSON/JSONC account_id must be a string' };
+  }
+
   if (hasForbiddenTrigger) {
     return {
       ok: false,
@@ -397,7 +434,7 @@ function inspectJsonWranglerConfig(content) {
     };
   }
 
-  return { ok: true, topLevelName, allWorkerNames };
+  return { ok: true, topLevelName, allWorkerNames, topLevelAccountId, allAccountIds };
 }
 
 /**
@@ -469,10 +506,20 @@ export function validateApiDeployGuard({
     };
   }
 
+  const acctCheck = validateAccountConsistency({
+    env,
+    configAccountIds: inspected.allAccountIds || [],
+    requireLiveAccount: false,
+  });
+  if (!acctCheck.ok) {
+    return acctCheck;
+  }
+
   return {
     ok: true,
     workerName,
     configPath: resolvedConfig,
+    configAccountIds: inspected.allAccountIds || [],
   };
 }
 
@@ -800,6 +847,192 @@ export function resolveDashboardBuildInvocations({
   return { ok: true, steps: [tsc, vite] };
 }
 
+// Minimal explicit public build inputs actually consumed by apps/dashboard/src (DG-06)
+const ALLOWED_PUBLIC_BUILD_ENV_KEYS = new Set([
+  'VITE_API_URL',
+  'VITE_ALLOWED_MFE_ORIGINS',
+  'VITE_SUPPORT_ALLOWED_ORIGINS',
+  'VITE_APP_VERSION',
+]);
+
+const DASHBOARD_DOTENV_FILENAMES = [
+  '.env',
+  '.env.local',
+  '.env.production',
+  '.env.production.local',
+];
+
+function isValidCloudflareAccountId(value) {
+  return /^[a-f0-9]{32}$/i.test(String(value || '').trim());
+}
+
+/**
+ * Minimal explicit Cloudflare account consistency contract (generic public-safe guard;
+ * zero hardcoded private account IDs — operator/governance authorization supplies
+ * `WEBBIOS_APPROVED_CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_ACCOUNT_ID` at runtime):
+ * - Validates 32-hex format for every supplied account ID (`WEBBIOS_APPROVED_CLOUDFLARE_ACCOUNT_ID`,
+ *   `CLOUDFLARE_ACCOUNT_ID`, and any Wrangler config `account_id` / `[env.*].account_id`).
+ * - Rejects conflicting `account_id` overrides inside Wrangler config and rejects any mismatch
+ *   between approved account, runtime target account, and config account_id (never prints raw IDs).
+ * - On live deploys (`requireLiveAccount: true`), requires BOTH approved and target account IDs
+ *   to be present, valid 32-hex, and identical (OAuth fallback disabled).
+ */
+export function validateAccountConsistency({
+  env = process.env,
+  configAccountIds = [],
+  requireLiveAccount = false,
+} = {}) {
+  const approvedId = String(env?.WEBBIOS_APPROVED_CLOUDFLARE_ACCOUNT_ID || '').trim();
+  const targetId = String(env?.CLOUDFLARE_ACCOUNT_ID || '').trim();
+
+  if (approvedId && !isValidCloudflareAccountId(approvedId)) {
+    return {
+      ok: false,
+      error: 'Invalid WEBBIOS_APPROVED_CLOUDFLARE_ACCOUNT_ID format (32-hex account ID required)',
+    };
+  }
+  if (targetId && !isValidCloudflareAccountId(targetId)) {
+    return {
+      ok: false,
+      error: 'Invalid CLOUDFLARE_ACCOUNT_ID format (32-hex account ID required; OAuth fallback is disabled)',
+    };
+  }
+
+  const normalizedConfigIds = [];
+  for (const rawId of configAccountIds || []) {
+    const id = String(rawId || '').trim();
+    if (!isValidCloudflareAccountId(id)) {
+      return {
+        ok: false,
+        error: 'Wrangler config declares an invalid account_id (must be a 32-hex Cloudflare account ID)',
+      };
+    }
+    normalizedConfigIds.push(id.toLowerCase());
+  }
+
+  if (new Set(normalizedConfigIds).size > 1) {
+    return {
+      ok: false,
+      error: 'Wrangler config declares conflicting account_id overrides across sections/environments',
+    };
+  }
+
+  if (requireLiveAccount) {
+    if (!approvedId) {
+      return {
+        ok: false,
+        error: 'Missing required WEBBIOS_APPROVED_CLOUDFLARE_ACCOUNT_ID for live deploy (OAuth fallback is disabled)',
+      };
+    }
+    if (!targetId) {
+      return {
+        ok: false,
+        error: 'Missing required CLOUDFLARE_ACCOUNT_ID for live deploy (OAuth fallback is disabled)',
+      };
+    }
+  }
+
+  if (approvedId && targetId && approvedId.toLowerCase() !== targetId.toLowerCase()) {
+    return {
+      ok: false,
+      error: 'Account mismatch: CLOUDFLARE_ACCOUNT_ID does not match WEBBIOS_APPROVED_CLOUDFLARE_ACCOUNT_ID',
+    };
+  }
+
+  const expectedId = (approvedId || targetId).toLowerCase();
+  if (expectedId && normalizedConfigIds.length > 0 && normalizedConfigIds[0] !== expectedId) {
+    return {
+      ok: false,
+      error: 'Account override blocked: Wrangler config account_id does not match approved/target Cloudflare account',
+    };
+  }
+
+  return {
+    ok: true,
+    accountId: expectedId || normalizedConfigIds[0] || '',
+  };
+}
+
+function collectDeploymentTokenValues(env) {
+  const tokens = [];
+  for (const [k, v] of Object.entries(env || {})) {
+    if (typeof v !== 'string') continue;
+    const upper = k.toUpperCase();
+    if (/(?:CLOUDFLARE|CF).*TOKEN|WEBBIOS_CLOUDFLARE_API_TOKEN/.test(upper)) {
+      const trimmed = v.trim();
+      if (trimmed.length >= 8) tokens.push(trimmed);
+    }
+  }
+  return tokens;
+}
+
+function containsSecretMaterial(value, deployTokens) {
+  const s = String(value || '');
+  if (!s) return false;
+  for (const tok of deployTokens) {
+    if (s.includes(tok)) return true;
+  }
+  return /(?:^|\s)(?:Bearer\s+\S{8,}|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/i.test(s);
+}
+
+/**
+ * Audit local Vite dotenv build inputs inside `dashboardDir` without ever printing file contents
+ * or secret values (DG-06):
+ * - Blocks forbidden credential keys (Cloudflare/GitHub tokens/keys) placed in dashboard dotenv files.
+ * - Blocks unallowlisted or sensitive `VITE_*` keys and any `VITE_*` value carrying a deployment token.
+ */
+export function inspectDashboardBuildDotenvFiles({
+  dashboardDir,
+  env = process.env,
+  existsSync = fs.existsSync,
+  readFileSync = fs.readFileSync,
+} = {}) {
+  const deployTokens = collectDeploymentTokenValues(env);
+  const checkedFiles = [];
+
+  for (const fileName of DASHBOARD_DOTENV_FILENAMES) {
+    const filePath = path.join(dashboardDir, fileName);
+    if (!existsSync(filePath)) continue;
+    checkedFiles.push(fileName);
+
+    const content = String(readFileSync(filePath, 'utf8'));
+    for (const rawLine of content.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#')) continue;
+      const eq = line.indexOf('=');
+      if (eq === -1) continue;
+
+      const key = line.slice(0, eq).trim();
+      const val = line.slice(eq + 1).trim().replace(/^['"]|['"]$/g, '');
+      const upper = key.toUpperCase();
+
+      if (/(?:CLOUDFLARE|CF).*(?:TOKEN|KEY|SECRET)|^(?:GITHUB|GH)_TOKEN$/.test(upper)) {
+        return {
+          ok: false,
+          error: `Dashboard dotenv file "${fileName}" contains forbidden credential key "${key}" (remove secrets from dashboard build inputs)`,
+        };
+      }
+
+      if (upper.startsWith('VITE_')) {
+        if (/(TOKEN|SECRET|KEY|PASSWORD)/.test(upper) || !ALLOWED_PUBLIC_BUILD_ENV_KEYS.has(key)) {
+          return {
+            ok: false,
+            error: `Dashboard dotenv file "${fileName}" declares unallowlisted public build key "${key}"`,
+          };
+        }
+        if (containsSecretMaterial(val, deployTokens)) {
+          return {
+            ok: false,
+            error: `Dashboard dotenv file "${fileName}" key "${key}" carries deployment token or secret material`,
+          };
+        }
+      }
+    }
+  }
+
+  return { ok: true, checkedFiles };
+}
+
 /**
  * Construct a minimal, isolated child process environment from scratch:
  * - Zero inheritance of caller `PATH`, `HOME`, `USERPROFILE`, `SYSTEMROOT`, `WINDIR`,
@@ -807,15 +1040,17 @@ export function resolveDashboardBuildInvocations({
  * - Pins all temp/home/config directories (`TEMP`, `TMP`, `TMPDIR`, `HOME`, `USERPROFILE`,
  *   `APPDATA`, `LOCALAPPDATA`, `XDG_CONFIG_HOME`, `WRANGLER_HOME`) to `isolatedDir` so
  *   Wrangler cannot fall back to cached host OAuth sessions.
- * - `dashboard-build`: strips all Cloudflare credentials; allows only non-secret `VITE_*`.
+ * - `dashboard-build`: strips all Cloudflare credentials; allows ONLY the minimal explicit
+ *   public `ALLOWED_PUBLIC_BUILD_ENV_KEYS` and fails closed if any value carries a deploy token.
  * - `wrangler-deploy`: clears credentials on `--dry-run`; fails closed on live deploy unless
- *   explicit API token and explicit 32-hex `CLOUDFLARE_ACCOUNT_ID` are provided (never logs secrets).
+ *   explicit API token, approved account, target account, and config account_id all agree.
  */
 export function buildIsolatedChildEnv({
   env = process.env,
   mode,
   isDryRun = false,
   isolatedDir = '',
+  configAccountIds = [],
 } = {}) {
   const iso = String(isolatedDir || '').trim();
   if (!iso) {
@@ -835,6 +1070,8 @@ export function buildIsolatedChildEnv({
     WRANGLER_SEND_METRICS: 'false',
   };
 
+  const deployTokens = mode === 'dashboard-build' ? collectDeploymentTokenValues(env) : [];
+
   for (const [k, v] of Object.entries(env || {})) {
     if (typeof v !== 'string') continue;
     const upper = k.toUpperCase();
@@ -842,11 +1079,13 @@ export function buildIsolatedChildEnv({
       sanitized[upper] = v;
       continue;
     }
-    if (
-      mode === 'dashboard-build' &&
-      upper.startsWith('VITE_') &&
-      !/(TOKEN|SECRET|KEY|PASSWORD)/i.test(upper)
-    ) {
+    if (mode === 'dashboard-build' && ALLOWED_PUBLIC_BUILD_ENV_KEYS.has(k)) {
+      if (containsSecretMaterial(v, deployTokens)) {
+        return {
+          ok: false,
+          error: `Public build variable "${k}" must not contain deployment token or secret material`,
+        };
+      }
       sanitized[k] = v;
     }
   }
@@ -870,16 +1109,18 @@ export function buildIsolatedChildEnv({
         error: 'Missing required Cloudflare API token (OAuth fallback is disabled)',
       };
     }
-    const accountId = String(env?.CLOUDFLARE_ACCOUNT_ID || '').trim();
-    if (!/^[a-f0-9]{32}$/i.test(accountId)) {
-      return {
-        ok: false,
-        error: 'Missing or invalid explicit CLOUDFLARE_ACCOUNT_ID (32-hex ID required; OAuth fallback is disabled)',
-      };
+
+    const acctRes = validateAccountConsistency({
+      env,
+      configAccountIds,
+      requireLiveAccount: true,
+    });
+    if (!acctRes.ok) {
+      return acctRes;
     }
 
     sanitized.CLOUDFLARE_API_TOKEN = token;
-    sanitized.CLOUDFLARE_ACCOUNT_ID = accountId;
+    sanitized.CLOUDFLARE_ACCOUNT_ID = acctRes.accountId;
     return { ok: true, env: sanitized };
   }
 
@@ -908,6 +1149,7 @@ export function buildApiDeployPlan({
     ok: true,
     workerName: check.workerName,
     configPath: check.configPath,
+    configAccountIds: check.configAccountIds || [],
     isDryRun: extraArgs.includes('--dry-run'),
     deployCwd: path.join(repoRoot, 'apps/api'),
     deployInvocation,
@@ -918,11 +1160,15 @@ export function buildDashboardDeployPlan({
   env = process.env,
   extraArgs = [],
   repoRoot = process.cwd(),
+  dotenvDir = path.join(repoRoot, 'apps/dashboard'),
   platform = process.platform,
   execPath = process.execPath,
 } = {}) {
   const check = validateDashboardDeployGuard({ env, extraArgs });
   if (!check.ok) return check;
+
+  const dotenvCheck = inspectDashboardBuildDotenvFiles({ dashboardDir: dotenvDir, env });
+  if (!dotenvCheck.ok) return dotenvCheck;
 
   const buildRes = resolveDashboardBuildInvocations({ repoRoot, platform, execPath });
   if (!buildRes.ok) return buildRes;
@@ -1007,6 +1253,7 @@ export function runCli({
           mode: 'wrangler-deploy',
           isDryRun: plan.isDryRun,
           isolatedDir,
+          configAccountIds: plan.configAccountIds,
         });
         if (!envRes.ok) {
           console.error(`[deploy-guard] BLOCKED: ${envRes.error}`);
@@ -1019,9 +1266,9 @@ export function runCli({
   }
 
   if (mode === 'dashboard') {
-    const plan = buildDashboardDeployPlan({ env, extraArgs, repoRoot });
-    if (!plan.ok) {
-      console.error(`[deploy-guard] BLOCKED: ${plan.error}`);
+    const dashGuard = validateDashboardDeployGuard({ env, extraArgs });
+    if (!dashGuard.ok) {
+      console.error(`[deploy-guard] BLOCKED: ${dashGuard.error}`);
       return 1;
     }
     return withIsolatedTempDir(
@@ -1034,6 +1281,11 @@ export function runCli({
         });
         if (!deployEnvRes.ok) {
           console.error(`[deploy-guard] BLOCKED: ${deployEnvRes.error}`);
+          return 1;
+        }
+        const plan = buildDashboardDeployPlan({ env, extraArgs, repoRoot });
+        if (!plan.ok) {
+          console.error(`[deploy-guard] BLOCKED: ${plan.error}`);
           return 1;
         }
         const buildEnvRes = buildIsolatedChildEnv({

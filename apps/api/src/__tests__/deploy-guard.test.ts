@@ -11,10 +11,12 @@ import {
   buildApiDeployPlan,
   buildDashboardDeployPlan,
   buildIsolatedChildEnv,
+  inspectDashboardBuildDotenvFiles,
   inspectWranglerConfigContent,
   resolveDashboardBuildInvocations,
   resolveWorkspacePackageBin,
   resolveWranglerInvocation,
+  validateAccountConsistency,
   validateApiDeployGuard,
   validateDashboardDeployGuard,
   withIsolatedTempDir,
@@ -431,12 +433,15 @@ test('deploy-guard credential isolation, OAuth fallback blocking, and guaranteed
       CLOUDFLARE_API_TOKEN: dummyToken,
       WEBBIOS_CLOUDFLARE_API_TOKEN: dummyToken,
       CLOUDFLARE_ACCOUNT_ID: dummyAccountId,
+      WEBBIOS_APPROVED_CLOUDFLARE_ACCOUNT_ID: dummyAccountId,
       VITE_API_URL: 'https://api.dev.webbios.dev',
+      VITE_APP_VERSION: '2.1.0-rc.1',
+      VITE_UNALLOWLISTED_EXTRA: 'must-not-pass',
       VITE_SECRET_KEY: 'must-be-stripped',
       CI: 'true',
     };
 
-    // 1. dashboard-build: zero Cloudflare credentials, zero caller PATH/HOME/USERPROFILE/SYSTEMROOT/WINDIR/npm_execpath
+    // 1. dashboard-build: explicit 4-key public allowlist only, zero Cloudflare credentials, zero caller PATH/HOME/SYSTEMROOT/WINDIR/npm_execpath
     const buildEnvRes = buildIsolatedChildEnv({
       env: hostileCallerEnv,
       mode: 'dashboard-build',
@@ -452,15 +457,57 @@ test('deploy-guard credential isolation, OAuth fallback blocking, and guaranteed
     assert.equal(buildEnvRes.env.WEBBIOS_CLOUDFLARE_API_TOKEN, undefined);
     assert.equal(buildEnvRes.env.CLOUDFLARE_ACCOUNT_ID, undefined);
     assert.equal(buildEnvRes.env.VITE_SECRET_KEY, undefined);
+    assert.equal(buildEnvRes.env.VITE_UNALLOWLISTED_EXTRA, undefined);
     assert.equal(buildEnvRes.env.VITE_API_URL, 'https://api.dev.webbios.dev');
+    assert.equal(buildEnvRes.env.VITE_APP_VERSION, '2.1.0-rc.1');
     assert.equal(buildEnvRes.env.HOME, isoDir);
     assert.equal(buildEnvRes.env.USERPROFILE, isoDir);
     assert.equal(buildEnvRes.env.XDG_CONFIG_HOME, isoDir);
     assert.equal(buildEnvRes.env.WRANGLER_HOME, isoDir);
 
-    // 2. wrangler-deploy (live): fails closed without token, without valid 32-hex account ID, or without isolatedDir (no OAuth fallback)
+    // DG-06 value-level token leakage check: allowed public build var carrying deployment token value MUST FAIL CLOSED (without echoing token)
+    const leakedPublicVar = buildIsolatedChildEnv({
+      env: {
+        ...hostileCallerEnv,
+        VITE_API_URL: `https://api.dev.webbios.dev/?leak=${dummyToken}`,
+      },
+      mode: 'dashboard-build',
+      isolatedDir: isoDir,
+    });
+    assert.equal(leakedPublicVar.ok, false, 'Public build var containing deploy token value must fail closed');
+    assert.equal(leakedPublicVar.error.includes(dummyToken), false, 'Error must never print leaked token');
+
+    // DG-06 dashboard dotenv input guard: blocks credential keys, unallowlisted VITE_*, and token-carrying VITE_* without printing secrets
+    const dirtyEnvDir = path.join(tmpBase, 'dash-dirty-cred');
+    fs.mkdirSync(dirtyEnvDir, { recursive: true });
+    fs.writeFileSync(path.join(dirtyEnvDir, '.env'), `CLOUDFLARE_API_TOKEN=${dummyToken}\n`, 'utf8');
+    const dirtyCredRes = inspectDashboardBuildDotenvFiles({ dashboardDir: dirtyEnvDir, env: hostileCallerEnv });
+    assert.equal(dirtyCredRes.ok, false);
+    assert.equal(dirtyCredRes.error.includes(dummyToken), false, 'Dotenv error must never print secret value');
+
+    const dirtyViteLeakDir = path.join(tmpBase, 'dash-dirty-vite-leak');
+    fs.mkdirSync(dirtyViteLeakDir, { recursive: true });
+    fs.writeFileSync(path.join(dirtyViteLeakDir, '.env.production'), `VITE_API_URL=${dummyToken}\n`, 'utf8');
+    const dirtyLeakRes = inspectDashboardBuildDotenvFiles({ dashboardDir: dirtyViteLeakDir, env: hostileCallerEnv });
+    assert.equal(dirtyLeakRes.ok, false);
+    assert.equal(dirtyLeakRes.error.includes(dummyToken), false);
+
+    const dirtyExtraViteDir = path.join(tmpBase, 'dash-dirty-extra-vite');
+    fs.mkdirSync(dirtyExtraViteDir, { recursive: true });
+    fs.writeFileSync(path.join(dirtyExtraViteDir, '.env.production'), 'VITE_UNKNOWN_KEY=abc\n', 'utf8');
+    assert.equal(inspectDashboardBuildDotenvFiles({ dashboardDir: dirtyExtraViteDir, env: hostileCallerEnv }).ok, false);
+
+    const cleanDotenvDir = path.join(tmpBase, 'dash-clean-dotenv');
+    fs.mkdirSync(cleanDotenvDir, { recursive: true });
+    fs.writeFileSync(path.join(cleanDotenvDir, '.env.production'), 'VITE_API_URL=https://api.dev.webbios.dev\n', 'utf8');
+    assert.equal(inspectDashboardBuildDotenvFiles({ dashboardDir: cleanDotenvDir, env: hostileCallerEnv }).ok, true);
+
+    // 2. Account consistency contract & wrangler-deploy (live):
+    //    blocks missing token, missing approved account, malformed ID, valid-format mismatched 32-hex account, and conflicting config account_id
+    const otherValidAccountId = 'a'.repeat(32);
+
     const noToken = buildIsolatedChildEnv({
-      env: { CLOUDFLARE_ACCOUNT_ID: dummyAccountId },
+      env: { CLOUDFLARE_ACCOUNT_ID: dummyAccountId, WEBBIOS_APPROVED_CLOUDFLARE_ACCOUNT_ID: dummyAccountId },
       mode: 'wrangler-deploy',
       isDryRun: false,
       isolatedDir: isoDir,
@@ -468,8 +515,21 @@ test('deploy-guard credential isolation, OAuth fallback blocking, and guaranteed
     assert.equal(noToken.ok, false);
     assert.match(noToken.error, /OAuth fallback is disabled/i);
 
+    const missingApproved = buildIsolatedChildEnv({
+      env: { WEBBIOS_CLOUDFLARE_API_TOKEN: dummyToken, CLOUDFLARE_ACCOUNT_ID: dummyAccountId },
+      mode: 'wrangler-deploy',
+      isDryRun: false,
+      isolatedDir: isoDir,
+    });
+    assert.equal(missingApproved.ok, false);
+    assert.match(missingApproved.error, /WEBBIOS_APPROVED_CLOUDFLARE_ACCOUNT_ID/);
+
     const badAccount = buildIsolatedChildEnv({
-      env: { WEBBIOS_CLOUDFLARE_API_TOKEN: dummyToken, CLOUDFLARE_ACCOUNT_ID: 'invalid-account-id' },
+      env: {
+        WEBBIOS_CLOUDFLARE_API_TOKEN: dummyToken,
+        CLOUDFLARE_ACCOUNT_ID: 'invalid-account-id',
+        WEBBIOS_APPROVED_CLOUDFLARE_ACCOUNT_ID: dummyAccountId,
+      },
       mode: 'wrangler-deploy',
       isDryRun: false,
       isolatedDir: isoDir,
@@ -478,20 +538,79 @@ test('deploy-guard credential isolation, OAuth fallback blocking, and guaranteed
     assert.equal(badAccount.error.includes(dummyToken), false, 'Error must never expose token');
     assert.equal(badAccount.error.includes('invalid-account-id'), false, 'Error must never echo account ID');
 
+    // Valid-format (32-hex) MISMATCHED CLOUDFLARE_ACCOUNT_ID vs WEBBIOS_APPROVED_CLOUDFLARE_ACCOUNT_ID -> FAIL CLOSED
+    const mismatchedAccount = buildIsolatedChildEnv({
+      env: {
+        WEBBIOS_CLOUDFLARE_API_TOKEN: dummyToken,
+        CLOUDFLARE_ACCOUNT_ID: otherValidAccountId,
+        WEBBIOS_APPROVED_CLOUDFLARE_ACCOUNT_ID: dummyAccountId,
+      },
+      mode: 'wrangler-deploy',
+      isDryRun: false,
+      isolatedDir: isoDir,
+    });
+    assert.equal(mismatchedAccount.ok, false, 'Valid-format mismatched 32-hex account ID must fail closed');
+    assert.match(mismatchedAccount.error, /Account mismatch/i);
+    assert.equal(mismatchedAccount.error.includes(otherValidAccountId), false);
+    assert.equal(mismatchedAccount.error.includes(dummyAccountId), false);
+
+    // Valid-format MISMATCHED Wrangler config account_id (top-level or env override) -> FAIL CLOSED
+    const cfgMismatch = validateAccountConsistency({
+      env: {
+        CLOUDFLARE_ACCOUNT_ID: dummyAccountId,
+        WEBBIOS_APPROVED_CLOUDFLARE_ACCOUNT_ID: dummyAccountId,
+      },
+      configAccountIds: [otherValidAccountId],
+      requireLiveAccount: true,
+    });
+    assert.equal(cfgMismatch.ok, false);
+    assert.match(cfgMismatch.error, /Account override blocked/i);
+
+    const cfgInternalConflict = inspectWranglerConfigContent(
+      `name = "wb-dev-api"\naccount_id = "${dummyAccountId}"\n[env.staging]\naccount_id = "${otherValidAccountId}"\n`,
+      'wrangler.dev.toml'
+    );
+    assert.equal(cfgInternalConflict.ok, true);
+    assert.equal(
+      validateAccountConsistency({
+        env: { WEBBIOS_APPROVED_CLOUDFLARE_ACCOUNT_ID: dummyAccountId, CLOUDFLARE_ACCOUNT_ID: dummyAccountId },
+        configAccountIds: cfgInternalConflict.allAccountIds,
+        requireLiveAccount: true,
+      }).ok,
+      false,
+      'Conflicting env.staging.account_id override in TOML must fail closed'
+    );
+
+    const jsonCfgConflict = inspectWranglerConfigContent(
+      JSON.stringify({ name: 'wb-dev-api', account_id: dummyAccountId, env: { prod: { account_id: otherValidAccountId } } }),
+      'wrangler.dev.jsonc'
+    );
+    assert.equal(jsonCfgConflict.ok, true);
+    assert.equal(
+      validateAccountConsistency({
+        env: { WEBBIOS_APPROVED_CLOUDFLARE_ACCOUNT_ID: dummyAccountId, CLOUDFLARE_ACCOUNT_ID: dummyAccountId },
+        configAccountIds: jsonCfgConflict.allAccountIds,
+        requireLiveAccount: true,
+      }).ok,
+      false,
+      'Conflicting env.prod.account_id override in JSONC must fail closed'
+    );
+
     const noIso = buildIsolatedChildEnv({
-      env: { WEBBIOS_CLOUDFLARE_API_TOKEN: dummyToken, CLOUDFLARE_ACCOUNT_ID: dummyAccountId },
+      env: hostileCallerEnv,
       mode: 'wrangler-deploy',
       isDryRun: false,
       isolatedDir: '',
     });
     assert.equal(noIso.ok, false);
 
-    // Valid scoped live deploy env isolates all config/home dirs and strips hostile caller env
+    // Valid scoped live deploy env with matching approved/target/config account IDs succeeds
     const liveEnvRes = buildIsolatedChildEnv({
       env: hostileCallerEnv,
       mode: 'wrangler-deploy',
       isDryRun: false,
       isolatedDir: isoDir,
+      configAccountIds: [dummyAccountId],
     });
     assert.equal(liveEnvRes.ok, true);
     assert.equal(liveEnvRes.env.CLOUDFLARE_API_TOKEN, dummyToken);
@@ -572,6 +691,7 @@ test('deploy-guard offline API & Dashboard execution: blocks wrong target/accoun
       CLOUDFLARE_API_TOKEN: '',
       WEBBIOS_CLOUDFLARE_API_TOKEN: '',
       CLOUDFLARE_ACCOUNT_ID: '',
+      WEBBIOS_APPROVED_CLOUDFLARE_ACCOUNT_ID: '',
       ...overrides,
     };
     return env;
@@ -634,6 +754,53 @@ test('deploy-guard offline API & Dashboard execution: blocks wrong target/accoun
     assert.match(noCredApi.stderr, /\[deploy-guard\] BLOCKED:.*OAuth fallback is disabled/i);
     assert.equal(countLeftoverIsoDirs(), 0, 'Isolated dir must be cleaned up after failed CLI credential check');
 
+    // Valid-format mismatched 32-hex account ID & config account_id override blocked in CLI before spawning Wrangler
+    const accA = 'a'.repeat(32);
+    const accB = 'b'.repeat(32);
+    const mismatchCliApi = spawnSync(process.execPath, [guardScript, 'api'], {
+      cwd: process.cwd(),
+      encoding: 'utf8',
+      shell: false,
+      env: makeChildEnv({
+        WEBBIOS_API_WORKER_NAME: 'wb-dev-dryrun-check',
+        WEBBIOS_API_WRANGLER_CONFIG: validCfgPath,
+        WEBBIOS_CLOUDFLARE_API_TOKEN: 'dummy-scoped-token-offline-cli-check',
+        CLOUDFLARE_ACCOUNT_ID: accB,
+        WEBBIOS_APPROVED_CLOUDFLARE_ACCOUNT_ID: accA,
+      }),
+    });
+    assert.equal(mismatchCliApi.status, 1);
+    assert.match(mismatchCliApi.stderr, /\[deploy-guard\] BLOCKED:.*Account mismatch/i);
+    assert.equal(mismatchCliApi.stderr.includes(accA), false);
+    assert.equal(mismatchCliApi.stderr.includes(accB), false);
+    assert.equal(countLeftoverIsoDirs(), 0);
+
+    const cfgOverridePath = path.join(tmpDir, 'wrangler.dev.override.toml');
+    fs.writeFileSync(
+      cfgOverridePath,
+      [
+        'name = "wb-dev-dryrun-check"',
+        `account_id = "${accB}"`,
+        `main = "${apiEntry}"`,
+        'compatibility_date = "2024-03-20"',
+        'workers_dev = false',
+      ].join('\n') + '\n',
+      'utf8'
+    );
+    const cfgOverrideCli = spawnSync(process.execPath, [guardScript, 'api', '--dry-run'], {
+      cwd: process.cwd(),
+      encoding: 'utf8',
+      shell: false,
+      env: makeChildEnv({
+        WEBBIOS_API_WORKER_NAME: 'wb-dev-dryrun-check',
+        WEBBIOS_API_WRANGLER_CONFIG: cfgOverridePath,
+        WEBBIOS_APPROVED_CLOUDFLARE_ACCOUNT_ID: accA,
+      }),
+    });
+    assert.equal(cfgOverrideCli.status, 1);
+    assert.match(cfgOverrideCli.stderr, /\[deploy-guard\] BLOCKED:.*Account override blocked/i);
+    assert.equal(countLeftoverIsoDirs(), 0);
+
     // 2. API real offline --dry-run under hostile caller PATH/HOME/USERPROFILE/SYSTEMROOT/WINDIR/npm_execpath
     const apiPlan = buildApiDeployPlan({
       env: makeChildEnv({
@@ -694,10 +861,15 @@ test('deploy-guard offline API & Dashboard execution: blocks wrong target/accoun
     assert.equal(countLeftoverIsoDirs(), 0, 'Isolated dir must be cleaned up after failed dashboard credential check');
 
     // 4. Dashboard real offline build (workspace tsc -b & vite build) with isolated build env (zero tokens, zero Pages deploy)
+    const cleanDashDotenv = path.join(tmpDir, 'clean-dash-dotenv');
+    fs.mkdirSync(cleanDashDotenv, { recursive: true });
+    fs.writeFileSync(path.join(cleanDashDotenv, '.env.production'), 'VITE_API_URL=https://api.dev.webbios.dev\n', 'utf8');
+
     const dashPlan = buildDashboardDeployPlan({
       env: makeChildEnv({ WEBBIOS_DASHBOARD_PAGES_PROJECT: 'wb-dev-core-dashboard' }) as NodeJS.ProcessEnv,
       extraArgs: ['--commit-dirty=false'],
       repoRoot: process.cwd(),
+      dotenvDir: cleanDashDotenv,
     });
     assert.equal(dashPlan.ok, true, `Expected dashboard plan to succeed: ${(dashPlan as { error?: string }).error ?? ''}`);
     assert.equal(dashPlan.deployInvocation.command, process.execPath);
