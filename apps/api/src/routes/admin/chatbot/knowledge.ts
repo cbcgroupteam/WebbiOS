@@ -10,6 +10,7 @@ import { getDb } from '../../../db';
 import { authMiddleware } from '../../../middlewares/auth';
 import { checkPermission } from '../../../middlewares/rbac';
 import { createBodyLimitMiddleware } from '../../../middlewares/body-limit';
+import { resolveAuditActorMetadata } from '../../../middlewares/rate-limiter';
 import { logAuditAction } from '../../../utils/auditLogger';
 import { KnowledgeService } from '../../../services/chatbot/knowledge.service';
 
@@ -153,9 +154,9 @@ knowledgeApp.post(
 
       const source = await service.addKnowledge(body as any);
 
-      const user = c.get('user') as { id?: string } | undefined;
+      const actorAudit = resolveAuditActorMetadata(c);
       await logAuditAction(c, {
-        userId: user?.id,
+        ...actorAudit,
         action: 'create',
         resourceType: 'chatbot_knowledge',
         resourceId: source?.id,
@@ -225,9 +226,9 @@ knowledgeApp.delete('/:id', checkPermission('settings:edit'), async (c) => {
 
     await service.removeKnowledge(id);
 
-    const user = c.get('user') as { id?: string } | undefined;
+    const actorAudit = resolveAuditActorMetadata(c);
     await logAuditAction(c, {
-      userId: user?.id,
+      ...actorAudit,
       action: 'delete',
       resourceType: 'chatbot_knowledge',
       resourceId: id,

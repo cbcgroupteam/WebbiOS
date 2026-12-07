@@ -10,6 +10,7 @@ import { getDb } from '../../../db';
 import { authMiddleware } from '../../../middlewares/auth';
 import { checkPermission } from '../../../middlewares/rbac';
 import { createBodyLimitMiddleware } from '../../../middlewares/body-limit';
+import { resolveAuditActorMetadata, resolveAuthenticatedUserId } from '../../../middlewares/rate-limiter';
 import { logAuditAction } from '../../../utils/auditLogger';
 import { BotProfileService } from '../../../services/chatbot/bot.service';
 
@@ -166,15 +167,16 @@ botsApp.post(
     try {
       const service = getService(c.env);
       const body = c.req.valid('json');
-      const user = c.get('user') as { id?: string } | undefined;
+      const actorUserId = resolveAuthenticatedUserId(c);
+      const actorAudit = resolveAuditActorMetadata(c);
 
       const profile = await service.createProfile({
         ...(body as any),
-        createdBy: user?.id,
+        createdBy: actorUserId,
       });
 
       await logAuditAction(c, {
-        userId: user?.id,
+        ...actorAudit,
         action: 'create',
         resourceType: 'chatbot_profile',
         resourceId: profile?.id,
@@ -222,9 +224,9 @@ botsApp.put(
         );
       }
 
-      const user = c.get('user') as { id?: string } | undefined;
+      const actorAudit = resolveAuditActorMetadata(c);
       await logAuditAction(c, {
-        userId: user?.id,
+        ...actorAudit,
         action: 'update',
         resourceType: 'chatbot_profile',
         resourceId: id,
@@ -258,9 +260,9 @@ botsApp.delete('/:id', checkPermission('settings:edit'), async (c) => {
 
     await service.deleteProfile(id);
 
-    const user = c.get('user') as { id?: string } | undefined;
+    const actorAudit = resolveAuditActorMetadata(c);
     await logAuditAction(c, {
-      userId: user?.id,
+      ...actorAudit,
       action: 'delete',
       resourceType: 'chatbot_profile',
       resourceId: id,

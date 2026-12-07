@@ -1,34 +1,30 @@
-import { execSync } from 'child_process';
-import chalk from 'chalk';
+/**
+ * Disabled legacy Cloudflare CLI subprocess utilities.
+ *
+ * Security invariant:
+ * - Shell interpolation and direct child-process wrangler execution are
+ *   permanently disabled fail-closed in `@webbios/cli`.
+ * - Live provisioning and deployments require explicit operator-approved workflows
+ *   outside local CLI helper execution.
+ */
 
-export const runWrangler = (command: string, cwd: string = process.cwd()) => {
-  try {
-    console.log(chalk.gray(`> npx wrangler ${command}`));
-    const result = execSync(`npx.cmd wrangler ${command}`, {
-      cwd,
-      encoding: 'utf-8',
-      stdio: 'pipe'
-    });
-    return result;
-  } catch (error: any) {
-    console.error(chalk.red(`Failed to execute wrangler command: ${command}`));
-    if (error.stdout) console.log(error.stdout);
-    if (error.stderr) console.error(chalk.red(error.stderr));
-    throw error;
+export const CLI_SUBPROCESS_DISABLED_CODE = 'CLI_SUBPROCESS_DISABLED';
+
+export class CliSubprocessDisabledError extends Error {
+  public readonly code = CLI_SUBPROCESS_DISABLED_CODE;
+
+  constructor(operation: string) {
+    super(
+      `${CLI_SUBPROCESS_DISABLED_CODE}: Direct subprocess execution for "${operation}" is disabled fail-closed in @webbios/cli. Use explicit operator-approved provisioning and deployment workflows.`
+    );
+    this.name = 'CliSubprocessDisabledError';
   }
+}
+
+export const runWrangler = (_command: string, _cwd: string = process.cwd()): never => {
+  throw new CliSubprocessDisabledError('runWrangler');
 };
 
-export const createD1Database = (name: string, cwd: string): string => {
-  console.log(chalk.blue(`Creating D1 database: ${name}...`));
-  const output = runWrangler(`d1 create ${name}`, cwd);
-  console.log(output);
-  
-  // Extract database_id from output
-  // Output format usually contains: database_id = "..."
-  const match = output.match(/database_id\s*=\s*"([^"]+)"/);
-  if (match && match[1]) {
-    return match[1];
-  }
-  
-  throw new Error("Could not parse database_id from wrangler output");
+export const createD1Database = (_name: string, _cwd: string = process.cwd()): never => {
+  throw new CliSubprocessDisabledError('createD1Database');
 };
