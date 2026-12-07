@@ -4371,7 +4371,7 @@ test('F-R13-01: enforces canonical sub/authType semantics across rate-limiter, A
       'usr-owner'
     );
 
-  // 2a. JWT user -> AI Provider create audit log carries exact wb_users.id (`usr-owner`)
+  // 2a. JWT user -> AI Provider (POST/PUT/DELETE) & Model Config (POST/PUT default/DELETE) audit logs record exact wb_users.id (`usr-owner`)
   const jwtProvRes = await aiApp.fetch(
     new Request('https://api.example.com/providers', {
       method: 'POST',
@@ -4387,11 +4387,70 @@ test('F-R13-01: enforces canonical sub/authType semantics across rate-limiter, A
   assert.equal(jwtProvRes.status, 201);
   const jwtProvId = ((await jwtProvRes.json()) as any).data.id as string;
 
-  const jwtProvAudit = fix.raw
-    .prepare(`SELECT user_id, action, changes FROM wb_audit_logs WHERE resource_type = 'ai_provider' AND resource_id = ?`)
-    .get(jwtProvId) as any;
-  assert.equal(jwtProvAudit.user_id, 'usr-owner', 'JWT AI provider create audit must record wb_users.id');
-  assert.equal(jwtProvAudit.action, 'create');
+  const jwtProvUpdRes = await aiApp.fetch(
+    new Request(`https://api.example.com/providers/${jwtProvId}`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ displayName: 'JWT Provider Updated' }),
+    }),
+    fix.env
+  );
+  assert.equal(jwtProvUpdRes.status, 200);
+
+  const jwtModelRes = await aiApp.fetch(
+    new Request('https://api.example.com/models', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        providerId: jwtProvId,
+        modelId: '@cf/meta/llama-3.1-8b-instruct',
+        displayName: 'JWT Model',
+        modelType: 'chat',
+      }),
+    }),
+    fix.env
+  );
+  assert.equal(jwtModelRes.status, 201);
+  const jwtModelId = ((await jwtModelRes.json()) as any).data.id as string;
+
+  const jwtSetDefRes = await aiApp.fetch(
+    new Request(`https://api.example.com/models/${jwtModelId}/default`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ modelType: 'chat' }),
+    }),
+    fix.env
+  );
+  assert.equal(jwtSetDefRes.status, 200);
+
+  const jwtDelModelRes = await aiApp.fetch(
+    new Request(`https://api.example.com/models/${jwtModelId}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${ownerJwt}` },
+    }),
+    fix.env
+  );
+  assert.equal(jwtDelModelRes.status, 200);
+
+  const jwtDelProvRes = await aiApp.fetch(
+    new Request(`https://api.example.com/providers/${jwtProvId}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${ownerJwt}` },
+    }),
+    fix.env
+  );
+  assert.equal(jwtDelProvRes.status, 200);
+
+  const jwtAiAudits = fix.raw
+    .prepare(
+      `SELECT user_id, action, resource_type FROM wb_audit_logs
+       WHERE resource_id IN (?, ?) ORDER BY rowid ASC`
+    )
+    .all(jwtProvId, jwtModelId) as Array<{ user_id: string | null; action: string; resource_type: string }>;
+  assert.equal(jwtAiAudits.length, 6, 'Expected all 6 AI mutation call sites to record audit rows');
+  for (const row of jwtAiAudits) {
+    assert.equal(row.user_id, 'usr-owner', `JWT AI ${row.resource_type}/${row.action} must record wb_users.id`);
+  }
 
   // 2b. API Key -> AI Provider create writes audit row with user_id=NULL (FK intact!) & non-secret actor metadata
   const keyProvRes = await aiApp.fetch(
@@ -4422,7 +4481,7 @@ test('F-R13-01: enforces canonical sub/authType semantics across rate-limiter, A
     actorSub: 'key-f-r13-01',
   });
 
-  // 2c. Chatbot Bots & Knowledge: JWT sets created_by & audit user_id; API key leaves created_by=NULL & writes audit
+  // 2c. Chatbot Bots (POST/PUT/DELETE) & Knowledge (POST/DELETE): JWT records wb_users.id; API key records NULL + actor metadata
   const jwtBotRes = await botsApp.fetch(
     new Request('https://api.example.com/', {
       method: 'POST',
@@ -4437,10 +4496,16 @@ test('F-R13-01: enforces canonical sub/authType semantics across rate-limiter, A
     .prepare(`SELECT created_by FROM wb_chatbot_profiles WHERE id = ?`)
     .get(jwtBotId) as any;
   assert.equal(jwtBotRow.created_by, 'usr-owner');
-  const jwtBotAudit = fix.raw
-    .prepare(`SELECT user_id FROM wb_audit_logs WHERE resource_type = 'chatbot_profile' AND resource_id = ?`)
-    .get(jwtBotId) as any;
-  assert.equal(jwtBotAudit.user_id, 'usr-owner');
+
+  const jwtBotUpdRes = await botsApp.fetch(
+    new Request(`https://api.example.com/${jwtBotId}`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'JWT Bot Updated' }),
+    }),
+    fix.env
+  );
+  assert.equal(jwtBotUpdRes.status, 200);
 
   const keyBotRes = await botsApp.fetch(
     new Request('https://api.example.com/', {
@@ -4457,6 +4522,27 @@ test('F-R13-01: enforces canonical sub/authType semantics across rate-limiter, A
     .get(keyBotId) as any;
   assert.equal(keyBotRow.created_by, null, 'API key bot profile must not set created_by to api_key id');
 
+  const keyBotDelRes = await botsApp.fetch(
+    new Request(`https://api.example.com/${keyBotId}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${rawApiKey}` },
+    }),
+    fix.env
+  );
+  assert.equal(keyBotDelRes.status, 200);
+
+  const jwtBotAudits = fix.raw
+    .prepare(`SELECT user_id, action FROM wb_audit_logs WHERE resource_type = 'chatbot_profile' AND resource_id = ?`)
+    .all(jwtBotId) as Array<{ user_id: string | null; action: string }>;
+  assert.equal(jwtBotAudits.length, 2, 'Expected POST and PUT bot audits for JWT user');
+  assert.ok(jwtBotAudits.every((r) => r.user_id === 'usr-owner'));
+
+  const keyBotAudits = fix.raw
+    .prepare(`SELECT user_id, action FROM wb_audit_logs WHERE resource_type = 'chatbot_profile' AND resource_id = ?`)
+    .all(keyBotId) as Array<{ user_id: string | null; action: string }>;
+  assert.equal(keyBotAudits.length, 2, 'Expected POST and DELETE bot audits for API key without FK failure');
+  assert.ok(keyBotAudits.every((r) => r.user_id === null));
+
   const jwtKnowRes = await knowledgeApp.fetch(
     new Request('https://api.example.com/', {
       method: 'POST',
@@ -4467,10 +4553,21 @@ test('F-R13-01: enforces canonical sub/authType semantics across rate-limiter, A
   );
   assert.equal(jwtKnowRes.status, 201);
   const jwtKnowId = ((await jwtKnowRes.json()) as any).data.id as string;
-  const jwtKnowAudit = fix.raw
-    .prepare(`SELECT user_id FROM wb_audit_logs WHERE resource_type = 'chatbot_knowledge' AND resource_id = ?`)
-    .get(jwtKnowId) as any;
-  assert.equal(jwtKnowAudit.user_id, 'usr-owner');
+
+  const jwtKnowDelRes = await knowledgeApp.fetch(
+    new Request(`https://api.example.com/${jwtKnowId}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${ownerJwt}` },
+    }),
+    fix.env
+  );
+  assert.equal(jwtKnowDelRes.status, 200);
+
+  const jwtKnowAudits = fix.raw
+    .prepare(`SELECT user_id, action FROM wb_audit_logs WHERE resource_type = 'chatbot_knowledge' AND resource_id = ?`)
+    .all(jwtKnowId) as Array<{ user_id: string | null; action: string }>;
+  assert.equal(jwtKnowAudits.length, 2, 'Expected POST and DELETE knowledge audits for JWT user');
+  assert.ok(jwtKnowAudits.every((r) => r.user_id === 'usr-owner'));
 
   // 2d. Chatbot session creation + Rate-limiter namespace isolation on identical IP
   const sharedIpHeaders = { 'Content-Type': 'application/json', 'cf-connecting-ip': '198.51.100.77' };
