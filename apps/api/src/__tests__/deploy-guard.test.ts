@@ -8,6 +8,7 @@ import { spawnSync } from 'node:child_process';
 
 import {
   assertSafeNonShellInvocation,
+  buildDashboardInvocationPlan,
   inspectWranglerConfigContent,
   resolvePnpmInvocation,
   resolveWranglerInvocation,
@@ -271,7 +272,7 @@ test('release SemVer/RC validation regex and workspace package manifest alignmen
   }
 });
 
-test('deploy-guard Node 24 Windows safety: resolves Wrangler & pnpm without .cmd batch wrappers or shell interpolation', () => {
+test('deploy-guard Node 24 Windows safety: enforces trusted package boundaries, realpath containment, and rejects spoofed basename/symlink escapes', () => {
   const guardSource = fs.readFileSync(path.resolve(process.cwd(), 'tools/deploy-guard.mjs'), 'utf8');
   assert.doesNotMatch(guardSource, /\bnpx\.cmd\b/);
   assert.doesNotMatch(guardSource, /\bpnpm\.cmd\b/);
@@ -285,9 +286,9 @@ test('deploy-guard Node 24 Windows safety: resolves Wrangler & pnpm without .cmd
   assert.equal(assertSafeNonShellInvocation('powershell.exe', { shell: false }, 'win32').ok, false);
   assert.equal(assertSafeNonShellInvocation(process.execPath, { shell: true }, 'win32').ok, false);
   assert.equal(assertSafeNonShellInvocation(process.execPath, { shell: false }, 'win32').ok, true);
-  assert.equal(assertSafeNonShellInvocation('pnpm', { shell: false }, 'linux').ok, true);
+  assert.equal(assertSafeNonShellInvocation('/usr/local/bin/pnpm', { shell: false }, 'linux').ok, true);
 
-  // 2. resolveWranglerInvocation resolves local workspace wrangler.js via process.execPath with shell:false
+  // 2. Real workspace wrangler resolution (compatible with pnpm virtual-store symlinks)
   const wWin = resolveWranglerInvocation({
     repoRoot: process.cwd(),
     args: ['deploy', '--dry-run'],
@@ -299,86 +300,304 @@ test('deploy-guard Node 24 Windows safety: resolves Wrangler & pnpm without .cmd
   assert.match(wWin.args[0], /wrangler\.js$/i);
   assert.deepEqual(wWin.args.slice(1), ['deploy', '--dry-run']);
 
-  // Fail closed when wrangler package is missing or attempts path traversal outside package dir
-  const wMissing = resolveWranglerInvocation({
-    repoRoot: process.cwd(),
-    args: ['deploy'],
-    platform: 'win32',
-    existsSync: () => false,
-  });
-  assert.equal(wMissing.ok, false);
+  // Fail closed when wrangler package is missing or attempts lexical traversal
+  assert.equal(
+    resolveWranglerInvocation({
+      repoRoot: process.cwd(),
+      args: ['deploy'],
+      platform: 'win32',
+      existsSync: () => false,
+    }).ok,
+    false
+  );
+  assert.equal(
+    resolveWranglerInvocation({
+      repoRoot: process.cwd(),
+      args: ['deploy'],
+      platform: 'win32',
+      existsSync: () => true,
+      realpathSync: (p: string) => p,
+      statSync: () => ({ isFile: () => true } as any),
+      readFileSync: () => JSON.stringify({ name: 'wrangler', bin: { wrangler: '../../evil.js' } }),
+    }).ok,
+    false
+  );
 
-  const wTraversal = resolveWranglerInvocation({
-    repoRoot: process.cwd(),
-    args: ['deploy'],
-    platform: 'win32',
-    existsSync: () => true,
-    readFileSync: () => JSON.stringify({ name: 'wrangler', bin: { wrangler: '../../evil.js' } }),
-  });
-  assert.equal(wTraversal.ok, false);
-
-  // 3. resolvePnpmInvocation prefers trusted npm_execpath JS entrypoint and rejects poisoned scripts
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-pnpm-resolve-'));
+  // 3. Real filesystem trust-boundary & symlink escape tests (Wrangler + pnpm)
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-trust-boundary-'));
   try {
-    const fakePnpmCjs = path.join(tmpDir, 'pnpm.cjs');
-    const fakeEvilJs = path.join(tmpDir, 'evil.js');
-    const fakePnpmCmd = path.join(tmpDir, 'pnpm.cmd');
-    fs.writeFileSync(fakePnpmCjs, '// stub', 'utf8');
-    fs.writeFileSync(fakeEvilJs, '// stub', 'utf8');
-    fs.writeFileSync(fakePnpmCmd, '@echo off', 'utf8');
+    const fakeRepo = path.join(tmpBase, 'repo');
+    const outsideDir = path.join(tmpBase, 'outside');
+    fs.mkdirSync(path.join(fakeRepo, 'apps', 'api', 'node_modules'), { recursive: true });
+    fs.mkdirSync(path.join(fakeRepo, 'node_modules', '.pnpm', 'wrangler@3.0.0', 'node_modules', 'wrangler', 'bin'), {
+      recursive: true,
+    });
+    fs.mkdirSync(path.join(outsideDir, 'fake-wrangler', 'bin'), { recursive: true });
+    fs.writeFileSync(
+      path.join(fakeRepo, 'node_modules', '.pnpm', 'wrangler@3.0.0', 'node_modules', 'wrangler', 'package.json'),
+      JSON.stringify({ name: 'wrangler', bin: { wrangler: './bin/wrangler.js' } }),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(fakeRepo, 'node_modules', '.pnpm', 'wrangler@3.0.0', 'node_modules', 'wrangler', 'bin', 'wrangler.js'),
+      '// valid workspace wrangler',
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(outsideDir, 'fake-wrangler', 'package.json'),
+      JSON.stringify({ name: 'wrangler', bin: { wrangler: './bin/wrangler.js' } }),
+      'utf8'
+    );
+    fs.writeFileSync(path.join(outsideDir, 'fake-wrangler', 'bin', 'wrangler.js'), '// evil outside', 'utf8');
+    fs.writeFileSync(path.join(outsideDir, 'evil.js'), '// escaped bin target', 'utf8');
 
-    const pFromEnv = resolvePnpmInvocation({
-      env: { npm_execpath: fakePnpmCjs },
+    // 3a. Valid pnpm symlink/junction inside repo node_modules/.pnpm -> ALLOWED
+    const validLink = path.join(fakeRepo, 'apps', 'api', 'node_modules', 'wrangler');
+    const pnpmTarget = path.join(fakeRepo, 'node_modules', '.pnpm', 'wrangler@3.0.0', 'node_modules', 'wrangler');
+    fs.symlinkSync(pnpmTarget, validLink, process.platform === 'win32' ? 'junction' : 'dir');
+    const resValidLink = resolveWranglerInvocation({ repoRoot: fakeRepo, args: ['--version'] });
+    assert.equal(resValidLink.ok, true, `Valid pnpm symlink must pass: ${resValidLink.error ?? ''}`);
+    assert.equal(resValidLink.options.shell, false);
+
+    // 3b. Symlink escape of wrangler bin outside realPkgDir (simulated via realpathSync) -> BLOCKED
+    const resBinEscape = resolveWranglerInvocation({
+      repoRoot: fakeRepo,
+      args: ['--version'],
+      realpathSync: (p: string) => {
+        if (String(p).endsWith('wrangler.js')) return path.join(outsideDir, 'evil.js');
+        return fs.realpathSync(p);
+      },
+    });
+    assert.equal(resBinEscape.ok, false, 'Symlink escape of wrangler bin outside package dir must fail closed');
+
+    // 3c. Symlink/junction pointing wrangler package OUTSIDE repo node_modules -> BLOCKED
+    // Even if a valid root node_modules/wrangler also exists, a tampered apps/api/node_modules/wrangler MUST fail closed!
+    fs.mkdirSync(path.join(fakeRepo, 'node_modules', 'wrangler', 'bin'), { recursive: true });
+    fs.writeFileSync(
+      path.join(fakeRepo, 'node_modules', 'wrangler', 'package.json'),
+      JSON.stringify({ name: 'wrangler', bin: { wrangler: 'bin/wrangler.js' } }),
+      'utf8'
+    );
+    fs.writeFileSync(path.join(fakeRepo, 'node_modules', 'wrangler', 'bin', 'wrangler.js'), '// root wrangler', 'utf8');
+    fs.rmSync(validLink, { recursive: true, force: true });
+    fs.symlinkSync(
+      path.join(outsideDir, 'fake-wrangler'),
+      validLink,
+      process.platform === 'win32' ? 'junction' : 'dir'
+    );
+    const resPkgEscape = resolveWranglerInvocation({ repoRoot: fakeRepo, args: ['--version'] });
+    assert.equal(resPkgEscape.ok, false, 'Wrangler package symlink escaping repo node_modules must fail closed without falling through');
+
+    // 4. pnpm trust-boundary negative tests: fake same-basename scripts, forged outside package, symlink escape
+    const fakeLoosePnpm = path.join(outsideDir, 'pnpm.cjs');
+    fs.writeFileSync(fakeLoosePnpm, '// spoofed basename script', 'utf8');
+
+    // 4a. Spoofed npm_execpath with identical basename `pnpm.cjs` (no package) -> FAIL CLOSED
+    const pSpoofLoose = resolvePnpmInvocation({
+      env: { npm_execpath: fakeLoosePnpm, PATH: '' },
+      repoRoot: fakeRepo,
+      args: ['--version'],
+      platform: 'win32',
+    });
+    assert.equal(pSpoofLoose.ok, false, 'Spoofed loose pnpm.cjs in npm_execpath must be rejected');
+
+    // 4b. Spoofed npm_execpath inside forged outside `pnpm` package NOT in trusted PATH/toolchain -> FAIL CLOSED
+    const forgedOutsidePkg = path.join(outsideDir, 'forged', 'pnpm');
+    fs.mkdirSync(path.join(forgedOutsidePkg, 'bin'), { recursive: true });
+    fs.writeFileSync(
+      path.join(forgedOutsidePkg, 'package.json'),
+      JSON.stringify({ name: 'pnpm', bin: { pnpm: 'bin/pnpm.cjs' } }),
+      'utf8'
+    );
+    const forgedBin = path.join(forgedOutsidePkg, 'bin', 'pnpm.cjs');
+    fs.writeFileSync(forgedBin, '// forged outside pnpm', 'utf8');
+
+    const trustedPathDir = path.join(tmpBase, 'trusted-path');
+    const trustedPnpmPkg = path.join(trustedPathDir, 'node_modules', 'pnpm');
+    fs.mkdirSync(path.join(trustedPnpmPkg, 'bin'), { recursive: true });
+    fs.writeFileSync(
+      path.join(trustedPnpmPkg, 'package.json'),
+      JSON.stringify({ name: 'pnpm', bin: { pnpm: 'bin/pnpm.mjs' } }),
+      'utf8'
+    );
+    const trustedPnpmMjs = path.join(trustedPnpmPkg, 'bin', 'pnpm.mjs');
+    fs.writeFileSync(trustedPnpmMjs, '// legitimate pnpm', 'utf8');
+
+    // Even when a real pnpm exists on PATH, a spoofed pnpm npm_execpath outside trusted roots MUST FAIL CLOSED
+    const pForgedOutside = resolvePnpmInvocation({
+      env: { npm_execpath: forgedBin, PATH: trustedPathDir },
+      repoRoot: fakeRepo,
+      args: ['--version'],
+      platform: 'win32',
+    });
+    assert.equal(pForgedOutside.ok, false, 'Forged pnpm package outside trusted toolchain roots must fail closed');
+
+    // 4c. Loose fake pnpm.cjs AND forged non-node_modules subdir inside trusted PATH dir -> FAIL CLOSED
+    const fakeInPath = path.join(trustedPathDir, 'pnpm.cjs');
+    fs.writeFileSync(fakeInPath, '// loose fake inside PATH', 'utf8');
+    const pFakeInPath = resolvePnpmInvocation({
+      env: { npm_execpath: fakeInPath, PATH: trustedPathDir },
+      repoRoot: fakeRepo,
+      args: ['--version'],
+      platform: 'win32',
+    });
+    assert.equal(pFakeInPath.ok, false, 'Loose pnpm.cjs without valid pnpm package manifest must fail closed');
+
+    const forgedSubInPath = path.join(trustedPathDir, 'rogue', 'pnpm');
+    fs.mkdirSync(path.join(forgedSubInPath, 'bin'), { recursive: true });
+    fs.writeFileSync(
+      path.join(forgedSubInPath, 'package.json'),
+      JSON.stringify({ name: 'pnpm', bin: { pnpm: 'bin/pnpm.cjs' } }),
+      'utf8'
+    );
+    const forgedSubBin = path.join(forgedSubInPath, 'bin', 'pnpm.cjs');
+    fs.writeFileSync(forgedSubBin, '// forged package outside node_modules inside PATH', 'utf8');
+    const pForgedSubInPath = resolvePnpmInvocation({
+      env: { npm_execpath: forgedSubBin, PATH: trustedPathDir },
+      repoRoot: fakeRepo,
+      args: ['--version'],
+      platform: 'win32',
+    });
+    assert.equal(pForgedSubInPath.ok, false, 'Forged pnpm package outside canonical node_modules root must fail closed');
+
+    // 4d. Windows batch npm_execpath (`pnpm.cmd`) -> FAIL CLOSED
+    const fakeCmd = path.join(trustedPathDir, 'pnpm.cmd');
+    fs.writeFileSync(fakeCmd, '@echo off', 'utf8');
+    const pCmdRejected = resolvePnpmInvocation({
+      env: { npm_execpath: fakeCmd, PATH: trustedPathDir },
+      repoRoot: fakeRepo,
+      args: ['--version'],
+      platform: 'win32',
+    });
+    assert.equal(pCmdRejected.ok, false, 'Windows .cmd in npm_execpath must fail closed');
+
+    // 4e. Symlink escape of trusted pnpm bin outside package dir -> FAIL CLOSED
+    const pBinEscape = resolvePnpmInvocation({
+      env: { npm_execpath: trustedPnpmMjs, PATH: trustedPathDir },
+      repoRoot: fakeRepo,
+      args: ['--version'],
+      platform: 'win32',
+      realpathSync: (p: string) => {
+        if (String(p).endsWith('pnpm.mjs')) return path.join(outsideDir, 'evil.js');
+        return fs.realpathSync(p);
+      },
+    });
+    assert.equal(pBinEscape.ok, false, 'pnpm bin realpath escape outside package dir must fail closed');
+
+    // 4f. Legitimate verified pnpm package inside trusted PATH resolves via process.execPath with shell:false
+    const pValidFromEnv = resolvePnpmInvocation({
+      env: { npm_execpath: trustedPnpmMjs, PATH: trustedPathDir },
+      repoRoot: fakeRepo,
       args: ['--filter', '@webbios/dashboard', 'build'],
       platform: 'win32',
     });
-    assert.equal(pFromEnv.ok, true);
-    assert.equal(pFromEnv.command, process.execPath);
-    assert.equal(pFromEnv.options.shell, false);
-    assert.equal(pFromEnv.args[0], fakePnpmCjs);
+    assert.equal(pValidFromEnv.ok, true);
+    assert.equal(pValidFromEnv.command, process.execPath);
+    assert.equal(pValidFromEnv.options.shell, false);
+    assert.equal(pValidFromEnv.args[0], fs.realpathSync(trustedPnpmMjs));
 
-    // Poisoned npm_execpath (non-pnpm filename or .cmd) must NOT be executed
-    const pPoisoned = resolvePnpmInvocation({
-      env: { npm_execpath: fakeEvilJs, PATH: '' },
+    const pValidFromPath = resolvePnpmInvocation({
+      env: { PATH: trustedPathDir },
+      repoRoot: fakeRepo,
       args: ['--version'],
       platform: 'win32',
     });
-    assert.equal(pPoisoned.ok, false);
+    assert.equal(pValidFromPath.ok, true);
+    assert.equal(pValidFromPath.command, process.execPath);
+    assert.equal(pValidFromPath.options.shell, false);
+    assert.equal(pValidFromPath.args[0], fs.realpathSync(trustedPnpmMjs));
 
-    const pCmdRejected = resolvePnpmInvocation({
-      env: { npm_execpath: fakePnpmCmd, PATH: tmpDir },
-      args: ['--version'],
-      platform: 'win32',
-    });
-    assert.equal(pCmdRejected.ok, false);
-
-    // Windows PATH sibling node_modules/pnpm/bin/pnpm.cjs fallback works with shell:false
-    const nestedBinDir = path.join(tmpDir, 'node_modules', 'pnpm', 'bin');
-    fs.mkdirSync(nestedBinDir, { recursive: true });
-    const nestedPnpmCjs = path.join(nestedBinDir, 'pnpm.cjs');
-    fs.writeFileSync(nestedPnpmCjs, '// stub', 'utf8');
-    const pFromPath = resolvePnpmInvocation({
-      env: { PATH: tmpDir },
-      args: ['--version'],
-      platform: 'win32',
-    });
-    assert.equal(pFromPath.ok, true);
-    assert.equal(pFromPath.command, process.execPath);
-    assert.equal(pFromPath.options.shell, false);
-    assert.equal(pFromPath.args[0], nestedPnpmCjs);
-
-    // POSIX native pnpm invocation keeps shell:false
+    // 4g. POSIX PATH lookup resolves verified file across colon-separated PATH with shell:false
     const pLinux = resolvePnpmInvocation({
-      env: {},
+      env: { PATH: '/missing/bin:/usr/local/bin' },
+      repoRoot: '/workspace/webbios',
       args: ['--version'],
       platform: 'linux',
+      execPath: '/usr/bin/node',
+      existsSync: (p: string) => p === '/usr/local/bin/pnpm',
+      realpathSync: (p: string) => (p === '/usr/local/bin/pnpm' ? '/usr/local/lib/node_modules/pnpm/bin/pnpm.cjs' : p),
+      statSync: (p: string) => ({ isFile: () => p === '/usr/local/lib/node_modules/pnpm/bin/pnpm.cjs' }),
     });
-    assert.equal(pLinux.ok, true);
-    assert.equal(pLinux.command, 'pnpm');
+    assert.equal(pLinux.ok, true, `POSIX PATH lookup should succeed: ${(pLinux as { error?: string }).error ?? ''}`);
+    assert.equal(pLinux.command, '/usr/local/lib/node_modules/pnpm/bin/pnpm.cjs');
     assert.equal(pLinux.options.shell, false);
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpBase, { recursive: true, force: true });
   }
+});
+
+test('deploy-guard dashboard offline build invocation & CLI negative tests: safe non-shell pnpm build without Pages deploy', () => {
+  const guardScript = path.resolve(process.cwd(), 'tools/deploy-guard.mjs');
+  const makeChildEnv = (overrides: Record<string, string>) => {
+    const env: Record<string, string | undefined> = {
+      ...process.env,
+      CLOUDFLARE_API_TOKEN: '',
+      CLOUDFLARE_ACCOUNT_ID: '',
+      WRANGLER_SEND_METRICS: 'false',
+      ...overrides,
+    };
+    delete env.NODE_TEST_CONTEXT;
+    return env;
+  };
+
+  // 1. Forbidden legacy dashboard target fails closed before build/deploy
+  const blockedDash = spawnSync(process.execPath, [guardScript, 'dashboard'], {
+    cwd: process.cwd(),
+    encoding: 'utf8',
+    shell: false,
+    env: makeChildEnv({ WEBBIOS_DASHBOARD_PAGES_PROJECT: 'webbios-dashboard-webbios-platform' }),
+  });
+  assert.equal(blockedDash.error, undefined);
+  assert.equal(blockedDash.status, 1);
+  assert.match(blockedDash.stderr, /\[deploy-guard\] BLOCKED:/);
+
+  // 2. Unallowlisted dashboard CLI flag fails closed before build/deploy
+  const badDashFlag = spawnSync(process.execPath, [guardScript, 'dashboard', '--branch=production'], {
+    cwd: process.cwd(),
+    encoding: 'utf8',
+    shell: false,
+    env: makeChildEnv({ WEBBIOS_DASHBOARD_PAGES_PROJECT: 'wb-dev-core-dashboard' }),
+  });
+  assert.equal(badDashFlag.error, undefined);
+  assert.equal(badDashFlag.status, 1);
+  assert.match(badDashFlag.stderr, /\[deploy-guard\] BLOCKED:/);
+
+  // 3. Valid dashboard invocation plan resolves both pnpm build and wrangler pages deploy safely (shell:false)
+  const plan = buildDashboardInvocationPlan({
+    env: makeChildEnv({ WEBBIOS_DASHBOARD_PAGES_PROJECT: 'wb-dev-core-dashboard' }) as NodeJS.ProcessEnv,
+    extraArgs: ['--commit-dirty=false'],
+    repoRoot: process.cwd(),
+  });
+  assert.equal(plan.ok, true, `Expected dashboard plan to succeed: ${(plan as { error?: string }).error ?? ''}`);
+  assert.equal(plan.buildInvocation.options.shell, false);
+  assert.equal(plan.deployInvocation.options.shell, false);
+  assert.equal(plan.deployInvocation.command, process.execPath);
+  assert.match(plan.deployInvocation.args[0], /wrangler\.js$/i);
+  assert.deepEqual(plan.deployInvocation.args.slice(1), [
+    'pages',
+    'deploy',
+    'apps/dashboard/dist',
+    '--project-name',
+    'wb-dev-core-dashboard',
+    '--branch',
+    'main',
+    '--commit-dirty=false',
+  ]);
+
+  // 4. Execute the resolved dashboard build invocation OFFLINE (zero Cloudflare Pages deploy!)
+  const offlineBuildRes = spawnSync(plan.buildInvocation.command, plan.buildInvocation.args, {
+    cwd: process.cwd(),
+    encoding: 'utf8',
+    shell: false,
+    env: makeChildEnv({}),
+  });
+  assert.equal(offlineBuildRes.error, undefined);
+  assert.doesNotMatch(`${offlineBuildRes.stdout}\n${offlineBuildRes.stderr}`, /EINVAL/i);
+  assert.equal(
+    offlineBuildRes.status,
+    0,
+    `Expected offline dashboard build via resolved pnpm to exit 0, got ${offlineBuildRes.status}:\nSTDERR:\n${offlineBuildRes.stderr}`
+  );
 });
 
 test('deploy-guard CLI subprocess execution: blocks forbidden targets and runs offline --dry-run without EINVAL on Node 24', () => {
