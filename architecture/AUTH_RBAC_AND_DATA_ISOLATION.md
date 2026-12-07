@@ -1,6 +1,7 @@
 # WebbiOS Authentication, Authorization & Data Isolation Specification
 
-> **STATUS: `v1.0.0 — OFFICIAL — EFFECTIVE` (Effective `05/12/2026`)**
+> **STATUS: `v1.0.0 — OFFICIAL — EFFECTIVE` (`Sections 1–5`, Effective `05/12/2026`, preserved at `main` commit `c729d38e46c1383edaf7e5f6ad8ecc6dba0a8e7c`)**
+> **DRAFT AMENDMENT NOTICE (`Section 6 — v1.1.0 DRAFT — NOT OFFICIAL`):** `Section 6` below specifies a proposed Foundation Contract amendment reconciling the mandatory Delegation JWT `epoch` claim, monotonic `revocation_epoch` invariants, key lifecycle/broker replay boundaries, and Core identity actor semantics (`sub` vs `authType`). `Section 6` is **`DRAFT — NOT OFFICIAL`**, does **not** automatically supersede `v1.0.0`, and requires explicit maintainer ratification before taking effect.
 > Technical specification **`v1.0.0`** — officially effective Target Architecture specification. Defines target normative security, identity, authorization, and database isolation contracts for WebbiOS Core and Apps. Does not claim current codebase compliance.
 
 ---
@@ -91,3 +92,53 @@ WebbiOS enforces **Centralized Identity — Distributed Authorization** paired w
 2. **Safe Upload Pipeline:** Private uploads require server-side authentication, strict MIME + magic-byte validation, file size caps, image re-encoding / EXIF stripping where applicable, and short-lived signed download URLs gated by record-level authorization.
 3. **Redacted Audit & Telemetry:** Structured logs must carry `X-Correlation-Id`, actor/service ID, action, and outcome while redacting tokens, secrets, passwords, and raw PII.
 4. **No Public Caching of Sensitive Data:** Endpoints returning authenticated or personal data must set `Cache-Control: private, no-store`.
+
+---
+
+## 6. Proposed Foundation Contract Amendment — Delegation `epoch`, Monotonic Revocation & Actor Semantics (`v1.1.0 — DRAFT — NOT OFFICIAL`)
+
+> **DRAFT STATUS — NOT OFFICIAL:** This section is a proposed amendment to `v1.0.0` (`Sections 1–5` above, preserved unchanged as the current `OFFICIAL — EFFECTIVE` baseline at `main` commit `c729d38e46c1383edaf7e5f6ad8ecc6dba0a8e7c`). It reconciles the normative Delegation JWT claim schema with Foundation runtime verification and documents fail-closed revocation and actor-separation invariants. **No automatic promotion:** ratification requires a separate explicit maintainer decision.
+
+### 6.1. Canonical Delegation JWT Header & Mandatory `epoch` Claim (`wb-delegation+jwt` — `DRAFT`)
+
+This amendment extends the Section 3.1 claim schema without altering the 9 baseline claims (`iss`, `aud`, `inst`, `caller_service`, `auth_ctx`, `sub`, `scope`, `iat`/`exp`, `jti`) by specifying explicit JOSE header invariants and elevating `epoch` to a mandatory claim:
+
+| Element | Location | Type | Required | Normative Rule & Verification Requirement |
+| :--- | :---: | :---: | :---: | :--- |
+| `alg` | Header | `"ES256"` | Yes | Strictly ES256 (ECDSA P-256 + SHA-256). Any other algorithm (including `HS256` or `none`) must fail closed (`401`). |
+| `typ` | Header | `"wb-delegation+jwt"` | Yes | Dedicated media type preventing cross-purpose token substitution with Broker assertions or Broker user proofs. |
+| `kid` | Header | `string` | Yes | Non-empty Core signing key identifier matching an `active` or unexpired `verify_only` public JWK published by Core (`GET /v1/public/jwks`). |
+| `epoch` | Payload | `integer >= 1` | Yes | Authoritative installation `revocation_epoch` read from Core Local Registry (`wb_local_installations.revocation_epoch`) at mint time. Missing, non-integer, or `< 1` values must fail closed (`401 INVALID_EPOCH`). |
+| `iat` / `exp` | Payload | `number` | Yes | Bounded short TTL (Foundation default `45s`, hard maximum `60s`; tolerated clock skew `<= 5s`). |
+
+#### Authoritative `minRevocationEpoch` Floor Semantics (App Worker Verification)
+1. Every App Worker using DB-independent delegation verification (`@webbios/sdk/server`) must configure a trusted `resolveMinRevocationEpoch` provider returning an integer `>= 1`.
+2. If the configured authoritative epoch source is missing, throws, or returns a non-integer / `< 1` value, verification must fail closed (`REVOCATION_EPOCH_UNAVAILABLE`) — never silently bypassing epoch checks.
+3. If `claims.epoch < minRevocationEpoch`, verification must fail closed (`401 STALE_EPOCH`).
+4. **Honest Scope of Floor Check:** Comparing `claims.epoch` against `minRevocationEpoch` enforces the configured authoritative floor for that Worker and does **not** claim instantaneous cross-isolate push propagation; in-flight revocation remains bounded by short token TTL (`<= 60s`), `kid` revocation, and epoch floor updates.
+
+### 6.2. Monotonic `revocation_epoch` Invariants (`OBS-02` — `DRAFT`)
+
+1. `revocation_epoch` starts at `1` and must strictly increase (`next_epoch > current_epoch`) on every revocation, disable, reinstall, or emergency invalidation event.
+2. Monotonicity must be enforced at **both** layers:
+   - **Application layer:** Guarded CAS updates (`UPDATE ... WHERE revocation_epoch < ?` / exact expected epoch precondition).
+   - **SQL/D1 layer:** Database triggers/constraints rejecting any `UPDATE` that decreases or resets `revocation_epoch` and rejecting destructive tombstone deletion that would allow stale epoch replay.
+
+### 6.3. Key Lifecycle & Broker Client Assertion Replay Boundary (`OBS-03` — `DRAFT`)
+
+1. **Core Signing Keys & Per-App Client Keys:** Key generation, rotation (`kid` overlap via bounded `verify_only` window), and emergency revocation must prevent private-key leakage; Core must cryptographically verify that runtime private signing material matches the D1 active public key before issuing delegation tokens.
+2. **Broker Client Assertion (`wb-broker-assertion+jwt`):** Calls from an App to Core Broker (`/v1/broker/*`) must present a dedicated ES256 assertion (`typ: "wb-broker-assertion+jwt"`, `aud: "wb-core-broker"`, `TTL <= 30s`, unique `jti`). Core Broker enforces atomic single-use `jti` replay protection (isolated per caller namespace) prior to any mutating side effect.
+
+### 6.4. Core HTTP Identity Actor Semantics (`sub` vs `authType` — `DRAFT`)
+
+1. Core HTTP authentication middleware populates the verified actor context with a canonical `sub` identifier and explicit `authType` discriminator:
+   - **Session JWT (`authType: "jwt"`):** `sub` is the authoritative `wb_users.id` verified against active `wb_users.status = 'active'` and non-revoked `wb_sessions`.
+   - **API Key (`authType: "api_key"`):** `sub` is the verified `wb_api_keys.id` with explicit least-privilege `scopes`.
+2. **Strict Separation Rule:**
+   - Core database columns and foreign keys referencing `wb_users.id` (such as `wb_audit_logs.user_id`, `wb_chatbot_profiles.created_by`, and `wb_chatbot_sessions.user_id`) must only accept `actor.sub` when `actor.authType === "jwt"`. For `authType === "api_key"`, `userId` must remain `null`/`undefined` so API key IDs are never conflated with user IDs or cause foreign-key violations.
+   - Rate limiting and telemetry keys must partition actor namespaces cleanly (e.g., `user_<sub_id>` for JWT users vs `api_key_<key_id>` for API keys, falling back to client IP only when unauthenticated).
+
+### 6.5. Non-Promotion & Ratification Boundary
+
+- `Sections 1–5` (`v1.0.0 — OFFICIAL — EFFECTIVE`) remain the sole effective normative specification until an explicit maintainer ratification approves promoting `Section 6` to `v1.1.0 — OFFICIAL — EFFECTIVE`.
+- This `DRAFT` amendment does **not** alter runtime code outside explicitly approved work packages and does **not** claim production readiness.
