@@ -1,220 +1,229 @@
 import { Hono } from 'hono';
-import { getDb } from '../../db';
-import { sql } from 'drizzle-orm';
 import { Env } from '../../bindings';
 import { authMiddleware } from '../../middlewares/auth';
 import { checkPermission } from '../../middlewares/rbac';
+import { createBodyLimitMiddleware } from '../../middlewares/body-limit';
+
+const MAX_INSTALL_BODY_BYTES = 8 * 1024; // 8 KiB
+const MAX_UPGRADE_DB_BODY_BYTES = 4 * 1024; // 4 KiB
+const MAX_UPDATE_JSON_DEPTH = 4;
+
+const ALLOWED_INSTALL_KEYS = new Set(['shopId', 'version', 'targetId', 'type', 'previousVersion']);
+const ALLOWED_UPDATE_TYPES = new Set(['core', 'app', 'theme']);
+const SAFE_IDENTIFIER_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/;
+const SAFE_VERSION_RE =
+  /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)(?:\.(0|[1-9]\d*))?(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+
+const SECURITY_HEADERS = {
+  'Content-Type': 'application/json; charset=utf-8',
+  'Cache-Control': 'private, no-store',
+  Pragma: 'no-cache',
+  'X-Content-Type-Options': 'nosniff',
+  'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'",
+} as const;
+
+function jsonResponse(status: 400 | 415 | 500 | 503, body: Record<string, unknown>): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: SECURITY_HEADERS,
+  });
+}
+
+function isJsonContentType(rawHeader: string | undefined): boolean {
+  if (!rawHeader) return false;
+  const mediaType = rawHeader.split(';')[0]?.trim().toLowerCase() ?? '';
+  return mediaType === 'application/json' || mediaType.endsWith('+json');
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
 
 const app = new Hono<{ Bindings: Env }>();
 
 app.use('*', authMiddleware, checkPermission('settings:edit'));
 
-import { wbSettings } from '@webbios/db/src/schema';
-import { eq } from 'drizzle-orm';
-
-app.post('/install', async (c) => {
-  try {
-    const body = await c.req.json();
-    const { shopId, version, targetId, type } = body;
-
-    if (!shopId || !version || !targetId || !type) {
-      return c.json({ success: false, error: 'Missing required fields' }, 400);
+/**
+ * POST /v1/admin/updates/install
+ *
+ * Security invariants (WP-P2-03):
+ * - Enforces authMiddleware + checkPermission('settings:edit') + bounded body/depth guard.
+ * - Automatic Cloudflare Vectorize provisioning and unauthenticated remote Platform Gateway
+ *   dispatch have been removed.
+ * - Fails closed with HTTP 503 (`CORE_UPDATE_DISPATCH_DEFERRED`) until a signed release
+ *   descriptor and operator-approved rollout workflow are explicitly authorized.
+ */
+app.post(
+  '/install',
+  createBodyLimitMiddleware({
+    maxBytes: MAX_INSTALL_BODY_BYTES,
+    mode: 'json',
+    maxJsonDepth: MAX_UPDATE_JSON_DEPTH,
+    requireNonEmptyJson: true,
+  }),
+  async (c) => {
+    if (!isJsonContentType(c.req.header('content-type'))) {
+      return jsonResponse(415, {
+        success: false,
+        error_code: 'UNSUPPORTED_MEDIA_TYPE',
+        error: 'Content-Type must be application/json',
+        message: 'Content-Type must be application/json',
+      });
     }
 
-    const db = getDb(c.env.DB);
-
-    // 1. Auto-create Vectorize index if needed
     try {
-      const accountIdRecord = await db.select().from(wbSettings).where(eq(wbSettings.key, 'cloudflare.accountId')).limit(1);
-      const apiTokenRecord = await db.select().from(wbSettings).where(eq(wbSettings.key, 'cloudflare.apiToken')).limit(1);
-
-      const accountId = accountIdRecord[0]?.value;
-      const apiToken = apiTokenRecord[0]?.value;
-
-      if (accountId && apiToken) {
-        console.log('[Update] Attempting to auto-create Vectorize index...');
-        const vectorizeUrl = `https://api.cloudflare.com/client/v4/accounts/${accountId}/vectorize/v2/indexes`;
-
-        const vectorizeRes = await fetch(vectorizeUrl, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Authorization': `Bearer ${apiToken}`
-          },
-          body: JSON.stringify({
-            name: 'webbios_rag_data_vectors',
-            config: {
-              dimensions: 768,
-              metric: 'cosine'
-            }
-          })
+      const body: unknown = await c.req.json();
+      if (!isPlainObject(body)) {
+        return jsonResponse(400, {
+          success: false,
+          error_code: 'INVALID_UPDATE_REQUEST',
+          error: 'Update request body must be a JSON object',
+          message: 'Update request body must be a JSON object',
         });
-
-        const data: any = await vectorizeRes.json();
-        if (vectorizeRes.ok && data.success) {
-          console.log('[Update] Successfully created Vectorize index.');
-        } else if (data.errors && data.errors[0]?.code === 10014) {
-          // Code 10014 usually means index already exists
-          console.log('[Update] Vectorize index already exists.');
-        } else {
-          console.warn('[Update] Failed to create Vectorize index, but continuing update:', data.errors);
-        }
-      } else {
-        console.warn('[Update] Missing Cloudflare credentials. Skipping Vectorize auto-creation.');
       }
-    } catch (vectorizeErr) {
-      console.error('[Update] Error during Vectorize auto-creation (ignored):', vectorizeErr);
+
+      for (const key of Object.keys(body)) {
+        if (!ALLOWED_INSTALL_KEYS.has(key)) {
+          return jsonResponse(400, {
+            success: false,
+            error_code: 'UNKNOWN_FIELDS',
+            error: 'Update request contains unsupported fields',
+            message: 'Update request contains unsupported fields',
+          });
+        }
+      }
+
+      const shopId = typeof body.shopId === 'string' ? body.shopId.trim() : '';
+      const targetId = typeof body.targetId === 'string' ? body.targetId.trim() : '';
+      const version = typeof body.version === 'string' ? body.version.trim() : '';
+      const type = typeof body.type === 'string' ? body.type.trim().toLowerCase() : '';
+      const rawPrev = body.previousVersion;
+
+      if (!SAFE_IDENTIFIER_RE.test(shopId)) {
+        return jsonResponse(400, {
+          success: false,
+          error_code: 'INVALID_UPDATE_REQUEST',
+          error: 'Missing or invalid shopId',
+          message: 'Missing or invalid shopId',
+        });
+      }
+      if (!SAFE_IDENTIFIER_RE.test(targetId)) {
+        return jsonResponse(400, {
+          success: false,
+          error_code: 'INVALID_UPDATE_REQUEST',
+          error: 'Missing or invalid targetId',
+          message: 'Missing or invalid targetId',
+        });
+      }
+      if (!version || version.length > 64 || !SAFE_VERSION_RE.test(version)) {
+        return jsonResponse(400, {
+          success: false,
+          error_code: 'INVALID_UPDATE_REQUEST',
+          error: 'Missing or invalid version',
+          message: 'Missing or invalid version',
+        });
+      }
+      if (!ALLOWED_UPDATE_TYPES.has(type)) {
+        return jsonResponse(400, {
+          success: false,
+          error_code: 'INVALID_UPDATE_REQUEST',
+          error: 'Invalid update type (allowed: core, app, theme)',
+          message: 'Invalid update type (allowed: core, app, theme)',
+        });
+      }
+      if (rawPrev !== undefined && rawPrev !== '') {
+        if (
+          typeof rawPrev !== 'string' ||
+          rawPrev.trim().length > 64 ||
+          !SAFE_VERSION_RE.test(rawPrev.trim())
+        ) {
+          return jsonResponse(400, {
+            success: false,
+            error_code: 'INVALID_UPDATE_REQUEST',
+            error: 'Invalid previousVersion format',
+            message: 'Invalid previousVersion format',
+          });
+        }
+      }
+
+      const msg =
+        'Core update dispatch is deferred and unavailable until a signed release and operator-approved rollout workflow are authorized.';
+      return jsonResponse(503, {
+        success: false,
+        deferred: true,
+        error_code: 'CORE_UPDATE_DISPATCH_DEFERRED',
+        error: msg,
+        message: msg,
+      });
+    } catch {
+      return jsonResponse(400, {
+        success: false,
+        error_code: 'INVALID_JSON_BODY',
+        error: 'Malformed JSON request body',
+        message: 'Malformed JSON request body',
+      });
     }
+  }
+);
 
-    // 2. Gọi sang Platform Gateway để kích hoạt GitHub Actions
-    // Platform Gateway sẽ tự động lấy thông tin credentials từ môi trường
-    const platformUrl = `https://platform.webbios.dev/api/v1/platform/shops/${shopId}/push-update`;
+/**
+ * POST /v1/admin/updates/upgrade-db
+ *
+ * Security invariants (WP-P2-03):
+ * - HTTP-triggered DDL/DML migrations and vertical/CRM table or seed creation have been removed.
+ * - Fails closed with HTTP 503 (`HTTP_SCHEMA_UPGRADE_DISABLED`) with zero database writes while
+ *   preserving all existing tables, rows, and versioned migration files.
+ */
+app.post(
+  '/upgrade-db',
+  createBodyLimitMiddleware({
+    maxBytes: MAX_UPGRADE_DB_BODY_BYTES,
+    mode: 'json',
+    maxJsonDepth: MAX_UPDATE_JSON_DEPTH,
+    requireNonEmptyJson: false,
+  }),
+  async (c) => {
+    try {
+      const rawText = await c.req.text();
+      if (rawText.trim().length > 0) {
+        if (!isJsonContentType(c.req.header('content-type'))) {
+          return jsonResponse(415, {
+            success: false,
+            error_code: 'UNSUPPORTED_MEDIA_TYPE',
+            error: 'Content-Type must be application/json',
+            message: 'Content-Type must be application/json',
+          });
+        }
+        const parsed: unknown = JSON.parse(rawText);
+        if (!isPlainObject(parsed) || Object.keys(parsed).length > 0) {
+          return jsonResponse(400, {
+            success: false,
+            error_code: 'INVALID_UPGRADE_REQUEST',
+            error: 'Upgrade request does not accept payload parameters',
+            message: 'Upgrade request does not accept payload parameters',
+          });
+        }
+      }
 
-    const platformRes = await fetch(platformUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({ type, targetId, version })
-    });
-
-    if (!platformRes.ok) {
-      const errText = await platformRes.text();
-      throw new Error(`Platform Gateway Error: ${errText}`);
+      const msg =
+        'HTTP-triggered database schema upgrades are disabled. Apply versioned migrations via approved operator workflows.';
+      return jsonResponse(503, {
+        success: false,
+        deferred: true,
+        dataPreserved: true,
+        error_code: 'HTTP_SCHEMA_UPGRADE_DISABLED',
+        error: msg,
+        message: msg,
+      });
+    } catch {
+      return jsonResponse(400, {
+        success: false,
+        error_code: 'INVALID_JSON_BODY',
+        error: 'Malformed JSON request body',
+        message: 'Malformed JSON request body',
+      });
     }
-
-    const platformData: any = await platformRes.json();
-
-    return c.json({
-      success: true,
-      message: 'Update job queued successfully. It will take a few minutes to complete.',
-      jobId: platformData.jobId
-    });
-
-  } catch (err: any) {
-    console.error('Update install error:', err);
-    return c.json({ success: false, error: err.message }, 500);
   }
-});
-
-// API for control plane to trigger automatic D1 Database schema updates for instances
-app.post('/upgrade-db', async (c) => {
-  try {
-    const db = getDb(c.env.DB);
-
-    // Upgrade for Webhooks (v1.0.26)
-    await db.run(sql`
-      CREATE TABLE IF NOT EXISTS \`wb_webhooks\` (
-        \`id\` text PRIMARY KEY NOT NULL,
-        \`name\` text NOT NULL,
-        \`url\` text NOT NULL,
-        \`events\` text DEFAULT '[]' NOT NULL,
-        \`secret\` text,
-        \`status\` text DEFAULT 'active' NOT NULL,
-        \`created_at\` text DEFAULT (datetime('now')) NOT NULL,
-        \`updated_at\` text DEFAULT (datetime('now')) NOT NULL
-      );
-    `);
-
-    await db.run(sql`
-      CREATE INDEX IF NOT EXISTS \`idx_wb_webhooks_status\` ON \`wb_webhooks\` (\`status\`);
-    `);
-
-    // Update Settings Menu (v1.0.26 / 1.0.27)
-    // Change old Settings menu to parent menu (empty path)
-    await db.run(sql`
-      UPDATE \`wb_menus\` 
-      SET path = '' 
-      WHERE label = 'Cài đặt' AND is_system = 1 AND path = '/settings';
-    `);
-
-    // Add child menus (use INSERT OR IGNORE to prevent errors on multiple runs)
-    await db.run(sql`
-      INSERT OR IGNORE INTO \`wb_menus\` (id, parent_id, label, icon, path, permission_slug, app_slug, position, is_system, translations)
-      SELECT 
-        'menu_sys_settings', id, 'Hệ thống', NULL, '/settings', 'settings:view', NULL, 1, 1, '{"vi":"Hệ thống","en":"System"}'
-      FROM \`wb_menus\` WHERE label = 'Cài đặt' AND is_system = 1;
-    `);
-
-    await db.run(sql`
-      INSERT OR IGNORE INTO \`wb_menus\` (id, parent_id, label, icon, path, permission_slug, app_slug, position, is_system, translations)
-      SELECT 
-        'menu_sys_domains', id, 'Tên miền', NULL, '/settings/domains', 'settings:view', NULL, 2, 1, '{"vi":"Tên miền","en":"Domains"}'
-      FROM \`wb_menus\` WHERE label = 'Cài đặt' AND is_system = 1;
-    `);
-
-    await db.run(sql`
-      INSERT OR IGNORE INTO \`wb_menus\` (id, parent_id, label, icon, path, permission_slug, app_slug, position, is_system, translations)
-      SELECT 
-        'menu_sys_webhooks', id, 'Webhooks', NULL, '/settings/webhooks', 'settings:view', NULL, 3, 1, '{"vi":"Webhooks","en":"Webhooks"}'
-      FROM \`wb_menus\` WHERE label = 'Cài đặt' AND is_system = 1;
-    `);
-
-    // Upgrade for CRM Tables (shops, order sources, payment methods)
-    await db.run(sql`
-      CREATE TABLE IF NOT EXISTS \`crm_shops\` (
-        \`id\` text PRIMARY KEY NOT NULL,
-        \`name\` text NOT NULL,
-        \`slug\` text,
-        \`website\` text,
-        \`status\` text DEFAULT 'active',
-        \`created_at\` text DEFAULT (datetime('now'))
-      );
-    `);
-
-    await db.run(sql`
-      CREATE TABLE IF NOT EXISTS \`crm_order_sources\` (
-        \`id\` text PRIMARY KEY NOT NULL,
-        \`name\` text NOT NULL,
-        \`code\` text NOT NULL UNIQUE,
-        \`status\` text DEFAULT 'active',
-        \`created_at\` text DEFAULT (datetime('now'))
-      );
-    `);
-
-    await db.run(sql`
-      CREATE TABLE IF NOT EXISTS \`crm_payment_methods\` (
-        \`id\` text PRIMARY KEY NOT NULL,
-        \`name\` text NOT NULL,
-        \`code\` text NOT NULL UNIQUE,
-        \`description\` text,
-        \`status\` text DEFAULT 'active',
-        \`created_at\` text DEFAULT (datetime('now'))
-      );
-    `);
-
-    // Seed default rows into D1 if empty
-    await db.run(sql`
-      INSERT OR IGNORE INTO \`crm_shops\` (id, name, slug, website) VALUES
-      ('shop_0', 'Gian hàng mặc định', 'default', 'default');
-    `);
-
-    await db.run(sql`
-      INSERT OR IGNORE INTO \`crm_order_sources\` (id, name, code) VALUES
-      ('src_1', 'Website', 'website'),
-      ('src_2', 'Facebook', 'facebook'),
-      ('src_3', 'Instagram', 'instagram'),
-      ('src_4', 'Telegram', 'telegram'),
-      ('src_5', 'TikTok', 'tiktok'),
-      ('src_6', 'Shopee', 'shopee'),
-      ('src_7', 'Lazada', 'lazada'),
-      ('src_8', 'Zalo', 'zalo'),
-      ('src_9', 'Khác', 'other');
-    `);
-
-    await db.run(sql`
-      INSERT OR IGNORE INTO \`crm_payment_methods\` (id, name, code) VALUES
-      ('pm_1', 'Thanh toán khi nhận hàng (COD)', 'cod'),
-      ('pm_2', 'Chuyển khoản ngân hàng', 'bank_transfer'),
-      ('pm_3', 'Tiền mặt', 'cash'),
-      ('pm_4', 'Quẹt thẻ POS', 'card_pos'),
-      ('pm_5', 'Ví điện tử Momo / VNPay', 'e_wallet');
-    `);
-
-    return c.json({ success: true, message: 'Database schema upgraded successfully' });
-  } catch (err: any) {
-    return c.json({ success: false, error: err.message }, 500);
-  }
-});
+);
 
 export default app;

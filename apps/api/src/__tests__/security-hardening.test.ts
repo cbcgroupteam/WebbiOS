@@ -550,13 +550,22 @@ test('Regression: login/refresh fail-closed without JWT_SECRET & work with valid
   assert.equal(resWikiResolve.status, 200)
 })
 
-test('R2-B SQL & anti-recreation: updates.ts SQL has no trailing comma; wrangler.toml & deploy scripts fail closed', async () => {
+test('R2-B / R16 Core Update safety & anti-recreation: updates.ts removes CRM DDL/seeds & auto-Vectorize; wrangler.toml & deploy scripts fail closed', async () => {
   const { readFileSync } = await import('node:fs')
   const { resolve } = await import('node:path')
 
   const updatesSrc = readFileSync(resolve('apps/api/src/routes/admin/updates.ts'), 'utf8')
-  assert.equal(updatesSrc.includes("('shop_0', 'Gian hàng mặc định', 'default', 'default'),"), false)
-  assert.equal(updatesSrc.includes("('shop_0', 'Gian hàng mặc định', 'default', 'default');"), true)
+  assert.equal(updatesSrc.includes('crm_shops'), false)
+  assert.equal(updatesSrc.includes('crm_order_sources'), false)
+  assert.equal(updatesSrc.includes('crm_payment_methods'), false)
+  assert.equal(updatesSrc.includes('Gian hàng mặc định'), false)
+  assert.equal(updatesSrc.includes('CREATE TABLE'), false)
+  assert.equal(updatesSrc.includes('INSERT OR IGNORE'), false)
+  assert.equal(updatesSrc.includes('vectorize/v2/indexes'), false)
+  assert.equal(updatesSrc.includes('webbios_rag_data_vectors'), false)
+  assert.equal(updatesSrc.includes('platform.webbios.dev'), false)
+  assert.ok(updatesSrc.includes('CORE_UPDATE_DISPATCH_DEFERRED'))
+  assert.ok(updatesSrc.includes('HTTP_SCHEMA_UPGRADE_DISABLED'))
 
   const wranglerSrc = readFileSync(resolve('apps/api/wrangler.toml'), 'utf8')
   assert.equal(wranglerSrc.includes('name = "webbios-api"'), false)
