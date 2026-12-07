@@ -1,8 +1,7 @@
 # WebbiOS App Manifest, Dependency & Service Contract Specification
 
-> **STATUS: `v1.0.0 — OFFICIAL — EFFECTIVE` (`Sections 1–6`, Effective `05/12/2026`, preserved at `main` commit `c729d38e46c1383edaf7e5f6ad8ecc6dba0a8e7c`)**
-> **DRAFT AMENDMENT NOTICE (`Section 7 — v2.0.0 DRAFT — NOT OFFICIAL`):** `Section 7` below consolidates the proposed breaking Foundation Contract amendment covering **Source Manifest Schema `v2.0.0`**, **Broker User Proof (`wb-broker-user-proof+jwt`)**, and **App-Declared Audit Events (`POST /v1/broker/core/audit/events`)**. `Section 7` remains **`DRAFT — NOT OFFICIAL`** and requires separate explicit maintainer ratification; `Sections 1–6` remain the current `OFFICIAL — EFFECTIVE` baseline.
-> Technical specification **`v1.0.0`** — officially effective Target Architecture specification. Not yet implemented in `@webbios/api`, `@webbios/cli`, or `@webbios/sdk`. Always distinguish **As-Built** behavior from **Target** contracts.
+> **CURRENT EFFECTIVE BASELINE: `v1.0.0 — OFFICIAL — EFFECTIVE` (`Sections 1–6`, Effective `05/12/2026`, historical baseline commits `f6e87a5ff318e98adc673ee534510a2f3bb41325` and `c729d38e46c1383edaf7e5f6ad8ecc6dba0a8e7c`)**
+> **RATIFICATION CANDIDATE NOTICE (`Section 7 — v2.0.0 RATIFICATION CANDIDATE — DRAFT — NOT OFFICIAL / NOT EFFECTIVE`):** `Section 7` below is prepared as the **`v2.0.0` Ratification Candidate** consolidating **Source Manifest Schema `v2.0.0`**, **Broker User Proof (`wb-broker-user-proof+jwt`)**, and **App-Declared Audit Events (`POST /v1/broker/core/audit/events`)**. **`Section 7` is NOT yet effective and NOT promoted to `OFFICIAL`**; `Sections 1–6` (`v1.0.0 — OFFICIAL — EFFECTIVE`) remain the current effective baseline until a separate explicit maintainer ratification decision. Always distinguish **As-Built** local Core/SDK/Platform code from **Target / Deferred** runtime capabilities (live DEV verification, MFE runtime federation, stable channel promotion/downgrade, and `/v1/broker/core/me` remain deferred/not verified).
 
 ---
 
@@ -150,13 +149,29 @@ Before any package is accepted into a release registry or installation plan, val
 
 ---
 
-## 7. Proposed Breaking Contract Amendment — Source Manifest Schema `v2.0.0` (`DRAFT — NOT OFFICIAL`)
+## 7. Ratification Candidate — Source Manifest Schema `v2.0.0`, Broker User Proof & App Audit Events (`v2.0.0 — RATIFICATION CANDIDATE — DRAFT — NOT EFFECTIVE`)
 
-> **DRAFT STATUS — NOT OFFICIAL:** This section specifies **Proposed Source Manifest Schema `v2.0.0` (`DRAFT`)** for Generic App Gateway (`WP-P2-02A`). It is a **breaking contract** (NOT a backward-compatible patch to `v1.0.0`) and is **not yet ratified as `OFFICIAL`**.
-> - **`v1.0.0` (`Sections 1–6` above) remains the current `OFFICIAL — EFFECTIVE` specification** for historical/pre-gateway baseline artifacts.
+> **RATIFICATION CANDIDATE — DRAFT — NOT EFFECTIVE:** This section is the consolidated **`v2.0.0` Ratification Candidate** for Generic App Gateway and Core Broker. It is a **breaking contract** relative to `v1.0.0` (NOT a backward-compatible patch) and is **not yet ratified or effective as `OFFICIAL`**.
+> - **`v1.0.0` (`Sections 1–6` above) remains the current `OFFICIAL — EFFECTIVE` specification** (historically retrievable at `main` commits `f6e87a5ff318e98adc673ee534510a2f3bb41325` and `c729d38e46c1383edaf7e5f6ad8ecc6dba0a8e7c`).
 > - **No Implicit Migration or Scope Inference:** Core and validators must **never** auto-convert `v1.0.0` manifests to `v2.0.0`, must **never** infer missing route scopes, and must **never** mutate already-signed Release Descriptors or legacy records.
-> - **Gateway v2 Eligibility (Fail-Closed):** Installations carrying `schemaVersion: "1.0.0"` or any unknown `schemaVersion` are **ineligible for Generic Gateway v2** and **fail closed** at the Generic Gateway boundary. Legacy routes outside Generic Gateway (`/v1/admin/crm/*`, `/v1/public/wiki-*`, `/v1/public/settings`, `/v1/admin/*`) remain unaffected.
-> - **Adjacent Contracts:** Layer 2A Signed Release Descriptor (`wb-release-descriptor+jwt`, `schemaVersion: "1.0.0"`) remains `OFFICIAL — EFFECTIVE` unchanged. Canonical Foundation Delegation JWT (`wb-delegation+jwt` — `iss`, `aud`, `inst`, `caller_service`, `auth_ctx`, `sub`, `scope`, `epoch`, `iat`, `exp`, `jti`) is reconciled with the mandatory `epoch` claim in [`AUTH_RBAC_AND_DATA_ISOLATION.md`](AUTH_RBAC_AND_DATA_ISOLATION.md) Section 6 (`v1.1.0 — DRAFT — NOT OFFICIAL`).
+> - **Gateway v2 Eligibility (Fail-Closed):** Installations carrying `schemaVersion: "1.0.0"` or any unknown `schemaVersion` are **ineligible for Generic Gateway v2** and **fail closed** at the Generic Gateway boundary (`apps/api/src/routes/gateway.ts`). Legacy routes outside Generic Gateway (`/v1/admin/crm/*`, `/v1/public/wiki-*`, `/v1/public/settings`, `/v1/admin/*`) remain unaffected.
+> - **Adjacent Contracts:** Layer 2A Signed Release Descriptor (`wb-release-descriptor+jwt`, `schemaVersion: "1.0.0"`) remains `OFFICIAL — EFFECTIVE` unchanged. Canonical Foundation Delegation JWT (`wb-delegation+jwt` — `TTL <= 60s`, `clock skew <= 5s`, mandatory `epoch`), Broker Client Assertion (`wb-broker-assertion+jwt`, `TTL <= 30s`), and Core actor semantics are reconciled in [`AUTH_RBAC_AND_DATA_ISOLATION.md`](AUTH_RBAC_AND_DATA_ISOLATION.md) Section 6 (`v1.1.0 — RATIFICATION CANDIDATE — DRAFT — NOT EFFECTIVE`).
+
+### 7.0. Top-Level `AppManifestV2` Normative Field Checklist (`As-Built` in `manifest-validator.ts`)
+
+Every `app.manifest.json` claiming `schemaVersion: "2.0.0"` must pass fail-closed structural validation (`apps/api/src/foundation/manifest-validator.ts:validateAppManifestV2`), rejecting any forbidden secret, shell-hook, or infrastructure-ID field:
+
+| Top-Level Group | Normative Requirement (`As-Built` Verified) |
+| :--- | :--- |
+| `schemaVersion` | Exact string `"2.0.0"` (`"1.0.0"` or unknown fails closed for Gateway v2). |
+| `identity` | Required `slug` (`^[a-z][a-z0-9-]{1,31}$`, never in reserved set `{core, system, admin, public, broker, gateway}`), non-empty `name`, valid SemVer 2.0.0 `version`, non-empty `publisher` and `license`. |
+| `compatibility` | Required `minInfraProfile` (`"free" \| "standard" \| "scale"`) and explicit SemVer ranges for `core`, `sdk`, and `ui`. |
+| `dependencies` | Required arrays `required[]` and `optional[]`; each entry declares valid `slug` (`"core"` or non-reserved slug), `contractId`, `versionRange`, and optional non-empty non-wildcard `serviceScopes[]` namespaced under `<dep.slug>.`. |
+| `permissions` | Required array of unique, non-wildcard scope objects (`slug` matching `^[a-z][a-z0-9-]{1,31}\.[a-z0-9._-]{1,96}$` under `<identity.slug>.`). |
+| `capabilities` & `menus` | Required arrays; calling Core Broker requires `"inter-app.broker"` in `capabilities`. |
+| `resources` & `migrations` | Required `resources` object; `migrations` must declare `engine: "d1-sqlite"` and `ordered[]` array. |
+| `lifecycle` | Required `disablePolicy: "block-traffic"`, `uninstallDataPolicy: "retain"`, and `readinessPath` starting with `"/"`. |
+| `backend` *(when present)* | Required `workerEntry`, non-empty `transportCapabilities` subset of `{"https-custom-domain", "service-binding", "wfp-dispatch"}`, `readinessPath` starting with `"/"`, and strict `routes` object (`ManifestRoutesAllowlistV2` below). |
 
 ### 7.1. Normative Route Policy Schema (`backend.routes` & `routes_allowlist_json`)
 
@@ -325,4 +340,9 @@ interface ManifestDependencyV2 {
 | **Core Broker** (`/v1/broker/apps/:targetSlug/*`, `/v1/broker/core/audit/events`) | Verifies `OFFICIAL` `wb-broker-assertion+jwt` (`TTL ≤ 30s`) & `DRAFT` `wb-broker-user-proof+jwt` (`F-R9-01`/`F-R9-02`); enforces `DRAFT` App Audit Events (`F-R9-03`) | Disjoint route namespace from Gateway, Admin, and Public routes. Never falls back from invalid user proof to `service_only`; `/v1/broker/core/me` and `/v1/broker/core/users/:id` remain deferred. |
 | **Media Security & Shared Body Guard** (`/v1/public/:folder/:file`, `/v1/admin/media/*`, `body-limit.ts`) | Operates on Core D1 (`wb_media.visibility` deny-by-default `'private'`) + Shared Body Guard (`readBoundedStreamBytes`, JSON depth guard) | Enforces `visibility === 'public'` AND explicit public asset policy (`no-store` / `private, no-store`); does **not** alter App Manifest, Delegation JWT, Broker Assertion, or Release Descriptor contracts. |
 | **Minimal Theme Manager** (`/v1/admin/themes/*`, `wb_themes`, migration `0019`) | Inventory-only Core Admin API (`apps:view` / `apps:manage`); reuses `OFFICIAL` Layer 2A `wb-release-descriptor+jwt` (`schemaVersion: "1.0.0"`, `artifactType: "theme"`) unchanged | Themes are independent frontends and are **not** governed by App Manifest `v2.0.0` (a dedicated `theme.descriptor.json` remains separate). Server-trusted publisher public keys only; caller-supplied `deploymentRef` and `mappedDomain` remain unverified inventory metadata (`deploymentVerification: "NOT_VERIFIED"`, zero arbitrary fetch/deploy/DNS routing). |
-| **DB-Independent SDK Middleware vs Legacy Auth (`@webbios/sdk`)** | `@webbios/sdk/server` implements ES256 `verifyDelegationJwt()` (with `epoch` floor) & `requireDelegationScope()`; legacy `auth.ts` remains HS256 without stateful session revocation | New Apps must use DB-independent ES256 delegation middleware reconciled with [`AUTH_RBAC_AND_DATA_ISOLATION.md`](AUTH_RBAC_AND_DATA_ISOLATION.md) Section 6 (`DRAFT`); legacy HS256 middleware remains isolated for backward compatibility only and is not authorized for new Apps. |
+| **DB-Independent SDK Middleware vs Legacy Auth (`@webbios/sdk`)** | `@webbios/sdk/server` implements ES256 `verifyDelegationJwt()` (with `epoch` floor & `TTL <= 60s`) & `requireDelegationScope()`; legacy `auth.ts` remains HS256 without stateful session revocation | New Apps must use DB-independent ES256 delegation middleware reconciled with [`AUTH_RBAC_AND_DATA_ISOLATION.md`](AUTH_RBAC_AND_DATA_ISOLATION.md) Section 6 (`v1.1.0 — RATIFICATION CANDIDATE — DRAFT`); legacy HS256 middleware remains isolated for backward compatibility only and is not authorized for new Apps. |
+
+### 7.6. Ratification Boundary & Historical Retrieval
+
+- **Current Effective Specification:** `Sections 1–6` (`v1.0.0 — OFFICIAL — EFFECTIVE`, `05/12/2026`; historical commits `f6e87a5ff318e98adc673ee534510a2f3bb41325` and `c729d38e46c1383edaf7e5f6ad8ecc6dba0a8e7c`) remain the sole effective specification until an explicit maintainer ratification approves promoting `Section 7` to **`v2.0.0 — OFFICIAL — EFFECTIVE`**.
+- **Deferred / Not Verified Boundaries:** Ratifying `Section 7` does **not** unblock MFE runtime federation, does **not** enable `stable` channel promotion or self-approved downgrades, does **not** add `/v1/broker/core/me` or `/v1/broker/core/users/:id`, and does **not** claim live DEV or production readiness.
