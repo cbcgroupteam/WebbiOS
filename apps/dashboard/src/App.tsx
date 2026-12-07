@@ -5,6 +5,7 @@ import ForgotPassword from './pages/ForgotPassword';
 import Dashboard from './pages/Dashboard';
 import ProductsPage from './pages/products/ProductsPage';
 import { webbios, resolveApiUrl } from './api';
+import { resolveSafeMediaUrl } from './utils/security';
 import i18n from './i18n';
 import { DashboardLayout } from './layouts/DashboardLayout';
 import { Loading, ToastProvider, ThemeProvider } from '@webbios/ui';
@@ -67,6 +68,11 @@ import { NotificationsPage } from './pages/notifications/NotificationsPage';
 import ThemesPage from './pages/themes/ThemesPage';
 import ThemeBuilderPage from './pages/themes/ThemeBuilderPage';
 
+/**
+ * UI route visibility guard ONLY.
+ * Server-side Core API `authMiddleware` + `checkPermission` remain the sole authoritative
+ * authorization enforcement boundary.
+ */
 export function hasRouteAccess(
   user: { role?: string | null } | null,
   permissions: string[],
@@ -132,7 +138,14 @@ const FullScreenProtectedRoute = ({ children, requiredPermission }: { children: 
   }
 
   if (!hasRouteAccess(user, permissions, requiredPermission)) {
-    return <Navigate to="/" replace />;
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-gray-50 dark:bg-slate-900 p-8 text-center">
+        <div>
+          <h2 className="text-xl font-semibold text-gray-900 dark:text-white mb-2">403 — Access Denied</h2>
+          <p className="text-sm text-gray-500 dark:text-slate-400">You do not have permission to access this section.</p>
+        </div>
+      </div>
+    );
   }
 
   return <>{children}</>;
@@ -199,15 +212,17 @@ function App() {
           // Set document title and favicon
           if (settingsData['site.name']) document.title = settingsData['site.name'];
           if (settingsData['site.favicon']) {
-            let link = document.querySelector("link[rel~='icon']") as HTMLLinkElement;
-            if (!link) {
-              link = document.createElement('link');
-              link.rel = 'icon';
-              document.getElementsByTagName('head')[0].appendChild(link);
-            }
             const cdnUrl = settingsData['system.cdn_url'] || 'https://cdn.webbios.dev';
-            const faviconUrl = settingsData['site.favicon'];
-            link.href = `${cdnUrl.replace(/\/$/, '')}${faviconUrl.startsWith('/') ? '' : '/'}${faviconUrl}`;
+            const safeFaviconUrl = resolveSafeMediaUrl(cdnUrl, settingsData['site.favicon']);
+            if (safeFaviconUrl) {
+              let link = document.querySelector("link[rel~='icon']") as HTMLLinkElement;
+              if (!link) {
+                link = document.createElement('link');
+                link.rel = 'icon';
+                document.getElementsByTagName('head')[0].appendChild(link);
+              }
+              link.href = safeFaviconUrl;
+            }
           }
 
           if (settingsData['site.language']) {
@@ -337,7 +352,7 @@ function App() {
           <Route 
             path="/settings/security" 
             element={
-              <ProtectedRoute>
+              <ProtectedRoute requiredPermission="settings:view">
                 <div className="p-6">Security Settings Placeholder</div>
               </ProtectedRoute>
             } 
@@ -437,8 +452,8 @@ function App() {
           <Route path="/api-keys" element={<ProtectedRoute requiredPermission="api_keys:view"><ApiKeysPage /></ProtectedRoute>} />
           <Route path="/account" element={<ProtectedRoute><AccountPage /></ProtectedRoute>} />
           <Route path="/notifications" element={<ProtectedRoute><NotificationsPage /></ProtectedRoute>} />
-          <Route path="/themes" element={<ProtectedRoute requiredPermission="settings:view"><ThemesPage /></ProtectedRoute>} />
-          <Route path="/themes/:themeId/builder" element={<FullScreenProtectedRoute requiredPermission="settings:edit"><ThemeBuilderPage /></FullScreenProtectedRoute>} />
+          <Route path="/themes" element={<ProtectedRoute requiredPermission="apps:view"><ThemesPage /></ProtectedRoute>} />
+          <Route path="/themes/:themeId/builder" element={<FullScreenProtectedRoute requiredPermission="apps:manage"><ThemeBuilderPage /></FullScreenProtectedRoute>} />
 
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>

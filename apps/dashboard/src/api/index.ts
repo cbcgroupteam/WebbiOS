@@ -22,6 +22,19 @@ export const resolveApiUrl = () => {
   return `${window.location.origin}/v1/admin`;
 };
 
+/**
+ * Additive helper resolving the Core API `/v1` Gateway base URL (`/v1/apps/:slug/*`)
+ * derived from `resolveApiUrl()`. Does not modify `/v1/admin/*` behavior and does not
+ * promote any DRAFT contract.
+ */
+export const resolveGatewayBaseUrl = (): string => {
+  const adminUrl = String(resolveApiUrl() || '').replace(/\/+$/, '');
+  if (adminUrl.endsWith('/v1/admin')) {
+    return adminUrl.slice(0, -'/admin'.length);
+  }
+  return adminUrl;
+};
+
 export const webbios = new WebbiSDK({
-  endpoint: resolveApiUrl()
+  endpoint: resolveApiUrl(),
 });

@@ -3,6 +3,7 @@ import { useNavigate, Link, useLocation } from 'react-router-dom';
 import { useAuth } from '../App';
 import { Button, Input, Checkbox } from '@webbios/ui';
 import { webbios } from '../api';
+import { sanitizeInternalRedirectPath } from '../utils/security';
 import { Shield, Zap, Layers } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
@@ -30,10 +31,11 @@ export default function Login() {
       // login(newToken, newRefreshToken, rememberMe)
       login(data.accessToken, data.refreshToken, rememberMe);
       
-      const from = location.state?.from?.pathname 
-        ? location.state.from.pathname + (location.state.from.search || '')
+      const rawFrom = location.state?.from?.pathname
+        ? `${location.state.from.pathname}${location.state.from.search || ''}`
         : '/';
-      navigate(from);
+      const safeFrom = sanitizeInternalRedirectPath(rawFrom, '/');
+      navigate(safeFrom, { replace: true });
     } catch (err: any) {
       setError(err.message || t('login.failed', 'Login failed. Please check your credentials and try again.'));
     } finally {

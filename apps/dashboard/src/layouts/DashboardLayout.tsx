@@ -12,6 +12,7 @@ import { useUpdateChecker } from '../hooks/useUpdateChecker';
 import { CommandPalette } from '../components/CommandPalette';
 import { InternalChatWidget } from '../components/InternalChatWidget';
 import { SupportDrawer } from '../components/SupportDrawer';
+import { buildSafeSupportUrl, resolveSafeMediaUrl } from '../utils/security';
 
 interface LayoutProps {
   children: ReactNode;
@@ -57,12 +58,13 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
   const [displayTimezone, setDisplayTimezone] = useState(localStorage.getItem('displayTimezone') || 'Local');
   const [activeLanguages, setActiveLanguages] = useState<any[]>([
     { code: 'vi', name: 'Tiếng Việt' },
-    { code: 'vi', name: 'Tiếng Việt' },
     { code: 'en', name: 'English' }
   ]);
   const publicSettings = useContext(PublicSettingsContext);
   const siteName = publicSettings?.['site.name'] || 'WebbiOS';
-  const siteLogo = publicSettings?.['site.logo'] ? `${cdnUrl.replace(/\/$/, '')}${publicSettings['site.logo'].startsWith('/') ? '' : '/'}${publicSettings['site.logo']}` : '/favicon.svg';
+  const siteLogo =
+    (publicSettings?.['site.logo'] ? resolveSafeMediaUrl(cdnUrl, publicSettings['site.logo']) : null) ||
+    '/favicon.svg';
 
   const searchParams = new URLSearchParams(location.search);
   const isHiddenHeader = searchParams.get('hideHeader') === 'true';
@@ -114,10 +116,15 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
     const handleOpenSupport = (e: Event) => {
       const customEvent = e as CustomEvent;
       if (customEvent.detail?.url) {
-        setSupportUrl(customEvent.detail.url);
+        const checked = buildSafeSupportUrl({ url: String(customEvent.detail.url), lang: i18n.language });
+        if (checked.ok) {
+          setSupportUrl(checked.resolvedUrl);
+        } else {
+          setSupportUrl('https://wiki.webbios.dev');
+        }
       }
       if (customEvent.detail?.docId) {
-        setSupportDocId(customEvent.detail.docId);
+        setSupportDocId(String(customEvent.detail.docId));
       } else {
         setSupportDocId(undefined); // Reset if not provided
       }
@@ -125,7 +132,7 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
     };
     window.addEventListener('webbios:open-support', handleOpenSupport);
     return () => window.removeEventListener('webbios:open-support', handleOpenSupport);
-  }, []);
+  }, [i18n.language]);
 
   const [expandedMenus, setExpandedMenus] = useState<Record<string, boolean>>({
     'investigate': true,
