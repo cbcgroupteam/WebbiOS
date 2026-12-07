@@ -1,0 +1,62 @@
+# Changelog
+
+All notable changes to **WebbiOS Core** (`cbcgroupteam/WebbiOS`) are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and WebbiOS packages follow [Semantic Versioning 2.0.0](https://semver.org/) with an **RC-first** (`-rc.N`) release preparation model.
+
+---
+
+## [2.1.0-rc.1] — 2026-12-07 (Release Candidate Preparation — Not Published / Not Stable)
+
+> **RC-First & Scope Disclosure:** `2.1.0-rc.1` is a **Release Candidate preparation** baseline for WebbiOS Core and `@webbios/sdk@2.0.0-rc.1`. It does **not** promote to a `stable` channel, does **not** publish packages to public registries automatically, and does **not** claim live DEV or production verification.
+
+### Package Version Matrix (`RC Preparation`)
+
+| Package | Path | Previous | Candidate Version | Publish Readiness |
+| :--- | :--- | :---: | :---: | :--- |
+| `webbios` (monorepo root) | `package.json` | `2.0.45` | **`2.1.0-rc.1`** | Private workspace root |
+| `@webbios/dashboard` | `apps/dashboard/package.json` | `2.0.45` | **`2.1.0-rc.1`** | Private app |
+| `@webbios/sdk` | `packages/sdk/package.json` | `1.0.0` | **`2.0.0-rc.1`** | RC candidate (not yet published to npm) |
+| `@webbios/api` | `apps/api/package.json` | `1.0.0` | **`1.1.0-rc.1`** | Private Cloudflare Worker |
+| `@webbios/db` | `packages/db/package.json` | `1.0.0` | **`1.1.0-rc.1`** | Private Drizzle schema package |
+| `@webbios/ui` | `packages/ui/package.json` | `1.0.0` | **`1.1.0-rc.1`** | Private shared UI package |
+| `@webbios/cli` | `packages/cli/package.json` | `1.0.0` | **`1.1.0-rc.1`** | **Not publish-ready** (`adm-zip@0.6.1` residual) |
+| `@webbios/config` | `packages/config/package.json` | `1.0.0` | `1.0.0` *(unchanged)* | Private internal config |
+
+### Breaking Changes (`@webbios/sdk@2.0.0-rc.1`)
+
+- **Removed `xlsx` export support (`ExportFormat` & `exportData`):**
+  - `ExportFormat` (`packages/sdk/src/utils/export.ts`) now supports **only `'csv' | 'txt'`** (`'xlsx'` has been removed). Calling `exportData()` with `'xlsx'` fails closed by throwing an explicit error rather than producing an unverified workbook.
+  - **Migration:** Replace `format: 'xlsx'` with `format: 'csv'` (RFC 4180 UTF-8 with BOM + OWASP spreadsheet formula-injection sanitization via `sanitizeCsvCell` / `formatCsvContent`) or `format: 'txt'` (`formatTxtContent`).
+- **Deprecated Legacy HS256 Middleware (`@webbios/sdk/server`):**
+  - `authMiddleware` (`packages/sdk/src/middlewares/auth.ts`) is formally marked **`@deprecated`** via JSDoc with zero runtime change. It remains isolated strictly for legacy shared-DB consumers and refuses ES256 `wb-delegation+jwt` / `X-WebbiOS-Delegation` downgrade fail-closed.
+  - New isolated App Workers **must** use `createDelegationAuthMiddleware` and `requireDelegatedScopes` (`@webbios/sdk/server`).
+
+### Ratified Foundation Architecture Contracts (`OFFICIAL — EFFECTIVE`)
+
+- [`architecture/AUTH_RBAC_AND_DATA_ISOLATION.md`](architecture/AUTH_RBAC_AND_DATA_ISOLATION.md) — **`v1.1.0 — OFFICIAL — EFFECTIVE`** (`07/12/2026`):
+  - Enforces ES256 `wb-delegation+jwt` with mandatory `epoch`, hard maximum **`TTL <= 60s`** (`clock skew <= 5s`, superseding `v1.0.0`'s `<= 120s`), monotonic `revocation_epoch`, Broker Client Assertion (`wb-broker-assertion+jwt`, **`TTL <= 30s`**) with single-use `jti` replay protection, explicit `401`/`503` fail-closed semantics, and canonical Core/Gateway actor documentation.
+- [`architecture/APP_MANIFEST_AND_CONTRACT_SPEC.md`](architecture/APP_MANIFEST_AND_CONTRACT_SPEC.md) — **`v2.0.0 — OFFICIAL — EFFECTIVE`** (`07/12/2026`):
+  - Ratifies Source Manifest Schema `v2.0.0`, Broker User Proof (`wb-broker-user-proof+jwt`, `TTL <= 30s`, `src_method`/`src_route`/`grant_fp` binding), and App-Declared Audit Events (`POST /v1/broker/core/audit/events`).
+  - Preserves Layer 2A Signed Release Descriptor (`schemaVersion: "1.0.0"`) unchanged as **`OFFICIAL — EFFECTIVE`**.
+
+### Security, Validation & Release Workflow Hardening
+
+- **Canonical Actor Identity (`apps/api`):** Standardized `sub` / `authType` separation across `rate-limiter.ts`, `ai.ts`, and `chatbot/{bots,chat,knowledge}.ts` (`user_<sub>` vs `api_key_<sub>`, preserving `wb_audit_logs.user_id` FK integrity). Note: Gateway API-key delegation calls (`/v1/apps/:slug/*`) currently emit `sub = wb_api_keys.id` — downstream App Workers must treat `sub` as an opaque actor identifier and never assume `wb_users.id`.
+- **Drizzle ORM / Kit Upgrade (`apps/api`, `packages/db`):** Upgraded `drizzle-orm` to `^0.45.4` and `drizzle-kit` to `^0.31.11` with zero mutation to historical SQL migrations (`0000`–`0019`) and isolated local SQLite regression coverage (live Cloudflare D1 verification remains pending isolated DEV testing).
+- **CLI Subprocess Hardening (`@webbios/cli`):** Removed legacy `child_process` / `execSync` shell-interpolation helpers in `packages/cli/src/utils/{cloudflare,d1}.ts` with fail-closed `CLI_SUBPROCESS_DISABLED` stubs and regression tests (`cli-safety.test.ts`).
+- **Release Workflow Cleanup (`.github/workflows/release-core.yml`):**
+  - Removed the legacy external Platform registration HTTP `POST` step and its secret/URL dependencies (`PLATFORM_ADMIN_SECRET`, `PLATFORM_REGISTER_URL`).
+  - Enforced strict SemVer & RC tag validation (`vX.Y.Z` and `vX.Y.Z-rc.N`) matching root `package.json` and workspace manifests, least-privilege `permissions: contents: read`, SHA-pinned GitHub Actions, frozen lockfile install, strict typecheck, `@webbios/sdk` / `@webbios/dashboard` / `@webbios/cli` builds, local `@webbios/api` bundle verification, and security/deploy-guard tests.
+  - Zero external network side effects, zero automatic deployment, and zero automatic package publishing.
+
+### Unchanged & Deferred Boundaries
+
+- **Legacy CRM / Wiki Runtime:** No runtime changes to legacy CRM or Wiki routes.
+- **Deferred / Not Verified:** Live Cloudflare DEV deployment & D1 migration runtime verification, MFE runtime federation, `stable` channel promotion / downgrade flows, `/v1/broker/core/me`, and `@webbios/cli` public registry publishing (`adm-zip@0.6.1` residual).
+
+---
+
+## [1.0.0] — Historical Baseline
+
+- Initial public monorepo baseline (`v1.0.0` tag and `v1.0.0 — OFFICIAL — EFFECTIVE` architecture specifications preserved at `f6e87a5ff318e98adc673ee534510a2f3bb41325` and `c729d38e46c1383edaf7e5f6ad8ecc6dba0a8e7c`).

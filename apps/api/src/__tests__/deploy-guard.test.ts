@@ -160,3 +160,108 @@ test('deploy-guard: blocks advanced TOML/JSONC bypasses for legacy webbios-api, 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('release-core.yml workflow safety: strict SemVer/RC tags, least privilege, SHA-pinned actions, zero legacy Platform POST or auto-publish/deploy', () => {
+  const workflowPath = path.resolve(process.cwd(), '.github/workflows/release-core.yml');
+  const workflow = fs.readFileSync(workflowPath, 'utf8');
+
+  // 1. Strict tag-only trigger supporting SemVer & SemVer-RC (no branch push or pull_request triggers)
+  assert.match(workflow, /^\s*tags:\s*$/m);
+  assert.match(workflow, /'v\[0-9\]\+\.\[0-9\]\+\.\[0-9\]\+'/);
+  assert.match(workflow, /'v\[0-9\]\+\.\[0-9\]\+\.\[0-9\]\+-rc\.\[0-9\]\+'/);
+  assert.doesNotMatch(workflow, /^\s*branches:/m);
+  assert.doesNotMatch(workflow, /^\s*pull_request:/m);
+  assert.match(workflow, /if:\s*startsWith\(github\.ref,\s*'refs\/tags\/v'\)/);
+
+  // 2. Least privilege permissions (contents: read only; zero write scopes)
+  assert.match(workflow, /permissions:\s*\r?\n\s+contents:\s*read/);
+  assert.doesNotMatch(workflow, /\b(write-all|contents:\s*write|packages:\s*write|id-token:\s*write)\b/);
+
+  // 3. Every GitHub Action must be pinned to a full 40-char commit SHA & checkout disables credential persistence
+  const usesMatches = [...workflow.matchAll(/^\s*uses:\s*([^\s#]+)/gm)].map((m) => m[1]);
+  assert.ok(usesMatches.length >= 3, 'Expected at least 3 GitHub Actions steps');
+  for (const actionRef of usesMatches) {
+    assert.match(
+      actionRef,
+      /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+@[0-9a-f]{40}$/,
+      `Action must be pinned to a 40-char commit SHA: ${actionRef}`
+    );
+  }
+  assert.match(workflow, /persist-credentials:\s*false/);
+
+  // 4. Zero legacy Platform POST, zero secret/URL dependencies, zero auto-deploy/publish/tag-push
+  const forbiddenPatterns = [
+    /PLATFORM_ADMIN_SECRET/,
+    /PLATFORM_REGISTER_URL/,
+    /\bcurl\b/,
+    /\bwrangler\s+deploy\b/,
+    /\b(npm|pnpm)\s+publish\b/,
+    /\bgit\s+push\b/,
+    /--filter\s+@webbios\/api\s+build/,
+  ];
+  for (const pattern of forbiddenPatterns) {
+    assert.doesNotMatch(workflow, pattern, `Workflow must not contain forbidden pattern: ${pattern}`);
+  }
+
+  // 5. Required local validation & build gates present
+  assert.match(workflow, /pnpm install --frozen-lockfile/);
+  assert.match(workflow, /pnpm run typecheck/);
+  assert.match(workflow, /pnpm --filter @webbios\/sdk build/);
+  assert.match(workflow, /pnpm --filter @webbios\/dashboard build/);
+  assert.match(workflow, /pnpm --filter @webbios\/cli build/);
+  assert.match(workflow, /apps\/api\/src\/index\.ts/);
+});
+
+test('release SemVer/RC validation regex and workspace package manifest alignment', () => {
+  const workflowPath = path.resolve(process.cwd(), '.github/workflows/release-core.yml');
+  const workflow = fs.readFileSync(workflowPath, 'utf8');
+
+  const regexMatch = workflow.match(/SEMVER_RC_REGEX='([^']+)'/);
+  assert.ok(regexMatch, 'Expected SEMVER_RC_REGEX definition in release-core.yml');
+  const tagRegex = new RegExp(regexMatch[1]);
+
+  // Valid SemVer & RC tags
+  for (const validTag of ['v1.0.0', 'v2.1.0', 'v2.1.0-rc.1', 'v2.0.0-rc.12', 'v0.1.0-rc.1']) {
+    assert.equal(tagRegex.test(validTag), true, `Expected valid release tag: ${validTag}`);
+  }
+
+  // Invalid / malformed / injection tags must fail closed
+  for (const invalidTag of [
+    '2.1.0-rc.1',
+    'v2.1',
+    'v02.1.0',
+    'v2.01.0',
+    'v2.1.0-rc.0',
+    'v2.1.0-rc.01',
+    'v2.1.0-alpha.1',
+    'v2.1.0-rc.1+meta',
+    'v2.1.0;rm -rf /',
+    '',
+  ]) {
+    assert.equal(tagRegex.test(invalidTag), false, `Expected rejected release tag: ${invalidTag}`);
+  }
+
+  // Workspace manifests must match locked SemVer/RC format and root/dashboard alignment
+  const readPkg = (relPath: string) =>
+    JSON.parse(fs.readFileSync(path.resolve(process.cwd(), relPath), 'utf8')) as {
+      name: string;
+      version: string;
+    };
+
+  const rootPkg = readPkg('package.json');
+  const dashboardPkg = readPkg('apps/dashboard/package.json');
+  assert.equal(tagRegex.test(`v${rootPkg.version}`), true, `Invalid root version: ${rootPkg.version}`);
+  assert.equal(dashboardPkg.version, rootPkg.version, 'Dashboard version must match root version');
+
+  for (const manifestPath of [
+    'apps/api/package.json',
+    'packages/db/package.json',
+    'packages/sdk/package.json',
+    'packages/ui/package.json',
+    'packages/cli/package.json',
+    'packages/config/package.json',
+  ]) {
+    const pkg = readPkg(manifestPath);
+    assert.equal(tagRegex.test(`v${pkg.version}`), true, `Invalid SemVer/RC in ${manifestPath}: ${pkg.version}`);
+  }
+});

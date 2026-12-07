@@ -3,13 +3,14 @@ name: Release WebbiOS Core
 on:
   push:
     tags:
-      - 'v[0-9]+.[0-9]+.[0-9]+' # Trigger strictly on maintainer-approved SemVer release tags only
+      - 'v[0-9]+.[0-9]+.[0-9]+' # Trigger strictly on maintainer-approved SemVer tags
+      - 'v[0-9]+.[0-9]+.[0-9]+-rc.[0-9]+' # Trigger strictly on maintainer-approved SemVer RC tags
 
 permissions:
   contents: read
 
 jobs:
-  release:
+  release-validation:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
 
@@ -33,21 +34,48 @@ jobs:
       - name: Install Dependencies (Frozen Lockfile)
         run: pnpm install --frozen-lockfile
 
-      - name: Verify Tag SemVer Matches package.json
+      - name: Verify Tag SemVer/RC Format & Workspace Version Alignment
         env:
           TAG_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          if [[ ! "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Invalid release tag format: $TAG_NAME"
+          SEMVER_RC_REGEX='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.[1-9][0-9]*)?$'
+          if [[ ! "$TAG_NAME" =~ $SEMVER_RC_REGEX ]]; then
+            echo "Invalid SemVer/RC release tag format: $TAG_NAME"
             exit 1
           fi
           TAG_VERSION="${TAG_NAME#v}"
-          PKG_VERSION="$(node -p "require('./package.json').version")"
-          if [ "$TAG_VERSION" != "$PKG_VERSION" ]; then
-            echo "Tag version ($TAG_VERSION) does not match package.json version ($PKG_VERSION)"
+          ROOT_VERSION="$(node -p "require('./package.json').version")"
+          DASHBOARD_VERSION="$(node -p "require('./apps/dashboard/package.json').version")"
+          if [ "$TAG_VERSION" != "$ROOT_VERSION" ]; then
+            echo "Tag version ($TAG_VERSION) does not match root package.json version ($ROOT_VERSION)"
             exit 1
           fi
+          if [ "$DASHBOARD_VERSION" != "$ROOT_VERSION" ]; then
+            echo "Dashboard version ($DASHBOARD_VERSION) does not match root package.json version ($ROOT_VERSION)"
+            exit 1
+          fi
+          node -e "
+            const fs = require('node:fs');
+            const re = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.[1-9][0-9]*)?$/;
+            const manifests = [
+              'package.json',
+              'apps/api/package.json',
+              'apps/dashboard/package.json',
+              'packages/db/package.json',
+              'packages/sdk/package.json',
+              'packages/ui/package.json',
+              'packages/cli/package.json',
+              'packages/config/package.json',
+            ];
+            for (const file of manifests) {
+              const pkg = JSON.parse(fs.readFileSync(file, 'utf8'));
+              if (typeof pkg.version !== 'string' || !re.test(pkg.version)) {
+                console.error('Invalid SemVer/RC version in ' + file + ': ' + pkg.version);
+                process.exit(1);
+              }
+            }
+          "
 
       - name: Typecheck & Build Core Packages
         run: |
@@ -55,8 +83,33 @@ jobs:
           pnpm run typecheck
           pnpm --filter @webbios/sdk build
           pnpm --filter @webbios/dashboard build
+          pnpm --filter @webbios/cli build
 
-      - name: Extract Release Notes Safely
+      - name: Bundle Core API Worker Locally (No Deploy)
+        run: |
+          set -euo pipefail
+          pnpm --dir packages/sdk exec esbuild ../../apps/api/src/index.ts \
+            --bundle \
+            --platform=browser \
+            --format=esm \
+            --conditions=workerd,worker,browser \
+            --outfile=/tmp/webbios-api-bundle.mjs
+          test -s /tmp/webbios-api-bundle.mjs
+
+      - name: Run Workflow, Deploy Guard & Security Unit Tests
+        run: |
+          set -euo pipefail
+          node --test apps/dashboard/tests/security-guards.test.mjs
+          node --test packages/cli/dist/__tests__/cli-safety.test.js
+          pnpm --dir packages/sdk exec esbuild ../../apps/api/src/__tests__/deploy-guard.test.ts \
+            --bundle \
+            --platform=node \
+            --format=esm \
+            --external:node:* \
+            --outfile=/tmp/webbios-deploy-guard.test.mjs
+          node --test /tmp/webbios-deploy-guard.test.mjs
+
+      - name: Extract Release Notes Safely (Local Only — No External POST)
         id: extract_notes
         env:
           TAG_NAME: ${{ github.ref_name }}
@@ -71,24 +124,3 @@ jobs:
             printf '%s\n' "$NOTES"
             echo "EOF_RELEASE_NOTES"
           } >> "$GITHUB_OUTPUT"
-
-      - name: Register New Version to Platform API (Explicit Secret Required)
-        if: env.PLATFORM_ADMIN_SECRET != '' && env.PLATFORM_REGISTER_URL != ''
-        env:
-          TAG_NAME: ${{ github.ref_name }}
-          RELEASE_NOTES: ${{ steps.extract_notes.outputs.notes }}
-          PLATFORM_ADMIN_SECRET: ${{ secrets.PLATFORM_ADMIN_SECRET }}
-          PLATFORM_REGISTER_URL: ${{ vars.PLATFORM_REGISTER_URL }}
-        run: |
-          set -euo pipefail
-          VERSION="${TAG_NAME#v}"
-          PAYLOAD="$(jq -n \
-            --arg version "$VERSION" \
-            --arg releaseNotes "$RELEASE_NOTES" \
-            '{version: $version, releaseNotes: $releaseNotes, isLatest: 1, isCritical: 0}')"
-
-          curl --fail-with-body --silent --show-error \
-            -X POST "$PLATFORM_REGISTER_URL" \
-            -H "Content-Type: application/json" \
-            -H "Authorization: Bearer $PLATFORM_ADMIN_SECRET" \
-            --data-raw "$PAYLOAD"
