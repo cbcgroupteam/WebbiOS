@@ -4,8 +4,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { spawnSync } from 'node:child_process';
+
 import {
+  assertSafeNonShellInvocation,
   inspectWranglerConfigContent,
+  resolvePnpmInvocation,
+  resolveWranglerInvocation,
   validateApiDeployGuard,
   validateDashboardDeployGuard,
 } from '../../../../tools/deploy-guard.mjs';
@@ -263,5 +268,193 @@ test('release SemVer/RC validation regex and workspace package manifest alignmen
   ]) {
     const pkg = readPkg(manifestPath);
     assert.equal(tagRegex.test(`v${pkg.version}`), true, `Invalid SemVer/RC in ${manifestPath}: ${pkg.version}`);
+  }
+});
+
+test('deploy-guard Node 24 Windows safety: resolves Wrangler & pnpm without .cmd batch wrappers or shell interpolation', () => {
+  const guardSource = fs.readFileSync(path.resolve(process.cwd(), 'tools/deploy-guard.mjs'), 'utf8');
+  assert.doesNotMatch(guardSource, /\bnpx\.cmd\b/);
+  assert.doesNotMatch(guardSource, /\bpnpm\.cmd\b/);
+  assert.doesNotMatch(guardSource, /shell:\s*true/);
+
+  // 1. assertSafeNonShellInvocation blocks shell wrappers, shell:true, and Windows .cmd/.bat
+  assert.equal(assertSafeNonShellInvocation('npx.cmd', { shell: false }, 'win32').ok, false);
+  assert.equal(assertSafeNonShellInvocation('pnpm.cmd', { shell: false }, 'win32').ok, false);
+  assert.equal(assertSafeNonShellInvocation('script.bat', { shell: false }, 'win32').ok, false);
+  assert.equal(assertSafeNonShellInvocation('cmd.exe', { shell: false }, 'win32').ok, false);
+  assert.equal(assertSafeNonShellInvocation('powershell.exe', { shell: false }, 'win32').ok, false);
+  assert.equal(assertSafeNonShellInvocation(process.execPath, { shell: true }, 'win32').ok, false);
+  assert.equal(assertSafeNonShellInvocation(process.execPath, { shell: false }, 'win32').ok, true);
+  assert.equal(assertSafeNonShellInvocation('pnpm', { shell: false }, 'linux').ok, true);
+
+  // 2. resolveWranglerInvocation resolves local workspace wrangler.js via process.execPath with shell:false
+  const wWin = resolveWranglerInvocation({
+    repoRoot: process.cwd(),
+    args: ['deploy', '--dry-run'],
+    platform: 'win32',
+  });
+  assert.equal(wWin.ok, true, `Expected wrangler resolution to succeed: ${wWin.error ?? ''}`);
+  assert.equal(wWin.command, process.execPath);
+  assert.equal(wWin.options.shell, false);
+  assert.match(wWin.args[0], /wrangler\.js$/i);
+  assert.deepEqual(wWin.args.slice(1), ['deploy', '--dry-run']);
+
+  // Fail closed when wrangler package is missing or attempts path traversal outside package dir
+  const wMissing = resolveWranglerInvocation({
+    repoRoot: process.cwd(),
+    args: ['deploy'],
+    platform: 'win32',
+    existsSync: () => false,
+  });
+  assert.equal(wMissing.ok, false);
+
+  const wTraversal = resolveWranglerInvocation({
+    repoRoot: process.cwd(),
+    args: ['deploy'],
+    platform: 'win32',
+    existsSync: () => true,
+    readFileSync: () => JSON.stringify({ name: 'wrangler', bin: { wrangler: '../../evil.js' } }),
+  });
+  assert.equal(wTraversal.ok, false);
+
+  // 3. resolvePnpmInvocation prefers trusted npm_execpath JS entrypoint and rejects poisoned scripts
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-pnpm-resolve-'));
+  try {
+    const fakePnpmCjs = path.join(tmpDir, 'pnpm.cjs');
+    const fakeEvilJs = path.join(tmpDir, 'evil.js');
+    const fakePnpmCmd = path.join(tmpDir, 'pnpm.cmd');
+    fs.writeFileSync(fakePnpmCjs, '// stub', 'utf8');
+    fs.writeFileSync(fakeEvilJs, '// stub', 'utf8');
+    fs.writeFileSync(fakePnpmCmd, '@echo off', 'utf8');
+
+    const pFromEnv = resolvePnpmInvocation({
+      env: { npm_execpath: fakePnpmCjs },
+      args: ['--filter', '@webbios/dashboard', 'build'],
+      platform: 'win32',
+    });
+    assert.equal(pFromEnv.ok, true);
+    assert.equal(pFromEnv.command, process.execPath);
+    assert.equal(pFromEnv.options.shell, false);
+    assert.equal(pFromEnv.args[0], fakePnpmCjs);
+
+    // Poisoned npm_execpath (non-pnpm filename or .cmd) must NOT be executed
+    const pPoisoned = resolvePnpmInvocation({
+      env: { npm_execpath: fakeEvilJs, PATH: '' },
+      args: ['--version'],
+      platform: 'win32',
+    });
+    assert.equal(pPoisoned.ok, false);
+
+    const pCmdRejected = resolvePnpmInvocation({
+      env: { npm_execpath: fakePnpmCmd, PATH: tmpDir },
+      args: ['--version'],
+      platform: 'win32',
+    });
+    assert.equal(pCmdRejected.ok, false);
+
+    // Windows PATH sibling node_modules/pnpm/bin/pnpm.cjs fallback works with shell:false
+    const nestedBinDir = path.join(tmpDir, 'node_modules', 'pnpm', 'bin');
+    fs.mkdirSync(nestedBinDir, { recursive: true });
+    const nestedPnpmCjs = path.join(nestedBinDir, 'pnpm.cjs');
+    fs.writeFileSync(nestedPnpmCjs, '// stub', 'utf8');
+    const pFromPath = resolvePnpmInvocation({
+      env: { PATH: tmpDir },
+      args: ['--version'],
+      platform: 'win32',
+    });
+    assert.equal(pFromPath.ok, true);
+    assert.equal(pFromPath.command, process.execPath);
+    assert.equal(pFromPath.options.shell, false);
+    assert.equal(pFromPath.args[0], nestedPnpmCjs);
+
+    // POSIX native pnpm invocation keeps shell:false
+    const pLinux = resolvePnpmInvocation({
+      env: {},
+      args: ['--version'],
+      platform: 'linux',
+    });
+    assert.equal(pLinux.ok, true);
+    assert.equal(pLinux.command, 'pnpm');
+    assert.equal(pLinux.options.shell, false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('deploy-guard CLI subprocess execution: blocks forbidden targets and runs offline --dry-run without EINVAL on Node 24', () => {
+  const guardScript = path.resolve(process.cwd(), 'tools/deploy-guard.mjs');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-deploy-cli-'));
+  const makeChildEnv = (overrides: Record<string, string>) => {
+    const env: Record<string, string | undefined> = {
+      ...process.env,
+      CLOUDFLARE_API_TOKEN: '',
+      CLOUDFLARE_ACCOUNT_ID: '',
+      WRANGLER_SEND_METRICS: 'false',
+      ...overrides,
+    };
+    delete env.NODE_TEST_CONTEXT;
+    return env;
+  };
+  try {
+    // 1. Blocked legacy target fails closed before spawning wrangler
+    const blockedRes = spawnSync(process.execPath, [guardScript, 'api', '--dry-run'], {
+      cwd: process.cwd(),
+      encoding: 'utf8',
+      shell: false,
+      env: makeChildEnv({
+        WEBBIOS_API_WORKER_NAME: 'webbios-api',
+        WEBBIOS_API_WRANGLER_CONFIG: 'apps/api/wrangler.toml',
+      }),
+    });
+    assert.equal(blockedRes.error, undefined);
+    assert.equal(blockedRes.status, 1);
+    assert.match(blockedRes.stderr, /\[deploy-guard\] BLOCKED:/);
+
+    // 2. Blocked unallowlisted CLI override fails closed before spawning wrangler
+    const validCfgPath = path.join(tmpDir, 'wrangler.dev.dryrun.toml');
+    const apiEntry = path.resolve(process.cwd(), 'apps/api/src/index.ts').replace(/\\/g, '/');
+    fs.writeFileSync(
+      validCfgPath,
+      [
+        'name = "wb-dev-dryrun-check"',
+        `main = "${apiEntry}"`,
+        'compatibility_date = "2024-03-20"',
+        'workers_dev = false',
+      ].join('\n') + '\n',
+      'utf8'
+    );
+
+    const badFlagRes = spawnSync(process.execPath, [guardScript, 'api', '--env=prod'], {
+      cwd: process.cwd(),
+      encoding: 'utf8',
+      shell: false,
+      env: makeChildEnv({
+        WEBBIOS_API_WORKER_NAME: 'wb-dev-dryrun-check',
+        WEBBIOS_API_WRANGLER_CONFIG: validCfgPath,
+      }),
+    });
+    assert.equal(badFlagRes.error, undefined);
+    assert.equal(badFlagRes.status, 1);
+    assert.match(badFlagRes.stderr, /\[deploy-guard\] BLOCKED:/);
+
+    // 3. Valid isolated config with --dry-run executes Wrangler via node (shell:false) with zero EINVAL & zero live calls
+    const dryRunRes = spawnSync(process.execPath, [guardScript, 'api', '--dry-run'], {
+      cwd: process.cwd(),
+      encoding: 'utf8',
+      shell: false,
+      env: makeChildEnv({
+        WEBBIOS_API_WORKER_NAME: 'wb-dev-dryrun-check',
+        WEBBIOS_API_WRANGLER_CONFIG: validCfgPath,
+      }),
+    });
+    assert.equal(dryRunRes.error, undefined);
+    assert.doesNotMatch(`${dryRunRes.stdout}\n${dryRunRes.stderr}`, /EINVAL/i);
+    assert.equal(
+      dryRunRes.status,
+      0,
+      `Expected offline --dry-run to exit 0, got ${dryRunRes.status}:\nSTDOUT:\n${dryRunRes.stdout}\nSTDERR:\n${dryRunRes.stderr}`
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

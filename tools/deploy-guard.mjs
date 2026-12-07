@@ -509,11 +509,199 @@ export function validateDashboardDeployGuard({
   return { ok: true, projectName };
 }
 
+const FORBIDDEN_SHELL_COMMANDS = new Set([
+  'cmd',
+  'cmd.exe',
+  'powershell',
+  'powershell.exe',
+  'pwsh',
+  'pwsh.exe',
+  'sh',
+  'bash',
+]);
+
+/**
+ * Defensive fail-closed check ensuring subprocess execution never enables shell interpolation
+ * and never directly spawns Windows batch scripts (.cmd/.bat) that fail with EINVAL on Node 24+.
+ */
+export function assertSafeNonShellInvocation(command, options, platform = process.platform) {
+  if (typeof command !== 'string' || !command.trim()) {
+    return { ok: false, error: 'Subprocess command must be a non-empty string' };
+  }
+  if (!options || options.shell !== false) {
+    return { ok: false, error: 'Subprocess invocation must explicitly set shell: false' };
+  }
+  const base = path.basename(command.trim()).toLowerCase();
+  if (FORBIDDEN_SHELL_COMMANDS.has(base)) {
+    return { ok: false, error: `Shell wrapper command "${base}" is forbidden by deploy guard` };
+  }
+  if (platform === 'win32' && (base.endsWith('.cmd') || base.endsWith('.bat'))) {
+    return {
+      ok: false,
+      error: `Direct Windows batch invocation "${base}" is forbidden (causes EINVAL on Node 24+ and avoids shell wrappers)`,
+    };
+  }
+  return { ok: true };
+}
+
+/**
+ * Resolve workspace-installed Wrangler JS CLI entrypoint so it executes via `process.execPath`
+ * (`node`) with `shell: false` across Windows (Node 24+), Linux, and macOS without batch shims.
+ */
+export function resolveWranglerInvocation({
+  repoRoot = process.cwd(),
+  args = [],
+  platform = process.platform,
+  execPath = process.execPath,
+  existsSync = fs.existsSync,
+  readFileSync = fs.readFileSync,
+} = {}) {
+  const candidatePkgs = [
+    path.resolve(repoRoot, 'apps/api/node_modules/wrangler/package.json'),
+    path.resolve(repoRoot, 'node_modules/wrangler/package.json'),
+  ];
+
+  for (const pkgPath of candidatePkgs) {
+    if (!existsSync(pkgPath)) continue;
+    let pkg;
+    try {
+      pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
+    } catch {
+      return { ok: false, error: `Malformed wrangler package.json at ${pkgPath}` };
+    }
+    const pkgDir = path.dirname(pkgPath);
+    const binRel = typeof pkg.bin === 'string' ? pkg.bin : pkg.bin?.wrangler;
+    if (typeof binRel !== 'string' || !binRel.trim()) {
+      return { ok: false, error: `Missing wrangler bin entry in ${pkgPath}` };
+    }
+    const binAbs = path.resolve(pkgDir, binRel);
+    const relFromPkg = path.relative(pkgDir, binAbs);
+    if (relFromPkg.startsWith('..') || path.isAbsolute(relFromPkg)) {
+      return { ok: false, error: `Wrangler bin path escapes package directory: ${binRel}` };
+    }
+    if (!/\.(c?js|mjs)$/i.test(binAbs) || !existsSync(binAbs)) {
+      return { ok: false, error: `Resolved wrangler JS entrypoint not found: ${binAbs}` };
+    }
+
+    const options = { shell: false };
+    const safeCheck = assertSafeNonShellInvocation(execPath, options, platform);
+    if (!safeCheck.ok) return safeCheck;
+
+    return {
+      ok: true,
+      command: execPath,
+      args: [binAbs, ...args],
+      options,
+    };
+  }
+
+  return {
+    ok: false,
+    error: 'Local workspace wrangler JS entrypoint not found (run pnpm install --frozen-lockfile)',
+  };
+}
+
+/**
+ * Resolve pnpm without spawning Windows `.cmd` batch wrappers or enabling shell execution.
+ * Prefers trusted `npm_execpath` JS entrypoint (`pnpm.cjs`/`pnpm.mjs`), then native `pnpm.exe`
+ * or JS bin sibling on Windows PATH, or native `pnpm` binary on POSIX — always with `shell: false`.
+ */
+export function resolvePnpmInvocation({
+  env = process.env,
+  args = [],
+  platform = process.platform,
+  execPath = process.execPath,
+  existsSync = fs.existsSync,
+} = {}) {
+  const npmExecPath = String(env.npm_execpath || '').trim();
+  if (npmExecPath) {
+    const base = path.basename(npmExecPath).toLowerCase();
+    if (/^pnpm\.(c?js|mjs)$/.test(base) && existsSync(npmExecPath)) {
+      const options = { shell: false };
+      const safeCheck = assertSafeNonShellInvocation(execPath, options, platform);
+      if (!safeCheck.ok) return safeCheck;
+      return {
+        ok: true,
+        command: execPath,
+        args: [npmExecPath, ...args],
+        options,
+      };
+    }
+  }
+
+  if (platform !== 'win32') {
+    const options = { shell: false };
+    const safeCheck = assertSafeNonShellInvocation('pnpm', options, platform);
+    if (!safeCheck.ok) return safeCheck;
+    return {
+      ok: true,
+      command: 'pnpm',
+      args: [...args],
+      options,
+    };
+  }
+
+  const rawPath = String(env.PATH || env.Path || '');
+  const pathDirs = rawPath.split(';').map((d) => d.trim()).filter(Boolean);
+  for (const dir of pathDirs) {
+    const nativeExe = path.join(dir, 'pnpm.exe');
+    if (existsSync(nativeExe)) {
+      const options = { shell: false };
+      const safeCheck = assertSafeNonShellInvocation(nativeExe, options, platform);
+      if (!safeCheck.ok) return safeCheck;
+      return {
+        ok: true,
+        command: nativeExe,
+        args: [...args],
+        options,
+      };
+    }
+    for (const jsCandidate of [
+      path.join(dir, 'node_modules', 'pnpm', 'bin', 'pnpm.cjs'),
+      path.join(dir, 'node_modules', 'pnpm', 'bin', 'pnpm.mjs'),
+    ]) {
+      if (existsSync(jsCandidate)) {
+        const options = { shell: false };
+        const safeCheck = assertSafeNonShellInvocation(execPath, options, platform);
+        if (!safeCheck.ok) return safeCheck;
+        return {
+          ok: true,
+          command: execPath,
+          args: [jsCandidate, ...args],
+          options,
+        };
+      }
+    }
+  }
+
+  return {
+    ok: false,
+    error: 'Unable to resolve a safe non-shell pnpm executable or JS entrypoint on Windows',
+  };
+}
+
+function runSafeSpawn(invocation, cwd) {
+  const safeCheck = assertSafeNonShellInvocation(invocation.command, invocation.options);
+  if (!safeCheck.ok) {
+    console.error(`[deploy-guard] BLOCKED: ${safeCheck.error}`);
+    return 1;
+  }
+  const res = spawnSync(invocation.command, invocation.args, {
+    stdio: 'inherit',
+    cwd,
+    shell: false,
+  });
+  if (res.error) {
+    console.error(`[deploy-guard] Subprocess execution failed: ${res.error.message}`);
+    return 1;
+  }
+  return res.status ?? 1;
+}
+
 function runCli() {
   const [, , mode, ...extraArgs] = process.argv;
   const scriptDir = path.dirname(fileURLToPath(import.meta.url));
   const repoRoot = path.resolve(scriptDir, '..');
-  const npxCmd = process.platform === 'win32' ? 'npx.cmd' : 'npx';
 
   if (mode === 'api') {
     const check = validateApiDeployGuard({ env: process.env, extraArgs, repoRoot });
@@ -521,12 +709,15 @@ function runCli() {
       console.error(`[deploy-guard] BLOCKED: ${check.error}`);
       process.exit(1);
     }
-    const res = spawnSync(
-      npxCmd,
-      ['wrangler', 'deploy', '--minify', '--config', check.configPath, '--name', check.workerName, ...extraArgs],
-      { stdio: 'inherit', cwd: path.join(repoRoot, 'apps/api') }
-    );
-    process.exit(res.status ?? 1);
+    const wranglerInv = resolveWranglerInvocation({
+      repoRoot,
+      args: ['deploy', '--minify', '--config', check.configPath, '--name', check.workerName, ...extraArgs],
+    });
+    if (!wranglerInv.ok) {
+      console.error(`[deploy-guard] BLOCKED: ${wranglerInv.error}`);
+      process.exit(1);
+    }
+    process.exit(runSafeSpawn(wranglerInv, path.join(repoRoot, 'apps/api')));
   }
 
   if (mode === 'dashboard') {
@@ -535,20 +726,27 @@ function runCli() {
       console.error(`[deploy-guard] BLOCKED: ${check.error}`);
       process.exit(1);
     }
-    const pnpmCmd = process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm';
-    const buildRes = spawnSync(pnpmCmd, ['--filter', '@webbios/dashboard', 'build'], {
-      stdio: 'inherit',
-      cwd: repoRoot,
+    const pnpmInv = resolvePnpmInvocation({
+      env: process.env,
+      args: ['--filter', '@webbios/dashboard', 'build'],
     });
-    if (buildRes.status !== 0) {
-      process.exit(buildRes.status ?? 1);
+    if (!pnpmInv.ok) {
+      console.error(`[deploy-guard] BLOCKED: ${pnpmInv.error}`);
+      process.exit(1);
     }
-    const deployRes = spawnSync(
-      npxCmd,
-      ['wrangler', 'pages', 'deploy', 'apps/dashboard/dist', '--project-name', check.projectName, '--branch', 'main', ...extraArgs],
-      { stdio: 'inherit', cwd: repoRoot }
-    );
-    process.exit(deployRes.status ?? 1);
+    const buildStatus = runSafeSpawn(pnpmInv, repoRoot);
+    if (buildStatus !== 0) {
+      process.exit(buildStatus);
+    }
+    const wranglerInv = resolveWranglerInvocation({
+      repoRoot,
+      args: ['pages', 'deploy', 'apps/dashboard/dist', '--project-name', check.projectName, '--branch', 'main', ...extraArgs],
+    });
+    if (!wranglerInv.ok) {
+      console.error(`[deploy-guard] BLOCKED: ${wranglerInv.error}`);
+      process.exit(1);
+    }
+    process.exit(runSafeSpawn(wranglerInv, repoRoot));
   }
 
   console.error('[deploy-guard] BLOCKED: usage: node tools/deploy-guard.mjs <api|dashboard>');
