@@ -1,6 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ApiClient, ApiHttpError, resolveTrustedCoreRequestUrl } from '../client';
+import {
+  ApiClient,
+  ApiHttpError,
+  HARD_RAW_MAX_BYTES,
+  MAX_REFRESH_RESPONSE_BYTES,
+  normalizePositiveByteLimit,
+  resolveTrustedCoreRequestUrl,
+} from '../client';
 import { MediaModule } from '../modules/media';
 import { ThemesModule } from '../modules/themes';
 
@@ -242,6 +249,514 @@ test('SDK ThemesModule (WP-P2-04): wraps exact 5 /themes endpoints with canonica
       () => themes.activate('conflict-theme', { expectedVersion: '1.0.0' }),
       (err: unknown) => err instanceof ApiHttpError && err.status === 409 && err.errorCode === 'THEME_ACTIVATION_CONFLICT'
     );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('F-R19-01 fetchRaw & getBlob (behavioral negatives): enforces maxBytes/deadline through body, rejects non-finite limits, handles hanging cancel & preserves headers/status', async () => {
+  const client = new ApiClient({ endpoint: 'https://api.example.test/v1/admin', token: 'tok_raw' });
+
+  // 1. Non-finite & invalid numeric limits rejected fail-closed BEFORE any fetch; hard cap preserved
+  assert.equal(normalizePositiveByteLimit(HARD_RAW_MAX_BYTES * 5), HARD_RAW_MAX_BYTES);
+
+  const origFetch = globalThis.fetch;
+  let unexpectedFetchCalls = 0;
+  try {
+    globalThis.fetch = (async () => {
+      unexpectedFetchCalls += 1;
+      return new Response('ok', { status: 200 });
+    }) as typeof fetch;
+
+    for (const badMax of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 0, -1, 0.5]) {
+      await assert.rejects(
+        () => client.fetchRaw('/media/m_1/content', { maxBytes: badMax }),
+        (err: unknown) => err instanceof ApiHttpError && err.status === 400 && err.errorCode === 'INVALID_LIMIT'
+      );
+      await assert.rejects(
+        () => client.getBlob('/media/m_1/content', { maxBytes: badMax }),
+        (err: unknown) => err instanceof ApiHttpError && err.status === 400 && err.errorCode === 'INVALID_LIMIT'
+      );
+    }
+    for (const badTimeout of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 0, -100]) {
+      await assert.rejects(
+        () => client.fetchRaw('/media/m_1/content', { timeoutMs: badTimeout }),
+        (err: unknown) => err instanceof ApiHttpError && err.status === 400 && err.errorCode === 'INVALID_TIMEOUT'
+      );
+      await assert.rejects(
+        () => client.getBlob('/media/m_1/content', { timeoutMs: badTimeout }),
+        (err: unknown) => err instanceof ApiHttpError && err.status === 400 && err.errorCode === 'INVALID_TIMEOUT'
+      );
+    }
+    assert.equal(unexpectedFetchCalls, 0);
+
+    // 2. Oversized successful fetchRaw body WITHOUT Content-Length rejected & stream canceled early
+    let noClCanceled = false;
+    let noClPulled = 0;
+    globalThis.fetch = (async () => {
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          noClPulled += 1;
+          controller.enqueue(new Uint8Array(600).fill(65));
+        },
+        cancel() {
+          noClCanceled = true;
+        },
+      });
+      return new Response(stream, { status: 200, headers: { 'Content-Type': 'application/octet-stream' } });
+    }) as typeof fetch;
+
+    await assert.rejects(
+      () => client.fetchRaw('/media/m_1/content', { maxBytes: 1024 }),
+      (err: unknown) => err instanceof ApiHttpError && err.status === 413 && err.errorCode === 'API_RESPONSE_TOO_LARGE'
+    );
+    assert.equal(noClCanceled, true);
+    assert.ok(noClPulled <= 3, `Expected bounded streaming abort, got ${noClPulled} chunks`);
+
+    // 3. Oversized successful fetchRaw body WITH misleading small Content-Length rejected on actual streamed bytes
+    let misleadingClCanceled = false;
+    globalThis.fetch = (async () => {
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          controller.enqueue(new Uint8Array(700).fill(66));
+        },
+        cancel() {
+          misleadingClCanceled = true;
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': '10' },
+      });
+    }) as typeof fetch;
+
+    await assert.rejects(
+      () => client.fetchRaw('/media/m_1/content', { maxBytes: 1024 }),
+      (err: unknown) => err instanceof ApiHttpError && err.status === 413 && err.errorCode === 'API_RESPONSE_TOO_LARGE'
+    );
+    assert.equal(misleadingClCanceled, true);
+
+    // 4. Stalled body AFTER 200 headers hits timeoutMs deadline through body consumption
+    let stalledCanceled = false;
+    globalThis.fetch = (async () => {
+      const stream = new ReadableStream<Uint8Array>({
+        pull() {
+          return new Promise(() => {}); // stalls forever after headers
+        },
+        cancel() {
+          stalledCanceled = true;
+        },
+      });
+      return new Response(stream, { status: 200, headers: { 'Content-Type': 'application/octet-stream' } });
+    }) as typeof fetch;
+
+    const t0 = Date.now();
+    await assert.rejects(
+      () => client.fetchRaw('/media/m_1/content', { timeoutMs: 250 }),
+      (err: unknown) => err instanceof ApiHttpError && err.status === 408 && err.errorCode === 'REQUEST_ABORTED'
+    );
+    assert.equal(stalledCanceled, true);
+    assert.ok(Date.now() - t0 < 2500, 'Stalled body timeout took too long');
+
+    // 5. External abort AFTER 200 headers mid-stream rejects cleanly (no stale success)
+    const extAbort = new AbortController();
+    let midStreamCanceled = false;
+    let midChunkIdx = 0;
+    globalThis.fetch = (async () => {
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          midChunkIdx += 1;
+          if (midChunkIdx === 1) {
+            controller.enqueue(new Uint8Array([1, 2, 3, 4]));
+            setTimeout(() => extAbort.abort(), 15);
+          } else {
+            return new Promise(() => {});
+          }
+        },
+        cancel() {
+          midStreamCanceled = true;
+        },
+      });
+      return new Response(stream, { status: 200, headers: { 'Content-Type': 'application/octet-stream' } });
+    }) as typeof fetch;
+
+    await assert.rejects(
+      () => client.fetchRaw('/media/m_1/content', { signal: extAbort.signal, timeoutMs: 5000 }),
+      (err: unknown) => err instanceof ApiHttpError && err.status === 408 && err.errorCode === 'REQUEST_ABORTED'
+    );
+    assert.equal(midStreamCanceled, true);
+
+    // 6. Hanging upstream stream.cancel() cannot hang fetchRaw/getBlob indefinitely
+    let hangingCancelInvoked = false;
+    globalThis.fetch = (async () => {
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          controller.enqueue(new Uint8Array(2048).fill(99));
+        },
+        cancel() {
+          hangingCancelInvoked = true;
+          return new Promise(() => {}); // deliberately never settles
+        },
+      });
+      return new Response(stream, { status: 200, headers: { 'Content-Type': 'application/octet-stream' } });
+    }) as typeof fetch;
+
+    const hangStart = Date.now();
+    await assert.rejects(
+      () => client.fetchRaw('/media/m_1/content', { maxBytes: 512 }),
+      (err: unknown) => err instanceof ApiHttpError && err.status === 413 && err.errorCode === 'API_RESPONSE_TOO_LARGE'
+    );
+    assert.equal(hangingCancelInvoked, true);
+    assert.ok(Date.now() - hangStart < 1000, 'Hanging stream cancel must not block cleanup');
+
+    // 7. Valid fetchRaw & getBlob regression: preserves status, statusText, headers & exact bytes (including 204)
+    const sampleBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]);
+    globalThis.fetch = (async (url: any) => {
+      if (String(url).endsWith('/empty')) {
+        return new Response(null, { status: 204, statusText: 'No Content', headers: { 'X-Empty': '1' } });
+      }
+      return new Response(sampleBytes, {
+        status: 200,
+        statusText: 'OK',
+        headers: {
+          'Content-Type': 'image/png',
+          'Content-Disposition': 'inline; filename="logo.png"',
+          'X-Trace': 'trace_ok',
+        },
+      });
+    }) as typeof fetch;
+
+    const rawRes = await client.fetchRaw('/media/m_1/content', { maxBytes: 1024, timeoutMs: 2000 });
+    assert.equal(rawRes.status, 200);
+    assert.equal(rawRes.headers.get('content-type'), 'image/png');
+    assert.equal(rawRes.headers.get('x-trace'), 'trace_ok');
+    assert.deepEqual(new Uint8Array(await rawRes.arrayBuffer()), sampleBytes);
+
+    const emptyRes = await client.fetchRaw('/empty', { maxBytes: 1024 });
+    assert.equal(emptyRes.status, 204);
+    assert.equal(emptyRes.headers.get('x-empty'), '1');
+
+    const blobRes = await client.getBlob('/media/m_1/content', { maxBytes: 1024, timeoutMs: 2000 });
+    assert.equal(blobRes.byteLength, sampleBytes.byteLength);
+    assert.equal(blobRes.contentType, 'image/png');
+    assert.equal(blobRes.contentDisposition, 'inline; filename="logo.png"');
+    assert.deepEqual(blobRes.bytes, sampleBytes);
+    assert.deepEqual(new Uint8Array(await blobRes.blob.arrayBuffer()), sampleBytes);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('F-R19-02 tryRefresh & endpoint hardening (behavioral negatives): endpoint HTTPS/query/fragment/creds, refresh redirects/opaque, stalled/oversized/malformed refresh, concurrent single-flight & canceled waiter isolation', async () => {
+  // 1. Endpoint URL hardening: reject non-local HTTP, creds, query, fragment; allow HTTPS and explicit local dev
+  for (const badEndpoint of [
+    'http://api.example.test/v1/admin',
+    'http://localhost.evil.test/v1/admin',
+    'https://user:pass@api.example.test/v1/admin',
+    'https://api.example.test/v1/admin?foo=bar',
+    'https://api.example.test/v1/admin?',
+    'https://api.example.test/v1/admin#frag',
+    'https://api.example.test/v1/admin#',
+    'ftp://api.example.test/v1/admin',
+    'javascript:alert(1)',
+  ]) {
+    assert.throws(
+      () => resolveTrustedCoreRequestUrl(badEndpoint, '/auth/refresh-token'),
+      `Expected untrusted endpoint to be rejected: ${badEndpoint}`
+    );
+  }
+  for (const goodEndpoint of [
+    'https://api.example.test/v1/admin',
+    'http://127.0.0.1:8787/v1/admin',
+    'http://localhost:8787/v1/admin',
+    'http://[::1]:8787/v1/admin',
+  ]) {
+    assert.ok(resolveTrustedCoreRequestUrl(goodEndpoint, '/auth/refresh-token').endsWith('/v1/admin/auth/refresh-token'));
+  }
+
+  const origFetch = globalThis.fetch;
+  try {
+    // Untrusted endpoint never forwards credentials on refresh or fetchRaw
+    let untrustedFetchCount = 0;
+    globalThis.fetch = (async () => {
+      untrustedFetchCount += 1;
+      return new Response('', { status: 200 });
+    }) as typeof fetch;
+    const untrustedClient = new ApiClient({
+      endpoint: 'http://untrusted.example/v1/admin',
+      token: 'tok_secret',
+    });
+    untrustedClient.setRefreshToken('ref_secret');
+    await assert.rejects(() => untrustedClient.fetchRaw('/media/m_1/content'), /HTTPS/);
+    assert.equal(untrustedFetchCount, 0);
+
+    // 2. Refresh HTTP 302 redirect AND opaque redirect rejected (redirect: 'manual', credentials: 'omit')
+    for (const redirectMode of ['http302', 'opaque'] as const) {
+      let refreshInit: RequestInit | undefined;
+      let logoutCount = 0;
+      let resourceCalls = 0;
+
+      globalThis.fetch = (async (url: any, init?: RequestInit) => {
+        if (String(url).endsWith('/auth/refresh-token')) {
+          refreshInit = init;
+          if (redirectMode === 'http302') {
+            return new Response('', { status: 302, headers: { Location: 'https://evil.example/steal-refresh' } });
+          }
+          return {
+            type: 'opaqueredirect',
+            status: 0,
+            ok: false,
+            headers: new Headers(),
+            body: null,
+          } as unknown as Response;
+        }
+        resourceCalls += 1;
+        return new Response(JSON.stringify({ error: 'Expired' }), { status: 401 });
+      }) as typeof fetch;
+
+      const c = new ApiClient({ endpoint: 'https://api.example.test/v1/admin', token: 'tok_old' });
+      c.setRefreshToken('ref_old');
+      c.setRefreshCallback(() => {
+        logoutCount += 1;
+      });
+
+      await assert.rejects(
+        () => c.fetchRaw('/media/m_1/content'),
+        (err: unknown) => err instanceof ApiHttpError && err.status === 401 && err.errorCode === 'UNAUTHORIZED'
+      );
+      assert.equal(refreshInit?.redirect, 'manual');
+      assert.equal(refreshInit?.credentials, 'omit');
+      assert.equal(resourceCalls, 1, 'Must not retry when refresh redirects');
+      assert.equal(logoutCount, 1);
+    }
+
+    // 3. Stalled refresh body after 200 headers times out via shared refresh bounded lifetime
+    {
+      let refreshStreamCanceled = false;
+      let logoutCount = 0;
+      globalThis.fetch = (async (url: any) => {
+        if (String(url).endsWith('/auth/refresh-token')) {
+          const stalled = new ReadableStream<Uint8Array>({
+            pull() {
+              return new Promise(() => {});
+            },
+            cancel() {
+              refreshStreamCanceled = true;
+            },
+          });
+          return new Response(stalled, { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        return new Response(JSON.stringify({ error: 'Expired' }), { status: 401 });
+      }) as typeof fetch;
+
+      const c = new ApiClient({
+        endpoint: 'https://api.example.test/v1/admin',
+        token: 'tok_old',
+        refreshTimeoutMs: 250,
+      });
+      c.setRefreshToken('ref_old');
+      c.setRefreshCallback(() => {
+        logoutCount += 1;
+      });
+
+      const started = Date.now();
+      await assert.rejects(
+        () => c.fetchRaw('/media/m_1/content', { timeoutMs: 5000 }),
+        (err: unknown) => err instanceof ApiHttpError && err.status === 401 && err.errorCode === 'UNAUTHORIZED'
+      );
+      assert.equal(refreshStreamCanceled, true);
+      assert.equal(logoutCount, 1);
+      assert.ok(Date.now() - started < 2500, 'Stalled refresh body must time out promptly');
+    }
+
+    // 4. Oversized refresh body (> MAX_REFRESH_RESPONSE_BYTES) and malformed token payloads rejected fail-closed
+    const malformedCases: Array<{ label: string; makeRes: () => Response }> = [
+      {
+        label: 'oversized refresh stream',
+        makeRes: () =>
+          new Response(new Uint8Array(MAX_REFRESH_RESPONSE_BYTES + 2048).fill(97), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+      },
+      {
+        label: 'non-json HTML content-type',
+        makeRes: () =>
+          new Response(JSON.stringify({ accessToken: 'a', refreshToken: 'b' }), {
+            status: 200,
+            headers: { 'Content-Type': 'text/html' },
+          }),
+      },
+      {
+        label: 'missing refreshToken',
+        makeRes: () =>
+          new Response(JSON.stringify({ accessToken: 'tok_only' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+      },
+      {
+        label: 'whitespace/control chars in token',
+        makeRes: () =>
+          new Response(JSON.stringify({ accessToken: 'bad token\r\nX-Inject: 1', refreshToken: 'ref_ok' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+      },
+      {
+        label: 'invalid JSON',
+        makeRes: () =>
+          new Response('{not-json', {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+      },
+    ];
+
+    for (const tc of malformedCases) {
+      let logoutCount = 0;
+      let rotated = false;
+      globalThis.fetch = (async (url: any) => {
+        if (String(url).endsWith('/auth/refresh-token')) {
+          return tc.makeRes();
+        }
+        return new Response(JSON.stringify({ error: 'Expired' }), { status: 401 });
+      }) as typeof fetch;
+
+      const c = new ApiClient({ endpoint: 'https://api.example.test/v1/admin', token: 'tok_old' });
+      c.setRefreshToken('ref_old');
+      c.onTokensRefreshed(() => {
+        rotated = true;
+      });
+      c.setRefreshCallback(() => {
+        logoutCount += 1;
+      });
+
+      await assert.rejects(
+        () => c.fetchRaw('/media/m_1/content'),
+        (err: unknown) => err instanceof ApiHttpError && err.status === 401,
+        `Malformed refresh case must fail closed: ${tc.label}`
+      );
+      assert.equal(rotated, false, `Tokens must not rotate on ${tc.label}`);
+      assert.equal(logoutCount, 1, `Logout must fire on ${tc.label}`);
+    }
+
+    // 5. Concurrent single-flight refresh + canceled waiter isolation:
+    //    Waiter A cancels while refresh is in flight -> Waiter A gets 408 & NEVER retries/logs out,
+    //    shared refresh is NOT canceled, Waiter B succeeds on single retry with rotated token!
+    {
+      let refreshCalls = 0;
+      let refreshSignalAborted = false;
+      let resolveRefreshGate!: () => void;
+      const refreshGate = new Promise<void>((r) => {
+        resolveRefreshGate = r;
+      });
+      const resourceLog: Array<{ path: string; auth: string | null }> = [];
+      let logoutCount = 0;
+      let rotatedPair: [string, string] | null = null;
+
+      globalThis.fetch = (async (url: any, init?: RequestInit) => {
+        const u = new URL(String(url));
+        if (u.pathname.endsWith('/auth/refresh-token')) {
+          refreshCalls += 1;
+          init?.signal?.addEventListener('abort', () => {
+            refreshSignalAborted = true;
+          });
+          await refreshGate;
+          return new Response(
+            JSON.stringify({ accessToken: 'tok_rotated_2', refreshToken: 'ref_rotated_2' }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+
+        const auth = new Headers(init?.headers).get('Authorization');
+        resourceLog.push({ path: u.pathname, auth });
+        if (auth === 'Bearer tok_expired_1') {
+          return new Response(JSON.stringify({ error: 'Expired' }), { status: 401 });
+        }
+        return new Response(new Uint8Array([7, 8, 9]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/octet-stream' },
+        });
+      }) as typeof fetch;
+
+      const c = new ApiClient({ endpoint: 'https://api.example.test/v1/admin', token: 'tok_expired_1' });
+      c.setRefreshToken('ref_expired_1');
+      c.onTokensRefreshed((a, r) => {
+        rotatedPair = [a, r];
+      });
+      c.setRefreshCallback(() => {
+        logoutCount += 1;
+      });
+
+      const waiterAAbort = new AbortController();
+      const waiterAPromise = c.fetchRaw('/media/waiter_a/content', { signal: waiterAAbort.signal });
+      const waiterBPromise = c.fetchRaw('/media/waiter_b/content');
+
+      // Wait a tick for both waiters to receive 401 and enter shared single-flight refresh
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(refreshCalls, 1, 'Concurrent 401 waiters must share a single refresh call');
+
+      // Cancel Waiter A while shared refresh is still in flight
+      waiterAAbort.abort();
+      await assert.rejects(
+        () => waiterAPromise,
+        (err: unknown) => err instanceof ApiHttpError && err.status === 408 && err.errorCode === 'REQUEST_ABORTED'
+      );
+      assert.equal(refreshSignalAborted, false, 'Canceled waiter must NOT abort shared refresh');
+      assert.equal(logoutCount, 0, 'Canceled waiter must NOT trigger global logout');
+
+      // Release shared refresh so Waiter B completes its single retry
+      resolveRefreshGate();
+      const waiterBRes = await waiterBPromise;
+      assert.equal(waiterBRes.status, 200);
+      assert.deepEqual(new Uint8Array(await waiterBRes.arrayBuffer()), new Uint8Array([7, 8, 9]));
+
+      assert.equal(refreshCalls, 1);
+      assert.deepEqual(rotatedPair, ['tok_rotated_2', 'ref_rotated_2']);
+      assert.equal(logoutCount, 0);
+      assert.equal(
+        resourceLog.filter((r) => r.path.endsWith('/waiter_a/content')).length,
+        1,
+        'Canceled Waiter A must NOT retry after abort'
+      );
+      assert.deepEqual(
+        resourceLog.filter((r) => r.path.endsWith('/waiter_b/content')).map((r) => r.auth),
+        ['Bearer tok_expired_1', 'Bearer tok_rotated_2']
+      );
+    }
+
+    // 6. Single-retry invariant: if retry after valid refresh STILL returns 401, triggers logout once & stops
+    {
+      let refreshCalls = 0;
+      let resourceCalls = 0;
+      let logoutCount = 0;
+      globalThis.fetch = (async (url: any) => {
+        if (String(url).endsWith('/auth/refresh-token')) {
+          refreshCalls += 1;
+          return new Response(
+            JSON.stringify({ accessToken: 'tok_still_rejected', refreshToken: 'ref_next' }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        resourceCalls += 1;
+        return new Response(JSON.stringify({ error: 'Revoked' }), { status: 401 });
+      }) as typeof fetch;
+
+      const c = new ApiClient({ endpoint: 'https://api.example.test/v1/admin', token: 'tok_1' });
+      c.setRefreshToken('ref_1');
+      c.setRefreshCallback(() => {
+        logoutCount += 1;
+      });
+
+      await assert.rejects(
+        () => c.fetchRaw('/media/m_1/content'),
+        (err: unknown) => err instanceof ApiHttpError && err.status === 401 && err.errorCode === 'UNAUTHORIZED'
+      );
+      assert.equal(refreshCalls, 1, 'Must refresh at most once per request');
+      assert.equal(resourceCalls, 2, 'Must attempt initial + single retry only');
+      assert.equal(logoutCount, 1);
+    }
   } finally {
     globalThis.fetch = origFetch;
   }

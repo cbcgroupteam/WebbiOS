@@ -11,12 +11,17 @@ export interface WebbiSDKOptions {
    * Optional initial authentication token (JWT).
    */
   token?: string;
+  /**
+   * Optional bounded lifetime in ms for shared single-flight token refresh requests
+   * (positive finite number, clamped 250..30000ms, default 10000ms).
+   */
+  refreshTimeoutMs?: number;
 }
 
 export interface RawFetchOptions extends RequestInit {
-  /** Maximum actual streamed response bytes allowed (default 10 MiB, hard cap 15 MiB). */
+  /** Maximum actual streamed response bytes allowed (positive finite number, default 10 MiB, hard cap 15 MiB). */
   maxBytes?: number;
-  /** Request timeout in ms (clamped 250..30000ms, default 15000ms). */
+  /** Request deadline in ms spanning headers and body consumption (positive finite number, clamped 250..30000ms, default 15000ms). */
   timeoutMs?: number;
 }
 
@@ -45,17 +50,113 @@ export class ApiHttpError extends Error {
 export const DEFAULT_RAW_MAX_BYTES = 10 * 1024 * 1024; // 10 MiB
 export const HARD_RAW_MAX_BYTES = 15 * 1024 * 1024; // 15 MiB
 export const DEFAULT_RAW_TIMEOUT_MS = 15_000;
+export const DEFAULT_REFRESH_TIMEOUT_MS = 10_000;
+export const MAX_REFRESH_RESPONSE_BYTES = 16 * 1024; // 16 KiB
 const MIN_RAW_TIMEOUT_MS = 250;
 const MAX_RAW_TIMEOUT_MS = 30_000;
+const CANCEL_CLEANUP_TIMEOUT_MS = 50;
+const MAX_TOKEN_LENGTH = 8192;
+const NULL_BODY_STATUSES = new Set([204, 205, 304]);
 
 const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
-const FORBIDDEN_TOKEN_QUERY_RE = /(?:^|[?&])(?:token|access_token|jwt|auth_token|api_key)=/i;
+const WHITESPACE_RE = /\s/;
+const FORBIDDEN_TOKEN_QUERY_RE = /(?:^|[?&])(?:token|access_token|jwt|auth_token|api_key|refresh_token)=/i;
 
+function isLocalDevHostname(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return lower === 'localhost' || lower === '127.0.0.1' || lower === '[::1]';
+}
+
+export function normalizePositiveByteLimit(
+  raw: number | undefined,
+  defaultBytes: number = DEFAULT_RAW_MAX_BYTES,
+  hardCapBytes: number = HARD_RAW_MAX_BYTES
+): number {
+  if (raw === undefined) {
+    return defaultBytes;
+  }
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) {
+    throw new ApiHttpError(
+      'Invalid maxBytes limit: must be a positive finite number',
+      400,
+      'INVALID_LIMIT'
+    );
+  }
+  const floored = Math.floor(raw);
+  if (floored < 1) {
+    throw new ApiHttpError(
+      'Invalid maxBytes limit: must be at least 1 byte',
+      400,
+      'INVALID_LIMIT'
+    );
+  }
+  return Math.min(hardCapBytes, floored);
+}
+
+export function normalizePositiveTimeoutMs(
+  raw: number | undefined,
+  defaultMs: number = DEFAULT_RAW_TIMEOUT_MS
+): number {
+  if (raw === undefined) {
+    return defaultMs;
+  }
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) {
+    throw new ApiHttpError(
+      'Invalid timeoutMs limit: must be a positive finite number',
+      400,
+      'INVALID_TIMEOUT'
+    );
+  }
+  return Math.max(MIN_RAW_TIMEOUT_MS, Math.min(MAX_RAW_TIMEOUT_MS, Math.floor(raw)));
+}
+
+/**
+ * Resolves a single-leading-slash relative path strictly against a validated Core API endpoint.
+ *
+ * Security invariants:
+ * - Requires HTTPS except for explicit local development hosts (`localhost`, `127.0.0.1`, `[::1]`).
+ * - Rejects embedded credentials, query strings, fragments, control chars, or backslashes on endpoint.
+ * - Rejects protocol-relative paths, URL schemes, path traversal, fragments, or token query params on path.
+ * - Verifies exact origin preservation and base-path containment after URL resolution.
+ */
 export function resolveTrustedCoreRequestUrl(endpoint: string, path: string): string {
+  if (typeof endpoint !== 'string' || !endpoint.trim()) {
+    throw new Error('Invalid Core API endpoint configuration');
+  }
+  const trimmedEndpoint = endpoint.trim();
+  if (
+    CONTROL_CHARS_RE.test(trimmedEndpoint) ||
+    trimmedEndpoint.includes('\\') ||
+    trimmedEndpoint.includes('?') ||
+    trimmedEndpoint.includes('#')
+  ) {
+    throw new Error('Core API endpoint must not contain query, fragment, backslash, or control characters');
+  }
+
+  let baseUrl: URL;
+  try {
+    baseUrl = new URL(trimmedEndpoint);
+  } catch {
+    throw new Error('Invalid Core API endpoint configuration');
+  }
+  if (baseUrl.username || baseUrl.password) {
+    throw new Error('Core API endpoint must not contain embedded credentials');
+  }
+  if (baseUrl.search || baseUrl.hash) {
+    throw new Error('Core API endpoint must not contain query parameters or fragments');
+  }
+  if (baseUrl.protocol === 'http:') {
+    if (!isLocalDevHostname(baseUrl.hostname)) {
+      throw new Error('Core API endpoint must use HTTPS except for local development hosts');
+    }
+  } else if (baseUrl.protocol !== 'https:') {
+    throw new Error('Unsupported Core API endpoint protocol');
+  }
+
   if (typeof path !== 'string' || !path) {
     throw new Error('API request path must be a non-empty string');
   }
-  if (CONTROL_CHARS_RE.test(path) || path.includes('\\')) {
+  if (CONTROL_CHARS_RE.test(path) || path.includes('\\') || path.includes('#')) {
     throw new Error('API request path contains forbidden characters');
   }
   if (!path.startsWith('/') || path.startsWith('//')) {
@@ -77,21 +178,8 @@ export function resolveTrustedCoreRequestUrl(endpoint: string, path: string): st
     throw new Error('Credentials or tokens must never be passed in URL query strings');
   }
 
-  let baseUrl: URL;
-  try {
-    baseUrl = new URL(endpoint);
-  } catch {
-    throw new Error('Invalid Core API endpoint configuration');
-  }
-  if (baseUrl.protocol !== 'https:' && baseUrl.protocol !== 'http:') {
-    throw new Error('Unsupported Core API endpoint protocol');
-  }
-  if (baseUrl.username || baseUrl.password) {
-    throw new Error('Core API endpoint must not contain embedded credentials');
-  }
-
-  const normalizedEndpoint = endpoint.replace(/\/+$/, '');
-  const fullStr = `${normalizedEndpoint}${path}`;
+  const basePathNormalized = baseUrl.pathname.replace(/\/+$/, '');
+  const fullStr = `${baseUrl.origin}${basePathNormalized}${path}`;
   let resolved: URL;
   try {
     resolved = new URL(fullStr);
@@ -101,18 +189,65 @@ export function resolveTrustedCoreRequestUrl(endpoint: string, path: string): st
   if (resolved.origin !== baseUrl.origin) {
     throw new Error('Request URL escaped trusted Core API origin');
   }
+  if (
+    basePathNormalized &&
+    resolved.pathname !== basePathNormalized &&
+    !resolved.pathname.startsWith(`${basePathNormalized}/`)
+  ) {
+    throw new Error('Request URL escaped trusted Core API base path');
+  }
   return resolved.toString();
+}
+
+function unrefTimer(timer: ReturnType<typeof setTimeout>): void {
+  const maybeRef = timer as unknown as { unref?: () => void };
+  if (typeof maybeRef.unref === 'function') {
+    maybeRef.unref();
+  }
+}
+
+/**
+ * Cancels a stream or reader with a bounded cleanup timeout so a hanging upstream `cancel()`
+ * implementation can never block request cleanup indefinitely.
+ */
+async function cancelSafely(
+  target: { cancel: (reason?: unknown) => Promise<void> } | null | undefined,
+  reason?: unknown
+): Promise<void> {
+  if (!target) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const cancelPromise = Promise.resolve()
+      .then(() => target.cancel(reason))
+      .catch(() => {});
+    const timeoutPromise = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, CANCEL_CLEANUP_TIMEOUT_MS);
+      unrefTimer(timer);
+    });
+    await Promise.race([cancelPromise, timeoutPromise]);
+  } catch {
+    // swallow cleanup errors
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+function isValidOpaqueTokenString(raw: unknown): raw is string {
+  if (typeof raw !== 'string') return false;
+  if (raw.length === 0 || raw.length > MAX_TOKEN_LENGTH) return false;
+  if (CONTROL_CHARS_RE.test(raw) || WHITESPACE_RE.test(raw)) return false;
+  return true;
 }
 
 async function readBoundedResponseBody(
   response: Response,
   maxBytes: number,
   signal: AbortSignal
-): Promise<Uint8Array> {
+): Promise<Uint8Array<ArrayBuffer>> {
   if (signal.aborted) {
-    if (response.body) {
-      await response.body.cancel().catch(() => {});
-    }
+    await cancelSafely(response.body);
     throw new ApiHttpError('Request aborted or timed out', 408, 'REQUEST_ABORTED');
   }
 
@@ -120,15 +255,12 @@ async function readBoundedResponseBody(
   if (clHeader !== null) {
     const trimmed = clHeader.trim();
     if (!/^\d+$/.test(trimmed)) {
-      if (response.body) {
-        await response.body.cancel().catch(() => {});
-      }
-      throw new ApiHttpError('Invalid Content-Length header on media response', 502, 'INVALID_CONTENT_LENGTH');
+      await cancelSafely(response.body);
+      throw new ApiHttpError('Invalid Content-Length header on response', 502, 'INVALID_CONTENT_LENGTH');
     }
-    if (Number(trimmed) > maxBytes) {
-      if (response.body) {
-        await response.body.cancel().catch(() => {});
-      }
+    const parsedLength = Number(trimmed);
+    if (!Number.isSafeInteger(parsedLength) || parsedLength > maxBytes) {
+      await cancelSafely(response.body);
       throw new ApiHttpError(
         `Response size exceeds maximum allowed limit of ${maxBytes} bytes`,
         413,
@@ -138,37 +270,70 @@ async function readBoundedResponseBody(
   }
 
   if (!response.body) {
-    return new Uint8Array(0);
+    if (signal.aborted) {
+      throw new ApiHttpError('Request aborted or timed out', 408, 'REQUEST_ABORTED');
+    }
+    return new Uint8Array(new ArrayBuffer(0));
   }
 
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
   let abortReject: ((err: Error) => void) | null = null;
+  let abortCancelPromise: Promise<void> | null = null;
+
   const onAbort = () => {
-    void reader.cancel().catch(() => {});
+    if (!abortCancelPromise) {
+      abortCancelPromise = cancelSafely(reader);
+    }
     if (abortReject) {
       abortReject(new ApiHttpError('Request aborted or timed out', 408, 'REQUEST_ABORTED'));
     }
   };
   signal.addEventListener('abort', onAbort, { once: true });
 
+  let completedNormally = false;
   try {
     while (true) {
       if (signal.aborted) {
-        await reader.cancel().catch(() => {});
+        await (abortCancelPromise ?? cancelSafely(reader));
         throw new ApiHttpError('Request aborted or timed out', 408, 'REQUEST_ABORTED');
       }
+
       const abortPromise = new Promise<never>((_resolve, reject) => {
         abortReject = reject;
       });
-      const { done, value } = await Promise.race([reader.read(), abortPromise]);
+      const readPromise = reader.read();
+      void readPromise.catch(() => {});
+
+      let readResult: ReadableStreamReadResult<Uint8Array>;
+      try {
+        readResult = await Promise.race([readPromise, abortPromise]);
+      } catch (err) {
+        abortReject = null;
+        await (abortCancelPromise ?? cancelSafely(reader));
+        if (signal.aborted) {
+          throw new ApiHttpError('Request aborted or timed out', 408, 'REQUEST_ABORTED');
+        }
+        throw err;
+      }
       abortReject = null;
-      if (done) break;
+
+      if (signal.aborted) {
+        await (abortCancelPromise ?? cancelSafely(reader));
+        throw new ApiHttpError('Request aborted or timed out', 408, 'REQUEST_ABORTED');
+      }
+
+      const { done, value } = readResult;
+      if (done) {
+        completedNormally = true;
+        break;
+      }
       if (!value || value.byteLength === 0) continue;
+
       total += value.byteLength;
       if (total > maxBytes) {
-        await reader.cancel().catch(() => {});
+        await cancelSafely(reader);
         throw new ApiHttpError(
           `Response size exceeds maximum allowed limit of ${maxBytes} bytes`,
           413,
@@ -180,6 +345,9 @@ async function readBoundedResponseBody(
   } finally {
     abortReject = null;
     signal.removeEventListener('abort', onAbort);
+    if (!completedNormally) {
+      await (abortCancelPromise ?? cancelSafely(reader));
+    }
     try {
       reader.releaseLock();
     } catch {
@@ -187,13 +355,24 @@ async function readBoundedResponseBody(
     }
   }
 
-  const out = new Uint8Array(total);
+  if (signal.aborted) {
+    throw new ApiHttpError('Request aborted or timed out', 408, 'REQUEST_ABORTED');
+  }
+
+  const out = new Uint8Array(new ArrayBuffer(total));
   let offset = 0;
   for (const chunk of chunks) {
     out.set(chunk, offset);
     offset += chunk.byteLength;
   }
   return out;
+}
+
+interface BoundedRawResponsePayload {
+  bytes: Uint8Array<ArrayBuffer>;
+  status: number;
+  statusText: string;
+  headers: Headers;
 }
 
 /**
@@ -205,7 +384,8 @@ export class ApiClient {
   private endpoint: string;
   private token?: string;
   private refreshToken?: string;
-  private refreshPromise?: Promise<any>;
+  private refreshTimeoutMs: number;
+  private refreshPromise?: Promise<boolean>;
   private onTokenRefreshed?: (accessToken: string, refreshToken: string) => void;
   private refreshCallback?: () => void;
 
@@ -216,6 +396,10 @@ export class ApiClient {
   constructor(options: WebbiSDKOptions = {}) {
     this.endpoint = options.endpoint || 'http://127.0.0.1:8787/v1/admin';
     this.token = options.token;
+    this.refreshTimeoutMs = normalizePositiveTimeoutMs(
+      options.refreshTimeoutMs,
+      DEFAULT_REFRESH_TIMEOUT_MS
+    );
   }
 
   /**
@@ -286,6 +470,11 @@ export class ApiClient {
    */
   async fetch(path: string, options: RequestInit = {}, _retried = false): Promise<any> {
     const targetUrl = resolveTrustedCoreRequestUrl(this.endpoint, path);
+    const callerSignal = options.signal ?? undefined;
+    if (callerSignal?.aborted) {
+      throw new ApiHttpError('Request aborted or timed out', 408, 'REQUEST_ABORTED');
+    }
+
     const headers = new Headers(options.headers || {});
     const authToken = this.resolveAuthToken();
 
@@ -304,12 +493,23 @@ export class ApiClient {
 
     if (response.status === 401) {
       if (!_retried && this.refreshToken && !path.includes('/refresh-token')) {
-        const refreshed = await this.tryRefresh();
-        if (refreshed) {
+        await cancelSafely(response.body);
+        const refreshOutcome = await this.awaitRefreshForCaller(callerSignal);
+        if (refreshOutcome === 'aborted') {
+          throw new ApiHttpError('Request aborted or timed out', 408, 'REQUEST_ABORTED');
+        }
+        if (refreshOutcome === 'refreshed') {
+          if (callerSignal?.aborted) {
+            throw new ApiHttpError('Request aborted or timed out', 408, 'REQUEST_ABORTED');
+          }
           return this.fetch(path, options, true);
         }
       }
 
+      if (callerSignal?.aborted) {
+        await cancelSafely(response.body);
+        throw new ApiHttpError('Request aborted or timed out', 408, 'REQUEST_ABORTED');
+      }
       this.triggerLogout();
     }
 
@@ -330,88 +530,132 @@ export class ApiClient {
   }
 
   /**
-   * Performs an authenticated raw HTTP request strictly against the trusted Core API origin.
-   *
-   * Security invariants (WP-P2-04):
-   * - Single-leading-slash relative path bound to exact Core API origin (no external URLs, no token query).
-   * - `redirect: 'manual'` blocks 3xx / opaque redirects fail-closed (prevents Bearer token forwarding).
-   * - Preserves single-retry 401 token refresh semantics without infinite loops.
-   * - Enforces bounded timeout (`timeoutMs`).
+   * Internal bounded single-pass raw fetch covering headers, optional single-retry 401 refresh,
+   * and full actual streamed body consumption under ONE deadline and byte cap (zero duplicate buffering).
    */
-  async fetchRaw(path: string, options: RawFetchOptions = {}, _retried = false): Promise<Response> {
+  private async fetchRawBoundedBytes(
+    path: string,
+    options: RawFetchOptions = {}
+  ): Promise<BoundedRawResponsePayload> {
     const targetUrl = resolveTrustedCoreRequestUrl(this.endpoint, path);
-    const timeoutMs = Math.max(
-      MIN_RAW_TIMEOUT_MS,
-      Math.min(MAX_RAW_TIMEOUT_MS, Math.floor(options.timeoutMs ?? DEFAULT_RAW_TIMEOUT_MS))
-    );
+    const maxBytes = normalizePositiveByteLimit(options.maxBytes, DEFAULT_RAW_MAX_BYTES, HARD_RAW_MAX_BYTES);
+    const timeoutMs = normalizePositiveTimeoutMs(options.timeoutMs, DEFAULT_RAW_TIMEOUT_MS);
 
-    const headers = new Headers(options.headers || {});
-    const authToken = this.resolveAuthToken();
-    if (authToken) {
-      headers.set('Authorization', `Bearer ${authToken}`);
+    const externalSignal = options.signal ?? undefined;
+    if (externalSignal?.aborted) {
+      throw new ApiHttpError('Request aborted or timed out', 408, 'REQUEST_ABORTED');
     }
 
     const controller = new AbortController();
-    const externalSignal = options.signal;
     const onExternalAbort = () => controller.abort();
     if (externalSignal) {
-      if (externalSignal.aborted) {
-        controller.abort();
-      } else {
-        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
-      }
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
     }
     const timer = setTimeout(() => controller.abort(), timeoutMs);
+    unrefTimer(timer);
+
+    const { maxBytes: _mb, timeoutMs: _tm, signal: _sig, headers: rawHeaders, ...fetchInit } = options;
 
     try {
-      const { maxBytes: _mb, timeoutMs: _tm, ...fetchInit } = options;
-      const response = await fetch(targetUrl, {
-        ...fetchInit,
-        headers,
-        redirect: 'manual',
-        signal: controller.signal,
-      });
-
-      if (
-        response.type === 'opaqueredirect' ||
-        (response.status >= 300 && response.status < 400)
-      ) {
-        if (response.body) {
-          await response.body.cancel().catch(() => {});
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (controller.signal.aborted || externalSignal?.aborted) {
+          throw new ApiHttpError('Request aborted or timed out', 408, 'REQUEST_ABORTED');
         }
-        throw new ApiHttpError('Redirect blocked on authenticated Core API request', 502, 'API_REDIRECT_BLOCKED');
-      }
 
-      if (response.status === 401) {
-        if (response.body) {
-          await response.body.cancel().catch(() => {});
+        const headers = new Headers(rawHeaders || {});
+        const authToken = this.resolveAuthToken();
+        if (authToken) {
+          headers.set('Authorization', `Bearer ${authToken}`);
         }
-        if (!_retried && this.refreshToken && !path.includes('/refresh-token')) {
-          const refreshed = await this.tryRefresh();
-          if (refreshed) {
-            return this.fetchRaw(path, options, true);
-          }
-        }
-        this.triggerLogout();
-        throw new ApiHttpError('Unauthorized', 401, 'UNAUTHORIZED');
-      }
 
-      if (!response.ok) {
-        let errMsg = `HTTP error! status: ${response.status}`;
-        let errCode: string | undefined;
+        let response: Response;
         try {
-          const errBytes = await readBoundedResponseBody(response, 8 * 1024, controller.signal);
-          const errJson = JSON.parse(new TextDecoder().decode(errBytes)) as Record<string, unknown>;
-          if (typeof errJson?.error === 'string' && errJson.error) errMsg = errJson.error;
-          else if (typeof errJson?.message === 'string' && errJson.message) errMsg = errJson.message;
-          if (typeof errJson?.error_code === 'string') errCode = errJson.error_code;
-        } catch {
-          // keep sanitized status error
+          response = await fetch(targetUrl, {
+            ...fetchInit,
+            headers,
+            redirect: 'manual',
+            signal: controller.signal,
+          });
+        } catch (err) {
+          if (controller.signal.aborted || externalSignal?.aborted) {
+            throw new ApiHttpError('Request aborted or timed out', 408, 'REQUEST_ABORTED');
+          }
+          throw err;
         }
-        throw new ApiHttpError(errMsg, response.status, errCode);
+
+        if (controller.signal.aborted || externalSignal?.aborted) {
+          await cancelSafely(response.body);
+          throw new ApiHttpError('Request aborted or timed out', 408, 'REQUEST_ABORTED');
+        }
+
+        if (
+          response.type === 'opaqueredirect' ||
+          (response.status >= 300 && response.status < 400)
+        ) {
+          await cancelSafely(response.body);
+          throw new ApiHttpError(
+            'Redirect blocked on authenticated Core API request',
+            502,
+            'API_REDIRECT_BLOCKED'
+          );
+        }
+
+        if (response.status === 401) {
+          await cancelSafely(response.body);
+          if (controller.signal.aborted || externalSignal?.aborted) {
+            throw new ApiHttpError('Request aborted or timed out', 408, 'REQUEST_ABORTED');
+          }
+          if (attempt === 0 && this.refreshToken && !path.includes('/refresh-token')) {
+            const refreshOutcome = await this.awaitRefreshForCaller(controller.signal);
+            if (refreshOutcome === 'aborted' || controller.signal.aborted || externalSignal?.aborted) {
+              throw new ApiHttpError('Request aborted or timed out', 408, 'REQUEST_ABORTED');
+            }
+            if (refreshOutcome === 'refreshed') {
+              continue;
+            }
+          }
+          this.triggerLogout();
+          throw new ApiHttpError('Unauthorized', 401, 'UNAUTHORIZED');
+        }
+
+        if (!response.ok) {
+          let errMsg = `HTTP error! status: ${response.status}`;
+          let errCode: string | undefined;
+          let errData: unknown;
+          try {
+            const errBytes = await readBoundedResponseBody(response, 8 * 1024, controller.signal);
+            const errJson = JSON.parse(new TextDecoder().decode(errBytes)) as Record<string, unknown>;
+            errData = errJson;
+            if (typeof errJson?.error === 'string' && errJson.error) errMsg = errJson.error;
+            else if (typeof errJson?.message === 'string' && errJson.message) errMsg = errJson.message;
+            if (typeof errJson?.error_code === 'string') errCode = errJson.error_code;
+          } catch (err) {
+            if (controller.signal.aborted || externalSignal?.aborted) {
+              throw new ApiHttpError('Request aborted or timed out', 408, 'REQUEST_ABORTED');
+            }
+            if (err instanceof ApiHttpError && err.errorCode === 'REQUEST_ABORTED') {
+              throw err;
+            }
+            // keep sanitized status error
+          }
+          throw new ApiHttpError(errMsg, response.status, errCode, errData);
+        }
+
+        // Enforce actual streamed byte cap and deadline through full body consumption BEFORE cleanup
+        const bytes = await readBoundedResponseBody(response, maxBytes, controller.signal);
+        if (controller.signal.aborted || externalSignal?.aborted) {
+          throw new ApiHttpError('Request aborted or timed out', 408, 'REQUEST_ABORTED');
+        }
+
+        return {
+          bytes,
+          status: response.status,
+          statusText: response.statusText,
+          headers: new Headers(response.headers),
+        };
       }
 
-      return response;
+      throw new ApiHttpError('Unauthorized', 401, 'UNAUTHORIZED');
     } finally {
       clearTimeout(timer);
       if (externalSignal) {
@@ -421,93 +665,201 @@ export class ApiClient {
   }
 
   /**
+   * Performs an authenticated raw HTTP request strictly against the trusted Core API origin,
+   * returning a bounded buffered `Response` after enforcing streamed byte cap and deadline
+   * through full body consumption.
+   *
+   * Security invariants (WP-P2-04 / F-R19-01 / F-R19-02):
+   * - Single-leading-slash relative path bound to exact Core API origin (HTTPS except local dev).
+   * - `redirect: 'manual'` blocks 3xx / opaque redirects fail-closed (prevents Bearer token forwarding).
+   * - Enforces finite positive `maxBytes` (`<= 15 MiB` hard cap) and `timeoutMs` (`250..30000ms`)
+   *   through full body consumption; non-hanging stream cancellation; no stale success after abort.
+   * - Preserves single-flight / single-retry 401 token refresh and logout semantics without
+   *   allowing a canceled caller to retry or abort a shared refresh for other waiters.
+   */
+  async fetchRaw(path: string, options: RawFetchOptions = {}): Promise<Response> {
+    const payload = await this.fetchRawBoundedBytes(path, options);
+    const body = NULL_BODY_STATUSES.has(payload.status) ? null : payload.bytes;
+    return new Response(body, {
+      status: payload.status,
+      statusText: payload.statusText,
+      headers: payload.headers,
+    });
+  }
+
+  /**
    * Fetches an authenticated binary payload from a trusted Core API path with strict
-   * streamed byte caps (`<= maxBytes`), timeout, and redirect blocking.
+   * streamed byte caps (`<= maxBytes`), deadline through body consumption, and redirect blocking,
+   * avoiding duplicate response buffering.
    */
   async getBlob(
     path: string,
     options: { maxBytes?: number; timeoutMs?: number; signal?: AbortSignal } = {}
   ): Promise<BoundedBlobResult> {
-    const maxBytes = Math.max(
-      1024,
-      Math.min(HARD_RAW_MAX_BYTES, Math.floor(options.maxBytes ?? DEFAULT_RAW_MAX_BYTES))
-    );
-    const timeoutMs = Math.max(
-      MIN_RAW_TIMEOUT_MS,
-      Math.min(MAX_RAW_TIMEOUT_MS, Math.floor(options.timeoutMs ?? DEFAULT_RAW_TIMEOUT_MS))
-    );
+    const payload = await this.fetchRawBoundedBytes(path, {
+      method: 'GET',
+      maxBytes: options.maxBytes,
+      timeoutMs: options.timeoutMs,
+      signal: options.signal,
+    });
 
-    const controller = new AbortController();
-    const externalSignal = options.signal;
-    const onExternalAbort = () => controller.abort();
-    if (externalSignal) {
-      if (externalSignal.aborted) {
-        controller.abort();
-      } else {
-        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
-      }
+    const contentType = payload.headers.get('content-type') || 'application/octet-stream';
+    const contentDisposition = payload.headers.get('content-disposition');
+    const blob = new Blob([payload.bytes], { type: 'application/octet-stream' });
+
+    return {
+      blob,
+      bytes: payload.bytes,
+      contentType,
+      contentDisposition,
+      byteLength: payload.bytes.byteLength,
+    };
+  }
+
+  /**
+   * Awaits the shared single-flight token refresh while respecting the caller's own AbortSignal.
+   * A canceled waiter returns `'aborted'` immediately without canceling the shared refresh for
+   * other active waiters, and must never retry or receive stale success.
+   */
+  private async awaitRefreshForCaller(
+    callerSignal?: AbortSignal
+  ): Promise<'refreshed' | 'failed' | 'aborted'> {
+    if (callerSignal?.aborted) {
+      return 'aborted';
     }
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
 
+    const sharedPromise = this.tryRefresh();
+    if (!callerSignal) {
+      return (await sharedPromise) ? 'refreshed' : 'failed';
+    }
+
+    let onAbort: (() => void) | undefined;
     try {
-      const response = await this.fetchRaw(path, {
-        method: 'GET',
-        maxBytes,
-        timeoutMs,
-        signal: controller.signal,
+      const abortPromise = new Promise<'aborted'>((resolve) => {
+        if (callerSignal.aborted) {
+          resolve('aborted');
+          return;
+        }
+        onAbort = () => resolve('aborted');
+        callerSignal.addEventListener('abort', onAbort, { once: true });
       });
 
-      const bytes = await readBoundedResponseBody(response, maxBytes, controller.signal);
-      const contentType = response.headers.get('content-type') || 'application/octet-stream';
-      const contentDisposition = response.headers.get('content-disposition');
-      const copy = new Uint8Array(bytes.byteLength);
-      copy.set(bytes);
-      const blob = new Blob([copy], { type: 'application/octet-stream' });
-
-      return {
-        blob,
-        bytes: copy,
-        contentType,
-        contentDisposition,
-        byteLength: copy.byteLength,
-      };
+      const refreshOutcome = sharedPromise.then((ok): 'refreshed' | 'failed' =>
+        ok ? 'refreshed' : 'failed'
+      );
+      const winner = await Promise.race([refreshOutcome, abortPromise]);
+      if (callerSignal.aborted) {
+        return 'aborted';
+      }
+      return winner;
     } finally {
-      clearTimeout(timer);
-      if (externalSignal) {
-        externalSignal.removeEventListener('abort', onExternalAbort);
+      if (onAbort) {
+        callerSignal.removeEventListener('abort', onAbort);
       }
     }
   }
 
-  private async tryRefresh(): Promise<boolean> {
+  /**
+   * Executes a single-flight token refresh strictly against the trusted Core endpoint with its
+   * own bounded lifetime, redirect blocking (including opaque redirects), bounded response size,
+   * strict token validation, and zero credential forwarding or token logging.
+   */
+  private tryRefresh(): Promise<boolean> {
     if (this.refreshPromise) {
-      return this.refreshPromise.then(() => true).catch(() => false);
+      return this.refreshPromise;
     }
 
-    this.refreshPromise = fetch(`${this.endpoint}/auth/refresh-token`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ refreshToken: this.refreshToken }),
-    }).then(async (res) => {
-      if (!res.ok) throw new Error('Refresh failed');
-      const data = await res.json();
+    const currentRefreshToken = this.refreshToken;
+    if (!isValidOpaqueTokenString(currentRefreshToken)) {
+      return Promise.resolve(false);
+    }
 
-      this.token = data.accessToken;
-      this.refreshToken = data.refreshToken;
-
-      if (this.onTokenRefreshed) {
-        this.onTokenRefreshed(data.accessToken, data.refreshToken);
-      }
-    });
-
+    let refreshUrl: string;
     try {
-      await this.refreshPromise;
-      return true;
+      refreshUrl = resolveTrustedCoreRequestUrl(this.endpoint, '/auth/refresh-token');
     } catch {
-      return false;
-    } finally {
-      this.refreshPromise = undefined;
+      return Promise.resolve(false);
     }
+
+    const refreshTimeoutMs = this.refreshTimeoutMs;
+    let sharedRun!: Promise<boolean>;
+    sharedRun = (async (): Promise<boolean> => {
+      const refreshController = new AbortController();
+      const timer = setTimeout(() => refreshController.abort(), refreshTimeoutMs);
+      unrefTimer(timer);
+
+      try {
+        const res = await fetch(refreshUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ refreshToken: currentRefreshToken }),
+          redirect: 'manual',
+          credentials: 'omit',
+          cache: 'no-store',
+          signal: refreshController.signal,
+        });
+
+        if (
+          res.type === 'opaqueredirect' ||
+          (res.status >= 300 && res.status < 400)
+        ) {
+          await cancelSafely(res.body);
+          return false;
+        }
+
+        if (!res.ok) {
+          await cancelSafely(res.body);
+          return false;
+        }
+
+        const contentType = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+        if (contentType !== 'application/json' && !contentType.endsWith('+json')) {
+          await cancelSafely(res.body);
+          return false;
+        }
+
+        const bytes = await readBoundedResponseBody(
+          res,
+          MAX_REFRESH_RESPONSE_BYTES,
+          refreshController.signal
+        );
+        if (refreshController.signal.aborted) {
+          return false;
+        }
+
+        const decoded = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+        const parsed: unknown = JSON.parse(decoded);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          return false;
+        }
+
+        const record = parsed as Record<string, unknown>;
+        if (
+          !isValidOpaqueTokenString(record.accessToken) ||
+          !isValidOpaqueTokenString(record.refreshToken)
+        ) {
+          return false;
+        }
+
+        this.token = record.accessToken;
+        this.refreshToken = record.refreshToken;
+
+        if (this.onTokenRefreshed) {
+          this.onTokenRefreshed(record.accessToken, record.refreshToken);
+        }
+        return true;
+      } catch {
+        return false;
+      } finally {
+        clearTimeout(timer);
+        if (this.refreshPromise === sharedRun) {
+          this.refreshPromise = undefined;
+        }
+      }
+    })();
+
+    this.refreshPromise = sharedRun;
+    return sharedRun;
   }
 
   /**
