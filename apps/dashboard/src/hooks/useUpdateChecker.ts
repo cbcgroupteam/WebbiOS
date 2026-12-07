@@ -1,62 +1,42 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
+import { clearLegacyUpdateCachesAndDefer } from '../utils/security';
 
-const CHECK_INTERVAL = 30 * 60 * 1000; // 30 minutes
-const CACHE_KEY = 'webbios_update_status';
-
+/**
+ * Fail-closed update checker hook (WP-P2-04).
+ *
+ * Security invariant:
+ * - Legacy external Platform update polling is disabled unconditionally (even when an external
+ *   platform API URL env variable is configured) until a trusted signed release contract is
+ *   separately approved.
+ * - Clears any stale `webbios_update_status` / `webbios_active_update_job` cache entries on mount
+ *   and on manual refresh, issuing zero outbound network requests.
+ */
 export function useUpdateChecker(forceRefresh = false) {
-  const [hasUpdate, setHasUpdate] = useState(false);
-  const [latestVersion, setLatestVersion] = useState<string | null>(null);
-  const [releaseNotes, setReleaseNotes] = useState<string>('');
-  const [loadingCheck, setLoadingCheck] = useState(false);
+  const [deferredState, setDeferredState] = useState(() =>
+    clearLegacyUpdateCachesAndDefer(typeof window !== 'undefined' ? window.localStorage : null)
+  );
+  const [loadingCheck] = useState(false);
 
-  const checkUpdate = async (overrideForce = false) => {
-    setLoadingCheck(true);
-    try {
-      const currentVersion = import.meta.env.VITE_APP_VERSION || '1.0.0';
-
-      const shouldForce = forceRefresh || overrideForce;
-      if (!shouldForce) {
-        const cached = localStorage.getItem(CACHE_KEY);
-        if (cached) {
-          const parsed = JSON.parse(cached);
-          if (Date.now() - parsed.timestamp < CHECK_INTERVAL) {
-            setHasUpdate(parsed.hasUpdate);
-            setLatestVersion(parsed.latestVersion);
-            setReleaseNotes(parsed.releaseNotes || '');
-            setLoadingCheck(false);
-            return;
-          }
-        }
-      }
-
-      const platformUrl = import.meta.env.VITE_PLATFORM_API_URL || 'https://platform.webbios.dev/api';
-      const response = await fetch(`${platformUrl}/v1/versions/latest?current_version=${currentVersion}&t=${Date.now()}`, {
-        cache: 'no-store'
-      });
-      
-      if (response.ok) {
-        const data = await response.json();
-        setHasUpdate(data.hasUpdate);
-        setLatestVersion(data.latestVersion);
-        setReleaseNotes(data.releaseNotes || '');
-
-        localStorage.setItem(CACHE_KEY, JSON.stringify({
-          hasUpdate: data.hasUpdate,
-          latestVersion: data.latestVersion,
-          releaseNotes: data.releaseNotes || '',
-          timestamp: Date.now()
-        }));
-      }
-    } catch (error) {
-      console.error('Failed to check for updates:', error);
-    } finally {
-      setLoadingCheck(false);
-    }
-  };
+  const checkUpdate = useCallback(async (_overrideForce = false) => {
+    const next = clearLegacyUpdateCachesAndDefer(
+      typeof window !== 'undefined' ? window.localStorage : null
+    );
+    setDeferredState(next);
+    return next;
+  }, []);
 
   useEffect(() => {
-    checkUpdate();
-  }, [forceRefresh]);
+    void checkUpdate(forceRefresh);
+  }, [forceRefresh, checkUpdate]);
 
-  return { hasUpdate, latestVersion, releaseNotes, loadingCheck, checkUpdate };
+  return {
+    hasUpdate: deferredState.hasUpdate,
+    latestVersion: deferredState.latestVersion,
+    releaseNotes: deferredState.releaseNotes,
+    deferred: deferredState.deferred,
+    deferredMessage: deferredState.message,
+    errorCode: deferredState.errorCode,
+    loadingCheck,
+    checkUpdate,
+  };
 }

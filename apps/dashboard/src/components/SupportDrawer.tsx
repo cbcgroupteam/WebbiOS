@@ -1,6 +1,7 @@
 import React from 'react';
-import { X, ExternalLink, LifeBuoy } from 'lucide-react';
+import { X, ExternalLink, LifeBuoy, AlertTriangle } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { buildSafeSupportUrl } from '../utils/security';
 
 interface SupportDrawerProps {
   isOpen: boolean;
@@ -14,23 +15,19 @@ export const SupportDrawer: React.FC<SupportDrawerProps> = ({ isOpen, onClose, u
   if (!isOpen) return null;
 
   const currentLang = i18n.language || 'vi';
+  const viteEnv = import.meta.env as Record<string, string | undefined>;
+  const extraOrigins = String(viteEnv?.VITE_SUPPORT_ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const allowedOrigins = ['https://wiki.webbios.dev', ...extraOrigins];
 
-  let resolvedUrl = url || 'https://wiki.webbios.dev';
-  if (docId) {
-    resolvedUrl = `https://wiki.webbios.dev/document/${docId}?lang=${currentLang}`;
-  }
-
-  const getEmbedUrl = (rawUrl: string) => {
-    try {
-      const urlObj = new URL(rawUrl);
-      urlObj.searchParams.set('embed', 'true');
-      return urlObj.toString();
-    } catch {
-      return rawUrl.includes('?') ? `${rawUrl}&embed=true` : `${rawUrl}?embed=true`;
-    }
-  };
-
-  const embedUrl = getEmbedUrl(resolvedUrl);
+  const safeResult = buildSafeSupportUrl({
+    url,
+    docId,
+    lang: currentLang,
+    allowedOrigins,
+  });
 
   return (
     <div className="h-full flex flex-col bg-white dark:bg-slate-900 border-l border-cf-border dark:border-slate-800 shrink-0 w-[420px] transition-all duration-300">
@@ -46,15 +43,17 @@ export const SupportDrawer: React.FC<SupportDrawerProps> = ({ isOpen, onClose, u
           </div>
         </div>
         <div className="flex items-center gap-2">
-          <a
-            href={resolvedUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="p-1.5 text-cf-gray-text hover:text-blue-600 dark:hover:text-blue-400 hover:bg-blue-50 dark:hover:bg-slate-800 rounded-md transition-colors"
-            title="Mở trong tab mới"
-          >
-            <ExternalLink size={16} />
-          </a>
+          {safeResult.ok && (
+            <a
+              href={safeResult.resolvedUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="p-1.5 text-cf-gray-text hover:text-blue-600 dark:hover:text-blue-400 hover:bg-blue-50 dark:hover:bg-slate-800 rounded-md transition-colors"
+              title="Mở trong tab mới"
+            >
+              <ExternalLink size={16} />
+            </a>
+          )}
           <button
             onClick={onClose}
             className="p-1.5 text-cf-gray-text hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-slate-800 rounded-md transition-colors"
@@ -67,16 +66,28 @@ export const SupportDrawer: React.FC<SupportDrawerProps> = ({ isOpen, onClose, u
 
       {/* Content Area */}
       <div className="flex-1 overflow-hidden relative bg-white dark:bg-slate-900">
-        <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center z-0">
-          <Loader size={24} className="text-gray-300 dark:text-slate-700 animate-spin mb-4" />
-          <p className="text-sm text-gray-400 dark:text-slate-500">Đang tải trung tâm hỗ trợ...</p>
-        </div>
-        <iframe
-          src={embedUrl}
-          className="w-full h-full border-0 relative z-10 bg-transparent"
-          title="WebbiOS Support"
-          sandbox="allow-scripts allow-same-origin allow-popups allow-forms"
-        />
+        {!safeResult.ok ? (
+          <div className="p-6 flex flex-col items-center justify-center h-full text-center" role="alert">
+            <AlertTriangle size={24} className="text-amber-500 mb-3" />
+            <p className="text-sm text-amber-800 dark:text-amber-300 font-medium">
+              {safeResult.error}
+            </p>
+          </div>
+        ) : (
+          <>
+            <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center z-0">
+              <Loader size={24} className="text-gray-300 dark:text-slate-700 animate-spin mb-4" />
+              <p className="text-sm text-gray-400 dark:text-slate-500">Đang tải trung tâm hỗ trợ...</p>
+            </div>
+            <iframe
+              src={safeResult.embedUrl}
+              className="w-full h-full border-0 relative z-10 bg-transparent"
+              title="WebbiOS Support"
+              referrerPolicy="no-referrer"
+              sandbox="allow-scripts allow-same-origin allow-popups allow-forms"
+            />
+          </>
+        )}
       </div>
     </div>
   );
