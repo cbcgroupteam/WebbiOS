@@ -8,7 +8,18 @@ import {
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { webbios } from '../../api';
+import {
+  ALLOWED_IMAGE_UPLOAD_MIME_TYPES,
+  ApiHttpError,
+  type MediaVisibility,
+  normalizeSafeMediaMime,
+} from '@webbios/sdk';
+import { resolveSafeMediaUrl, sanitizeSafeExternalUrl } from '../../utils/security';
 import { DropdownMenu, DropdownMenuItem, Select, SearchInput, Drawer, FormField, Input, useToast, PageHeader, Modal } from '@webbios/ui';
+
+const isPublicMedia = (media: any): boolean => media?.visibility === 'public';
+const isSafePreviewImage = (media: any): boolean =>
+  typeof media?.mimeType === 'string' && ALLOWED_IMAGE_UPLOAD_MIME_TYPES.has(media.mimeType.toLowerCase());
 
 // ─── Helpers ───────────────────────────────────────────────
 const getFileTypeIcon = (mimeType: string | null, size?: number) => {
@@ -62,6 +73,16 @@ const MediaPage = () => {
   const folderInputRef = useRef<HTMLInputElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const [selectedMedia, setSelectedMedia] = useState<any | null>(null);
+  const [editFilename, setEditFilename] = useState('');
+  const [editAlt, setEditAlt] = useState('');
+  const [editVisibility, setEditVisibility] = useState<MediaVisibility>('private');
+  const [isSavingMetadata, setIsSavingMetadata] = useState(false);
+
+  // Authenticated object URL previews for private safe images (strictly revoked on change/unmount)
+  const [privatePreviewUrls, setPrivatePreviewUrls] = useState<Record<string, string>>({});
+  const privatePreviewUrlsRef = useRef<Record<string, string>>({});
+  const previewAbortRef = useRef<AbortController | null>(null);
+  const previewGenRef = useRef(0);
 
   // View & Filter
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
@@ -124,14 +145,98 @@ const MediaPage = () => {
     }).catch(console.error);
   }, []);
 
+  const revokeAllPrivatePreviews = useCallback(() => {
+    const current = privatePreviewUrlsRef.current;
+    for (const objUrl of Object.values(current)) {
+      try {
+        window.URL.revokeObjectURL(objUrl);
+      } catch {
+        // ignore
+      }
+    }
+    privatePreviewUrlsRef.current = {};
+    setPrivatePreviewUrls({});
+  }, []);
+
+  useEffect(() => {
+    if (selectedMedia) {
+      setEditFilename(selectedMedia.filename || '');
+      setEditAlt(selectedMedia.alt || '');
+      setEditVisibility(isPublicMedia(selectedMedia) ? 'public' : 'private');
+    }
+  }, [selectedMedia]);
+
+  useEffect(() => {
+    previewAbortRef.current?.abort();
+    const controller = new AbortController();
+    previewAbortRef.current = controller;
+    const gen = ++previewGenRef.current;
+
+    revokeAllPrivatePreviews();
+
+    const privateImages = mediaList.filter(
+      (m) => m && m.mimeType !== 'folder' && !isPublicMedia(m) && isSafePreviewImage(m)
+    );
+    if (privateImages.length === 0) {
+      return () => {
+        controller.abort();
+        revokeAllPrivatePreviews();
+      };
+    }
+
+    let nextIdx = 0;
+    const concurrency = Math.min(4, privateImages.length);
+    const workers = Array.from({ length: concurrency }, async () => {
+      while (true) {
+        if (controller.signal.aborted || gen !== previewGenRef.current) return;
+        const idx = nextIdx++;
+        if (idx >= privateImages.length) return;
+        const item = privateImages[idx];
+        try {
+          const content = await webbios.media.fetchContentBlob(item.id, { signal: controller.signal });
+          if (!content.isSafeInline || !content.mimeType.startsWith('image/')) {
+            continue;
+          }
+          const objUrl = window.URL.createObjectURL(content.blob);
+          if (controller.signal.aborted || gen !== previewGenRef.current) {
+            window.URL.revokeObjectURL(objUrl);
+            return;
+          }
+          const prevUrl = privatePreviewUrlsRef.current[item.id];
+          if (prevUrl) {
+            window.URL.revokeObjectURL(prevUrl);
+          }
+          privatePreviewUrlsRef.current = { ...privatePreviewUrlsRef.current, [item.id]: objUrl };
+          setPrivatePreviewUrls((prev) => ({ ...prev, [item.id]: objUrl }));
+        } catch {
+          // Leave icon fallback when private preview cannot be fetched or is canceled
+        }
+      }
+    });
+    void Promise.all(workers);
+
+    return () => {
+      previewGenRef.current += 1;
+      controller.abort();
+      revokeAllPrivatePreviews();
+    };
+  }, [mediaList, revokeAllPrivatePreviews]);
+
   const handleSaveSettings = async () => {
+    const rawCdn = typeof mediaSettings['system.cdn_url'] === 'string' ? mediaSettings['system.cdn_url'].trim() : '';
+    const safeCdn = rawCdn ? sanitizeSafeExternalUrl(rawCdn, { allowHttpLocalhost: Boolean(import.meta.env.DEV), forbidTokenQuery: true }) : null;
+    if (rawCdn && !safeCdn) {
+      showToast('error', t('settings.messages.invalidCdnUrl', 'Invalid CDN URL (HTTPS required, no credentials or query tokens)'));
+      return;
+    }
+    const normalizedCdn = (safeCdn || '').replace(/\/+$/, '');
     setIsSavingSettings(true);
     try {
       await webbios.settings.updateSettings({
-        'system.cdn_url': JSON.stringify(mediaSettings['system.cdn_url']),
+        'system.cdn_url': JSON.stringify(normalizedCdn),
         'system.auto_webp': JSON.stringify(mediaSettings['system.auto_webp'])
       });
-      setCdnUrl(mediaSettings['system.cdn_url'].replace(/\/$/, ''));
+      setCdnUrl(normalizedCdn);
       showToast('success', t('settings.messages.saveSuccess', 'Settings saved'));
       setShowSettingsDrawer(false);
     } catch (err) {
@@ -185,19 +290,26 @@ const MediaPage = () => {
     }
   };
 
-  const getMediaUrl = (media: any) => {
-    if (!media.url) return '';
-    return `${cdnUrl}${media.url.startsWith('/') ? '' : '/'}${media.url}`;
+  const getPublicMediaUrl = (media: any): string | null => {
+    if (!media?.url || !isPublicMedia(media)) return null;
+    return resolveSafeMediaUrl(cdnUrl, media.url);
+  };
+
+  const getPreviewSrc = (media: any): string | null => {
+    if (!isSafePreviewImage(media)) return null;
+    if (isPublicMedia(media)) {
+      return getPublicMediaUrl(media);
+    }
+    return privatePreviewUrls[media.id] || null;
   };
 
   // ─── Upload handlers ─────────────────────────────────────
   const uploadFile = async (file: File, parentId: string | null = currentFolderId) => {
-    try {
-      const res = await webbios.media.upload(file, 'Uploads', parentId || undefined);
-      return res;
-    } catch (error: any) {
-      throw error;
+    const res = await webbios.media.upload(file, 'Uploads', parentId || undefined);
+    if (!res?.success) {
+      throw new Error(res?.error || t('media.uploadFailed', 'Upload failed'));
     }
+    return res;
   };
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -206,14 +318,29 @@ const MediaPage = () => {
 
     setIsUploading(true);
     let successCount = 0;
+    let failedCount = 0;
+    let firstError = '';
     for (let i = 0; i < files.length; i++) {
       try {
         const res = await uploadFile(files[i]);
         if (res.success) successCount++;
-      } catch (err) { }
+      } catch (err: unknown) {
+        failedCount++;
+        if (!firstError) {
+          firstError = err instanceof Error ? err.message : t('media.uploadFailed', 'Upload failed');
+        }
+      }
     }
     setIsUploading(false);
-    if (successCount > 0) fetchMedia();
+    if (successCount > 0) {
+      fetchMedia();
+      if (failedCount === 0) {
+        showToast('success', t('media.uploadSuccess', `Uploaded ${successCount} file(s)`));
+      }
+    }
+    if (failedCount > 0) {
+      showToast('error', `${t('media.uploadFailed', 'Upload failed')} (${failedCount}/${files.length}): ${firstError}`);
+    }
     if (fileInputRef.current) fileInputRef.current.value = '';
   };
 
@@ -222,6 +349,9 @@ const MediaPage = () => {
     if (!files || files.length === 0) return;
 
     setIsUploading(true);
+    let successCount = 0;
+    let failedCount = 0;
+    let firstError = '';
 
     // We need to keep track of created folder IDs based on their path
     // root -> folderName -> subfolder
@@ -252,19 +382,32 @@ const MediaPage = () => {
               folderIdCache.set(currentPath, newFolderId);
               parentId = newFolderId;
             }
-          } catch (err) {
-            console.error('Failed to create folder:', part);
+          } catch (err: unknown) {
+            if (!firstError) {
+              firstError = err instanceof Error ? err.message : `Failed to create folder "${part}"`;
+            }
           }
         }
       }
 
       try {
-        await uploadFile(file, parentId);
-      } catch (err) { }
+        const res = await uploadFile(file, parentId);
+        if (res.success) successCount++;
+      } catch (err: unknown) {
+        failedCount++;
+        if (!firstError) {
+          firstError = err instanceof Error ? err.message : t('media.uploadFailed', 'Upload failed');
+        }
+      }
     }
 
     setIsUploading(false);
     fetchMedia();
+    if (failedCount > 0) {
+      showToast('error', `${t('media.uploadFailed', 'Upload failed')} (${failedCount}/${files.length}): ${firstError}`);
+    } else if (successCount > 0) {
+      showToast('success', t('media.uploadSuccess', `Uploaded ${successCount} file(s)`));
+    }
     if (folderInputRef.current) folderInputRef.current.value = '';
   };
 
@@ -291,14 +434,29 @@ const MediaPage = () => {
 
     setIsUploading(true);
     let successCount = 0;
+    let failedCount = 0;
+    let firstError = '';
     for (const file of files) {
       try {
         const res = await uploadFile(file as File);
         if (res.success) successCount++;
-      } catch (err) { }
+      } catch (err: unknown) {
+        failedCount++;
+        if (!firstError) {
+          firstError = err instanceof Error ? err.message : t('media.uploadFailed', 'Upload failed');
+        }
+      }
     }
     setIsUploading(false);
-    if (successCount > 0) fetchMedia();
+    if (successCount > 0) {
+      fetchMedia();
+      if (failedCount === 0) {
+        showToast('success', t('media.uploadSuccess', `Uploaded ${successCount} file(s)`));
+      }
+    }
+    if (failedCount > 0) {
+      showToast('error', `${t('media.uploadFailed', 'Upload failed')} (${failedCount}/${files.length}): ${firstError}`);
+    }
   }, [currentFolderId]);
 
   // ─── Delete ───────────────────────────────────────────────
@@ -328,27 +486,75 @@ const MediaPage = () => {
         setSelectedIds(new Set());
         fetchMedia();
         showToast('success', t('common.messages.deleteSuccess', 'Deleted successfully'));
+      } else if (res.partial) {
+        const retryableIds = Array.isArray(res.retryableIds) ? res.retryableIds : [];
+        const deletedCount = res.deletedCount ?? (Array.isArray(res.deletedIds) ? res.deletedIds.length : 0);
+        setSelectedIds(new Set(retryableIds));
+        fetchMedia();
+        showToast(
+          'error',
+          `${t('media.partialDeleteWarning', 'Partial delete completed')}: ${deletedCount} deleted, ${retryableIds.length} failed and retained for retry.`
+        );
       } else {
+        if (Array.isArray(res.retryableIds) && res.retryableIds.length > 0) {
+          setSelectedIds(new Set(res.retryableIds));
+        }
         showToast('error', res.error || t('common.messages.deleteFailed', 'Delete failed'));
       }
-    } catch (error: any) {
-      showToast('error', error.message || t('common.messages.connectionError', 'Connection error'));
+    } catch (error: unknown) {
+      if (error instanceof ApiHttpError && error.data && typeof error.data === 'object') {
+        const payload = error.data as { retryableIds?: string[]; error?: string };
+        if (Array.isArray(payload.retryableIds) && payload.retryableIds.length > 0) {
+          setSelectedIds(new Set(payload.retryableIds));
+        }
+      }
+      const message = error instanceof Error ? error.message : t('common.messages.connectionError', 'Connection error');
+      showToast('error', message);
     }
   };
 
-  // ─── Update metadata ─────────────────────────────────────
-  const handleUpdateMetadata = async (id: string, filename: string, alt: string) => {
+  // ─── Update metadata & audited visibility ────────────────
+  const handleUpdateMetadata = async (
+    id: string,
+    filename: string,
+    alt: string,
+    visibility?: MediaVisibility
+  ) => {
+    setIsSavingMetadata(true);
     try {
-      const res = await webbios.media.update(id, { filename, alt });
+      const payload: { filename?: string; alt?: string; visibility?: MediaVisibility } = {
+        filename,
+        alt,
+      };
+      if (selectedMedia?.mimeType !== 'folder' && visibility) {
+        payload.visibility = visibility;
+      }
+      const res = await webbios.media.update(id, payload);
       if (res.success) {
-        setMediaList(prev => prev.map(m => m.id === id ? { ...m, filename, alt } : m));
+        const updatedRecord = res.data || { filename, alt, ...(payload.visibility ? { visibility: payload.visibility } : {}) };
+        setMediaList(prev => prev.map(m => m.id === id ? { ...m, ...updatedRecord } : m));
         setSelectedMedia(null);
         showToast('success', t('common.messages.saveSuccess', 'Changes saved successfully'));
       } else {
         showToast('error', res.error || t('common.messages.saveFailed', 'Failed to save changes'));
       }
-    } catch (error: any) {
-      showToast('error', error.message || t('common.messages.connectionError', 'Connection error'));
+    } catch (error: unknown) {
+      if (
+        error instanceof ApiHttpError &&
+        (error.status === 409 || error.errorCode === 'VISIBILITY_CONFLICT')
+      ) {
+        showToast(
+          'error',
+          t('media.visibilityConflict', 'Visibility conflict (409): media was modified concurrently. Reloading latest state.')
+        );
+        setSelectedMedia(null);
+        void fetchMedia();
+      } else {
+        const message = error instanceof Error ? error.message : t('common.messages.connectionError', 'Connection error');
+        showToast('error', message);
+      }
+    } finally {
+      setIsSavingMetadata(false);
     }
   };
 
@@ -394,7 +600,21 @@ const MediaPage = () => {
   // ─── Copy URL ────────────────────────────────────────────
   const handleCopyUrl = async (media: any, e?: React.MouseEvent) => {
     e?.stopPropagation();
-    const url = getMediaUrl(media);
+    if (!isPublicMedia(media)) {
+      showToast(
+        'error',
+        t(
+          'media.privateUrlNotice',
+          'Private media does not have a public CDN link. Switch visibility to public or use authenticated download.'
+        )
+      );
+      return;
+    }
+    const url = getPublicMediaUrl(media);
+    if (!url) {
+      showToast('error', t('media.invalidUrl', 'Invalid public media URL'));
+      return;
+    }
     try {
       await navigator.clipboard.writeText(url);
       setCopiedId(media.id);
@@ -439,25 +659,43 @@ const MediaPage = () => {
   const startItem = (page - 1) * ITEMS_PER_PAGE + 1;
   const endItem = Math.min(page * ITEMS_PER_PAGE, pagination.total);
 
-  // ─── Force Download ───────────────────────────────────────
+  // ─── Force Download (Authenticated for private; safe MIME clamped; never executes HTML/SVG) ─
   const handleForceDownload = async (media: any) => {
-    const url = getMediaUrl(media);
+    let objectUrl: string | null = null;
     try {
-      const fetchUrl = url + (url.includes('?') ? '&' : '?') + 'download=' + Date.now();
-      const response = await fetch(fetchUrl);
-      if (!response.ok) throw new Error('Network response was not ok');
-      const blob = await response.blob();
-      const objectUrl = window.URL.createObjectURL(blob);
+      let safeBlob: Blob;
+      if (!isPublicMedia(media)) {
+        const content = await webbios.media.fetchContentBlob(media.id);
+        safeBlob = content.blob;
+      } else {
+        const publicUrl = getPublicMediaUrl(media);
+        if (!publicUrl) {
+          throw new Error(t('media.invalidUrl', 'Invalid public media URL'));
+        }
+        const fetchUrl = publicUrl + (publicUrl.includes('?') ? '&' : '?') + 'download=' + Date.now();
+        const response = await fetch(fetchUrl, { redirect: 'manual' });
+        if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+          throw new Error('Unexpected redirect blocked during download');
+        }
+        if (!response.ok) throw new Error('Network response was not ok');
+        const rawBytes = new Uint8Array(await response.arrayBuffer());
+        const safeMime = normalizeSafeMediaMime(response.headers.get('content-type') || media.mimeType || '');
+        safeBlob = new Blob([rawBytes], { type: safeMime.mimeType });
+      }
+      objectUrl = window.URL.createObjectURL(safeBlob);
       const link = document.createElement('a');
       link.href = objectUrl;
       link.download = media.filename || 'download';
       document.body.appendChild(link);
       link.click();
       link.remove();
-      window.URL.revokeObjectURL(objectUrl);
-    } catch (error) {
-      console.error('Download failed, opening in new tab instead:', error);
-      window.open(url, '_blank');
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : t('media.downloadFailed', 'Download failed');
+      showToast('error', msg);
+    } finally {
+      if (objectUrl) {
+        window.URL.revokeObjectURL(objectUrl);
+      }
     }
   };
 
@@ -737,9 +975,9 @@ const MediaPage = () => {
             /* ─── Grid View ──────────────────────────────────── */
             <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-4">
               {mediaList.map(media => {
-                const isImage = media.mimeType?.startsWith('image/');
                 const isFolder = media.mimeType === 'folder';
-                const url = getMediaUrl(media);
+                const previewSrc = getPreviewSrc(media);
+                const isPublic = isPublicMedia(media);
                 const isSelected = selectedIds.has(media.id);
 
                 return (
@@ -761,8 +999,8 @@ const MediaPage = () => {
                       </button>
                     </div>
 
-                    {/* Copy URL button */}
-                    {!isFolder && (
+                    {/* Copy URL button (public files only) */}
+                    {!isFolder && isPublic && (
                       <div className="absolute top-2 right-2 z-10 opacity-0 group-hover:opacity-100 transition-opacity">
                         <button
                           onClick={(e) => handleCopyUrl(media, e)}
@@ -787,8 +1025,8 @@ const MediaPage = () => {
                         }
                       }}
                     >
-                      {isImage ? (
-                        <img src={url} alt={media.alt || media.filename} className="object-contain w-full h-full p-2 group-hover:scale-105 transition-transform duration-300" />
+                      {previewSrc ? (
+                        <img src={previewSrc} alt={media.alt || media.filename} className="object-contain w-full h-full p-2 group-hover:scale-105 transition-transform duration-300" />
                       ) : (
                         getFileTypeIcon(media.mimeType)
                       )}
@@ -852,9 +1090,9 @@ const MediaPage = () => {
                 </thead>
                 <tbody>
                   {mediaList.map(media => {
-                    const isImage = media.mimeType?.startsWith('image/');
                     const isFolder = media.mimeType === 'folder';
-                    const url = getMediaUrl(media);
+                    const previewSrc = getPreviewSrc(media);
+                    const isPublic = isPublicMedia(media);
                     const isSelected = selectedIds.has(media.id);
 
                     return (
@@ -885,8 +1123,8 @@ const MediaPage = () => {
                         <td className="py-2.5">
                           <div className="flex items-center gap-3">
                             <div className="w-10 h-10 bg-gray-100 dark:bg-slate-800 rounded-md flex items-center justify-center overflow-hidden shrink-0">
-                              {isImage ? (
-                                <img src={url} alt={media.filename} className="w-full h-full object-cover" />
+                              {previewSrc ? (
+                                <img src={previewSrc} alt={media.filename} className="w-full h-full object-cover" />
                               ) : (
                                 getFileTypeIcon(media.mimeType, 20)
                               )}
@@ -926,7 +1164,7 @@ const MediaPage = () => {
                         <td className="py-2.5 text-sm text-cf-gray-text dark:text-slate-400">{formatDate(media.createdAt)}</td>
                         <td className="py-2.5">
                           <div className="flex items-center gap-1">
-                            {!isFolder && (
+                            {!isFolder && isPublic && (
                               <button
                                 onClick={(e) => { e.stopPropagation(); handleCopyUrl(media, e); }}
                                 className="p-1.5 text-gray-400 dark:text-slate-500 hover:text-cf-text dark:text-slate-100 rounded-md hover:bg-gray-100 dark:hover:bg-slate-800 transition-colors"
@@ -1001,19 +1239,19 @@ const MediaPage = () => {
               {t('common.actions.delete', 'Delete')}
             </button>
             <div className="flex items-center space-x-3 w-full sm:w-auto justify-end">
-              {/* View file */}
-              {selectedMedia && selectedMedia.mimeType !== 'folder' && (
+              {/* View file (public safe inline media only — never opens private files or active HTML/SVG) */}
+              {selectedMedia && selectedMedia.mimeType !== 'folder' && isPublicMedia(selectedMedia) && isSafePreviewImage(selectedMedia) && getPublicMediaUrl(selectedMedia) && (
                 <a
-                  href={getMediaUrl(selectedMedia)}
+                  href={getPublicMediaUrl(selectedMedia) || undefined}
                   target="_blank"
-                  rel="noreferrer"
+                  rel="noopener noreferrer"
                   className="flex items-center space-x-1.5 px-3 py-2 border border-gray-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-gray-50 dark:hover:bg-slate-800 text-gray-700 dark:text-slate-300 rounded-md transition-colors text-sm font-medium"
                 >
                   <ExternalLink size={14} />
                   <span className="hidden sm:inline">{t('media.viewFile', 'View')}</span>
                 </a>
               )}
-              {/* Download */}
+              {/* Download (authenticated for private files; safe MIME clamped) */}
               {selectedMedia && selectedMedia.mimeType !== 'folder' && (
                 <button
                   onClick={() => handleForceDownload(selectedMedia)}
@@ -1027,12 +1265,15 @@ const MediaPage = () => {
               <button
                 onClick={() => {
                   if (!selectedMedia) return;
-                  const filename = (document.getElementById('media-filename') as HTMLInputElement).value;
-                  const altEl = document.getElementById('media-alt') as HTMLInputElement;
-                  const alt = altEl ? altEl.value : '';
-                  handleUpdateMetadata(selectedMedia.id, filename, alt);
+                  handleUpdateMetadata(
+                    selectedMedia.id,
+                    editFilename,
+                    editAlt,
+                    selectedMedia.mimeType !== 'folder' ? editVisibility : undefined
+                  );
                 }}
-                className="bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-md text-sm font-medium transition-colors whitespace-nowrap"
+                disabled={isSavingMetadata}
+                className="bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white px-4 py-2 rounded-md text-sm font-medium transition-colors whitespace-nowrap"
               >
                 {t('common.actions.save', 'Save changes')}
               </button>
@@ -1046,8 +1287,8 @@ const MediaPage = () => {
             <div className="w-full md:w-5/12 space-y-4 shrink-0">
               {/* Preview */}
               <div className="bg-gray-100 dark:bg-slate-800 rounded-lg overflow-hidden flex items-center justify-center p-4 aspect-square">
-                {selectedMedia.mimeType?.startsWith('image/') ? (
-                  <img src={getMediaUrl(selectedMedia)} className="max-w-full max-h-full object-contain mx-auto drop-shadow-sm" />
+                {getPreviewSrc(selectedMedia) ? (
+                  <img src={getPreviewSrc(selectedMedia) || undefined} alt={selectedMedia.alt || selectedMedia.filename} className="max-w-full max-h-full object-contain mx-auto drop-shadow-sm" />
                 ) : (
                   getFileTypeIcon(selectedMedia.mimeType, 80)
                 )}
@@ -1055,6 +1296,14 @@ const MediaPage = () => {
 
               {/* File Info */}
               <div className="bg-gray-50 dark:bg-slate-800/50 rounded-lg p-4 space-y-3 border border-gray-100 dark:border-slate-800">
+                {selectedMedia.mimeType !== 'folder' && (
+                  <div className="flex justify-between text-sm">
+                    <span className="text-gray-500 dark:text-slate-400">{t('media.visibility', 'Visibility')}</span>
+                    <span className="font-medium text-gray-900 dark:text-slate-200 uppercase">
+                      {isPublicMedia(selectedMedia) ? 'public' : 'private'}
+                    </span>
+                  </div>
+                )}
                 {selectedMedia.mimeType?.startsWith('image/') && (selectedMedia.width || selectedMedia.height) && (
                   <div className="flex justify-between text-sm">
                     <span className="text-gray-500 dark:text-slate-400">{t('media.dimensions')}</span>
@@ -1080,7 +1329,8 @@ const MediaPage = () => {
                   <label className="block text-sm font-medium text-gray-700 dark:text-slate-300 mb-1.5">{t('media.filename')}</label>
                   <input
                     type="text"
-                    defaultValue={selectedMedia.filename}
+                    value={editFilename}
+                    onChange={(e) => setEditFilename(e.target.value)}
                     id="media-filename"
                     className="w-full px-3 py-2 bg-white dark:bg-slate-900 text-cf-text dark:text-slate-100 border border-gray-300 dark:border-slate-700 rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
                   />
@@ -1092,7 +1342,8 @@ const MediaPage = () => {
                     <label className="block text-sm font-medium text-gray-700 dark:text-slate-300 mb-1.5">{t('media.altTag')}</label>
                     <input
                       type="text"
-                      defaultValue={selectedMedia.alt || ''}
+                      value={editAlt}
+                      onChange={(e) => setEditAlt(e.target.value)}
                       id="media-alt"
                       className="w-full px-3 py-2 bg-white dark:bg-slate-900 text-cf-text dark:text-slate-100 border border-gray-300 dark:border-slate-700 rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
                       placeholder={t('media.altTagPlaceholder', 'Enter text to describe this image...')}
@@ -1100,22 +1351,48 @@ const MediaPage = () => {
                   </div>
                 )}
 
+                {/* Visibility selector (files only; CAS-guarded & audited by Core) */}
+                {selectedMedia.mimeType !== 'folder' && (
+                  <div>
+                    <label className="block text-sm font-medium text-gray-700 dark:text-slate-300 mb-1.5">
+                      {t('media.visibility', 'Visibility')}
+                    </label>
+                    <Select
+                      value={editVisibility}
+                      onChange={(e) => setEditVisibility(e.target.value === 'public' ? 'public' : 'private')}
+                      className="w-full"
+                    >
+                      <option value="private">{t('media.visibilityPrivate', 'Private (Authenticated Admin only)')}</option>
+                      <option value="public">{t('media.visibilityPublic', 'Public (Public CDN link enabled)')}</option>
+                    </Select>
+                  </div>
+                )}
+
                 {/* CDN URL */}
                 {selectedMedia.mimeType !== 'folder' && (
                   <div>
                     <label className="block text-sm font-medium text-gray-700 dark:text-slate-300 mb-1.5">{t('media.cdnLink')}</label>
-                    <div className="flex items-center gap-2">
-                      <div className="flex-1 px-3 py-2 bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 rounded-md text-sm text-gray-600 dark:text-slate-300 break-all">
-                        {getMediaUrl(selectedMedia)}
+                    {isPublicMedia(selectedMedia) && getPublicMediaUrl(selectedMedia) ? (
+                      <div className="flex items-center gap-2">
+                        <div className="flex-1 px-3 py-2 bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 rounded-md text-sm text-gray-600 dark:text-slate-300 break-all">
+                          {getPublicMediaUrl(selectedMedia)}
+                        </div>
+                        <button
+                          onClick={() => handleCopyUrl(selectedMedia)}
+                          className="shrink-0 p-2.5 text-gray-500 dark:text-slate-400 hover:text-cf-text dark:text-slate-100 border border-gray-200 dark:border-slate-700 rounded-md hover:bg-gray-50 dark:hover:bg-slate-800 transition-colors"
+                          title={t('media.copyUrl')}
+                        >
+                          {copiedId === selectedMedia?.id ? <Check size={16} className="text-green-600" /> : <Copy size={16} />}
+                        </button>
                       </div>
-                      <button
-                        onClick={() => handleCopyUrl(selectedMedia)}
-                        className="shrink-0 p-2.5 text-gray-500 dark:text-slate-400 hover:text-cf-text dark:text-slate-100 border border-gray-200 dark:border-slate-700 rounded-md hover:bg-gray-50 dark:hover:bg-slate-800 transition-colors"
-                        title={t('media.copyUrl')}
-                      >
-                        {copiedId === selectedMedia?.id ? <Check size={16} className="text-green-600" /> : <Copy size={16} />}
-                      </button>
-                    </div>
+                    ) : (
+                      <div className="px-3 py-2 bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 rounded-md text-sm text-gray-500 dark:text-slate-400">
+                        {t(
+                          'media.privateAccessNote',
+                          'Private file: accessible only via authenticated Core admin content endpoint. Switch visibility to Public to expose a public URL.'
+                        )}
+                      </div>
+                    )}
                   </div>
                 )}
               </div>

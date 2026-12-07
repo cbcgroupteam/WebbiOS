@@ -2,6 +2,8 @@ import React, { useState, useEffect } from 'react';
 import { Save, Globe, Lock, Bell, Mail, MonitorPlay, HelpCircle, Link as LinkIcon, Bot } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { webbios, resolveApiUrl } from '../../api';
+import { ALLOWED_IMAGE_UPLOAD_MIME_TYPES } from '@webbios/sdk';
+import { resolveSafeMediaUrl } from '../../utils/security';
 import { FormField, Input, Select, useToast } from '@webbios/ui';
 
 const TIMEZONES = typeof Intl !== 'undefined' && (Intl as any).supportedValuesOf 
@@ -117,8 +119,24 @@ const SettingsPage = () => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    if (!file.type.startsWith('image/')) {
-      showToast('error', t('common.messages.invalidFile', 'Please select a valid image file.'));
+    const resetInput = () => {
+      if (type === 'logo') {
+        if (logoInputRef.current) logoInputRef.current.value = '';
+      } else {
+        if (faviconInputRef.current) faviconInputRef.current.value = '';
+      }
+    };
+
+    const mime = (file.type || '').toLowerCase().trim();
+    if (!ALLOWED_IMAGE_UPLOAD_MIME_TYPES.has(mime)) {
+      showToast(
+        'error',
+        t(
+          'settings.messages.invalidImageMime',
+          'Unsupported image format. Core media policy allows PNG, JPEG, WEBP, GIF, or AVIF (SVG/ICO are not permitted).'
+        )
+      );
+      resetInput();
       return;
     }
 
@@ -126,23 +144,24 @@ const SettingsPage = () => {
       if (type === 'logo') setIsUploadingLogo(true);
       else setIsUploadingFavicon(true);
 
-      const res = await webbios.media.upload(file, 'Settings');
+      // Explicitly mark newly uploaded site logo/favicon as public only (zero mass backfill of existing private assets)
+      const res = await webbios.media.upload(file, 'Settings', undefined, 'public');
       if (res.success && res.data?.url) {
         setSettings(prev => ({ ...prev, [`site.${type}`]: res.data.url }));
         showToast('success', t('settings.messages.uploadSuccess', 'Image uploaded successfully'));
       } else {
         showToast('error', res.error || 'Error uploading image');
       }
-    } catch (error: any) {
-      showToast('error', error.message || 'Connection error');
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : 'Connection error';
+      showToast('error', msg);
     } finally {
       if (type === 'logo') {
         setIsUploadingLogo(false);
-        if (logoInputRef.current) logoInputRef.current.value = '';
       } else {
         setIsUploadingFavicon(false);
-        if (faviconInputRef.current) faviconInputRef.current.value = '';
       }
+      resetInput();
     }
   };
 
@@ -284,7 +303,7 @@ const SettingsPage = () => {
                       <div className="relative group flex items-center">
                         <HelpCircle size={14} className="text-gray-400 cursor-help" />
                         <div className="absolute left-1/2 -translate-x-1/2 bottom-full mb-2 w-56 p-2 bg-gray-900 text-white text-xs rounded shadow-lg opacity-0 invisible group-hover:opacity-100 group-hover:visible transition-all z-10 text-center pointer-events-none">
-                          Logo chính của hệ thống. Kích thước khuyến nghị: 256x256px (tỷ lệ 1:1) hoặc 512x128px (tỷ lệ 4:1). Hỗ trợ SVG, PNG trong suốt.
+                          Logo chính của hệ thống. Kích thước khuyến nghị: 256x256px (tỷ lệ 1:1) hoặc 512x128px (tỷ lệ 4:1). Hỗ trợ PNG, JPEG, WEBP, GIF, AVIF.
                           <div className="absolute left-1/2 -translate-x-1/2 top-full w-0 h-0 border-l-4 border-r-4 border-t-4 border-l-transparent border-r-transparent border-t-gray-900"></div>
                         </div>
                       </div>
@@ -293,13 +312,13 @@ const SettingsPage = () => {
                       <div className="w-16 h-16 bg-gray-100 dark:bg-slate-800 rounded border border-gray-200 dark:border-slate-700 flex items-center justify-center overflow-hidden relative group">
                         {isUploadingLogo ? (
                           <div className="w-6 h-6 border-2 border-blue-500 border-t-transparent rounded-full animate-spin"></div>
-                        ) : settings['site.logo'] ? (
-                          <img src={`${cdnUrl.replace(/\/$/, '')}${settings['site.logo'].startsWith('/') ? '' : '/'}${settings['site.logo']}`} onError={(e) => { e.currentTarget.style.display = 'none'; }} className="w-full h-full object-contain p-1" />
+                        ) : resolveSafeMediaUrl(cdnUrl, settings['site.logo']) ? (
+                          <img src={resolveSafeMediaUrl(cdnUrl, settings['site.logo']) || undefined} onError={(e) => { e.currentTarget.style.display = 'none'; }} className="w-full h-full object-contain p-1" />
                         ) : (
                           <img src="/logo.svg" alt="Logo" className="w-8 h-8 opacity-50" />
                         )}
                       </div>
-                      <input type="file" ref={logoInputRef} onChange={e => handleUploadImage(e, 'logo')} accept="image/*" className="hidden" />
+                      <input type="file" ref={logoInputRef} onChange={e => handleUploadImage(e, 'logo')} accept="image/png,image/jpeg,image/webp,image/gif,image/avif" className="hidden" />
                       <button onClick={() => logoInputRef.current?.click()} className="bg-white dark:bg-slate-800 border border-gray-300 dark:border-slate-600 text-gray-700 dark:text-slate-300 px-4 py-2 rounded-md text-sm font-medium hover:bg-gray-50 dark:hover:bg-slate-700 transition-colors">
                         {t('settings.general.uploadBtn', 'Upload Image')}
                       </button>
@@ -311,7 +330,7 @@ const SettingsPage = () => {
                       <div className="relative group flex items-center">
                         <HelpCircle size={14} className="text-gray-400 cursor-help" />
                         <div className="absolute left-1/2 -translate-x-1/2 bottom-full mb-2 w-56 p-2 bg-gray-900 text-white text-xs rounded shadow-lg opacity-0 invisible group-hover:opacity-100 group-hover:visible transition-all z-10 text-center pointer-events-none">
-                          Biểu tượng nhỏ trên tab trình duyệt. Kích thước chuẩn: 32x32px hoặc 64x64px định dạng ICO hoặc PNG trong suốt.
+                          Biểu tượng nhỏ trên tab trình duyệt. Kích thước chuẩn: 32x32px hoặc 64x64px định dạng PNG, WEBP, GIF hoặc AVIF.
                           <div className="absolute left-1/2 -translate-x-1/2 top-full w-0 h-0 border-l-4 border-r-4 border-t-4 border-l-transparent border-r-transparent border-t-gray-900"></div>
                         </div>
                       </div>
@@ -320,13 +339,13 @@ const SettingsPage = () => {
                       <div className="w-10 h-10 bg-gray-100 dark:bg-slate-800 rounded border border-gray-200 dark:border-slate-700 flex items-center justify-center overflow-hidden relative group">
                         {isUploadingFavicon ? (
                           <div className="w-4 h-4 border-2 border-blue-500 border-t-transparent rounded-full animate-spin"></div>
-                        ) : settings['site.favicon'] ? (
-                          <img src={`${cdnUrl.replace(/\/$/, '')}${settings['site.favicon'].startsWith('/') ? '' : '/'}${settings['site.favicon']}`} onError={(e) => { e.currentTarget.style.display = 'none'; }} className="w-full h-full object-contain p-1" />
+                        ) : resolveSafeMediaUrl(cdnUrl, settings['site.favicon']) ? (
+                          <img src={resolveSafeMediaUrl(cdnUrl, settings['site.favicon']) || undefined} onError={(e) => { e.currentTarget.style.display = 'none'; }} className="w-full h-full object-contain p-1" />
                         ) : (
                           <img src="/favicon.svg" alt="Favicon" className="w-5 h-5 opacity-50" />
                         )}
                       </div>
-                      <input type="file" ref={faviconInputRef} onChange={e => handleUploadImage(e, 'favicon')} accept="image/*" className="hidden" />
+                      <input type="file" ref={faviconInputRef} onChange={e => handleUploadImage(e, 'favicon')} accept="image/png,image/jpeg,image/webp,image/gif,image/avif" className="hidden" />
                       <button onClick={() => faviconInputRef.current?.click()} className="bg-white dark:bg-slate-800 border border-gray-300 dark:border-slate-600 text-gray-700 dark:text-slate-300 px-4 py-2 rounded-md text-sm font-medium hover:bg-gray-50 dark:hover:bg-slate-700 transition-colors">
                         {t('settings.general.uploadBtn', 'Upload Image')}
                       </button>
