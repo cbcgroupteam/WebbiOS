@@ -25,6 +25,11 @@ function isDelegationJwtHeader(token: string): boolean {
 /**
  * Legacy HS256 JWT + shared-D1 API Key authentication middleware.
  *
+ * @deprecated Since `@webbios/sdk@2.0.0-rc.1`. Retained strictly for backward compatibility with
+ * legacy shared-DB App consumers; new isolated App Workers MUST use `createDelegationAuthMiddleware`
+ * and `requireDelegatedScopes` (ES256 `wb-delegation+jwt`, mandatory `epoch`, hard `TTL <= 60s`)
+ * per `architecture/AUTH_RBAC_AND_DATA_ISOLATION.md` (`v1.1.0 — OFFICIAL — EFFECTIVE`).
+ *
  * Isolation & known limitation notice (WP-P2-03):
  * - Retained strictly for backward compatibility with legacy shared-DB App consumers
  *   and existing baseline contracts. Does NOT perform Core `wb_sessions` revocation lookup
