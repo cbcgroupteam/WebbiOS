@@ -42,6 +42,14 @@ import {
   ReleaseDescriptorPayload,
   signReleaseDescriptor,
 } from '../foundation/manifest-validator';
+import {
+  getClientIdentifier,
+  resolveAuditActorMetadata,
+  resolveAuthenticatedUserId,
+} from '../middlewares/rate-limiter';
+import { getDb } from '../db';
+import { wbAuditLogs, wbRoles, wbUsers } from '@webbios/db/src/schema';
+import { and, count, eq, inArray, sql } from 'drizzle-orm';
 import { sha256Hex } from '../utils/crypto';
 
 const MIGRATION_0009_PATH = path.resolve(process.cwd(), 'apps/api/migrations/0009_ai_providers.sql');
@@ -2732,7 +2740,10 @@ test('R13 Batch B (chatbot/*): preserves SDK/BotBuilder optional empty strings, 
       403
     );
 
-    // Exhaust 5-req/60s createSessionLimiter for a fresh client IP 203.0.113.11 (5 allowed -> 6th hits 429 BEFORE body-limit!)
+    // Reset KV window before verifying exact 5-req/60s createSessionLimiter cap on `user_usr-viewer`
+    // (F-R13-01: rate limiter now keys by authenticated `user_<sub>` instead of falling back to IP)
+    fix.kvStore.clear();
+    // Exhaust 5-req/60s createSessionLimiter for viewerJwt (5 allowed -> 6th hits 429 BEFORE body-limit!)
     for (let i = 0; i < 5; i++) {
       const r = await chatApp.fetch(
         new Request('https://api.example.com/session', {
@@ -2740,7 +2751,7 @@ test('R13 Batch B (chatbot/*): preserves SDK/BotBuilder optional empty strings, 
           headers: {
             Authorization: `Bearer ${viewerJwt}`,
             'Content-Type': 'application/json',
-            'cf-connecting-ip': '203.0.113.11',
+            'cf-connecting-ip': `203.0.113.${11 + i}`, // varying IP must NOT bypass per-user limit
           },
           body: JSON.stringify({ botId }),
         }),
@@ -2755,7 +2766,7 @@ test('R13 Batch B (chatbot/*): preserves SDK/BotBuilder optional empty strings, 
         headers: {
           Authorization: `Bearer ${viewerJwt}`,
           'Content-Type': 'application/json',
-          'cf-connecting-ip': '203.0.113.11',
+          'cf-connecting-ip': '203.0.113.99',
         },
         body: 'x'.repeat(MAX_CHAT_BODY_BYTES + 1024),
       }),
@@ -3044,18 +3055,22 @@ test('R13-A1 (F-R13-05): preserves optional empty string compatibility for visit
     assert.equal(sessionsAfterValid, 4);
 
     // 1e. Over boundary 129 chars -> 400 VALIDATION_ERROR + zero DB inserts
+    // Clear per-user KV window between independent validation batches (F-R13-01 enforces user_<sub> bucketing)
+    fix.kvStore.clear();
     const sess129 = await postSession({ botId: 'bot-f13-05', visitorId: 'v'.repeat(129) }, '198.51.100.2');
     assert.equal(sess129.status, 400);
     assert.equal(((await sess129.json()) as any).error_code, 'VALIDATION_ERROR');
 
     // 1f. Invalid types for visitorId (number, boolean, null, object, array) -> 400 + zero DB inserts
     for (const [idx, badVal] of [123, true, null, { id: 'x' }, ['x']].entries()) {
+      fix.kvStore.clear();
       const r = await postSession({ botId: 'bot-f13-05', visitorId: badVal }, `198.51.100.${10 + idx}`);
       assert.equal(r.status, 400, `Expected 400 for invalid visitorId type #${idx}`);
       assert.equal(((await r.json()) as any).error_code, 'VALIDATION_ERROR');
     }
 
     // 1g. Required botId empty "" -> 400 + zero DB inserts; required sessionId empty "" on /message -> 400 + zero AI calls
+    fix.kvStore.clear();
     const sessEmptyBot = await postSession({ botId: '' }, '198.51.100.20');
     assert.equal(sessEmptyBot.status, 400);
     assert.equal(((await sessEmptyBot.json()) as any).error_code, 'VALIDATION_ERROR');
@@ -4294,4 +4309,395 @@ test('R14 Batch C (Activation & Concurrency): isolates default vs domain slots, 
     assert.equal(trailAct.status, 409);
     assert.equal(((await trailAct.json()) as any).error_code, 'NONCANONICAL_THEME_STATE');
   }
+});
+
+// ============================================================================
+// Suite 17: F-R13-01 — Canonical `sub` vs `id` Actor Semantics (JWT User vs API Key),
+//           Rate Limiter Namespace Isolation, Audit FK Integrity & Chatbot Compatibility
+// ============================================================================
+test('F-R13-01: enforces canonical sub/authType semantics across rate-limiter, AI, and Chatbot routes for JWT users and API keys without FK violations or IP bucket collapse', async () => {
+  // 1. Pure helper unit checks (JWT user, API key, unauthenticated, legacy id-only ignored for userId)
+  const makeMockCtx = (actor: unknown, headers: Record<string, string> = {}) =>
+    ({
+      get: (k: string) => (k === 'user' ? actor : undefined),
+      req: {
+        header: (name: string) => headers[name.toLowerCase()],
+      },
+    }) as any;
+
+  assert.equal(
+    getClientIdentifier(makeMockCtx({ sub: 'usr-1', authType: 'jwt' }, { 'cf-connecting-ip': '203.0.113.10' })),
+    'user_usr-1'
+  );
+  assert.equal(
+    getClientIdentifier(makeMockCtx({ sub: 'key-1', authType: 'api_key' }, { 'cf-connecting-ip': '203.0.113.10' })),
+    'api_key_key-1'
+  );
+  assert.equal(
+    getClientIdentifier(makeMockCtx(undefined, { 'cf-connecting-ip': '203.0.113.10' })),
+    'ip_203.0.113.10'
+  );
+  // Forged/legacy `{ id }` without `sub` must never be treated as authenticated user ID
+  assert.equal(resolveAuthenticatedUserId(makeMockCtx({ id: 'usr-forged', authType: 'jwt' })), undefined);
+  assert.equal(resolveAuthenticatedUserId(makeMockCtx({ sub: 'usr-1', authType: 'jwt' })), 'usr-1');
+  assert.equal(resolveAuthenticatedUserId(makeMockCtx({ sub: 'key-1', authType: 'api_key' })), undefined);
+  assert.deepEqual(resolveAuditActorMetadata(makeMockCtx({ sub: 'usr-1', authType: 'jwt' })), {
+    userId: 'usr-1',
+  });
+  assert.deepEqual(resolveAuditActorMetadata(makeMockCtx({ sub: 'key-1', authType: 'api_key' })), {
+    userId: undefined,
+    changes: { actorType: 'api_key', actorSub: 'key-1' },
+  });
+
+  // 2. End-to-end route-level regressions on real SQLite D1 (PRAGMA foreign_keys = ON)
+  const fix = await setupAiChatbotFixture();
+  const ownerJwt = await fix.makeJwt('usr-owner', 'sid-owner', 'owner');
+  const viewerJwt = await fix.makeJwt('usr-viewer', 'sid-viewer', 'viewer');
+
+  // Seed an active Core API key with explicit least-privilege scopes
+  const rawApiKey = 'wb_sk_test_f_r13_01_actor_semantics_001';
+  const apiKeyHash = await sha256Hex(rawApiKey);
+  fix.raw
+    .prepare(
+      `INSERT INTO wb_api_keys (id, name, key_prefix, secret_hash, scopes, status, created_by)
+       VALUES (?, ?, ?, ?, ?, 'active', ?)`
+    )
+    .run(
+      'key-f-r13-01',
+      'F-R13-01 Test Key',
+      'wb_sk_test',
+      apiKeyHash,
+      JSON.stringify(['settings:edit', 'dashboard:view']),
+      'usr-owner'
+    );
+
+  // 2a. JWT user -> AI Provider create audit log carries exact wb_users.id (`usr-owner`)
+  const jwtProvRes = await aiApp.fetch(
+    new Request('https://api.example.com/providers', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        provider: 'cloudflare',
+        displayName: 'JWT Provider',
+        credentials: { accountId: 'acc-jwt-1', apiToken: 'tok-jwt-secret-1' },
+      }),
+    }),
+    fix.env
+  );
+  assert.equal(jwtProvRes.status, 201);
+  const jwtProvId = ((await jwtProvRes.json()) as any).data.id as string;
+
+  const jwtProvAudit = fix.raw
+    .prepare(`SELECT user_id, action, changes FROM wb_audit_logs WHERE resource_type = 'ai_provider' AND resource_id = ?`)
+    .get(jwtProvId) as any;
+  assert.equal(jwtProvAudit.user_id, 'usr-owner', 'JWT AI provider create audit must record wb_users.id');
+  assert.equal(jwtProvAudit.action, 'create');
+
+  // 2b. API Key -> AI Provider create writes audit row with user_id=NULL (FK intact!) & non-secret actor metadata
+  const keyProvRes = await aiApp.fetch(
+    new Request('https://api.example.com/providers', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${rawApiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        provider: 'cloudflare',
+        displayName: 'API Key Provider',
+        credentials: { accountId: 'acc-key-1', apiToken: 'tok-key-secret-1' },
+      }),
+    }),
+    fix.env
+  );
+  assert.equal(keyProvRes.status, 201);
+  const keyProvId = ((await keyProvRes.json()) as any).data.id as string;
+
+  const keyProvAudit = fix.raw
+    .prepare(`SELECT user_id, action, changes FROM wb_audit_logs WHERE resource_type = 'ai_provider' AND resource_id = ?`)
+    .get(keyProvId) as any;
+  assert.ok(keyProvAudit, 'API key audit log must persist without FK violation');
+  assert.equal(keyProvAudit.user_id, null, 'API key audit user_id must be NULL (never wb_api_keys.id)');
+  const rawKeyProvChanges = JSON.parse(keyProvAudit.changes);
+  const parsedKeyProvChanges =
+    typeof rawKeyProvChanges === 'string' ? JSON.parse(rawKeyProvChanges) : rawKeyProvChanges;
+  assert.deepEqual(parsedKeyProvChanges, {
+    actorType: 'api_key',
+    actorSub: 'key-f-r13-01',
+  });
+
+  // 2c. Chatbot Bots & Knowledge: JWT sets created_by & audit user_id; API key leaves created_by=NULL & writes audit
+  const jwtBotRes = await botsApp.fetch(
+    new Request('https://api.example.com/', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'JWT Bot', description: '', systemPrompt: 'Help', welcomeMessage: '' }),
+    }),
+    fix.env
+  );
+  assert.equal(jwtBotRes.status, 201);
+  const jwtBotId = ((await jwtBotRes.json()) as any).data.id as string;
+  const jwtBotRow = fix.raw
+    .prepare(`SELECT created_by FROM wb_chatbot_profiles WHERE id = ?`)
+    .get(jwtBotId) as any;
+  assert.equal(jwtBotRow.created_by, 'usr-owner');
+  const jwtBotAudit = fix.raw
+    .prepare(`SELECT user_id FROM wb_audit_logs WHERE resource_type = 'chatbot_profile' AND resource_id = ?`)
+    .get(jwtBotId) as any;
+  assert.equal(jwtBotAudit.user_id, 'usr-owner');
+
+  const keyBotRes = await botsApp.fetch(
+    new Request('https://api.example.com/', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${rawApiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Key Bot', description: '' }),
+    }),
+    fix.env
+  );
+  assert.equal(keyBotRes.status, 201);
+  const keyBotId = ((await keyBotRes.json()) as any).data.id as string;
+  const keyBotRow = fix.raw
+    .prepare(`SELECT created_by FROM wb_chatbot_profiles WHERE id = ?`)
+    .get(keyBotId) as any;
+  assert.equal(keyBotRow.created_by, null, 'API key bot profile must not set created_by to api_key id');
+
+  const jwtKnowRes = await knowledgeApp.fetch(
+    new Request('https://api.example.com/', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ botId: jwtBotId, sourceType: 'wiki', sourceId: '', name: 'Doc 1' }),
+    }),
+    fix.env
+  );
+  assert.equal(jwtKnowRes.status, 201);
+  const jwtKnowId = ((await jwtKnowRes.json()) as any).data.id as string;
+  const jwtKnowAudit = fix.raw
+    .prepare(`SELECT user_id FROM wb_audit_logs WHERE resource_type = 'chatbot_knowledge' AND resource_id = ?`)
+    .get(jwtKnowId) as any;
+  assert.equal(jwtKnowAudit.user_id, 'usr-owner');
+
+  // 2d. Chatbot session creation + Rate-limiter namespace isolation on identical IP
+  const sharedIpHeaders = { 'Content-Type': 'application/json', 'cf-connecting-ip': '198.51.100.77' };
+  let ownerSessionId = '';
+  for (let i = 0; i < 5; i++) {
+    const res = await chatApp.fetch(
+      new Request('https://api.example.com/session', {
+        method: 'POST',
+        headers: { ...sharedIpHeaders, Authorization: `Bearer ${ownerJwt}` },
+        body: JSON.stringify({ botId: jwtBotId, visitorId: '' }), // preserve optional empty string compatibility
+      }),
+      fix.env
+    );
+    assert.equal(res.status, 200, `Owner session #${i + 1} should pass rate limit`);
+    ownerSessionId = ((await res.json()) as any).data.sessionId as string;
+  }
+  const ownerSessRow = fix.raw
+    .prepare(`SELECT user_id, visitor_id FROM wb_chatbot_sessions WHERE id = ?`)
+    .get(ownerSessionId) as any;
+  assert.equal(ownerSessRow.user_id, 'usr-owner', 'JWT chat session must persist wb_users.id');
+  assert.equal(ownerSessRow.visitor_id, '', 'Optional empty visitorId compatibility must be preserved');
+
+  // 6th call by usr-owner hits 429 on user_usr-owner bucket
+  const ownerThrottled = await chatApp.fetch(
+    new Request('https://api.example.com/session', {
+      method: 'POST',
+      headers: { ...sharedIpHeaders, Authorization: `Bearer ${ownerJwt}` },
+      body: JSON.stringify({ botId: jwtBotId }),
+    }),
+    fix.env
+  );
+  assert.equal(ownerThrottled.status, 429);
+
+  // Different JWT user on the EXACT SAME IP still succeeds (proves user_ bucket isolation vs ip_ collapse)
+  const viewerSessRes = await chatApp.fetch(
+    new Request('https://api.example.com/session', {
+      method: 'POST',
+      headers: { ...sharedIpHeaders, Authorization: `Bearer ${viewerJwt}` },
+      body: JSON.stringify({ botId: jwtBotId }),
+    }),
+    fix.env
+  );
+  assert.equal(viewerSessRes.status, 200);
+  const viewerSessionId = ((await viewerSessRes.json()) as any).data.sessionId as string;
+  const viewerSessRow = fix.raw
+    .prepare(`SELECT user_id FROM wb_chatbot_sessions WHERE id = ?`)
+    .get(viewerSessionId) as any;
+  assert.equal(viewerSessRow.user_id, 'usr-viewer');
+
+  // API Key on the EXACT SAME IP uses its own `api_key_` bucket and stores user_id = NULL
+  const keySessRes = await chatApp.fetch(
+    new Request('https://api.example.com/session', {
+      method: 'POST',
+      headers: { ...sharedIpHeaders, Authorization: `Bearer ${rawApiKey}` },
+      body: JSON.stringify({ botId: jwtBotId }),
+    }),
+    fix.env
+  );
+  assert.equal(keySessRes.status, 200);
+  const keySessionId = ((await keySessRes.json()) as any).data.sessionId as string;
+  const keySessRow = fix.raw
+    .prepare(`SELECT user_id FROM wb_chatbot_sessions WHERE id = ?`)
+    .get(keySessionId) as any;
+  assert.equal(keySessRow.user_id, null, 'API key chat session must not store wb_api_keys.id in user_id');
+
+  const kvKeys = Array.from(fix.kvStore.keys());
+  assert.ok(kvKeys.some((k) => k.startsWith('rate_limit:user_usr-owner:')), 'Expected user_usr-owner KV bucket');
+  assert.ok(kvKeys.some((k) => k.startsWith('rate_limit:user_usr-viewer:')), 'Expected user_usr-viewer KV bucket');
+  assert.ok(kvKeys.some((k) => k.startsWith('rate_limit:api_key_key-f-r13-01:')), 'Expected api_key_ KV bucket');
+  assert.ok(!kvKeys.some((k) => k.startsWith('rate_limit:ip_')), 'Authenticated calls must not collapse to ip_ bucket');
+});
+
+// ============================================================================
+// Suite 18: DH4 — Drizzle ORM >= 0.45.2 Compatibility, Identifier Escaping (GHSA-gpj5-g38j-94v9)
+//           & Full Isolated Local SQLite Apply of All 21 Core Migrations (0000..0019)
+// ============================================================================
+test('DH4 (Drizzle ORM 0.45.4): applies all 21 Core SQL migrations cleanly on isolated SQLite, executes D1 CRUD/join/aggregate queries, and escapes SQL identifiers safely', async () => {
+  // 1. Apply all 21 historical + foundation Core SQL migrations forward-only without mutating any SQL file
+  const migrationsDir = path.resolve(process.cwd(), 'apps/api/migrations');
+  const migrationFiles = fs
+    .readdirSync(migrationsDir)
+    .filter((f) => f.endsWith('.sql'))
+    .sort();
+  assert.equal(migrationFiles.length, 21, 'Expected all 21 Core SQL migration files (0000..0019)');
+
+  const raw = new DatabaseSync(':memory:');
+  for (const file of migrationFiles) {
+    const content = fs.readFileSync(path.join(migrationsDir, file), 'utf-8');
+    const statements = content
+      .split('--> statement-breakpoint')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const stmt of statements) {
+      raw.exec(stmt);
+    }
+  }
+  raw.exec('PRAGMA foreign_keys = ON;');
+
+  const tableNames = (
+    raw
+      .prepare(`SELECT name FROM sqlite_master WHERE type='table' ORDER BY name`)
+      .all() as Array<{ name: string }>
+  ).map((r) => r.name);
+  for (const required of [
+    'wb_users',
+    'wb_roles',
+    'wb_sessions',
+    'wb_api_keys',
+    'wb_audit_logs',
+    'wb_media',
+    'wb_local_installations',
+    'wb_provisioned_hosts',
+    'wb_signing_keys',
+    'wb_broker_jti_replay',
+    'wb_themes',
+    'wb_chatbot_profiles',
+    'wb_chatbot_sessions',
+  ]) {
+    assert.ok(tableNames.includes(required), `Missing expected Core table after 0000..0019 apply: ${required}`);
+  }
+
+  // 2. Wrap isolated SQLite DB as D1Database and execute Drizzle ORM 0.45.4 queries
+  const d1 = {
+    prepare(query: string) {
+      let bound: unknown[] = [];
+      const makeStmt = () => ({
+        bind(...args: unknown[]) {
+          bound = args;
+          return makeStmt();
+        },
+        async all() {
+          const stmt = raw.prepare(query);
+          const trimmed = query.trim().toUpperCase();
+          if (trimmed.startsWith('SELECT') || trimmed.includes('RETURNING')) {
+            return { results: stmt.all(...(bound as any[])), success: true, meta: {} };
+          }
+          stmt.run(...(bound as any[]));
+          return { results: [], success: true, meta: {} };
+        },
+        async run() {
+          raw.prepare(query).run(...(bound as any[]));
+          return { results: [], success: true, meta: {} };
+        },
+        async first() {
+          const rows = raw.prepare(query).all(...(bound as any[]));
+          return rows[0] ?? null;
+        },
+        async raw() {
+          const rows = raw.prepare(query).all(...(bound as any[])) as Record<string, unknown>[];
+          return rows.map((r) => Object.values(r));
+        },
+      });
+      return makeStmt();
+    },
+    async batch(stmts: Array<{ all: () => Promise<unknown> }>) {
+      const out = [];
+      for (const s of stmts) out.push(await s.all());
+      return out;
+    },
+    async exec(q: string) {
+      raw.exec(q);
+      return { count: 1, duration: 0 };
+    },
+  } as unknown as D1Database;
+
+  const db = getDb(d1);
+
+  await db.insert(wbRoles).values({
+    id: 'role-dh4',
+    name: 'DH4 Admin',
+    slug: 'dh4_admin',
+    description: 'Drizzle 0.45 verification role',
+    isSystem: false,
+  });
+
+  await db.insert(wbUsers).values({
+    id: 'usr-dh4',
+    email: 'dh4@example.com',
+    passwordHash: 'not-a-real-hash',
+    firstName: 'DH4',
+    lastName: 'Tester',
+    roleId: 'role-dh4',
+    status: 'active',
+  });
+
+  await db.insert(wbAuditLogs).values({
+    id: 'aud-dh4',
+    userId: 'usr-dh4',
+    action: 'create',
+    resourceType: 'dh4_probe',
+    resourceId: 'probe-1',
+    route: '/v1/admin/dh4',
+    method: 'POST',
+  });
+
+  // Join + compound predicate + inArray + aggregate count
+  const joined = await db
+    .select({ userId: wbUsers.id, roleSlug: wbRoles.slug, status: wbUsers.status })
+    .from(wbUsers)
+    .leftJoin(wbRoles, eq(wbUsers.roleId, wbRoles.id))
+    .where(and(eq(wbUsers.id, 'usr-dh4'), inArray(wbUsers.status, ['active'])));
+  assert.equal(joined.length, 1);
+  assert.equal(joined[0].roleSlug, 'dh4_admin');
+
+  await db.update(wbUsers).set({ firstName: 'DH4 Updated' }).where(eq(wbUsers.id, 'usr-dh4'));
+  const updated = await db
+    .select({ firstName: wbUsers.firstName })
+    .from(wbUsers)
+    .where(eq(wbUsers.id, 'usr-dh4'));
+  assert.equal(updated[0].firstName, 'DH4 Updated');
+
+  const [{ total }] = await db.select({ total: count() }).from(wbAuditLogs).where(eq(wbAuditLogs.userId, 'usr-dh4'));
+  assert.equal(total, 1);
+
+  // 3. GHSA-gpj5-g38j-94v9 identifier-escaping check via Drizzle SQLite dialect
+  const maliciousIdent = 'col"name; DROP TABLE wb_users;--';
+  const compiled = db
+    .select({ v: sql`${sql.identifier(maliciousIdent)}` })
+    .from(wbUsers)
+    .toSQL();
+  assert.ok(
+    compiled.sql.includes('"col""name; DROP TABLE wb_users;--"'),
+    `Expected doubled-quote escaped SQL identifier, got: ${compiled.sql}`
+  );
+
+  // Clean delete check
+  await db.delete(wbAuditLogs).where(eq(wbAuditLogs.id, 'aud-dh4'));
+  const afterDel = await db.select({ id: wbAuditLogs.id }).from(wbAuditLogs).where(eq(wbAuditLogs.id, 'aud-dh4'));
+  assert.equal(afterDel.length, 0);
 });

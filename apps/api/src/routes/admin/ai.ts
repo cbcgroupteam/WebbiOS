@@ -30,6 +30,7 @@ import { getDb } from '../../db';
 import { authMiddleware } from '../../middlewares/auth';
 import { checkPermission } from '../../middlewares/rbac';
 import { createBodyLimitMiddleware } from '../../middlewares/body-limit';
+import { resolveAuditActorMetadata } from '../../middlewares/rate-limiter';
 import { logAuditAction } from '../../utils/auditLogger';
 import { AiService } from '../../services/ai/ai.service';
 import { MODEL_CATALOG } from '../../services/ai/model-catalog';
@@ -306,9 +307,9 @@ aiApp.post(
 
       const provider = await aiService.createProvider(id, body as any);
 
-      const user = c.get('user') as { id?: string } | undefined;
+      const actorAudit = resolveAuditActorMetadata(c);
       await logAuditAction(c, {
-        userId: user?.id,
+        ...actorAudit,
         action: 'create',
         resourceType: 'ai_provider',
         resourceId: id,
@@ -362,9 +363,9 @@ aiApp.put(
         );
       }
 
-      const user = c.get('user') as { id?: string } | undefined;
+      const actorAudit = resolveAuditActorMetadata(c);
       await logAuditAction(c, {
-        userId: user?.id,
+        ...actorAudit,
         action: 'update',
         resourceType: 'ai_provider',
         resourceId: providerId,
@@ -399,9 +400,9 @@ aiApp.delete('/providers/:id', checkPermission('settings:edit'), async (c) => {
 
     await aiService.deleteProvider(providerId);
 
-    const user = c.get('user') as { id?: string } | undefined;
+    const actorAudit = resolveAuditActorMetadata(c);
     await logAuditAction(c, {
-      userId: user?.id,
+      ...actorAudit,
       action: 'delete',
       resourceType: 'ai_provider',
       resourceId: providerId,
@@ -483,9 +484,9 @@ aiApp.post(
 
       const modelConfig = await aiService.createModelConfig(id, body as any);
 
-      const user = c.get('user') as { id?: string } | undefined;
+      const actorAudit = resolveAuditActorMetadata(c);
       await logAuditAction(c, {
-        userId: user?.id,
+        ...actorAudit,
         action: 'create',
         resourceType: 'ai_model_config',
         resourceId: id,
@@ -566,9 +567,9 @@ aiApp.delete('/models/:id', checkPermission('settings:edit'), async (c) => {
 
     await aiService.deleteModelConfig(configId);
 
-    const user = c.get('user') as { id?: string } | undefined;
+    const actorAudit = resolveAuditActorMetadata(c);
     await logAuditAction(c, {
-      userId: user?.id,
+      ...actorAudit,
       action: 'delete',
       resourceType: 'ai_model_config',
       resourceId: configId,
@@ -608,9 +609,9 @@ aiApp.put(
 
       const modelConfig = await aiService.setDefaultModel(configId, modelType);
 
-      const user = c.get('user') as { id?: string } | undefined;
+      const actorAudit = resolveAuditActorMetadata(c);
       await logAuditAction(c, {
-        userId: user?.id,
+        ...actorAudit,
         action: 'update',
         resourceType: 'ai_model_config',
         resourceId: configId,

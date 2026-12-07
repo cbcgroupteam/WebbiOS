@@ -50,17 +50,72 @@ export function rateLimiter(
   };
 }
 
+export interface AuthenticatedActorContext {
+  sub?: string;
+  authType?: 'jwt' | 'api_key' | string;
+  role?: string | null;
+  scopes?: string[];
+}
+
 /**
- * Helper to get a stable identifier for a user or IP
+ * Resolves the authoritative Core user ID (`wb_users.id`) from the authenticated actor context.
+ *
+ * Security / Actor semantics (F-R13-01):
+ * - Core `authMiddleware` populates `sub` (never `id`) and `authType` (`'jwt' | 'api_key'`).
+ * - Only `authType === 'jwt'` carries a `wb_users.id` in `sub`.
+ * - For `authType === 'api_key'`, `sub` is a `wb_api_keys.id`, NOT a `wb_users.id`; returning
+ *   `undefined` prevents FK violations on `wb_users(id)` and prevents conflating API keys with users.
  */
-export function getClientIdentifier(c: Context): string {
-  // Try to get authenticated user ID first
-  const user = c.get('user') as { id?: string } | undefined;
-  if (user?.id) {
-    return `user_${user.id}`;
+export function resolveAuthenticatedUserId(c: Context<any, any, any>): string | undefined {
+  const actor = c.get('user') as AuthenticatedActorContext | undefined;
+  if (!actor || actor.authType !== 'jwt') {
+    return undefined;
   }
-  
-  // Fallback to IP address
+  const sub = typeof actor.sub === 'string' ? actor.sub.trim() : '';
+  return sub.length > 0 ? sub : undefined;
+}
+
+/**
+ * Resolves audit log actor fields while preserving `wb_audit_logs.user_id -> wb_users(id)` FK integrity.
+ * - JWT users record `userId = sub`.
+ * - API keys record `userId = undefined` (`NULL`) with non-secret key ID metadata in `changes`.
+ */
+export function resolveAuditActorMetadata(c: Context<any, any, any>): {
+  userId?: string;
+  changes?: { actorType: 'api_key'; actorSub: string };
+} {
+  const actor = c.get('user') as AuthenticatedActorContext | undefined;
+  const sub = typeof actor?.sub === 'string' ? actor.sub.trim() : '';
+  if (!actor || !sub) {
+    return {};
+  }
+  if (actor.authType === 'jwt') {
+    return { userId: sub };
+  }
+  if (actor.authType === 'api_key') {
+    return {
+      userId: undefined,
+      changes: { actorType: 'api_key', actorSub: sub },
+    };
+  }
+  return {};
+}
+
+/**
+ * Helper to get a stable, namespace-separated identifier for a JWT user, API key, or IP.
+ */
+export function getClientIdentifier(c: Context<any, any, any>): string {
+  const actor = c.get('user') as AuthenticatedActorContext | undefined;
+  const sub = typeof actor?.sub === 'string' ? actor.sub.trim() : '';
+
+  if (actor?.authType === 'api_key' && sub) {
+    return `api_key_${sub}`;
+  }
+  if (sub) {
+    return `user_${sub}`;
+  }
+
+  // Fallback to IP address for unauthenticated requests
   const ip = c.req.header('cf-connecting-ip') || c.req.header('x-forwarded-for') || 'unknown';
   return `ip_${ip}`;
 }

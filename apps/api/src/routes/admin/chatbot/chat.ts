@@ -13,18 +13,19 @@ import { createBodyLimitMiddleware } from '../../../middlewares/body-limit';
 import { ChatService } from '../../../services/chatbot/chat.service';
 import { AiService } from '../../../services/ai/ai.service';
 import { RagService } from '../../../services/chatbot/rag.service';
-import { rateLimiter, getClientIdentifier } from '../../../middlewares/rate-limiter';
+import {
+  AuthenticatedActorContext,
+  rateLimiter,
+  getClientIdentifier,
+  resolveAuthenticatedUserId,
+} from '../../../middlewares/rate-limiter';
 
 export const MAX_CHAT_BODY_BYTES = 32 * 1024; // 32 KiB
 export const MAX_CHAT_JSON_DEPTH = 10;
 
 const JSON_CONTENT_TYPE_RE = /^application\/([a-z0-9.-]+\+)?json(;\s*[a-zA-Z0-9-]+=[^;]+)*$/;
 
-type ChatAuthUser = {
-  id?: string;
-  sub?: string;
-  role?: string;
-};
+type ChatAuthUser = AuthenticatedActorContext;
 
 const chatApp = new Hono<{ Bindings: Env; Variables: { user?: ChatAuthUser } }>();
 
@@ -139,9 +140,9 @@ chatApp.post(
     try {
       const service = getService(c.env);
       const { botId, visitorId } = c.req.valid('json');
-      const user = c.get('user') as { id?: string } | undefined;
+      const actorUserId = resolveAuthenticatedUserId(c);
 
-      const sessionId = await service.createSession(botId, user?.id, visitorId);
+      const sessionId = await service.createSession(botId, actorUserId, visitorId);
       return c.json({ success: true, data: { sessionId } });
     } catch {
       return c.json(
