@@ -477,30 +477,36 @@ test('deploy-guard credential isolation, OAuth fallback blocking, and guaranteed
     assert.equal(leakedPublicVar.ok, false, 'Public build var containing deploy token value must fail closed');
     assert.equal(leakedPublicVar.error.includes(dummyToken), false, 'Error must never print leaked token');
 
-    // DG-06 dashboard dotenv input guard: blocks credential keys, unallowlisted VITE_*, and token-carrying VITE_* without printing secrets
-    const dirtyEnvDir = path.join(tmpBase, 'dash-dirty-cred');
-    fs.mkdirSync(dirtyEnvDir, { recursive: true });
-    fs.writeFileSync(path.join(dirtyEnvDir, '.env'), `CLOUDFLARE_API_TOKEN=${dummyToken}\n`, 'utf8');
-    const dirtyCredRes = inspectDashboardBuildDotenvFiles({ dashboardDir: dirtyEnvDir, env: hostileCallerEnv });
-    assert.equal(dirtyCredRes.ok, false);
-    assert.equal(dirtyCredRes.error.includes(dummyToken), false, 'Dotenv error must never print secret value');
+    // DG-06 fail-closed public dotenv input contract: deny-by-default keys, blocks export/expansion/quotes/leaks without printing secrets
+    const checkDotenvCase = (name: string, fileName: string, content: string, expectedOk: boolean) => {
+      const dir = path.join(tmpBase, name);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, fileName), content, 'utf8');
+      const res = inspectDashboardBuildDotenvFiles({ dashboardDir: dir, env: hostileCallerEnv });
+      assert.equal(res.ok, expectedOk, `Case "${name}" expected ok=${expectedOk}, got ${res.ok} (${res.error ?? ''})`);
+      if (!res.ok) {
+        assert.equal(res.error.includes(dummyToken), false, `Case "${name}" must never echo secret token`);
+      }
+    };
 
-    const dirtyViteLeakDir = path.join(tmpBase, 'dash-dirty-vite-leak');
-    fs.mkdirSync(dirtyViteLeakDir, { recursive: true });
-    fs.writeFileSync(path.join(dirtyViteLeakDir, '.env.production'), `VITE_API_URL=${dummyToken}\n`, 'utf8');
-    const dirtyLeakRes = inspectDashboardBuildDotenvFiles({ dashboardDir: dirtyViteLeakDir, env: hostileCallerEnv });
-    assert.equal(dirtyLeakRes.ok, false);
-    assert.equal(dirtyLeakRes.error.includes(dummyToken), false);
-
-    const dirtyExtraViteDir = path.join(tmpBase, 'dash-dirty-extra-vite');
-    fs.mkdirSync(dirtyExtraViteDir, { recursive: true });
-    fs.writeFileSync(path.join(dirtyExtraViteDir, '.env.production'), 'VITE_UNKNOWN_KEY=abc\n', 'utf8');
-    assert.equal(inspectDashboardBuildDotenvFiles({ dashboardDir: dirtyExtraViteDir, env: hostileCallerEnv }).ok, false);
-
-    const cleanDotenvDir = path.join(tmpBase, 'dash-clean-dotenv');
-    fs.mkdirSync(cleanDotenvDir, { recursive: true });
-    fs.writeFileSync(path.join(cleanDotenvDir, '.env.production'), 'VITE_API_URL=https://api.dev.webbios.dev\n', 'utf8');
-    assert.equal(inspectDashboardBuildDotenvFiles({ dashboardDir: cleanDotenvDir, env: hostileCallerEnv }).ok, true);
+    checkDotenvCase('dotenv-cred-key', '.env', `CLOUDFLARE_API_TOKEN=${dummyToken}\n`, false);
+    checkDotenvCase('dotenv-vite-leak', '.env.production', `VITE_API_URL=${dummyToken}\n`, false);
+    checkDotenvCase('dotenv-extra-vite', '.env.production', 'VITE_UNKNOWN_KEY=abc\n', false);
+    checkDotenvCase('dotenv-unallowlisted-nonvite', '.env', 'HELPER_SECRET=abc\n', false);
+    checkDotenvCase('dotenv-export-vite', '.env.production', 'export VITE_API_URL=https://api.dev.webbios.dev\n', false);
+    checkDotenvCase('dotenv-export-cred', '.env', `export CLOUDFLARE_API_TOKEN=${dummyToken}\n`, false);
+    checkDotenvCase('dotenv-expand-dollar', '.env.production', 'VITE_API_URL=$CLOUDFLARE_API_TOKEN\n', false);
+    checkDotenvCase('dotenv-expand-brace', '.env.production', 'VITE_API_URL=https://api.dev.webbios.dev/${CLOUDFLARE_API_TOKEN}\n', false);
+    checkDotenvCase('dotenv-expand-crosskey', '.env', `SRC_TOK=${dummyToken}\nVITE_API_URL=$SRC_TOK\n`, false);
+    checkDotenvCase('dotenv-backtick', '.env.production', 'VITE_API_URL=`https://api.dev.webbios.dev`\n', false);
+    checkDotenvCase('dotenv-multiline-quote', '.env.production', 'VITE_API_URL="https://api.dev.webbios.dev\nsecond-line"\n', false);
+    checkDotenvCase('dotenv-unquoted-comment', '.env.production', 'VITE_API_URL=https://api.dev.webbios.dev # trailing\n', false);
+    checkDotenvCase(
+      'dotenv-clean-valid',
+      '.env.production',
+      '# public config\nVITE_API_URL=https://api.dev.webbios.dev\nVITE_APP_VERSION="2.1.0-rc.1"\n',
+      true
+    );
 
     // 2. Account consistency contract & wrangler-deploy (live):
     //    blocks missing token, missing approved account, malformed ID, valid-format mismatched 32-hex account, and conflicting config account_id
@@ -860,21 +866,33 @@ test('deploy-guard offline API & Dashboard execution: blocks wrong target/accoun
     assert.match(noCredDash.stderr, /\[deploy-guard\] BLOCKED:.*OAuth fallback is disabled/i);
     assert.equal(countLeftoverIsoDirs(), 0, 'Isolated dir must be cleaned up after failed dashboard credential check');
 
-    // 4. Dashboard real offline build (workspace tsc -b & vite build) with isolated build env (zero tokens, zero Pages deploy)
-    const cleanDashDotenv = path.join(tmpDir, 'clean-dash-dotenv');
-    fs.mkdirSync(cleanDashDotenv, { recursive: true });
-    fs.writeFileSync(path.join(cleanDashDotenv, '.env.production'), 'VITE_API_URL=https://api.dev.webbios.dev\n', 'utf8');
+    // 4. Dashboard build plan parity (inspected dotenv dir === actual buildCwd, zero dotenvDir override)
+    // 4a. Clean synthetic workspace: plan inspects syntheticRepo/apps/dashboard === plan.buildCwd, executes build steps, and blocks export/expansion
+    const syntheticRepo = path.join(tmpDir, 'synthetic-dash-repo');
+    const syntheticDashDir = path.join(syntheticRepo, 'apps', 'dashboard');
+    fs.mkdirSync(syntheticDashDir, { recursive: true });
+    for (const [pkgName, binKey, binRel, binSrc] of [
+      ['wrangler', 'wrangler', './bin/wrangler.js', '#!/usr/bin/env node\nconsole.log("wrangler-stub");\n'],
+      ['typescript', 'tsc', './bin/tsc', '#!/usr/bin/env node\nconsole.log("tsc-stub", process.argv.slice(2).join(" "));\n'],
+      ['vite', 'vite', './bin/vite.js', '#!/usr/bin/env node\nconsole.log("vite-stub", process.argv.slice(2).join(" "));\n'],
+    ] as const) {
+      const pDir = path.join(syntheticRepo, 'node_modules', pkgName);
+      fs.mkdirSync(path.join(pDir, 'bin'), { recursive: true });
+      fs.writeFileSync(path.join(pDir, 'package.json'), JSON.stringify({ name: pkgName, bin: { [binKey]: binRel } }), 'utf8');
+      fs.writeFileSync(path.join(pDir, binRel), binSrc, 'utf8');
+    }
+    fs.writeFileSync(path.join(syntheticDashDir, '.env.production'), 'VITE_API_URL=https://api.dev.webbios.dev\n', 'utf8');
 
-    const dashPlan = buildDashboardDeployPlan({
+    const synPlan = buildDashboardDeployPlan({
       env: makeChildEnv({ WEBBIOS_DASHBOARD_PAGES_PROJECT: 'wb-dev-core-dashboard' }) as NodeJS.ProcessEnv,
       extraArgs: ['--commit-dirty=false'],
-      repoRoot: process.cwd(),
-      dotenvDir: cleanDashDotenv,
+      repoRoot: syntheticRepo,
     });
-    assert.equal(dashPlan.ok, true, `Expected dashboard plan to succeed: ${(dashPlan as { error?: string }).error ?? ''}`);
-    assert.equal(dashPlan.deployInvocation.command, process.execPath);
-    assert.equal(dashPlan.deployInvocation.options.shell, false);
-    assert.deepEqual(dashPlan.deployInvocation.args.slice(1), [
+    assert.equal(synPlan.ok, true, `Expected clean synthetic dashboard plan to succeed: ${(synPlan as { error?: string }).error ?? ''}`);
+    assert.equal(synPlan.buildCwd, syntheticDashDir, 'Inspected dotenv directory must match actual buildCwd');
+    assert.equal(synPlan.deployInvocation.command, process.execPath);
+    assert.equal(synPlan.deployInvocation.options.shell, false);
+    assert.deepEqual(synPlan.deployInvocation.args.slice(1), [
       'pages',
       'deploy',
       'apps/dashboard/dist',
@@ -895,25 +913,106 @@ test('deploy-guard offline API & Dashboard execution: blocks wrong target/accoun
         assert.equal(buildEnvRes.ok, true);
         assert.equal(buildEnvRes.env.CLOUDFLARE_API_TOKEN, undefined);
 
-        for (const step of dashPlan.buildSteps) {
+        for (const step of synPlan.buildSteps) {
           const stepRes = spawnSync(step.command, step.args, {
-            cwd: dashPlan.buildCwd,
+            cwd: synPlan.buildCwd,
             encoding: 'utf8',
             shell: false,
             env: buildEnvRes.env,
           });
           assert.equal(stepRes.error, undefined);
-          assert.doesNotMatch(`${stepRes.stdout}\n${stepRes.stderr}`, /EINVAL/i);
-          assert.equal(
-            stepRes.status,
-            0,
-            `Offline dashboard build step ${step.args.join(' ')} failed (${stepRes.status}):\nSTDERR:\n${stepRes.stderr}`
-          );
+          assert.equal(stepRes.status, 0);
         }
       },
       { baseDir: childTmpRoot }
     );
-    assert.equal(countLeftoverIsoDirs(), 0, 'Isolated dir must be cleaned up after offline dashboard build');
+    assert.equal(countLeftoverIsoDirs(), 0);
+
+    // Inject export / expansion into synthetic buildCwd -> actual buildDashboardDeployPlan MUST fail closed
+    fs.writeFileSync(path.join(syntheticDashDir, '.env.production'), 'export VITE_API_URL=https://api.dev.webbios.dev\n', 'utf8');
+    assert.equal(
+      buildDashboardDeployPlan({
+        env: makeChildEnv({ WEBBIOS_DASHBOARD_PAGES_PROJECT: 'wb-dev-core-dashboard' }) as NodeJS.ProcessEnv,
+        repoRoot: syntheticRepo,
+      }).ok,
+      false,
+      'buildDashboardDeployPlan must reject export syntax inside actual buildCwd'
+    );
+    fs.writeFileSync(path.join(syntheticDashDir, '.env.production'), 'VITE_API_URL=${CLOUDFLARE_API_TOKEN}\n', 'utf8');
+    assert.equal(
+      buildDashboardDeployPlan({
+        env: makeChildEnv({ WEBBIOS_DASHBOARD_PAGES_PROJECT: 'wb-dev-core-dashboard' }) as NodeJS.ProcessEnv,
+        repoRoot: syntheticRepo,
+      }).ok,
+      false,
+      'buildDashboardDeployPlan must reject expansion syntax inside actual buildCwd'
+    );
+
+    // 4b. Real workspace repoRoot plan check (inspected dir === real apps/dashboard):
+    //     - Clean workspace (CI): plan succeeds AND runs real tsc -b + vite build in plan.buildCwd
+    //     - Workstation with untracked credential .env in apps/dashboard: plan fails closed AND real workspace tsc -b still verified
+    const realDashDir = path.join(process.cwd(), 'apps/dashboard');
+    const realDotenvCheck = inspectDashboardBuildDotenvFiles({ dashboardDir: realDashDir });
+    const realDashPlan = buildDashboardDeployPlan({
+      env: makeChildEnv({ WEBBIOS_DASHBOARD_PAGES_PROJECT: 'wb-dev-core-dashboard' }) as NodeJS.ProcessEnv,
+      extraArgs: ['--commit-dirty=false'],
+      repoRoot: process.cwd(),
+    });
+    if (realDotenvCheck.ok) {
+      assert.equal(realDashPlan.ok, true, `Expected real dashboard plan to succeed: ${(realDashPlan as { error?: string }).error ?? ''}`);
+      assert.equal(realDashPlan.buildCwd, realDashDir);
+      withIsolatedTempDir(
+        (isolatedDir: string) => {
+          const buildEnvRes = buildIsolatedChildEnv({
+            env: makeChildEnv({ CLOUDFLARE_API_TOKEN: 'must-never-reach-build' }) as NodeJS.ProcessEnv,
+            mode: 'dashboard-build',
+            isolatedDir,
+          });
+          assert.equal(buildEnvRes.ok, true);
+          for (const step of realDashPlan.buildSteps) {
+            const stepRes = spawnSync(step.command, step.args, {
+              cwd: realDashPlan.buildCwd,
+              encoding: 'utf8',
+              shell: false,
+              env: buildEnvRes.env,
+            });
+            assert.equal(stepRes.error, undefined);
+            assert.doesNotMatch(`${stepRes.stdout}\n${stepRes.stderr}`, /EINVAL/i);
+            assert.equal(stepRes.status, 0);
+          }
+        },
+        { baseDir: childTmpRoot }
+      );
+    } else {
+      assert.equal(
+        realDashPlan.ok,
+        false,
+        'Real buildDashboardDeployPlan must fail closed when untracked local apps/dashboard dotenv violates DG-06'
+      );
+      const realTools = resolveDashboardBuildInvocations({ repoRoot: process.cwd() });
+      assert.equal(realTools.ok, true);
+      withIsolatedTempDir(
+        (isolatedDir: string) => {
+          const buildEnvRes = buildIsolatedChildEnv({
+            env: makeChildEnv({ CLOUDFLARE_API_TOKEN: 'must-never-reach-build' }) as NodeJS.ProcessEnv,
+            mode: 'dashboard-build',
+            isolatedDir,
+          });
+          assert.equal(buildEnvRes.ok, true);
+          const tscRes = spawnSync(realTools.steps[0].command, realTools.steps[0].args, {
+            cwd: realDashDir,
+            encoding: 'utf8',
+            shell: false,
+            env: buildEnvRes.env,
+          });
+          assert.equal(tscRes.error, undefined);
+          assert.doesNotMatch(`${tscRes.stdout}\n${tscRes.stderr}`, /EINVAL/i);
+          assert.equal(tscRes.status, 0);
+        },
+        { baseDir: childTmpRoot }
+      );
+    }
+    assert.equal(countLeftoverIsoDirs(), 0, 'Isolated dir must be cleaned up after offline dashboard checks');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

@@ -976,10 +976,12 @@ function containsSecretMaterial(value, deployTokens) {
 }
 
 /**
- * Audit local Vite dotenv build inputs inside `dashboardDir` without ever printing file contents
- * or secret values (DG-06):
- * - Blocks forbidden credential keys (Cloudflare/GitHub tokens/keys) placed in dashboard dotenv files.
- * - Blocks unallowlisted or sensitive `VITE_*` keys and any `VITE_*` value carrying a deployment token.
+ * Fail-closed public dotenv input contract for Vite build inputs inside `dashboardDir` (DG-06):
+ * - Deny-by-default: ONLY keys in `ALLOWED_PUBLIC_BUILD_ENV_KEYS` are permitted.
+ * - Rejects `export` prefixes, variable expansion (`$VAR` / `${VAR}`), backticks, backslash
+ *   escapes, unclosed/multiline quotes, inline unquoted comments, and malformed lines.
+ * - Rejects any allowlisted public key whose value carries deployment token/secret material.
+ * - Never prints file contents, token values, or raw dotenv values in error messages.
  */
 export function inspectDashboardBuildDotenvFiles({
   dashboardDir,
@@ -995,37 +997,96 @@ export function inspectDashboardBuildDotenvFiles({
     if (!existsSync(filePath)) continue;
     checkedFiles.push(fileName);
 
-    const content = String(readFileSync(filePath, 'utf8'));
-    for (const rawLine of content.split(/\r?\n/)) {
+    let content = '';
+    try {
+      content = String(readFileSync(filePath, 'utf8'));
+    } catch {
+      return {
+        ok: false,
+        error: `Unable to read dashboard dotenv file "${fileName}" for build-input verification`,
+      };
+    }
+
+    const lines = content.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const lineNo = i + 1;
+      const rawLine = i === 0 ? lines[i].replace(/^\uFEFF/, '') : lines[i];
       const line = rawLine.trim();
       if (!line || line.startsWith('#')) continue;
-      const eq = line.indexOf('=');
-      if (eq === -1) continue;
 
-      const key = line.slice(0, eq).trim();
-      const val = line.slice(eq + 1).trim().replace(/^['"]|['"]$/g, '');
-      const upper = key.toUpperCase();
-
-      if (/(?:CLOUDFLARE|CF).*(?:TOKEN|KEY|SECRET)|^(?:GITHUB|GH)_TOKEN$/.test(upper)) {
+      if (/^export(?:\s|$)/i.test(line)) {
         return {
           ok: false,
-          error: `Dashboard dotenv file "${fileName}" contains forbidden credential key "${key}" (remove secrets from dashboard build inputs)`,
+          error: `Dashboard dotenv file "${fileName}" line ${lineNo}: unsupported "export" syntax is forbidden`,
         };
       }
 
-      if (upper.startsWith('VITE_')) {
-        if (/(TOKEN|SECRET|KEY|PASSWORD)/.test(upper) || !ALLOWED_PUBLIC_BUILD_ENV_KEYS.has(key)) {
+      const eq = line.indexOf('=');
+      if (eq === -1) {
+        return {
+          ok: false,
+          error: `Dashboard dotenv file "${fileName}" line ${lineNo}: malformed dotenv entry`,
+        };
+      }
+
+      const rawKey = line.slice(0, eq);
+      if (/\s/.test(rawKey) || !/^[A-Z][A-Z0-9_]*$/.test(rawKey)) {
+        return {
+          ok: false,
+          error: `Dashboard dotenv file "${fileName}" line ${lineNo}: unsupported dotenv key syntax`,
+        };
+      }
+
+      if (!ALLOWED_PUBLIC_BUILD_ENV_KEYS.has(rawKey)) {
+        return {
+          ok: false,
+          error: `Dashboard dotenv file "${fileName}" line ${lineNo}: unallowlisted key "${rawKey}" (only explicit public dashboard keys are allowed)`,
+        };
+      }
+
+      const rawVal = line.slice(eq + 1).trim();
+      if (rawVal.includes('$')) {
+        return {
+          ok: false,
+          error: `Dashboard dotenv file "${fileName}" line ${lineNo}: variable expansion syntax ("$") is forbidden`,
+        };
+      }
+      if (rawVal.includes('`') || rawVal.includes('\\')) {
+        return {
+          ok: false,
+          error: `Dashboard dotenv file "${fileName}" line ${lineNo}: unsupported backtick or escape syntax is forbidden`,
+        };
+      }
+
+      let val = rawVal;
+      if (rawVal.startsWith('"')) {
+        if (rawVal.length < 2 || !rawVal.endsWith('"') || rawVal.slice(1, -1).includes('"')) {
           return {
             ok: false,
-            error: `Dashboard dotenv file "${fileName}" declares unallowlisted public build key "${key}"`,
+            error: `Dashboard dotenv file "${fileName}" line ${lineNo}: unterminated or malformed double-quoted value`,
           };
         }
-        if (containsSecretMaterial(val, deployTokens)) {
+        val = rawVal.slice(1, -1);
+      } else if (rawVal.startsWith("'")) {
+        if (rawVal.length < 2 || !rawVal.endsWith("'") || rawVal.slice(1, -1).includes("'")) {
           return {
             ok: false,
-            error: `Dashboard dotenv file "${fileName}" key "${key}" carries deployment token or secret material`,
+            error: `Dashboard dotenv file "${fileName}" line ${lineNo}: unterminated or malformed single-quoted value`,
           };
         }
+        val = rawVal.slice(1, -1);
+      } else if (rawVal.includes('"') || rawVal.includes("'") || rawVal.includes('#')) {
+        return {
+          ok: false,
+          error: `Dashboard dotenv file "${fileName}" line ${lineNo}: unsupported quote or inline comment syntax in unquoted value`,
+        };
+      }
+
+      if (containsSecretMaterial(val, deployTokens)) {
+        return {
+          ok: false,
+          error: `Dashboard dotenv file "${fileName}" line ${lineNo}: key "${rawKey}" carries deployment token or secret material`,
+        };
       }
     }
   }
@@ -1160,14 +1221,14 @@ export function buildDashboardDeployPlan({
   env = process.env,
   extraArgs = [],
   repoRoot = process.cwd(),
-  dotenvDir = path.join(repoRoot, 'apps/dashboard'),
   platform = process.platform,
   execPath = process.execPath,
 } = {}) {
   const check = validateDashboardDeployGuard({ env, extraArgs });
   if (!check.ok) return check;
 
-  const dotenvCheck = inspectDashboardBuildDotenvFiles({ dashboardDir: dotenvDir, env });
+  const buildCwd = path.join(repoRoot, 'apps/dashboard');
+  const dotenvCheck = inspectDashboardBuildDotenvFiles({ dashboardDir: buildCwd, env });
   if (!dotenvCheck.ok) return dotenvCheck;
 
   const buildRes = resolveDashboardBuildInvocations({ repoRoot, platform, execPath });
@@ -1193,7 +1254,7 @@ export function buildDashboardDeployPlan({
   return {
     ok: true,
     projectName: check.projectName,
-    buildCwd: path.join(repoRoot, 'apps/dashboard'),
+    buildCwd,
     buildSteps: buildRes.steps,
     deployCwd: repoRoot,
     deployInvocation,
