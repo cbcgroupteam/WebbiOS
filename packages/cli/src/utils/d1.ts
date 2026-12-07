@@ -1,17 +1,15 @@
-import { execSync } from 'child_process';
-import chalk from 'chalk';
+/**
+ * Disabled legacy Drizzle CLI subprocess utility.
+ *
+ * Security invariant:
+ * - Direct child-process `drizzle-kit push:sqlite` execution is permanently
+ *   disabled fail-closed in `@webbios/cli`.
+ * - Schema changes must use versioned additive migrations via operator-approved
+ *   workflows rather than implicit `drizzle-kit push`.
+ */
 
-export const runDrizzlePush = (cwd: string) => {
-  try {
-    console.log(chalk.gray(`> drizzle-kit push:sqlite`));
-    // Drizzle-kit requires the schema and config to be present in cwd
-    execSync(`npx drizzle-kit push:sqlite`, {
-      cwd,
-      encoding: 'utf-8',
-      stdio: 'inherit'
-    });
-  } catch (error: any) {
-    console.error(chalk.red(`Failed to push migrations.`));
-    throw error;
-  }
+import { CliSubprocessDisabledError } from './cloudflare';
+
+export const runDrizzlePush = (_cwd: string = process.cwd()): never => {
+  throw new CliSubprocessDisabledError('runDrizzlePush');
 };
