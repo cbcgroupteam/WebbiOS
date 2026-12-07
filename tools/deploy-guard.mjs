@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -509,11 +510,793 @@ export function validateDashboardDeployGuard({
   return { ok: true, projectName };
 }
 
+const FORBIDDEN_SHELL_COMMANDS = new Set([
+  'cmd',
+  'cmd.exe',
+  'powershell',
+  'powershell.exe',
+  'pwsh',
+  'pwsh.exe',
+  'sh',
+  'bash',
+]);
+
+function getPathModule(platform = process.platform) {
+  return platform === 'win32' ? path.win32 : path.posix;
+}
+
+function normalizeForPlatformCompare(p, platform) {
+  const pathMod = getPathModule(platform);
+  const resolved = pathMod.resolve(p);
+  return platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function isPathContained(rootRealPath, targetRealPath, platform = process.platform, allowEqual = false) {
+  const pathMod = getPathModule(platform);
+  const normRoot = normalizeForPlatformCompare(rootRealPath, platform);
+  const normTarget = normalizeForPlatformCompare(targetRealPath, platform);
+  const rel = pathMod.relative(normRoot, normTarget);
+  if (rel === '') return allowEqual;
+  return !rel.startsWith('..') && !pathMod.isAbsolute(rel);
+}
+
+function safeRealpath(targetPath, realpathSync) {
+  try {
+    return realpathSync(targetPath);
+  } catch {
+    return null;
+  }
+}
+
+function safeIsRegularFile(targetPath, statSync) {
+  try {
+    return statSync(targetPath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function pathEntryExists(targetPath, existsSync, lstatSync) {
+  if (existsSync(targetPath)) return true;
+  try {
+    return Boolean(lstatSync(targetPath)?.isSymbolicLink?.());
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Verify that `rootDir` resolves via `realpathSync` strictly inside `anchorDir`
+ * (or equal when `allowEqual` is true), rejecting symlink/junction root redirection
+ * that would otherwise escape the intended trust anchor.
+ */
+function resolveAnchoredRoot({
+  rootDir,
+  anchorDir,
+  platform = process.platform,
+  realpathSync = fs.realpathSync,
+  allowEqual = false,
+}) {
+  const realAnchor = safeRealpath(anchorDir, realpathSync);
+  if (!realAnchor) {
+    return { ok: false, error: `Unable to resolve realpath for trust anchor ${anchorDir}` };
+  }
+  const realRoot = safeRealpath(rootDir, realpathSync);
+  if (!realRoot) {
+    return { ok: false, error: `Unable to resolve realpath for root directory ${rootDir}` };
+  }
+  if (!isPathContained(realAnchor, realRoot, platform, allowEqual)) {
+    return {
+      ok: false,
+      error: `Root directory realpath escapes trust anchor`,
+    };
+  }
+  return { ok: true, realAnchor, realRoot };
+}
+
+/**
+ * Verify a Node package JS CLI entrypoint with full realpath containment against
+ * pre-verified anchored real root directories:
+ * - Real package directory must reside inside at least one pre-verified anchored root
+ *   (supports valid pnpm virtual-store symlinks inside anchored repo `node_modules`
+ *   while rejecting symlink escapes outside anchored roots).
+ * - `package.json` must reside inside `realPkgDir`, declare exact `expectedPkgName`,
+ *   and declare JS `bin[binName]`.
+ * - Resolved `realpath(bin)` must remain contained inside `realpath(pkgDir)` and be a regular file.
+ */
+function verifyTrustedPackageBin({
+  pkgDir,
+  expectedPkgName,
+  binName,
+  verifiedRealRoots,
+  platform = process.platform,
+  existsSync = fs.existsSync,
+  readFileSync = fs.readFileSync,
+  realpathSync = fs.realpathSync,
+  statSync = fs.statSync,
+}) {
+  const pathMod = getPathModule(platform);
+  const pkgJsonCandidate = pathMod.join(pkgDir, 'package.json');
+  if (!existsSync(pkgJsonCandidate)) {
+    return { ok: false, error: `Package manifest not found at ${pkgJsonCandidate}` };
+  }
+
+  const realPkgDir = safeRealpath(pkgDir, realpathSync);
+  if (!realPkgDir) {
+    return { ok: false, error: `Unable to resolve realpath for package directory ${pkgDir}` };
+  }
+
+  const inAllowedRoot = verifiedRealRoots.some((rootDir) =>
+    isPathContained(rootDir, realPkgDir, platform, true)
+  );
+  if (!inAllowedRoot) {
+    return {
+      ok: false,
+      error: `Package "${expectedPkgName}" realpath escapes anchored trusted root directories`,
+    };
+  }
+
+  const realPkgJson = safeRealpath(pathMod.join(realPkgDir, 'package.json'), realpathSync);
+  if (!realPkgJson || !isPathContained(realPkgDir, realPkgJson, platform) || !safeIsRegularFile(realPkgJson, statSync)) {
+    return { ok: false, error: `Invalid or escaped package.json for "${expectedPkgName}"` };
+  }
+
+  let pkg;
+  try {
+    pkg = JSON.parse(readFileSync(realPkgJson, 'utf8'));
+  } catch {
+    return { ok: false, error: `Malformed package.json for "${expectedPkgName}"` };
+  }
+
+  if (pkg?.name !== expectedPkgName) {
+    return {
+      ok: false,
+      error: `Package identity mismatch: expected "${expectedPkgName}", got "${String(pkg?.name ?? '')}"`,
+    };
+  }
+
+  const binRel = typeof pkg.bin === 'string' ? pkg.bin : pkg.bin?.[binName];
+  if (typeof binRel !== 'string' || !binRel.trim()) {
+    return { ok: false, error: `Missing "${binName}" bin entry in ${expectedPkgName} package.json` };
+  }
+
+  const binLexical = pathMod.resolve(realPkgDir, binRel);
+  if (!isPathContained(realPkgDir, binLexical, platform)) {
+    return { ok: false, error: `Package "${expectedPkgName}" bin path escapes package directory: ${binRel}` };
+  }
+
+  const realBin = safeRealpath(binLexical, realpathSync);
+  if (!realBin || !isPathContained(realPkgDir, realBin, platform)) {
+    return { ok: false, error: `Package "${expectedPkgName}" bin realpath escapes package directory` };
+  }
+
+  if (!/\.(c?js|mjs)$/i.test(realBin) || !safeIsRegularFile(realBin, statSync)) {
+    return { ok: false, error: `Resolved "${expectedPkgName}" JS entrypoint is missing or not a regular JS file` };
+  }
+
+  return { ok: true, realPkgDir, realBin };
+}
+
+/**
+ * Defensive fail-closed check ensuring subprocess execution never enables shell interpolation
+ * and never directly spawns Windows batch scripts (.cmd/.bat) that fail with EINVAL on Node 24+.
+ */
+export function assertSafeNonShellInvocation(command, options, platform = process.platform) {
+  const pathMod = getPathModule(platform);
+  if (typeof command !== 'string' || !command.trim()) {
+    return { ok: false, error: 'Subprocess command must be a non-empty string' };
+  }
+  if (!options || options.shell !== false) {
+    return { ok: false, error: 'Subprocess invocation must explicitly set shell: false' };
+  }
+  const base = pathMod.basename(command.trim()).toLowerCase();
+  if (FORBIDDEN_SHELL_COMMANDS.has(base)) {
+    return { ok: false, error: `Shell wrapper command "${base}" is forbidden by deploy guard` };
+  }
+  if (platform === 'win32' && (base.endsWith('.cmd') || base.endsWith('.bat'))) {
+    return {
+      ok: false,
+      error: `Direct Windows batch invocation "${base}" is forbidden (causes EINVAL on Node 24+ and avoids shell wrappers)`,
+    };
+  }
+  return { ok: true };
+}
+
+/**
+ * Resolve workspace-installed Wrangler JS CLI entrypoint with anchored root containment inside
+ * `repoRoot` (`apps/api/node_modules` and `node_modules` must themselves resolve inside
+ * `realpath(repoRoot)`, supporting valid pnpm virtual-store symlinks while rejecting both
+ * root-directory symlink escapes and package/bin symlink escapes).
+ * Executes via `process.execPath` (`node`) with `shell: false`.
+ */
+export function resolveWranglerInvocation({
+  repoRoot = process.cwd(),
+  args = [],
+  platform = process.platform,
+  execPath = process.execPath,
+  existsSync = fs.existsSync,
+  lstatSync = fs.lstatSync,
+  readFileSync = fs.readFileSync,
+  realpathSync = fs.realpathSync,
+  statSync = fs.statSync,
+} = {}) {
+  const pathMod = getPathModule(platform);
+  const realRepoRoot = safeRealpath(repoRoot, realpathSync);
+  if (!realRepoRoot) {
+    return { ok: false, error: 'Unable to resolve repository root anchor for Wrangler verification' };
+  }
+
+  const candidateRootDirs = [
+    pathMod.resolve(repoRoot, 'apps/api/node_modules'),
+    pathMod.resolve(repoRoot, 'node_modules'),
+  ];
+  const verifiedRealRoots = [];
+  for (const rootDir of candidateRootDirs) {
+    if (!pathEntryExists(rootDir, existsSync, lstatSync)) continue;
+    const anchored = resolveAnchoredRoot({
+      rootDir,
+      anchorDir: realRepoRoot,
+      platform,
+      realpathSync,
+      allowEqual: false,
+    });
+    if (!anchored.ok) {
+      return {
+        ok: false,
+        error: `Wrangler root directory verification failed closed: ${anchored.error}`,
+      };
+    }
+    verifiedRealRoots.push(anchored.realRoot);
+  }
+
+  if (verifiedRealRoots.length === 0) {
+    return {
+      ok: false,
+      error:
+        'Local workspace node_modules not found inside repository anchor (run pnpm install --frozen-lockfile)',
+    };
+  }
+
+  const candidatePkgDirs = [
+    pathMod.resolve(repoRoot, 'apps/api/node_modules/wrangler'),
+    pathMod.resolve(repoRoot, 'node_modules/wrangler'),
+  ];
+
+  for (const pkgDir of candidatePkgDirs) {
+    if (!pathEntryExists(pkgDir, existsSync, lstatSync)) continue;
+    const verified = verifyTrustedPackageBin({
+      pkgDir,
+      expectedPkgName: 'wrangler',
+      binName: 'wrangler',
+      verifiedRealRoots,
+      platform,
+      existsSync,
+      readFileSync,
+      realpathSync,
+      statSync,
+    });
+    if (!verified.ok) {
+      return {
+        ok: false,
+        error: `Wrangler verification failed closed at ${pkgDir}: ${verified.error}`,
+      };
+    }
+
+    const options = { shell: false };
+    const safeCheck = assertSafeNonShellInvocation(execPath, options, platform);
+    if (!safeCheck.ok) return safeCheck;
+
+    return {
+      ok: true,
+      command: execPath,
+      args: [verified.realBin, ...args],
+      options,
+    };
+  }
+
+  return {
+    ok: false,
+    error:
+      'Local workspace wrangler JS entrypoint not found inside anchored node_modules (run pnpm install --frozen-lockfile)',
+  };
+}
+
+/**
+ * Resolve pnpm strictly from fixed, installed toolchain anchors — completely independent of
+ * untrusted `env.PATH` and `env.npm_execpath` — with anchored root containment and `shell: false`.
+ *
+ * Trust boundary:
+ * - Trusted anchors are ONLY fixed installation locations:
+ *   1. Workspace `<repoRoot>/node_modules/pnpm` anchored to `realpath(repoRoot)`.
+ *   2. Node runtime installation (`dirname(realpath(execPath))` / POSIX prefix `lib/node_modules/pnpm`).
+ *   3. OS default user/system pnpm toolchain locations anchored to `realpath(homeDir)` or system prefix.
+ * - `env.PATH` is NEVER used to discover roots or executables (injected PATH packages or binaries
+ *   cannot be resolved or executed).
+ * - `env.npm_execpath` is UNTRUSTED input: it NEVER selects an executable or expands trusted roots;
+ *   if it purports to be a pnpm script (`pnpm.{js,cjs,mjs,cmd,bat}`), it must exactly match the
+ *   already-verified anchored pnpm JS bin or FAIL CLOSED immediately.
+ * - Explicit non-goal: this guard protects against untrusted environment injection (`PATH`/`npm_execpath`),
+ *   shell interpolation, Windows `.cmd`/`.bat` EINVAL, and symlink/root redirection escapes; it does not
+ *   claim protection if the trusted Node runtime, OS user profile, or installed toolchain itself is compromised.
+ */
+export function resolvePnpmInvocation({
+  env = process.env,
+  repoRoot = process.cwd(),
+  args = [],
+  platform = process.platform,
+  execPath = process.execPath,
+  homeDir = os.homedir(),
+  existsSync = fs.existsSync,
+  lstatSync = fs.lstatSync,
+  readFileSync = fs.readFileSync,
+  realpathSync = fs.realpathSync,
+  statSync = fs.statSync,
+} = {}) {
+  const pathMod = getPathModule(platform);
+  const realExecPath = safeRealpath(execPath, realpathSync);
+  const realNodeDir = realExecPath ? pathMod.dirname(realExecPath) : null;
+
+  // 1. Fixed anchored JS package candidates (never derived from env.PATH or env.npm_execpath)
+  const packageCandidates = [
+    {
+      anchorDir: repoRoot,
+      rootDir: pathMod.resolve(repoRoot, 'node_modules'),
+      pkgDir: pathMod.resolve(repoRoot, 'node_modules', 'pnpm'),
+    },
+  ];
+
+  if (realNodeDir) {
+    packageCandidates.push({
+      anchorDir: realNodeDir,
+      rootDir: pathMod.join(realNodeDir, 'node_modules'),
+      pkgDir: pathMod.join(realNodeDir, 'node_modules', 'pnpm'),
+    });
+    if (platform !== 'win32') {
+      const nodePrefix = pathMod.dirname(realNodeDir);
+      packageCandidates.push({
+        anchorDir: nodePrefix,
+        rootDir: pathMod.join(nodePrefix, 'lib', 'node_modules'),
+        pkgDir: pathMod.join(nodePrefix, 'lib', 'node_modules', 'pnpm'),
+      });
+    }
+  }
+
+  if (platform === 'win32' && homeDir) {
+    const winNpmPrefix = pathMod.join(homeDir, 'AppData', 'Roaming', 'npm');
+    packageCandidates.push({
+      anchorDir: homeDir,
+      intermediateDir: winNpmPrefix,
+      rootDir: pathMod.join(winNpmPrefix, 'node_modules'),
+      pkgDir: pathMod.join(winNpmPrefix, 'node_modules', 'pnpm'),
+    });
+  }
+
+  let resolved = null;
+
+  for (const cand of packageCandidates) {
+    let effectiveAnchor = cand.anchorDir;
+    if (cand.intermediateDir && pathEntryExists(cand.intermediateDir, existsSync, lstatSync)) {
+      const anchoredPrefix = resolveAnchoredRoot({
+        rootDir: cand.intermediateDir,
+        anchorDir: cand.anchorDir,
+        platform,
+        realpathSync,
+        allowEqual: false,
+      });
+      if (!anchoredPrefix.ok) {
+        return {
+          ok: false,
+          error: `pnpm toolchain prefix verification failed closed: ${anchoredPrefix.error}`,
+        };
+      }
+      effectiveAnchor = anchoredPrefix.realRoot;
+    }
+
+    if (!pathEntryExists(cand.rootDir, existsSync, lstatSync)) continue;
+    const anchoredRoot = resolveAnchoredRoot({
+      rootDir: cand.rootDir,
+      anchorDir: effectiveAnchor,
+      platform,
+      realpathSync,
+      allowEqual: false,
+    });
+    if (!anchoredRoot.ok) {
+      return {
+        ok: false,
+        error: `pnpm node_modules root verification failed closed: ${anchoredRoot.error}`,
+      };
+    }
+
+    if (!pathEntryExists(cand.pkgDir, existsSync, lstatSync)) continue;
+    const verified = verifyTrustedPackageBin({
+      pkgDir: cand.pkgDir,
+      expectedPkgName: 'pnpm',
+      binName: 'pnpm',
+      verifiedRealRoots: [anchoredRoot.realRoot],
+      platform,
+      existsSync,
+      readFileSync,
+      realpathSync,
+      statSync,
+    });
+    if (!verified.ok) {
+      return {
+        ok: false,
+        error: `pnpm package verification failed closed: ${verified.error}`,
+      };
+    }
+
+    const options = { shell: false };
+    const safeCheck = assertSafeNonShellInvocation(execPath, options, platform);
+    if (!safeCheck.ok) return safeCheck;
+
+    resolved = {
+      kind: 'package',
+      realBin: verified.realBin,
+      command: execPath,
+      args: [verified.realBin, ...args],
+      options,
+    };
+    break;
+  }
+
+  // 2. Fixed anchored standalone native fallback (ONLY if no anchored pnpm JS package was found;
+  //    never derived from arbitrary env.PATH, and strictly anchored against symlink/root escape)
+  if (!resolved) {
+    const nativeCandidates = [];
+    if (platform === 'win32') {
+      if (homeDir) {
+        nativeCandidates.push({
+          exePath: pathMod.join(homeDir, 'AppData', 'Local', 'pnpm', 'pnpm.exe'),
+          anchorDir: pathMod.join(homeDir, 'AppData', 'Local', 'pnpm'),
+          outerAnchorDir: homeDir,
+        });
+      }
+    } else {
+      if (realNodeDir) {
+        nativeCandidates.push({
+          exePath: pathMod.join(realNodeDir, 'pnpm'),
+          anchorDir: pathMod.dirname(realNodeDir),
+        });
+      }
+      if (homeDir) {
+        nativeCandidates.push(
+          {
+            exePath: pathMod.join(homeDir, '.local', 'share', 'pnpm', 'pnpm'),
+            anchorDir: pathMod.join(homeDir, '.local', 'share', 'pnpm'),
+            outerAnchorDir: homeDir,
+          },
+          {
+            exePath: pathMod.join(homeDir, 'Library', 'pnpm', 'pnpm'),
+            anchorDir: pathMod.join(homeDir, 'Library', 'pnpm'),
+            outerAnchorDir: homeDir,
+          }
+        );
+      }
+      nativeCandidates.push(
+        { exePath: '/usr/local/bin/pnpm', anchorDir: '/usr/local' },
+        { exePath: '/usr/bin/pnpm', anchorDir: '/usr' }
+      );
+    }
+
+    for (const cand of nativeCandidates) {
+      let realAnchor = null;
+      if (cand.outerAnchorDir && pathEntryExists(cand.anchorDir, existsSync, lstatSync)) {
+        const anchoredDir = resolveAnchoredRoot({
+          rootDir: cand.anchorDir,
+          anchorDir: cand.outerAnchorDir,
+          platform,
+          realpathSync,
+          allowEqual: false,
+        });
+        if (!anchoredDir.ok) {
+          return {
+            ok: false,
+            error: `pnpm native anchor verification failed closed: ${anchoredDir.error}`,
+          };
+        }
+        realAnchor = anchoredDir.realRoot;
+      }
+
+      if (!pathEntryExists(cand.exePath, existsSync, lstatSync)) continue;
+      if (!realAnchor) {
+        realAnchor = safeRealpath(cand.anchorDir, realpathSync);
+      }
+      const realExe = safeRealpath(cand.exePath, realpathSync);
+      if (!realAnchor || !realExe || !isPathContained(realAnchor, realExe, platform, false)) {
+        return {
+          ok: false,
+          error: 'Anchored native pnpm executable realpath escapes trusted toolchain anchor',
+        };
+      }
+
+      let st = null;
+      try {
+        st = statSync(realExe);
+      } catch {
+        st = null;
+      }
+      if (!st || !st.isFile()) {
+        return { ok: false, error: 'Anchored native pnpm target is not a regular file' };
+      }
+      if (platform === 'win32') {
+        if (pathMod.basename(realExe).toLowerCase() !== 'pnpm.exe') {
+          return { ok: false, error: 'Windows native pnpm fallback must resolve strictly to pnpm.exe' };
+        }
+      } else if (typeof st.mode === 'number' && (st.mode & 0o111) === 0) {
+        return { ok: false, error: 'POSIX native pnpm fallback is not executable (missing execute bit)' };
+      }
+
+      const options = { shell: false };
+      const safeCheck = assertSafeNonShellInvocation(realExe, options, platform);
+      if (!safeCheck.ok) return safeCheck;
+
+      resolved = {
+        kind: 'native',
+        realExe,
+        command: realExe,
+        args: [...args],
+        options,
+      };
+      break;
+    }
+  }
+
+  // 3. Defense-in-depth check on untrusted env.npm_execpath: reject spoofed pnpm hints
+  const npmExecPath = String(env.npm_execpath || '').trim();
+  if (npmExecPath) {
+    const base = pathMod.basename(npmExecPath).toLowerCase();
+    if (/^pnpm\.(c?js|mjs|cmd|bat)$/.test(base)) {
+      if (base.endsWith('.cmd') || base.endsWith('.bat')) {
+        return {
+          ok: false,
+          error: `Untrusted Windows batch npm_execpath "${base}" is rejected (shell-free resolution required)`,
+        };
+      }
+      const realHint = safeRealpath(npmExecPath, realpathSync);
+      if (
+        !realHint ||
+        !resolved ||
+        resolved.kind !== 'package' ||
+        normalizeForPlatformCompare(resolved.realBin, platform) !==
+          normalizeForPlatformCompare(realHint, platform)
+      ) {
+        return {
+          ok: false,
+          error: 'Untrusted or spoofed npm_execpath rejected (does not match verified anchored pnpm installation)',
+        };
+      }
+    }
+  }
+
+  if (!resolved) {
+    return {
+      ok: false,
+      error: 'Unable to resolve a verified pnpm installation from anchored toolchain locations',
+    };
+  }
+
+  return {
+    ok: true,
+    command: resolved.command,
+    args: resolved.args,
+    options: resolved.options,
+  };
+}
+
+const ALLOWED_BASE_ENV_KEYS = new Set([
+  'SYSTEMROOT',
+  'COMSPEC',
+  'WINDIR',
+  'PATHEXT',
+  'OS',
+  'NUMBER_OF_PROCESSORS',
+  'PROCESSOR_ARCHITECTURE',
+  'TEMP',
+  'TMP',
+  'TMPDIR',
+  'HOME',
+  'USERPROFILE',
+  'HOMEDRIVE',
+  'HOMEPATH',
+  'APPDATA',
+  'LOCALAPPDATA',
+  'PROGRAMFILES',
+  'LANG',
+  'LC_ALL',
+  'CI',
+  'NODE_ENV',
+  'FORCE_COLOR',
+  'NO_COLOR',
+  'TERM',
+  'WEBBIOS_API_WORKER_NAME',
+  'WEBBIOS_API_WRANGLER_CONFIG',
+  'WEBBIOS_DASHBOARD_PAGES_PROJECT',
+]);
+
+/**
+ * Construct a sanitized, pinned-toolchain child environment for deploy-guard subprocesses:
+ * - Pins `PATH` strictly to the verified Node toolchain directory + minimal OS system dirs
+ *   (never inheriting arbitrary caller `PATH`, `npm_execpath`, or `NODE_OPTIONS`).
+ * - For `dashboard-build`: strips all Cloudflare credentials so build scripts never see deploy tokens.
+ * - For `wrangler-deploy`: isolates `XDG_CONFIG_HOME` to a dedicated empty directory (blocking OAuth
+ *   fallback); on `--dry-run`, strips all cloud credentials; on live deploy, maps scoped token strictly
+ *   to `CLOUDFLARE_API_TOKEN` inside child env only, requires explicit 32-hex `CLOUDFLARE_ACCOUNT_ID`,
+ *   fails closed when missing, and never prints secrets.
+ */
+export function buildSanitizedChildEnv({
+  env = process.env,
+  mode,
+  isDryRun = false,
+  execPath = process.execPath,
+  platform = process.platform,
+  realpathSync = fs.realpathSync,
+  isolatedConfigDir = '',
+} = {}) {
+  const pathMod = getPathModule(platform);
+  const pathSep = platform === 'win32' ? ';' : ':';
+  const sanitized = {};
+
+  for (const [k, v] of Object.entries(env || {})) {
+    if (typeof v !== 'string') continue;
+    const upper = k.toUpperCase();
+    if (ALLOWED_BASE_ENV_KEYS.has(upper)) {
+      sanitized[platform === 'win32' ? upper : k] = v;
+      continue;
+    }
+    if (
+      mode === 'dashboard-build' &&
+      upper.startsWith('VITE_') &&
+      !/(TOKEN|SECRET|KEY|PASSWORD)/i.test(upper)
+    ) {
+      sanitized[k] = v;
+    }
+  }
+
+  const realExecPath = safeRealpath(execPath, realpathSync);
+  if (!realExecPath) {
+    return { ok: false, error: 'Unable to resolve Node runtime anchor for pinned child PATH' };
+  }
+  const pinnedDirs = [pathMod.dirname(realExecPath)];
+  if (platform === 'win32') {
+    const sysRoot = sanitized.SYSTEMROOT || sanitized.WINDIR || '';
+    if (sysRoot) {
+      pinnedDirs.push(pathMod.join(sysRoot, 'System32'), sysRoot);
+    }
+  } else {
+    pinnedDirs.push('/usr/bin', '/bin');
+  }
+  sanitized.PATH = pinnedDirs.join(pathSep);
+  sanitized.WRANGLER_SEND_METRICS = 'false';
+
+  if (mode === 'dashboard-build') {
+    delete sanitized.CLOUDFLARE_API_TOKEN;
+    delete sanitized.CLOUDFLARE_ACCOUNT_ID;
+    delete sanitized.WEBBIOS_CLOUDFLARE_API_TOKEN;
+    return { ok: true, env: sanitized };
+  }
+
+  if (mode === 'wrangler-deploy') {
+    if (!isolatedConfigDir || !String(isolatedConfigDir).trim()) {
+      return {
+        ok: false,
+        error: 'Isolated XDG_CONFIG_HOME directory is required for Wrangler execution (OAuth fallback blocked)',
+      };
+    }
+    sanitized.XDG_CONFIG_HOME = String(isolatedConfigDir).trim();
+    sanitized.WRANGLER_HOME = String(isolatedConfigDir).trim();
+
+    if (isDryRun) {
+      sanitized.CLOUDFLARE_API_TOKEN = '';
+      sanitized.CLOUDFLARE_ACCOUNT_ID = '';
+      return { ok: true, env: sanitized };
+    }
+
+    const token = String(env?.WEBBIOS_CLOUDFLARE_API_TOKEN || env?.CLOUDFLARE_API_TOKEN || '').trim();
+    if (!token) {
+      return {
+        ok: false,
+        error: 'Missing required scoped Cloudflare API token (OAuth fallback is disabled)',
+      };
+    }
+    const accountId = String(env?.CLOUDFLARE_ACCOUNT_ID || '').trim();
+    if (!/^[a-f0-9]{32}$/i.test(accountId)) {
+      return {
+        ok: false,
+        error: 'Missing or invalid explicit CLOUDFLARE_ACCOUNT_ID (32-hex ID required; OAuth fallback is disabled)',
+      };
+    }
+    sanitized.CLOUDFLARE_API_TOKEN = token;
+    sanitized.CLOUDFLARE_ACCOUNT_ID = accountId;
+    return { ok: true, env: sanitized };
+  }
+
+  return { ok: false, error: `Unknown sanitized child env mode: "${String(mode)}"` };
+}
+
+/**
+ * Build the fail-closed Dashboard build + Pages deploy invocation plan without executing it.
+ * Enables deterministic offline testing of guard validation, anchored subprocess resolution,
+ * and sanitized build environment construction.
+ */
+export function buildDashboardInvocationPlan({
+  env = process.env,
+  extraArgs = [],
+  repoRoot = process.cwd(),
+  platform = process.platform,
+  execPath = process.execPath,
+  homeDir = os.homedir(),
+} = {}) {
+  const check = validateDashboardDeployGuard({ env, extraArgs });
+  if (!check.ok) return check;
+
+  const buildInvocation = resolvePnpmInvocation({
+    env,
+    repoRoot,
+    args: ['--filter', '@webbios/dashboard', 'build'],
+    platform,
+    execPath,
+    homeDir,
+  });
+  if (!buildInvocation.ok) return buildInvocation;
+
+  const buildEnvRes = buildSanitizedChildEnv({
+    env,
+    mode: 'dashboard-build',
+    execPath,
+    platform,
+  });
+  if (!buildEnvRes.ok) return buildEnvRes;
+
+  const deployInvocation = resolveWranglerInvocation({
+    repoRoot,
+    args: [
+      'pages',
+      'deploy',
+      'apps/dashboard/dist',
+      '--project-name',
+      check.projectName,
+      '--branch',
+      'main',
+      ...extraArgs,
+    ],
+    platform,
+    execPath,
+  });
+  if (!deployInvocation.ok) return deployInvocation;
+
+  return {
+    ok: true,
+    projectName: check.projectName,
+    buildInvocation,
+    buildEnv: buildEnvRes.env,
+    deployInvocation,
+  };
+}
+
+function runSafeSpawn(invocation, cwd, childEnv) {
+  const safeCheck = assertSafeNonShellInvocation(invocation.command, invocation.options);
+  if (!safeCheck.ok) {
+    console.error(`[deploy-guard] BLOCKED: ${safeCheck.error}`);
+    return 1;
+  }
+  const res = spawnSync(invocation.command, invocation.args, {
+    stdio: 'inherit',
+    cwd,
+    env: childEnv,
+    shell: false,
+  });
+  if (res.error) {
+    console.error(`[deploy-guard] Subprocess execution failed: ${res.error.message}`);
+    return 1;
+  }
+  return res.status ?? 1;
+}
+
 function runCli() {
   const [, , mode, ...extraArgs] = process.argv;
   const scriptDir = path.dirname(fileURLToPath(import.meta.url));
   const repoRoot = path.resolve(scriptDir, '..');
-  const npxCmd = process.platform === 'win32' ? 'npx.cmd' : 'npx';
 
   if (mode === 'api') {
     const check = validateApiDeployGuard({ env: process.env, extraArgs, repoRoot });
@@ -521,34 +1304,62 @@ function runCli() {
       console.error(`[deploy-guard] BLOCKED: ${check.error}`);
       process.exit(1);
     }
-    const res = spawnSync(
-      npxCmd,
-      ['wrangler', 'deploy', '--minify', '--config', check.configPath, '--name', check.workerName, ...extraArgs],
-      { stdio: 'inherit', cwd: path.join(repoRoot, 'apps/api') }
-    );
-    process.exit(res.status ?? 1);
+    const wranglerInv = resolveWranglerInvocation({
+      repoRoot,
+      args: ['deploy', '--minify', '--config', check.configPath, '--name', check.workerName, ...extraArgs],
+    });
+    if (!wranglerInv.ok) {
+      console.error(`[deploy-guard] BLOCKED: ${wranglerInv.error}`);
+      process.exit(1);
+    }
+    const isolatedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-wrangler-iso-'));
+    try {
+      const envRes = buildSanitizedChildEnv({
+        env: process.env,
+        mode: 'wrangler-deploy',
+        isDryRun: extraArgs.includes('--dry-run'),
+        isolatedConfigDir: isolatedDir,
+      });
+      if (!envRes.ok) {
+        console.error(`[deploy-guard] BLOCKED: ${envRes.error}`);
+        process.exit(1);
+      }
+      process.exit(runSafeSpawn(wranglerInv, path.join(repoRoot, 'apps/api'), envRes.env));
+    } finally {
+      fs.rmSync(isolatedDir, { recursive: true, force: true });
+    }
   }
 
   if (mode === 'dashboard') {
-    const check = validateDashboardDeployGuard({ env: process.env, extraArgs });
-    if (!check.ok) {
-      console.error(`[deploy-guard] BLOCKED: ${check.error}`);
+    const plan = buildDashboardInvocationPlan({
+      env: process.env,
+      extraArgs,
+      repoRoot,
+    });
+    if (!plan.ok) {
+      console.error(`[deploy-guard] BLOCKED: ${plan.error}`);
       process.exit(1);
     }
-    const pnpmCmd = process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm';
-    const buildRes = spawnSync(pnpmCmd, ['--filter', '@webbios/dashboard', 'build'], {
-      stdio: 'inherit',
-      cwd: repoRoot,
-    });
-    if (buildRes.status !== 0) {
-      process.exit(buildRes.status ?? 1);
+    const isolatedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-wrangler-iso-'));
+    try {
+      const deployEnvRes = buildSanitizedChildEnv({
+        env: process.env,
+        mode: 'wrangler-deploy',
+        isDryRun: false,
+        isolatedConfigDir: isolatedDir,
+      });
+      if (!deployEnvRes.ok) {
+        console.error(`[deploy-guard] BLOCKED: ${deployEnvRes.error}`);
+        process.exit(1);
+      }
+      const buildStatus = runSafeSpawn(plan.buildInvocation, repoRoot, plan.buildEnv);
+      if (buildStatus !== 0) {
+        process.exit(buildStatus);
+      }
+      process.exit(runSafeSpawn(plan.deployInvocation, repoRoot, deployEnvRes.env));
+    } finally {
+      fs.rmSync(isolatedDir, { recursive: true, force: true });
     }
-    const deployRes = spawnSync(
-      npxCmd,
-      ['wrangler', 'pages', 'deploy', 'apps/dashboard/dist', '--project-name', check.projectName, '--branch', 'main', ...extraArgs],
-      { stdio: 'inherit', cwd: repoRoot }
-    );
-    process.exit(deployRes.status ?? 1);
   }
 
   console.error('[deploy-guard] BLOCKED: usage: node tools/deploy-guard.mjs <api|dashboard>');
