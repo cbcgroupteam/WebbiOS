@@ -111,32 +111,44 @@ This amendment extends the Section 3.1 claim schema without altering the 9 basel
 | `epoch` | Payload | `integer >= 1` | Yes | Authoritative installation `revocation_epoch` read from Core Local Registry (`wb_local_installations.revocation_epoch`) at mint time. Missing, non-integer, or `< 1` values must fail closed (`401 INVALID_EPOCH`). |
 | `iat` / `exp` | Payload | `number` | Yes | Bounded short TTL (Foundation default `45s`, hard maximum `60s`; tolerated clock skew `<= 5s`). |
 
-#### Authoritative `minRevocationEpoch` Floor Semantics (App Worker Verification)
+#### Authoritative `minRevocationEpoch` Floor & SDK Middleware Invariants (`As-Built` vs `Target`)
 1. Every App Worker using DB-independent delegation verification (`@webbios/sdk/server`) must configure a trusted `resolveMinRevocationEpoch` provider returning an integer `>= 1`.
-2. If the configured authoritative epoch source is missing, throws, or returns a non-integer / `< 1` value, verification must fail closed (`REVOCATION_EPOCH_UNAVAILABLE`) — never silently bypassing epoch checks.
-3. If `claims.epoch < minRevocationEpoch`, verification must fail closed (`401 STALE_EPOCH`).
-4. **Honest Scope of Floor Check:** Comparing `claims.epoch` against `minRevocationEpoch` enforces the configured authoritative floor for that Worker and does **not** claim instantaneous cross-isolate push propagation; in-flight revocation remains bounded by short token TTL (`<= 60s`), `kid` revocation, and epoch floor updates.
+2. Fail-closed verification semantics (`packages/sdk/src/middlewares/delegation.ts`):
+   - Direct verifier (`verifyCoreDelegationJwt`) returns `401 REVOCATION_EPOCH_UNAVAILABLE` if passed an invalid `minRevocationEpoch`; the Hono middleware (`requireDelegatedAuth`) returns **`503 REVOCATION_EPOCH_UNAVAILABLE`** when `resolveMinRevocationEpoch(c)` throws or returns a non-integer / `< 1` value — never silently bypassing epoch checks.
+   - If `claims.epoch < minRevocationEpoch`, verification fails closed (`401 STALE_EPOCH`).
+   - Before downstream handoff, the middleware executes a fresh trusted-clock expiry/skew re-check (`503 CLOCK_UNAVAILABLE`, `401 TOKEN_EXPIRED`, `401 TOKEN_NOT_YET_VALID`).
+   - Header and JWKS transport invariants: verifies `X-WebbiOS-Delegation` and rejects mismatched `X-WebbiOS-Instance` (`403 INSTANCE_HEADER_MISMATCH`), rejects JWT key-injection headers (`jku`, `jwk`, `x5u`, `x5c`) and private JWK parameter `d`, fetches only a configured trusted HTTPS JWKS URL with `redirect: "manual"`, bounded cache TTL (`1..30000ms`, default `30000ms`), timeout (`250..5000ms`, default `3000ms`), max response size (`32 KiB` default / `64 KiB` max), and unknown-`kid` single-flight refresh cooldown (`5000ms`). `requireDelegatedScopes` denies `anonymous_public` by default unless a route explicitly opts in.
+3. **Honest Scope of Floor Check:** Comparing `claims.epoch` against `minRevocationEpoch` enforces the configured authoritative floor for that Worker and does **not** claim instantaneous cross-isolate push propagation; in-flight revocation remains bounded by short token TTL (`<= 60s`), `kid` revocation, and epoch floor updates.
 
 ### 6.2. Monotonic `revocation_epoch` Invariants (`OBS-02` — `DRAFT`)
 
 1. `revocation_epoch` starts at `1` and must strictly increase (`next_epoch > current_epoch`) on every revocation, disable, reinstall, or emergency invalidation event.
-2. Monotonicity must be enforced at **both** layers:
+2. Monotonicity must be enforced at **both** layers (`As-Built` in Core `apps/api/src/foundation/registry-repo.ts` and additive SQL migration `0017_foundation_registry.sql`; live Cloudflare D1 runtime enforcement remains pending isolated DEV runtime verification):
    - **Application layer:** Guarded CAS updates (`UPDATE ... WHERE revocation_epoch < ?` / exact expected epoch precondition).
    - **SQL/D1 layer:** Database triggers/constraints rejecting any `UPDATE` that decreases or resets `revocation_epoch` and rejecting destructive tombstone deletion that would allow stale epoch replay.
 
 ### 6.3. Key Lifecycle & Broker Client Assertion Replay Boundary (`OBS-03` — `DRAFT`)
 
-1. **Core Signing Keys & Per-App Client Keys:** Key generation, rotation (`kid` overlap via bounded `verify_only` window), and emergency revocation must prevent private-key leakage; Core must cryptographically verify that runtime private signing material matches the D1 active public key before issuing delegation tokens.
-2. **Broker Client Assertion (`wb-broker-assertion+jwt`):** Calls from an App to Core Broker (`/v1/broker/*`) must present a dedicated ES256 assertion (`typ: "wb-broker-assertion+jwt"`, `aud: "wb-core-broker"`, `TTL <= 30s`, unique `jti`). Core Broker enforces atomic single-use `jti` replay protection (isolated per caller namespace) prior to any mutating side effect.
+1. **Core Signing Keys & Per-App Client Keys (`As-Built` in `key-lifecycle.ts` & migration `0018_keys_and_replay.sql`):** Core D1 stores strictly public ES256 JWKs only (`wb_signing_keys`, `wb_app_client_keys` — rejecting private scalar `d`). Key rotation uses bounded `verify_only` (`retire_after`) overlap published via authoritative D1 reads (`GET /v1/public/jwks`, zero isolate caching); Core cryptographically verifies that runtime private signing material matches the D1 active public key before minting delegation tokens.
+2. **Broker Client Assertion (`wb-broker-assertion+jwt` — `X-WebbiOS-Broker-Assertion`):** Calls from an App to Core Broker (`/v1/broker/*`) must present a dedicated ES256 assertion verified against `wb_app_client_keys`:
+
+   | Element | Location | Normative Value / Constraint (`As-Built` in `delegation-jwt.ts` & `broker-replay.ts`) |
+   | :--- | :---: | :--- |
+   | `alg` / `typ` / `kid` | Header | `alg: "ES256"`, `typ: "wb-broker-assertion+jwt"`, active/unexpired per-App `kid` (`401` on invalid/revoked). |
+   | `iss` / `aud` / `inst` | Payload | Valid non-reserved caller App slug (`iss`), `aud: "wb-core-broker"`, bound Core instance ID (`inst`). |
+   | `target` / `method` / `path_hash` | Payload | Exact broker destination (`"core"` or target App slug), explicit HTTP method (`GET\|HEAD\|POST\|PUT\|PATCH\|DELETE`), 64-hex SHA-256 of canonical pathname+query (`403` on mismatch). |
+   | `body_sha256` | Payload | **Mandatory** 64-hex SHA-256 of raw request body for mutating methods (`POST\|PUT\|PATCH\|DELETE`); **forbidden (`403`)** on safe read methods (`GET\|HEAD`). |
+   | `iat` / `exp` / `jti` | Payload | `TTL <= 30s`, `clock skew <= 5s`, unique `jti`. Core Broker enforces atomic single-use `jti` replay protection in `wb_broker_jti_replay` (`PRIMARY KEY (caller_service, jti)`) prior to any mutating side effect (`409` on replay). |
 
 ### 6.4. Core HTTP Identity Actor Semantics (`sub` vs `authType` — `DRAFT`)
 
-1. Core HTTP authentication middleware populates the verified actor context with a canonical `sub` identifier and explicit `authType` discriminator:
+1. Core HTTP authentication middleware (`apps/api/src/middlewares/auth.ts`) populates the verified actor context with a canonical `sub` identifier and explicit `authType` discriminator:
    - **Session JWT (`authType: "jwt"`):** `sub` is the authoritative `wb_users.id` verified against active `wb_users.status = 'active'` and non-revoked `wb_sessions`.
    - **API Key (`authType: "api_key"`):** `sub` is the verified `wb_api_keys.id` with explicit least-privilege `scopes`.
-2. **Strict Separation Rule:**
-   - Core database columns and foreign keys referencing `wb_users.id` (such as `wb_audit_logs.user_id`, `wb_chatbot_profiles.created_by`, and `wb_chatbot_sessions.user_id`) must only accept `actor.sub` when `actor.authType === "jwt"`. For `authType === "api_key"`, `userId` must remain `null`/`undefined` so API key IDs are never conflated with user IDs or cause foreign-key violations.
-   - Rate limiting and telemetry keys must partition actor namespaces cleanly (e.g., `user_<sub_id>` for JWT users vs `api_key_<key_id>` for API keys, falling back to client IP only when unauthenticated).
+2. **Strict Separation Rule (`Target` & `As-Built`):**
+   - Core database columns and foreign keys referencing `wb_users.id` (such as `wb_audit_logs.user_id`, `wb_chatbot_profiles.created_by`, and `wb_chatbot_sessions.user_id`) must only accept `actor.sub` when `actor.authType === "jwt"`. For `authType === "api_key"`, `userId` must remain `null`/`undefined` (recording non-secret `{ actorType: "api_key", actorSub }` metadata in audit logs where applicable) so API key IDs are never conflated with user IDs or cause foreign-key violations.
+   - Rate limiting and telemetry keys must partition actor namespaces cleanly (`user_<sub_id>` for JWT users vs `api_key_<key_id>` for API keys, falling back to client IP only when unauthenticated).
+   - **As-Built Alignment:** Enforced across `auth.ts`, `rbac.ts`, `media.ts`, `themes.ts`, `rate-limiter.ts`, `ai.ts`, and `chatbot/{bots,chat,knowledge}.ts`; self-service session endpoints (`routes/admin/auth.ts`, `menus.ts`, `notifications.ts`) query `wb_users.id = sub` directly and remain user-oriented routes.
 
 ### 6.5. Non-Promotion & Ratification Boundary
 
