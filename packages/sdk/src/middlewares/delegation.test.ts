@@ -862,3 +862,264 @@ test('SDK AdminUpdatesClient (WP-P2-03): preserves signature, validates fail-clo
     globalThis.fetch = origFetch;
   }
 });
+
+test('SDK Delegation (F-R16-02 Fresh Clock): rejects tokens expiring during async epoch lookup, delayed JWKS/key resolution, or pre-scope middleware (no stale now snapshot)', async () => {
+  const kp = await generateTestEs256KeyPair();
+  const baseSec = 1778600000;
+  let clockMs = baseSec * 1000;
+  let handlerCalls = 0;
+
+  const makeShortLivedToken = (iat: number, exp: number, jti: string) =>
+    signEs256Jwt(
+      { alg: 'ES256', typ: DELEGATION_JWT_TYP, kid: 'k-clock' },
+      {
+        iss: 'wb-inst:inst-clock',
+        aud: 'crm.example.test',
+        inst: 'inst-clock',
+        caller_service: 'core-gateway',
+        auth_ctx: 'user_delegated',
+        sub: 'usr_clock',
+        scope: ['crm.orders.read'],
+        epoch: 1,
+        iat,
+        exp,
+        jti,
+      },
+      kp.privateKey
+    );
+
+  // 1. Delayed JWKS/key resolver crosses exp (valid at request arrival T+0, expired at T+6 when resolver returns)
+  clockMs = baseSec * 1000;
+  const tokDelayKey = await makeShortLivedToken(baseSec, baseSec + 5, 'jti-delay-key');
+  const appDelayKey = new Hono();
+  appDelayKey.use(
+    '*',
+    createDelegationAuthMiddleware({
+      expectedIssuer: 'wb-inst:inst-clock',
+      expectedAudience: 'crm.example.test',
+      expectedInstanceId: 'inst-clock',
+      expectedTargetSlug: 'crm',
+      resolveMinRevocationEpoch: () => 1,
+      jwks: {
+        jwksUrl: 'https://core.example.test/.well-known/jwks.json',
+        fetchImpl: async () => {
+          // Simulate slow JWKS fetch advancing trusted clock past exp (baseSec + 5)
+          clockMs = (baseSec + 6) * 1000;
+          return new Response(
+            JSON.stringify({ keys: [{ ...kp.publicJwk, kid: 'k-clock', alg: 'ES256', use: 'sig' }] }),
+            { status: 200 }
+          );
+        },
+      },
+      nowMs: () => clockMs,
+    })
+  );
+  appDelayKey.get('/orders', requireDelegatedScopes(['crm.orders.read']), (c) => {
+    handlerCalls += 1;
+    return c.json({ ok: true });
+  });
+
+  const resDelayKey = await appDelayKey.fetch(
+    new Request('https://crm.example.test/orders', { headers: { [DELEGATION_HEADER_NAME]: tokDelayKey } })
+  );
+  assert.equal(resDelayKey.status, 401);
+  assert.equal(((await resDelayKey.json()) as any).error_code, 'TOKEN_EXPIRED');
+  assert.equal(handlerCalls, 0);
+
+  // 2. Delayed authoritative epoch lookup crosses exp -> 401 TOKEN_EXPIRED
+  clockMs = baseSec * 1000;
+  const tokDelayEpoch = await makeShortLivedToken(baseSec, baseSec + 5, 'jti-delay-epoch');
+  const appDelayEpoch = new Hono();
+  appDelayEpoch.use(
+    '*',
+    createDelegationAuthMiddleware({
+      expectedIssuer: 'wb-inst:inst-clock',
+      expectedAudience: 'crm.example.test',
+      expectedInstanceId: 'inst-clock',
+      expectedTargetSlug: 'crm',
+      resolveMinRevocationEpoch: async () => {
+        clockMs = (baseSec + 5) * 1000; // exact boundary exp <= nowSec -> expired
+        return 1;
+      },
+      resolvePublicKey: async () => kp.publicJwk,
+      nowMs: () => clockMs,
+    })
+  );
+  appDelayEpoch.get('/orders', requireDelegatedScopes(['crm.orders.read']), (c) => {
+    handlerCalls += 1;
+    return c.json({ ok: true });
+  });
+
+  const resDelayEpoch = await appDelayEpoch.fetch(
+    new Request('https://crm.example.test/orders', { headers: { [DELEGATION_HEADER_NAME]: tokDelayEpoch } })
+  );
+  assert.equal(resDelayEpoch.status, 401);
+  assert.equal(((await resDelayEpoch.json()) as any).error_code, 'TOKEN_EXPIRED');
+  assert.equal(handlerCalls, 0);
+
+  // 3. Intermediate async middleware between auth and requireDelegatedScopes crosses exp -> 401 TOKEN_EXPIRED before handler
+  clockMs = baseSec * 1000;
+  const tokPreScope = await makeShortLivedToken(baseSec, baseSec + 10, 'jti-pre-scope');
+  const appPreScope = new Hono();
+  appPreScope.use(
+    '*',
+    createDelegationAuthMiddleware({
+      expectedIssuer: 'wb-inst:inst-clock',
+      expectedAudience: 'crm.example.test',
+      expectedInstanceId: 'inst-clock',
+      expectedTargetSlug: 'crm',
+      resolveMinRevocationEpoch: () => 1,
+      resolvePublicKey: async () => kp.publicJwk,
+      nowMs: () => clockMs,
+    })
+  );
+  appPreScope.use('*', async (_c, next) => {
+    clockMs = (baseSec + 12) * 1000;
+    await next();
+  });
+  appPreScope.get('/orders', requireDelegatedScopes(['crm.orders.read']), (c) => {
+    handlerCalls += 1;
+    return c.json({ ok: true });
+  });
+
+  const resPreScope = await appPreScope.fetch(
+    new Request('https://crm.example.test/orders', { headers: { [DELEGATION_HEADER_NAME]: tokPreScope } })
+  );
+  assert.equal(resPreScope.status, 401);
+  assert.equal(((await resPreScope.json()) as any).error_code, 'TOKEN_EXPIRED');
+  assert.equal(handlerCalls, 0);
+
+  // 4. Valid token that stays before exp (and respects <=5s skew / <=60s TTL) succeeds cleanly -> 200
+  clockMs = baseSec * 1000;
+  const tokValid = await makeShortLivedToken(baseSec + 5, baseSec + 60, 'jti-valid-skew');
+  const appValid = new Hono();
+  appValid.use(
+    '*',
+    createDelegationAuthMiddleware({
+      expectedIssuer: 'wb-inst:inst-clock',
+      expectedAudience: 'crm.example.test',
+      expectedInstanceId: 'inst-clock',
+      expectedTargetSlug: 'crm',
+      resolveMinRevocationEpoch: async () => {
+        clockMs = (baseSec + 2) * 1000;
+        return 1;
+      },
+      resolvePublicKey: async () => {
+        clockMs = (baseSec + 4) * 1000;
+        return kp.publicJwk;
+      },
+      nowMs: () => clockMs,
+    })
+  );
+  appValid.get('/orders', requireDelegatedScopes(['crm.orders.read']), (c) => {
+    handlerCalls += 1;
+    return c.json({ ok: true });
+  });
+  const resValid = await appValid.fetch(
+    new Request('https://crm.example.test/orders', { headers: { [DELEGATION_HEADER_NAME]: tokValid } })
+  );
+  assert.equal(resValid.status, 200);
+  assert.equal(handlerCalls, 1);
+
+  // 5. Invalid/broken trusted clock fails closed with 503 CLOCK_UNAVAILABLE
+  const appBrokenClock = new Hono();
+  appBrokenClock.use(
+    '*',
+    createDelegationAuthMiddleware({
+      expectedIssuer: 'wb-inst:inst-clock',
+      expectedAudience: 'crm.example.test',
+      expectedInstanceId: 'inst-clock',
+      expectedTargetSlug: 'crm',
+      resolveMinRevocationEpoch: () => 1,
+      resolvePublicKey: async () => kp.publicJwk,
+      nowMs: () => Number.NaN,
+    })
+  );
+  appBrokenClock.get('/orders', requireDelegatedScopes(['crm.orders.read']), (c) => c.json({ ok: true }));
+  const resBrokenClock = await appBrokenClock.fetch(
+    new Request('https://crm.example.test/orders', { headers: { [DELEGATION_HEADER_NAME]: tokValid } })
+  );
+  assert.equal(resBrokenClock.status, 503);
+  assert.equal(((await resBrokenClock.json()) as any).error_code, 'CLOCK_UNAVAILABLE');
+});
+
+test('SDK Delegation (JWKS Resolver Hardening): aborts stalled response body stream at timeout, rejects duplicate kid, and coalesces concurrent unknown-kid refresh', async () => {
+  const kp1 = await generateTestEs256KeyPair();
+  const kp2 = await generateTestEs256KeyPair();
+
+  // 1. Upstream returns 200 headers immediately then stalls body stream -> aborts cleanly at timeoutMs
+  const stalledBodyResolver = createJwksKeyResolver({
+    jwksUrl: 'https://core.example.test/jwks.json',
+    timeoutMs: 250,
+    fetchImpl: async () => {
+      const stalledStream = new ReadableStream<Uint8Array>({
+        start() {
+          // Never enqueues or closes (simulates slowloris / stalled upstream body)
+        },
+      });
+      return new Response(stalledStream, { status: 200 });
+    },
+  });
+  await assert.rejects(() => stalledBodyResolver('k-1'), /JWKS_TIMEOUT/);
+
+  // 2. Duplicate kid in JWKS payload fails closed
+  const dupKidResolver = createJwksKeyResolver({
+    jwksUrl: 'https://core.example.test/jwks.json',
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          keys: [
+            { ...kp1.publicJwk, kid: 'k-dup', alg: 'ES256', use: 'sig' },
+            { ...kp2.publicJwk, kid: 'k-dup', alg: 'ES256', use: 'sig' },
+          ],
+        }),
+        { status: 200 }
+      ),
+  });
+  await assert.rejects(() => dupKidResolver('k-dup'), /JWKS_DUPLICATE_KID/);
+
+  // 3. Concurrent unknown-kid rotation coalesces onto ONE single-flight refresh (no spurious cooldown rejection)
+  let clockMs = 2_000_000;
+  let fetchCount = 0;
+  let releaseSecondFetch: (() => void) | null = null;
+  const secondFetchGate = new Promise<void>((resolve) => {
+    releaseSecondFetch = resolve;
+  });
+
+  const coalescingResolver = createJwksKeyResolver({
+    jwksUrl: 'https://core.example.test/jwks.json',
+    cacheTtlMs: 30_000,
+    unknownKidRefreshCooldownMs: 5_000,
+    nowMs: () => clockMs,
+    fetchImpl: async () => {
+      fetchCount += 1;
+      if (fetchCount === 1) {
+        return new Response(
+          JSON.stringify({ keys: [{ ...kp1.publicJwk, kid: 'k-1', alg: 'ES256', use: 'sig' }] }),
+          { status: 200 }
+        );
+      }
+      await secondFetchGate;
+      return new Response(
+        JSON.stringify({
+          keys: [
+            { ...kp1.publicJwk, kid: 'k-1', alg: 'ES256', use: 'sig' },
+            { ...kp2.publicJwk, kid: 'k-2', alg: 'ES256', use: 'sig' },
+          ],
+        }),
+        { status: 200 }
+      );
+    },
+  });
+
+  assert.deepEqual(await coalescingResolver('k-1'), kp1.publicJwk);
+  assert.equal(fetchCount, 1);
+
+  const pA = coalescingResolver('k-2');
+  const pB = coalescingResolver('k-2');
+  releaseSecondFetch!();
+  const [kA, kB] = await Promise.all([pA, pB]);
+  assert.deepEqual(kA, kp2.publicJwk);
+  assert.deepEqual(kB, kp2.publicJwk);
+  assert.equal(fetchCount, 2);
+});

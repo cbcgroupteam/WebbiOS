@@ -82,7 +82,12 @@ export interface VerifiedDelegationContext {
   readonly claims: VerifiedDelegationClaims;
 }
 
-const SEALED_DELEGATION_CONTEXTS = new WeakMap<VerifiedDelegationContext, VerifiedDelegationContext>();
+interface SealedDelegationRecord {
+  readonly context: VerifiedDelegationContext;
+  readonly nowMs: () => number;
+}
+
+const SEALED_DELEGATION_CONTEXTS = new WeakMap<VerifiedDelegationContext, SealedDelegationRecord>();
 
 export interface JwksResolverOptions {
   /** Strictly configured trusted Core JWKS HTTPS URL (never token-selected). */
@@ -289,23 +294,45 @@ export function validateTrustedJwksUrl(rawUrl: string): string {
   return parsed.toString();
 }
 
+async function cancelStreamBounded(
+  target: { cancel: () => Promise<void> } | null | undefined,
+  maxWaitMs = 200
+): Promise<void> {
+  if (!target) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      target.cancel().catch(() => {}),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, maxWaitMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
 async function readBoundedResponseBytes(
   response: Response,
-  maxBytes: number
+  maxBytes: number,
+  signal: AbortSignal
 ): Promise<Uint8Array> {
+  if (signal.aborted) {
+    await cancelStreamBounded(response.body);
+    throw new Error('JWKS_TIMEOUT');
+  }
+
   const clHeader = response.headers.get('content-length');
   if (clHeader !== null) {
     const trimmed = clHeader.trim();
     if (!/^\d+$/.test(trimmed)) {
-      if (response.body) {
-        await response.body.cancel().catch(() => {});
-      }
+      await cancelStreamBounded(response.body);
       throw new Error('JWKS_INVALID_CONTENT_LENGTH');
     }
     if (Number(trimmed) > maxBytes) {
-      if (response.body) {
-        await response.body.cancel().catch(() => {});
-      }
+      await cancelStreamBounded(response.body);
       throw new Error('JWKS_RESPONSE_TOO_LARGE');
     }
   }
@@ -317,25 +344,47 @@ async function readBoundedResponseBytes(
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
+  let abortReject: ((err: Error) => void) | null = null;
+  const onAbort = () => {
+    void cancelStreamBounded(reader);
+    if (abortReject) {
+      abortReject(new Error('JWKS_TIMEOUT'));
+    }
+  };
+  signal.addEventListener('abort', onAbort, { once: true });
 
   try {
     while (true) {
-      const { done, value } = await reader.read();
+      if (signal.aborted) {
+        await cancelStreamBounded(reader);
+        throw new Error('JWKS_TIMEOUT');
+      }
+      const abortPromise = new Promise<never>((_resolve, reject) => {
+        abortReject = reject;
+      });
+      const { done, value } = await Promise.race([reader.read(), abortPromise]);
+      abortReject = null;
       if (done) break;
       if (!value || value.byteLength === 0) continue;
       total += value.byteLength;
       if (total > maxBytes) {
-        await reader.cancel().catch(() => {});
+        await cancelStreamBounded(reader);
         throw new Error('JWKS_RESPONSE_TOO_LARGE');
       }
       chunks.push(value);
     }
   } finally {
+    abortReject = null;
+    signal.removeEventListener('abort', onAbort);
     try {
       reader.releaseLock();
     } catch {
       // ignore release errors
     }
+  }
+
+  if (signal.aborted) {
+    throw new Error('JWKS_TIMEOUT');
   }
 
   const out = new Uint8Array(total);
@@ -395,13 +444,11 @@ export function createJwksKeyResolver(options: JwksResolverOptions): DelegationP
 
         // Strict fail-closed: NEVER follow redirects or accept non-200 responses
         if (res.status !== 200) {
-          if (res.body) {
-            await res.body.cancel().catch(() => {});
-          }
+          await cancelStreamBounded(res.body);
           throw new Error('JWKS_HTTP_ERROR');
         }
 
-        const bytes = await readBoundedResponseBytes(res, maxResponseBytes);
+        const bytes = await readBoundedResponseBytes(res, maxResponseBytes, controller.signal);
         const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
         const parsed = JSON.parse(text) as unknown;
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
@@ -413,10 +460,15 @@ export function createJwksKeyResolver(options: JwksResolverOptions): DelegationP
         }
 
         const map = new Map<string, Es256PublicJwk>();
+        const seenKids = new Set<string>();
         for (const item of rawKeys) {
           if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
           const rec = item as Record<string, unknown>;
           if (typeof rec.kid !== 'string' || !KID_RE.test(rec.kid)) continue;
+          if (seenKids.has(rec.kid)) {
+            throw new Error('JWKS_DUPLICATE_KID');
+          }
+          seenKids.add(rec.kid);
           if (!validatePublicEs256Jwk(rec)) continue;
           map.set(rec.kid, {
             kty: 'EC',
@@ -424,6 +476,10 @@ export function createJwksKeyResolver(options: JwksResolverOptions): DelegationP
             x: rec.x,
             y: rec.y,
           });
+        }
+
+        if (controller.signal.aborted) {
+          throw new Error('JWKS_TIMEOUT');
         }
 
         cachedKeys = map;
@@ -460,6 +516,11 @@ export function createJwksKeyResolver(options: JwksResolverOptions): DelegationP
       if (hit) {
         return hit;
       }
+      // Coalesce onto an already in-flight refresh before applying unknown-kid cooldown
+      if (inFlightFetch) {
+        const shared = await inFlightFetch;
+        return shared.get(kid) ?? null;
+      }
       // Controlled unknown-kid refresh with cooldown (prevents DoS amplification from random kid floods)
       if (lastUnknownKidRefreshMs !== null && now - lastUnknownKidRefreshMs < unknownKidCooldownMs) {
         return null;
@@ -486,9 +547,22 @@ export function assertNoUnverifiedIdentityHeaders(
   return { ok: true };
 }
 
+function readTrustedNowSec(clockMs: () => number): number | null {
+  try {
+    const ms = clockMs();
+    if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) {
+      return null;
+    }
+    return Math.floor(ms / 1000);
+  } catch {
+    return null;
+  }
+}
+
 function sealDelegationContext(
   kid: string,
-  claims: VerifiedDelegationClaims
+  claims: VerifiedDelegationClaims,
+  clockMs: () => number
 ): VerifiedDelegationContext {
   const frozenClaims: VerifiedDelegationClaims = Object.freeze({
     ...claims,
@@ -510,7 +584,7 @@ function sealDelegationContext(
     jti: frozenClaims.jti,
     claims: frozenClaims,
   });
-  SEALED_DELEGATION_CONTEXTS.set(ctx, ctx);
+  SEALED_DELEGATION_CONTEXTS.set(ctx, Object.freeze({ context: ctx, nowMs: clockMs }));
   return ctx;
 }
 
@@ -524,11 +598,15 @@ export function isVerifiedDelegationContext(
 
 export function getDelegationContext(c: Context<any>): VerifiedDelegationContext | null {
   const raw = c.get(DELEGATION_CONTEXT_KEY);
-  return isVerifiedDelegationContext(raw) ? SEALED_DELEGATION_CONTEXTS.get(raw) ?? null : null;
+  return isVerifiedDelegationContext(raw) ? SEALED_DELEGATION_CONTEXTS.get(raw)?.context ?? null : null;
 }
 
 /**
  * Pure fail-closed verifier for Core-minted ES256 `wb-delegation+jwt` tokens.
+ *
+ * Security invariant (F-R16-02):
+ * - Evaluates `nowMs` FRESH after asynchronous key resolution and Web Crypto signature verification
+ *   (never relies on a pre-resolution timestamp snapshot).
  */
 export async function verifyCoreDelegationJwt(params: {
   token: string;
@@ -538,8 +616,15 @@ export async function verifyCoreDelegationJwt(params: {
   expectedTargetSlug: string;
   minRevocationEpoch: number;
   resolvePublicKey: DelegationPublicKeyResolver;
-  nowMs?: number;
+  /** Live trusted clock provider (preferred) or fixed epoch ms for pure unit tests. Defaults to `() => Date.now()`. */
+  nowMs?: (() => number) | number;
 }): Promise<VerifyDelegationTokenResult> {
+  const getClockMs: () => number =
+    typeof params.nowMs === 'function'
+      ? params.nowMs
+      : typeof params.nowMs === 'number'
+        ? () => params.nowMs as number
+        : () => Date.now();
   if (
     !params.expectedIssuer?.trim() ||
     !params.expectedAudience?.trim() ||
@@ -650,7 +735,11 @@ export async function verifyCoreDelegationJwt(params: {
     return { ok: false, status: 401, code: 'INVALID_SIGNATURE', error: 'Cryptographic signature verification failed' };
   }
 
-  const nowSec = Math.floor((params.nowMs ?? Date.now()) / 1000);
+  // F-R16-02: Read FRESH trusted clock AFTER async key resolution and Web Crypto verification
+  const nowSec = readTrustedNowSec(getClockMs);
+  if (nowSec === null) {
+    return { ok: false, status: 503, code: 'CLOCK_UNAVAILABLE', error: 'Trusted clock unavailable' };
+  }
   const iat = payload.iat;
   const exp = payload.exp;
   if (typeof iat !== 'number' || typeof exp !== 'number' || !Number.isFinite(iat) || !Number.isFinite(exp)) {
@@ -779,7 +868,7 @@ export async function verifyCoreDelegationJwt(params: {
 
   return {
     ok: true,
-    context: sealDelegationContext(header.kid, claims),
+    context: sealDelegationContext(header.kid, claims, getClockMs),
   };
 }
 
@@ -868,12 +957,24 @@ export function createDelegationAuthMiddleware(config: DelegationAuthConfig): Mi
       expectedTargetSlug: config.expectedTargetSlug,
       minRevocationEpoch,
       resolvePublicKey,
-      nowMs: nowMs(),
+      nowMs,
     });
 
     if (!result.ok) {
       const fail = result as { ok: false; status: 400 | 401 | 403 | 503; code: string; error: string };
       return jsonErrorResponse(fail.status, fail.code, fail.error);
+    }
+
+    // F-R16-02: Fresh trusted clock re-check immediately before handing verified context to downstream
+    const handoffNowSec = readTrustedNowSec(nowMs);
+    if (handoffNowSec === null) {
+      return jsonErrorResponse(503, 'CLOCK_UNAVAILABLE', 'Trusted clock unavailable');
+    }
+    if (result.context.exp <= handoffNowSec) {
+      return jsonErrorResponse(401, 'TOKEN_EXPIRED', 'Delegation JWT expired before downstream handoff');
+    }
+    if (result.context.iat > handoffNowSec + MAX_CLOCK_SKEW_SECONDS) {
+      return jsonErrorResponse(401, 'TOKEN_NOT_YET_VALID', 'Delegation JWT iat is in the future');
     }
 
     c.set(DELEGATION_CONTEXT_KEY, result.context);
@@ -918,13 +1019,29 @@ export function requireDelegatedScopes(
       : null;
 
   return async (c: Context<any>, next: Next) => {
-    const delegation = getDelegationContext(c);
-    if (!delegation) {
+    const rawDelegation = c.get(DELEGATION_CONTEXT_KEY);
+    const sealedRecord = isVerifiedDelegationContext(rawDelegation)
+      ? SEALED_DELEGATION_CONTEXTS.get(rawDelegation) ?? null
+      : null;
+    if (!sealedRecord) {
       return jsonErrorResponse(
         401,
         'DELEGATION_CONTEXT_REQUIRED',
         'Verified delegation context is required'
       );
+    }
+    const delegation = sealedRecord.context;
+
+    // F-R16-02: Re-verify expiration against fresh sealed clock immediately before route handler handoff
+    const scopeNowSec = readTrustedNowSec(sealedRecord.nowMs);
+    if (scopeNowSec === null) {
+      return jsonErrorResponse(503, 'CLOCK_UNAVAILABLE', 'Trusted clock unavailable');
+    }
+    if (delegation.exp <= scopeNowSec) {
+      return jsonErrorResponse(401, 'TOKEN_EXPIRED', 'Delegation JWT expired before route authorization');
+    }
+    if (delegation.iat > scopeNowSec + MAX_CLOCK_SKEW_SECONDS) {
+      return jsonErrorResponse(401, 'TOKEN_NOT_YET_VALID', 'Delegation JWT iat is in the future');
     }
 
     if (!allowedContexts.has(delegation.authCtx)) {
