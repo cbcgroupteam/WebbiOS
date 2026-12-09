@@ -351,3 +351,184 @@ test('SDK ApiClient endpoint validation (R2-IR-02) and auth.logout() contract', 
     globalThis.fetch = origFetch;
   }
 });
+
+test('SDK generation-fenced refresh & logout: prevents credential resurrection across concurrent logout/account switch and revokes exact rotated session', async () => {
+  const origFetch = globalThis.fetch;
+
+  // 1. Concurrent refresh in flight + sdk.auth.logout():
+  //    Refresh completes with rotated sid_2 after logout began -> zero local resurrection, onTokensRefreshed NOT called,
+  //    and POST /auth/logout sends rotated accessToken so exact server session sid_2 is revoked.
+  {
+    let releaseRefresh!: () => void;
+    const refreshGate = new Promise<void>((resolve) => {
+      releaseRefresh = resolve;
+    });
+    let refreshStarted!: () => void;
+    const refreshStartedPromise = new Promise<void>((resolve) => {
+      refreshStarted = resolve;
+    });
+
+    const seenLogoutAuths: string[] = [];
+    const seenMeAuths: string[] = [];
+    let refreshedCallbackCount = 0;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const auth = new Headers(init?.headers).get('Authorization') || '';
+      if (url.endsWith('/auth/me')) {
+        seenMeAuths.push(auth);
+        return new Response(JSON.stringify({ error: 'Expired' }), { status: 401 });
+      }
+      if (url.endsWith('/auth/refresh-token')) {
+        refreshStarted();
+        await refreshGate;
+        return new Response(
+          JSON.stringify({ accessToken: 'tok_rotated_sid2', refreshToken: 'rt_rotated_2' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.endsWith('/auth/logout')) {
+        seenLogoutAuths.push(auth);
+        return new Response(
+          JSON.stringify({ success: true, revoked: true, revokedSessionId: 'sid_2' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    }) as typeof fetch;
+
+    try {
+      const sdk = new WebbiSDK({ endpoint: 'https://api.example.org/v1/admin' });
+      sdk.client.setSessionTokens('tok_initial_sid1', 'rt_initial_1');
+      sdk.onTokensRefreshed(() => {
+        refreshedCallbackCount += 1;
+      });
+
+      const mePromise = sdk.auth.me();
+      await refreshStartedPromise;
+
+      const logoutPromise = sdk.auth.logout();
+      // Release refresh after logout has already fenced authGeneration
+      releaseRefresh();
+
+      const logoutRes = await logoutPromise;
+      assert.equal(logoutRes.revoked, true);
+      assert.deepEqual(seenLogoutAuths, ['Bearer tok_rotated_sid2']);
+      assert.equal(refreshedCallbackCount, 0, 'onTokensRefreshed must never fire after logout began');
+      await assert.rejects(() => mePromise, /Unauthorized/i);
+      // me() must NEVER retry with tok_rotated_sid2
+      assert.deepEqual(seenMeAuths, ['Bearer tok_initial_sid1']);
+
+      // Verify subsequent request carries NO resurrected Authorization header
+      let nextAuth = '';
+      globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+        nextAuth = new Headers(init?.headers).get('Authorization') || '';
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }) as typeof fetch;
+      await sdk.client.get('/auth/me');
+      assert.equal(nextAuth, '', 'Cleared SDK must not resurrect tokens after logout');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  }
+
+  // 2. Concurrent refresh for Account A + account switch to Account B:
+  //    Account A refresh returning late must NOT overwrite Account B tokens or fire onAuthError against Account B.
+  {
+    let releaseRefreshA!: () => void;
+    const refreshAGate = new Promise<void>((resolve) => {
+      releaseRefreshA = resolve;
+    });
+    let refreshAStarted!: () => void;
+    const refreshAStartedPromise = new Promise<void>((resolve) => {
+      refreshAStarted = resolve;
+    });
+    let authErrorTriggered = 0;
+    const callbackTokens: string[] = [];
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const auth = new Headers(init?.headers).get('Authorization') || '';
+      if (url.endsWith('/auth/me') && auth === 'Bearer tok_userA_1') {
+        return new Response(JSON.stringify({ error: 'Expired A' }), { status: 401 });
+      }
+      if (url.endsWith('/auth/refresh-token')) {
+        refreshAStarted();
+        await refreshAGate;
+        return new Response(
+          JSON.stringify({ accessToken: 'tok_userA_rotated', refreshToken: 'rt_userA_rotated' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.endsWith('/auth/me') && auth === 'Bearer tok_userB_1') {
+        return new Response(JSON.stringify({ user: { id: 'user-b' } }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ error: 'Unexpected auth' }), { status: 401 });
+    }) as typeof fetch;
+
+    try {
+      const sdk = new WebbiSDK({ endpoint: 'https://api.example.org/v1/admin' });
+      sdk.client.setSessionTokens('tok_userA_1', 'rt_userA_1');
+      sdk.onTokensRefreshed((acc) => callbackTokens.push(acc));
+      sdk.onAuthError(() => {
+        authErrorTriggered += 1;
+      });
+
+      const userAMePromise = sdk.auth.me();
+      await refreshAStartedPromise;
+
+      // Switch to Account B while Account A refresh is in flight
+      sdk.client.setSessionTokens('tok_userB_1', 'rt_userB_1');
+      releaseRefreshA();
+
+      await assert.rejects(() => userAMePromise, /Unauthorized/i);
+      assert.deepEqual(callbackTokens, [], 'Account A late refresh must never invoke onTokensRefreshed');
+      assert.equal(authErrorTriggered, 0, 'Account A stale 401 must never trigger logout against Account B');
+
+      const userBMe = await sdk.auth.me();
+      assert.equal(userBMe.user.id, 'user-b');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  }
+
+  // 3. Server honest failure (409 SESSION_ALREADY_ROTATED_OR_REVOKED or 401):
+  //    sdk.auth.logout() rejects honestly, never triggers auto-refresh on logout, and keeps local credentials cleared.
+  {
+    let refreshCalls = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/auth/refresh-token')) {
+        refreshCalls += 1;
+        return new Response(JSON.stringify({ accessToken: 'bad', refreshToken: 'bad' }), { status: 200 });
+      }
+      if (url.endsWith('/auth/logout')) {
+        return new Response(
+          JSON.stringify({
+            success: false,
+            revoked: false,
+            error_code: 'SESSION_ALREADY_ROTATED_OR_REVOKED',
+            error: 'Already rotated',
+          }),
+          { status: 409, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    try {
+      const sdk = new WebbiSDK({ endpoint: 'https://api.example.org/v1/admin' });
+      sdk.client.setSessionTokens('tok_stale_1', 'rt_stale_1');
+      await assert.rejects(
+        () => sdk.auth.logout(),
+        (err: any) => err?.status === 409 && err?.errorCode === 'SESSION_ALREADY_ROTATED_OR_REVOKED'
+      );
+      assert.equal(refreshCalls, 0, 'logout must never invoke /auth/refresh-token');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  }
+});

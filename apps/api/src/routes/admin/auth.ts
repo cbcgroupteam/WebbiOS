@@ -321,12 +321,28 @@ authApp.post('/logout', authMiddleware, async (c) => {
     .run()
   const revoked = Number(delRes.meta?.changes ?? 0) === 1
 
+  if (!revoked) {
+    // Honest fail-closed response when this exact session was concurrently rotated or already revoked.
+    // Never falsely report 200 success and never revoke unrelated sessions belonging to the same user.
+    return c.json(
+      {
+        success: false,
+        revoked: false,
+        error_code: 'SESSION_ALREADY_ROTATED_OR_REVOKED',
+        revokedSessionId: userPayload.sid,
+        error: 'Session was concurrently rotated or already revoked; exact session revocation did not occur.',
+      },
+      409,
+      NO_STORE_AUTH_HEADERS
+    )
+  }
+
   return c.json(
     {
       success: true,
-      revoked,
+      revoked: true,
       revokedSessionId: userPayload.sid,
-      message: revoked ? 'Session revoked server-side' : 'Session already revoked or rotated',
+      message: 'Session revoked server-side',
     },
     200,
     NO_STORE_AUTH_HEADERS

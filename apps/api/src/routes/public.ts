@@ -144,16 +144,83 @@ publicApp.get('/instance-metadata', async (c) => {
 
   const observed = c.env?.DB
     ? await getObservedCoreState(c.env.DB, c.env)
-    : {
-        coreReleaseVersion: c.env?.CORE_RELEASE_VERSION?.trim() || null,
-        apiVersion: c.env?.CORE_API_VERSION?.trim() || null,
-        apiReleaseDigest: c.env?.CORE_API_RELEASE_DIGEST?.trim() || null,
-        dashboardVersion: c.env?.CORE_DASHBOARD_VERSION?.trim() || null,
-        dashboardReleaseDigest: c.env?.CORE_DASHBOARD_RELEASE_DIGEST?.trim() || null,
-        overlayConfigVersion: null,
-        overlayDigest: c.env?.CORE_OVERLAY_DIGEST?.trim() || null,
-        versionState: 'unverified_local' as const,
-      }
+    : (() => {
+        const coreReleaseVersion = c.env?.CORE_RELEASE_VERSION?.trim() || null
+        const apiVersion = c.env?.CORE_API_VERSION?.trim() || null
+        const apiReleaseDigest = c.env?.CORE_API_RELEASE_DIGEST?.trim() || null
+        const dashboardVersion = c.env?.CORE_DASHBOARD_VERSION?.trim() || null
+        const dashboardReleaseDigest = c.env?.CORE_DASHBOARD_RELEASE_DIGEST?.trim() || null
+        const parsedOverlayVer = c.env?.CORE_OVERLAY_CONFIG_VERSION
+          ? Number.parseInt(c.env.CORE_OVERLAY_CONFIG_VERSION, 10)
+          : NaN
+        const overlayConfigVersion = Number.isInteger(parsedOverlayVer) && parsedOverlayVer >= 1 ? parsedOverlayVer : null
+        const overlayDigest = c.env?.CORE_OVERLAY_DIGEST?.trim() || null
+        const sha256Re = /^[a-f0-9]{64}$/
+        const completeAligned = Boolean(
+          coreReleaseVersion &&
+            apiVersion &&
+            apiReleaseDigest &&
+            sha256Re.test(apiReleaseDigest) &&
+            dashboardVersion &&
+            dashboardReleaseDigest &&
+            sha256Re.test(dashboardReleaseDigest) &&
+            overlayConfigVersion !== null &&
+            overlayDigest &&
+            sha256Re.test(overlayDigest)
+        )
+        return {
+          coreReleaseVersion,
+          apiVersion,
+          apiReleaseDigest,
+          dashboardVersion,
+          dashboardReleaseDigest,
+          overlayConfigVersion,
+          overlayDigest,
+          versionState: completeAligned ? ('aligned' as const) : ('unverified_local' as const),
+        }
+      })()
+
+  const sha256HexRe = /^[a-f0-9]{64}$/
+  if (observed.versionState === 'intermediate_mismatch') {
+    return new Response(
+      JSON.stringify({
+        configured: false,
+        error_code: 'CORE_INTERMEDIATE_MISMATCH',
+        recoveryRequired: true,
+        versionState: 'intermediate_mismatch',
+        error: 'Core API reports an intermediate version mismatch between API and Dashboard components.',
+      }),
+      { status: 503, headers: securityHeaders }
+    )
+  }
+
+  const hasCompleteAlignedMetadata = Boolean(
+    observed.versionState === 'aligned' &&
+      observed.coreReleaseVersion &&
+      observed.apiVersion &&
+      observed.dashboardVersion &&
+      typeof observed.apiReleaseDigest === 'string' &&
+      sha256HexRe.test(observed.apiReleaseDigest) &&
+      typeof observed.dashboardReleaseDigest === 'string' &&
+      sha256HexRe.test(observed.dashboardReleaseDigest) &&
+      typeof observed.overlayConfigVersion === 'number' &&
+      Number.isInteger(observed.overlayConfigVersion) &&
+      observed.overlayConfigVersion >= 1 &&
+      typeof observed.overlayDigest === 'string' &&
+      sha256HexRe.test(observed.overlayDigest)
+  )
+
+  if (!hasCompleteAlignedMetadata) {
+    return new Response(
+      JSON.stringify({
+        configured: false,
+        error_code: 'INSTANCE_METADATA_INCOMPLETE',
+        versionState: observed.versionState,
+        error: 'Core API instance release and overlay metadata are incomplete or unverified.',
+      }),
+      { status: 503, headers: securityHeaders }
+    )
+  }
 
   return new Response(
     JSON.stringify({
@@ -173,7 +240,7 @@ publicApp.get('/instance-metadata', async (c) => {
       dashboardReleaseDigest: observed.dashboardReleaseDigest,
       overlayConfigVersion: observed.overlayConfigVersion,
       overlayDigest: observed.overlayDigest,
-      versionState: observed.versionState,
+      versionState: 'aligned',
       trustBoundaryNote: 'informational-cross-binding-only',
     }),
     { status: 200, headers: securityHeaders }

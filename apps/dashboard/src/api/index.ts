@@ -47,7 +47,7 @@ export async function initializeRuntimeConfig(options?: {
   initPromise = loadAndVerifyRuntimeConfig({
     currentOrigin,
     fetchImpl: options?.fetchImpl,
-    verifyInstanceMetadata: options?.verifyInstanceMetadata,
+    verifyInstanceMetadata: isDev ? options?.verifyInstanceMetadata : true,
     isDev,
     explicitDevApiUrl,
   }).then((result) => {

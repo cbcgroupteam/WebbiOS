@@ -1583,6 +1583,15 @@ export interface OperationStepLog {
   detail?: string;
 }
 
+export interface OperationInterruptionFenceRecord {
+  fencedBySub: string;
+  fencedBySid: string;
+  fencedAt: string;
+  claimId: string;
+  hadReceiptReservation: boolean;
+  reason: string;
+}
+
 export interface OperationJournalEnvelope {
   envelopeVersion: '1.0.0';
   plan: ImmutableOperationPlanPayload;
@@ -1591,6 +1600,7 @@ export interface OperationJournalEnvelope {
   dispatch: OperationDispatchRecord | null;
   claim: OperationClaimPayload | null;
   receiptReservation?: OperationReceiptReservation | null;
+  interruptionFence?: OperationInterruptionFenceRecord | null;
   receipt: {
     kid: string;
     receiptNonce: string;
@@ -1609,6 +1619,7 @@ export interface OperationJournalEnvelope {
     reconciledAt: string;
     resolutionNote: string;
     appResetToDisabled: boolean;
+    externalExecutorStopConfirmed?: boolean;
   } | null;
   steps: OperationStepLog[];
 }
@@ -3474,7 +3485,7 @@ export async function commitOperationReceipt(
   }
 ): Promise<
   | { ok: true; finalState: 'succeeded' | 'failed' | 'recovery_required'; row: OperationJournalRow; detail?: string }
-  | { ok: false; status: 400 | 401 | 404 | 409; code: string; error: string }
+  | { ok: false; status: 400 | 401 | 404 | 409 | 500; code: string; error: string }
 > {
   // Phase 0: Pure cryptographic & envelope verification (ZERO DB mutations).
   const nowMs = params.nowIso ? Date.parse(params.nowIso) : Date.now();
@@ -3662,11 +3673,30 @@ export async function commitOperationReceipt(
         ...winnerGuardArgs
       );
 
+  const buildFailClosedCoreMismatchRecord = (atIso: string): ObservedCoreRuntimeRecord => ({
+    coreReleaseVersion: receipt.observedCoreReleaseVersion ?? plan.expectedCoreReleaseVersion ?? null,
+    apiVersion: receipt.observedApiVersion ?? null,
+    apiReleaseDigest: receipt.observedApiDigest ?? plan.expectedPrevCoreApiDigest ?? null,
+    dashboardVersion: receipt.observedDashboardVersion ?? null,
+    dashboardReleaseDigest: receipt.observedDashboardDigest ?? plan.expectedPrevCoreDashboardDigest ?? null,
+    sdkCompatVersion: null,
+    overlayConfigVersion: receipt.overlayConfigVersion ?? plan.expectedPrevOverlayConfigVersion ?? null,
+    overlayDigest: receipt.overlayDigest ?? plan.expectedPrevOverlayDigest ?? null,
+    versionState: 'intermediate_mismatch',
+    lastDeploymentId: receipt.deploymentId ?? null,
+    lastOpId: row.op_id,
+    observedAt: atIso,
+    source: 'receipt_verified',
+  });
+
   const commitRecoveryAtomically = async (
     event: string,
     note: string,
     coreRecord?: ObservedCoreRuntimeRecord
-  ): Promise<{ ok: true; finalState: 'recovery_required'; row: OperationJournalRow; detail: string }> => {
+  ): Promise<
+    | { ok: true; finalState: 'recovery_required'; row: OperationJournalRow; detail: string }
+    | { ok: false; status: 409 | 500; code: string; error: string }
+  > => {
     const recIso = nextMonotonicIso(new Date().toISOString(), reserveIso);
     const stmts: D1PreparedStatement[] = [];
     if (plan.artifactType === 'app') {
@@ -3718,14 +3748,24 @@ export async function commitOperationReceipt(
           )
           .bind(recIso, plan.targetSlug, ...winnerGuardArgs)
       );
-    } else if (coreRecord) {
-      stmts.push(buildPersistCoreStmt(coreRecord, recIso));
+    } else if (plan.artifactType === 'core') {
+      // Always persist intermediate_mismatch on any Core recovery path (including generic commit exceptions)
+      // so observed Core state never remains falsely reported as aligned.
+      const failClosedCore: ObservedCoreRuntimeRecord = coreRecord
+        ? { ...coreRecord, versionState: 'intermediate_mismatch', lastOpId: row.op_id, observedAt: recIso }
+        : buildFailClosedCoreMismatchRecord(recIso);
+      stmts.push(buildPersistCoreStmt(failClosedCore, recIso));
     }
     stmts.push(buildFinalizeJournalStmt('recovery_required', event, note, recIso));
     const recRes = await db.batch(stmts);
     const journalChanges = Number(recRes[recRes.length - 1]?.meta?.changes ?? 0);
     if (journalChanges !== 1) {
-      throw new Error('RECOVERY_FINALIZE_CAS_FAILED');
+      return {
+        ok: false,
+        status: 409,
+        code: 'OPERATION_FENCED_OR_RECONCILED',
+        error: 'Operation was concurrently fenced or finalized; stale receipt recovery aborted with zero mutations.',
+      };
     }
     const updated = (await db
       .prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
@@ -4308,14 +4348,265 @@ export async function commitOperationReceipt(
     return { ok: true, finalState: 'succeeded', row: updated };
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : 'Receipt commit error';
-    return await commitRecoveryAtomically('COMMIT_EXCEPTION_RECOVERY_REQUIRED', msg);
+    const failClosedCore =
+      plan.artifactType === 'core'
+        ? buildFailClosedCoreMismatchRecord(nextMonotonicIso(new Date().toISOString(), reserveIso))
+        : undefined;
+    return await commitRecoveryAtomically('COMMIT_EXCEPTION_RECOVERY_REQUIRED', msg, failClosedCore);
   }
 }
 
 /**
- * Explicit human-operator reconciliation exiting `recovery_required` -> `failed` (audit-recorded).
+ * Bounded, human-authenticated fail-closed fencing for an abandoned or interrupted active operation
+ * stuck in `locked_executing` or `verifying` (including a durable `receiptReservation` orphaned by
+ * worker termination or unrecoverable DB error between Phase 1 and Phase 2).
+ *
+ * Security invariants:
+ * - Requires explicit human actor (`actorSub`, `actorSid`), exact `expectedPlanHash`, exact `expectedClaimId`,
+ *   `confirmPhysicalAmbiguity: true`, and an audit `resolutionNote` (8..500 chars).
+ * - Transitions atomically (`locked_executing | verifying` -> `recovery_required`) inside ONE `db.batch()`,
+ *   immediately fencing any stale executor `verifying`, Phase 1 receipt, or in-flight Phase 2 batch CAS.
+ * - Never auto-unlocks the instance blocking gate (`recovery_required` continues blocking plans/claims/enables),
+ *   never auto-rolls back, and never allows re-execution of the fenced operation.
+ * - Atomically quarantines domain state fail-closed: App installations enter `recovery_required` with bumped
+ *   `revocation_epoch` (revoking ambiguous hosts), and Core updates persist `versionState = 'intermediate_mismatch'`.
+ */
+export async function fenceInterruptedOperationToRecovery(
+  db: D1Database,
+  params: {
+    opId: string;
+    expectedInstanceId: string;
+    expectedPlanHash: string;
+    expectedClaimId: string;
+    actorSub: string;
+    actorSid: string;
+    resolutionNote: string;
+    confirmPhysicalAmbiguity: boolean;
+    nowIso?: string;
+  }
+): Promise<
+  | { ok: true; row: OperationJournalRow }
+  | { ok: false; status: 400 | 404 | 409 | 500; code: string; error: string }
+> {
+  if (params.confirmPhysicalAmbiguity !== true) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'CONFIRM_PHYSICAL_AMBIGUITY_REQUIRED',
+      error: 'Fencing an interrupted execution requires explicit confirmPhysicalAmbiguity: true.',
+    };
+  }
+  const note = params.resolutionNote.trim();
+  if (!note || note.length < 8 || note.length > 500) {
+    return { ok: false, status: 400, code: 'INVALID_RESOLUTION_NOTE', error: 'resolutionNote must be 8..500 characters' };
+  }
+  const expectedHash = params.expectedPlanHash.trim().toLowerCase();
+  if (!SHA256_HEX_RE.test(expectedHash)) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'INVALID_EXPECTED_PLAN_HASH',
+      error: 'expectedPlanHash must be a valid 64-char lowercase hex SHA-256.',
+    };
+  }
+  const expectedClaimId = params.expectedClaimId.trim();
+  if (!expectedClaimId || !SAFE_ID_RE.test(expectedClaimId)) {
+    return { ok: false, status: 400, code: 'MISSING_EXPECTED_CLAIM_ID', error: 'expectedClaimId is required' };
+  }
+
+  const row = (await db
+    .prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
+    .bind(params.opId)
+    .first()) as OperationJournalRow | null;
+  if (!row) {
+    return { ok: false, status: 404, code: 'OPERATION_NOT_FOUND', error: 'Operation not found' };
+  }
+  if (row.state !== 'locked_executing' && row.state !== 'verifying') {
+    return {
+      ok: false,
+      status: 409,
+      code: 'NOT_INTERRUPTED_ACTIVE_OPERATION',
+      error: `Operation is in state "${row.state}", not an active "locked_executing" or "verifying" claim.`,
+    };
+  }
+  const envelope = parseOperationEnvelope(row.steps_json);
+  if (!envelope || envelope.plan.instanceId !== params.expectedInstanceId) {
+    return { ok: false, status: 409, code: 'INSTANCE_MISMATCH', error: 'Operation does not belong to this instance' };
+  }
+  if (row.plan_hash !== expectedHash) {
+    return { ok: false, status: 409, code: 'PLAN_HASH_MISMATCH', error: 'expectedPlanHash does not match stored operation plan_hash' };
+  }
+  if (!envelope.claim || envelope.claim.claimId !== expectedClaimId) {
+    return { ok: false, status: 409, code: 'CLAIM_ID_MISMATCH', error: 'expectedClaimId does not match the active claim' };
+  }
+  if (envelope.receipt !== null) {
+    return { ok: false, status: 409, code: 'OPERATION_ALREADY_FINALIZED', error: 'Operation already has a committed receipt' };
+  }
+
+  const fenceIso = nextMonotonicIso(params.nowIso ?? new Date().toISOString(), row.updated_at);
+  const plan = envelope.plan;
+  const fenceRecord: OperationInterruptionFenceRecord = {
+    fencedBySub: params.actorSub,
+    fencedBySid: params.actorSid,
+    fencedAt: fenceIso,
+    claimId: envelope.claim.claimId,
+    hadReceiptReservation: Boolean(envelope.receiptReservation),
+    reason: note,
+  };
+  const nextEnvelope: OperationJournalEnvelope = {
+    ...envelope,
+    interruptionFence: fenceRecord,
+    steps: [
+      ...envelope.steps,
+      {
+        at: fenceIso,
+        state: 'recovery_required',
+        event: 'OPERATOR_FENCED_INTERRUPTED_EXECUTION',
+        detail: `${note} (claim=${envelope.claim.claimId}, reserved=${fenceRecord.hadReceiptReservation})`,
+      },
+    ],
+  };
+
+  const fenceGuardSql = `EXISTS (
+    SELECT 1 FROM wb_operation_journal j
+    WHERE j.op_id = ?
+      AND j.state = 'recovery_required'
+      AND j.plan_hash = ?
+      AND j.updated_at = ?
+      AND json_extract(j.steps_json, '$.interruptionFence.fencedAt') = ?
+  )`;
+  const fenceGuardArgs = [row.op_id, row.plan_hash, fenceIso, fenceIso] as const;
+
+  const stmts: D1PreparedStatement[] = [
+    db
+      .prepare(
+        `UPDATE wb_operation_journal
+         SET state = 'recovery_required',
+             steps_json = ?,
+             updated_at = ?
+         WHERE op_id = ?
+           AND state IN ('locked_executing', 'verifying')
+           AND plan_hash = ?
+           AND updated_at = ?
+           AND json_extract(steps_json, '$.receipt') IS NULL`
+      )
+      .bind(JSON.stringify(nextEnvelope), fenceIso, row.op_id, row.plan_hash, row.updated_at),
+  ];
+
+  if (plan.artifactType === 'app') {
+    if (plan.operationType === 'update') {
+      stmts.push(
+        db
+          .prepare(
+            `UPDATE wb_provisioned_hosts
+             SET status = 'revoked',
+                 revoked_at = ?
+             WHERE slug = ?
+               AND (
+                 release_digest = ?
+                 OR NOT EXISTS (
+                   SELECT 1 FROM wb_local_installations i
+                   WHERE i.slug = wb_provisioned_hosts.slug
+                     AND i.observed_digest IS NOT NULL
+                     AND i.desired_digest = i.observed_digest
+                     AND wb_provisioned_hosts.release_digest = i.observed_digest
+                 )
+               )
+               AND ${fenceGuardSql}`
+          )
+          .bind(fenceIso, plan.targetSlug, plan.targetDigest, ...fenceGuardArgs)
+      );
+    } else {
+      stmts.push(
+        db
+          .prepare(
+            `UPDATE wb_provisioned_hosts
+             SET status = 'revoked',
+                 revoked_at = ?
+             WHERE slug = ? AND ${fenceGuardSql}`
+          )
+          .bind(fenceIso, plan.targetSlug, ...fenceGuardArgs)
+      );
+    }
+    stmts.push(
+      db
+        .prepare(
+          `UPDATE wb_local_installations
+           SET status = 'recovery_required',
+               revocation_epoch = revocation_epoch + 1,
+               updated_at = ?
+           WHERE slug = ? AND status != 'uninstalled' AND ${fenceGuardSql}`
+        )
+        .bind(fenceIso, plan.targetSlug, ...fenceGuardArgs)
+    );
+  } else if (plan.artifactType === 'core') {
+    const failClosedCore: ObservedCoreRuntimeRecord = {
+      coreReleaseVersion: plan.expectedCoreReleaseVersion ?? null,
+      apiVersion: null,
+      apiReleaseDigest: plan.expectedPrevCoreApiDigest ?? null,
+      dashboardVersion: null,
+      dashboardReleaseDigest: plan.expectedPrevCoreDashboardDigest ?? null,
+      sdkCompatVersion: null,
+      overlayConfigVersion: plan.expectedPrevOverlayConfigVersion ?? null,
+      overlayDigest: plan.expectedPrevOverlayDigest ?? null,
+      versionState: 'intermediate_mismatch',
+      lastDeploymentId: null,
+      lastOpId: row.op_id,
+      observedAt: fenceIso,
+      source: 'receipt_verified',
+    };
+    stmts.push(
+      db
+        .prepare(
+          `INSERT INTO wb_settings (key, value, group_name, created_at, updated_at)
+           SELECT ?, ?, 'system', ?, ?
+           WHERE ${fenceGuardSql}
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+           WHERE ${fenceGuardSql}`
+        )
+        .bind(
+          OBSERVED_CORE_SETTING_KEY,
+          JSON.stringify(failClosedCore),
+          fenceIso,
+          fenceIso,
+          ...fenceGuardArgs,
+          ...fenceGuardArgs
+        )
+    );
+  }
+
+  let batchRes: D1Result[];
+  try {
+    batchRes = await db.batch(stmts);
+  } catch {
+    return {
+      ok: false,
+      status: 500,
+      code: 'FENCE_RECOVERY_DB_ERROR',
+      error: 'Database error while fencing interrupted operation.',
+    };
+  }
+  if (Number(batchRes[0]?.meta?.changes ?? 0) !== 1) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'FENCE_CONFLICT',
+      error: 'Concurrent state change while fencing interrupted operation (zero mutations applied).',
+    };
+  }
+  const updated = (await db
+    .prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
+    .bind(row.op_id)
+    .first()) as OperationJournalRow;
+  return { ok: true, row: updated };
+}
+
+/**
+ * Explicit human-operator reconciliation exiting `recovery_required` -> `compensated` (audit-recorded).
  * Never transitions an installation directly to `active`; optionally resets app status from
  * `recovery_required` to `disabled` so the operator can inspect before re-planning or enabling.
+ * When reconciling an execution fenced via `fenceInterruptedOperationToRecovery`, explicitly requires
+ * `confirmExternalExecutorStopped: true` before releasing the instance recovery block.
  */
 export async function reconcileOperationRecovery(
   db: D1Database,
@@ -4326,6 +4617,7 @@ export async function reconcileOperationRecovery(
     actorSid: string;
     resolutionNote: string;
     resetAppToDisabled?: boolean;
+    confirmExternalExecutorStopped?: boolean;
     nowIso?: string;
   }
 ): Promise<
@@ -4348,6 +4640,15 @@ export async function reconcileOperationRecovery(
   if (!envelope || envelope.plan.instanceId !== params.expectedInstanceId) {
     return { ok: false, status: 409, code: 'INSTANCE_MISMATCH', error: 'Operation does not belong to this instance' };
   }
+  if (envelope.interruptionFence && params.confirmExternalExecutorStopped !== true) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'EXTERNAL_EXECUTOR_STOP_CONFIRMATION_REQUIRED',
+      error:
+        'Reconciling a fenced interrupted operation requires explicit confirmExternalExecutorStopped: true after verifying no external executor remains active.',
+    };
+  }
   const nowIso = nextMonotonicIso(params.nowIso ?? new Date().toISOString(), row.updated_at);
   const resetApp = Boolean(params.resetAppToDisabled && envelope.plan.artifactType === 'app');
   const nextEnvelope: OperationJournalEnvelope = {
@@ -4358,6 +4659,7 @@ export async function reconcileOperationRecovery(
       reconciledAt: nowIso,
       resolutionNote: note,
       appResetToDisabled: resetApp,
+      ...(envelope.interruptionFence ? { externalExecutorStopConfirmed: true } : {}),
     },
     steps: [...envelope.steps, { at: nowIso, state: 'compensated', event: 'OPERATOR_RECONCILED', detail: note }],
   };
@@ -4413,6 +4715,7 @@ export function sanitizeOperationForAdmin(row: OperationJournalRow) {
     approvalExpiresAt: envelope?.approval?.approvalExpiresAt ?? null,
     dispatch: envelope?.dispatch ?? null,
     claimedAt: envelope?.claim?.claimedAt ?? null,
+    interruptionFence: envelope?.interruptionFence ?? null,
     receipt: envelope?.receipt ?? null,
     reconciliation: envelope?.reconciliation ?? null,
     steps: envelope?.steps ?? [],

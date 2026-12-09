@@ -21,6 +21,7 @@ import {
   claimOperationPlan,
   commitOperationReceipt,
   dispatchApprovedOperation,
+  fenceInterruptedOperationToRecovery,
   reconcileOperationRecovery,
   resolveInstanceBindingSnapshot,
   signOperationReceipt,
@@ -490,7 +491,18 @@ test('R2-IR-03 settings isolation, atomic PUT rollback, reserved prefix filterin
   raw.prepare(`INSERT INTO wb_settings (key, value) VALUES ('site_title', '"Initial"')`).run();
   raw.prepare(
     `INSERT INTO wb_settings (key, value) VALUES ('instance.runtime.observed_core', ?)`
-  ).run(JSON.stringify({ coreReleaseVersion: '2.1.0-rc.1', apiVersion: '2.1.0-rc.1', apiReleaseDigest: DIGEST_API_V1, dashboardVersion: '2.1.0-rc.1', dashboardReleaseDigest: DIGEST_DASH_V1 }));
+  ).run(
+    JSON.stringify({
+      coreReleaseVersion: '2.1.0-rc.1',
+      apiVersion: '2.1.0-rc.1',
+      apiReleaseDigest: DIGEST_API_V1,
+      dashboardVersion: '2.1.0-rc.1',
+      dashboardReleaseDigest: DIGEST_DASH_V1,
+      overlayConfigVersion: 1,
+      overlayDigest: '9'.repeat(64),
+      versionState: 'aligned',
+    })
+  );
   raw.prepare(`INSERT INTO wb_settings (key, value) VALUES ('cloudflare.internal', '"hidden"')`).run();
 
   // Legacy wiki deploy status disabled fail-closed 503
@@ -2343,4 +2355,374 @@ test('LC-F04: indivisible refresh rotation invalidates old sid, blocks stale con
     assert.equal(body.accessToken, undefined);
     assert.ok(raw.prepare(`SELECT id FROM wb_sessions WHERE id = 'sid_owner'`).get());
   }
+});
+
+test('Interrupted claim & receipt reservation fenced recovery: fences stale executor/Phase-2 CAS, preserves instance block until verified reconcile, marks Core generic catch intermediate_mismatch, and enforces strict instance-metadata proof', async () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const OVERLAY_V2 = '7'.repeat(64);
+
+  // 1. Abandoned locked_executing app claim -> human-authenticated fence -> recovery_required (mutex still held, stale executor fenced) -> reconcile requires confirmExternalExecutorStopped
+  {
+    const { db, raw, env, ownerJwt, adapterKp, signDesc } = await setupFixture();
+    const crmDesc = await signDesc({ artifactType: 'app', slug: 'crm', version: '1.0.0', bundleSha256: DIGEST_CRM_V1 });
+    const crmMan = makeAppManifestV2({ slug: 'crm', name: 'CRM', version: '1.0.0' });
+    const p: any = await (await appsApp.fetch(new Request('https://api.example.org/plans', { method: 'POST', headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ operationType: 'install', signedDescriptorJwt: crmDesc, manifest: crmMan, targetOriginHost: 'crm.example.org' }) }), env)).json();
+    assert.equal((await appsApp.fetch(new Request(`https://api.example.org/plans/${p.data.opId}/approve`, { method: 'POST', headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ expectedPlanHash: p.data.planHash }) }), env)).status, 200);
+    assert.equal((await updatesApp.fetch(new Request(`https://api.example.org/operations/${p.data.opId}/claim`, { method: 'POST', headers: { Authorization: `Bearer ${EXECUTOR_TOKEN}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ expectedPlanHash: p.data.planHash, claimId: 'cl_stuck_1', claimNonce: 'n_stuck_1' }) }), env)).status, 200);
+
+    // Non-human API key rejected 403; missing confirmPhysicalAmbiguity rejected 400; wrong claimId rejected 409
+    const apiKeyFence = await updatesApp.fetch(new Request(`https://api.example.org/operations/${p.data.opId}/fence-recovery`, { method: 'POST', headers: { Authorization: `Bearer ${API_KEY_RAW}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ expectedPlanHash: p.data.planHash, expectedClaimId: 'cl_stuck_1', resolutionNote: 'Operator verified executor crashed.', confirmPhysicalAmbiguity: true }) }), env);
+    assert.equal(apiKeyFence.status, 403);
+
+    const noConfirmFence = await updatesApp.fetch(new Request(`https://api.example.org/operations/${p.data.opId}/fence-recovery`, { method: 'POST', headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ expectedPlanHash: p.data.planHash, expectedClaimId: 'cl_stuck_1', resolutionNote: 'Operator verified executor crashed.', confirmPhysicalAmbiguity: false }) }), env);
+    assert.equal(noConfirmFence.status, 400);
+
+    const badClaimFence = await updatesApp.fetch(new Request(`https://api.example.org/operations/${p.data.opId}/fence-recovery`, { method: 'POST', headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ expectedPlanHash: p.data.planHash, expectedClaimId: 'cl_wrong', resolutionNote: 'Operator verified executor crashed.', confirmPhysicalAmbiguity: true }) }), env);
+    assert.equal(badClaimFence.status, 409);
+
+    // Human-authenticated fence succeeds -> recovery_required (NOT unlocked!)
+    const okFenceRes = await updatesApp.fetch(new Request(`https://api.example.org/operations/${p.data.opId}/fence-recovery`, { method: 'POST', headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ expectedPlanHash: p.data.planHash, expectedClaimId: 'cl_stuck_1', resolutionNote: 'Executor worker died after claim; quarantining before manual check.', confirmPhysicalAmbiguity: true }) }), env);
+    assert.equal(okFenceRes.status, 200);
+    const fencedJson: any = await okFenceRes.json();
+    assert.equal(fencedJson.data.state, 'recovery_required');
+    assert.equal(fencedJson.data.interruptionFence.claimId, 'cl_stuck_1');
+
+    // Instance recovery gate STILL blocks new plans (zero auto-unlock)
+    const blockedNewPlan = await appsApp.fetch(new Request('https://api.example.org/plans', { method: 'POST', headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ operationType: 'install', signedDescriptorJwt: crmDesc, manifest: crmMan, targetOriginHost: 'crm.example.org' }) }), env);
+    assert.equal(blockedNewPlan.status, 409);
+
+    // Stale executor verifying & receipt calls are permanently fenced (409, zero mutations)
+    const staleVerify = await updatesApp.fetch(new Request(`https://api.example.org/operations/${p.data.opId}/verifying`, { method: 'POST', headers: { Authorization: `Bearer ${EXECUTOR_TOKEN}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ claimId: 'cl_stuck_1', planHash: p.data.planHash }) }), env);
+    assert.equal(staleVerify.status, 409);
+
+    const apJwt = await signOperatorAdapterPlan({ schemaVersion: '1.0.0', planId: 'ap_stale_1', slug: 'crm', instanceId: INSTANCE_ID, originHost: 'crm.example.org', workerScriptId: 'wb-app-crm', releaseDigest: DIGEST_CRM_V1, installationEpoch: 1, workersDevDisabled: true, previewUrlsDisabled: true, approvedBy: 'u_owner', approvedAt: nowSec }, adapterKp.kid, adapterKp.privateKey);
+    const staleRcpt = await signOperationReceipt({ schemaVersion: '1.0.0', iss: EXECUTOR_ISSUER, aud: INSTANCE_ID, opId: p.data.opId, planHash: p.data.planHash, claimId: 'cl_stuck_1', receiptNonce: 'rc_stale_1', outcome: 'succeeded', sideEffectsStarted: true, readinessVerified: true, readinessCheckedAt: new Date(nowSec * 1000).toISOString(), deploymentId: 'dep_stale', observedAppVersion: '1.0.0', observedAppDigest: DIGEST_CRM_V1, signedAdapterPlanJwt: apJwt, iat: nowSec, exp: nowSec + 600 }, adapterKp.kid, adapterKp.privateKey);
+    const staleRcptRes = await updatesApp.fetch(new Request(`https://api.example.org/operations/${p.data.opId}/receipt`, { method: 'POST', headers: { Authorization: `Bearer ${EXECUTOR_TOKEN}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ receiptJwt: staleRcpt }) }), env);
+    assert.equal(staleRcptRes.status, 409);
+    assert.equal(raw.prepare(`SELECT status FROM wb_local_installations WHERE slug = 'crm'`).get(), undefined);
+
+    // Reconciling a fenced operation WITHOUT confirmExternalExecutorStopped fails 400
+    const recMissingConfirm = await updatesApp.fetch(new Request(`https://api.example.org/operations/${p.data.opId}/reconcile`, { method: 'POST', headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ resolutionNote: 'Checked Cloudflare account manually.' }) }), env);
+    assert.equal(recMissingConfirm.status, 400);
+    assert.equal(((await recMissingConfirm.json()) as any).error_code, 'EXTERNAL_EXECUTOR_STOP_CONFIRMATION_REQUIRED');
+
+    // Reconcile WITH explicit confirmExternalExecutorStopped: true succeeds -> compensated
+    const recOk = await updatesApp.fetch(new Request(`https://api.example.org/operations/${p.data.opId}/reconcile`, { method: 'POST', headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ resolutionNote: 'Verified external executor stopped and Cloudflare account clean.', confirmExternalExecutorStopped: true }) }), env);
+    assert.equal(recOk.status, 200);
+    assert.equal(((await recOk.json()) as any).data.state, 'compensated');
+
+    // Post-reconciliation: old op can NEVER be re-claimed or receive a late receipt (zero competing execution)
+    const lateClaimAfterRec = await updatesApp.fetch(new Request(`https://api.example.org/operations/${p.data.opId}/claim`, { method: 'POST', headers: { Authorization: `Bearer ${EXECUTOR_TOKEN}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ expectedPlanHash: p.data.planHash, claimId: 'cl_retry_after_rec', claimNonce: 'n_retry' }) }), env);
+    assert.equal(lateClaimAfterRec.status, 409);
+    const lateRcptAfterRec = await updatesApp.fetch(new Request(`https://api.example.org/operations/${p.data.opId}/receipt`, { method: 'POST', headers: { Authorization: `Bearer ${EXECUTOR_TOKEN}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ receiptJwt: staleRcpt }) }), env);
+    assert.equal(lateRcptAfterRec.status, 409);
+  }
+
+  // 2. Worker stall / death BETWEEN Phase 1 receipt reservation and Phase 2 batch:
+  //    Human fence runs while Phase 2 is stalled -> Phase 2 wakes up -> fails CAS cleanly (409) with ZERO domain writes!
+  {
+    const { db, raw, env, ownerJwt, publisherKp, adapterKp, signDesc } = await setupFixture();
+    const crmDesc = await signDesc({ artifactType: 'app', slug: 'crm', version: '1.0.0', bundleSha256: DIGEST_CRM_V1 });
+    const crmMan = makeAppManifestV2({ slug: 'crm', name: 'CRM', version: '1.0.0' });
+    const p: any = await (await appsApp.fetch(new Request('https://api.example.org/plans', { method: 'POST', headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ operationType: 'install', signedDescriptorJwt: crmDesc, manifest: crmMan, targetOriginHost: 'crm.example.org' }) }), env)).json();
+    await appsApp.fetch(new Request(`https://api.example.org/plans/${p.data.opId}/approve`, { method: 'POST', headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ expectedPlanHash: p.data.planHash }) }), env);
+    await updatesApp.fetch(new Request(`https://api.example.org/operations/${p.data.opId}/claim`, { method: 'POST', headers: { Authorization: `Bearer ${EXECUTOR_TOKEN}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ expectedPlanHash: p.data.planHash, claimId: 'cl_p1_stall', claimNonce: 'n_p1_stall' }) }), env);
+    const apJwt = await signOperatorAdapterPlan({ schemaVersion: '1.0.0', planId: 'ap_stall', slug: 'crm', instanceId: INSTANCE_ID, originHost: 'crm.example.org', workerScriptId: 'wb-app-crm', releaseDigest: DIGEST_CRM_V1, installationEpoch: 1, workersDevDisabled: true, previewUrlsDisabled: true, approvedBy: 'u_owner', approvedAt: nowSec }, adapterKp.kid, adapterKp.privateKey);
+    const okRcpt = await signOperationReceipt({ schemaVersion: '1.0.0', iss: EXECUTOR_ISSUER, aud: INSTANCE_ID, opId: p.data.opId, planHash: p.data.planHash, claimId: 'cl_p1_stall', receiptNonce: 'rc_stall', outcome: 'succeeded', sideEffectsStarted: true, readinessVerified: true, readinessCheckedAt: new Date(nowSec * 1000).toISOString(), deploymentId: 'dep_stall', observedAppVersion: '1.0.0', observedAppDigest: DIGEST_CRM_V1, signedAdapterPlanJwt: apJwt, iat: nowSec, exp: nowSec + 600 }, adapterKp.kid, adapterKp.privateKey);
+
+    let phase1Reserved!: () => void;
+    const phase1ReservedPromise = new Promise<void>((r) => { phase1Reserved = r; });
+    let releasePhase2!: () => void;
+    const phase2Gate = new Promise<void>((r) => { releasePhase2 = r; });
+
+    const pausedDb: D1Database = {
+      prepare(sql: string) {
+        const inner = db.prepare(sql) as any;
+        const w: any = {
+          bind(...a: unknown[]) { inner.bind(...a); return w; },
+          first: () => inner.first(),
+          all: () => inner.all(),
+          raw: () => inner.raw(),
+          async run() {
+            const res = await inner.run();
+            if (sql.includes("SET state = 'verifying'") && sql.includes('$.receiptReservation')) {
+              phase1Reserved();
+              await phase2Gate;
+            }
+            return res;
+          },
+          _execSync: () => inner._execSync(),
+        };
+        return w;
+      },
+      batch: (s: any[]) => db.batch(s),
+      exec: (s: string) => db.exec(s),
+    } as unknown as D1Database;
+
+    const stalledCommitPromise = commitOperationReceipt(pausedDb, {
+      opId: p.data.opId,
+      receiptJwt: okRcpt,
+      expectedIssuer: EXECUTOR_ISSUER,
+      expectedInstanceId: INSTANCE_ID,
+      allowedZoneSuffix: '.example.org',
+      resolvePublisherKey: async () => publisherKp.publicJwk,
+      resolveAdapterKey: async () => adapterKp.publicJwk,
+    });
+
+    await phase1ReservedPromise;
+
+    // Duplicate retry while reservation is orphaned returns 409
+    const retryWhileReserved = await commitOperationReceipt(db, {
+      opId: p.data.opId,
+      receiptJwt: okRcpt,
+      expectedIssuer: EXECUTOR_ISSUER,
+      expectedInstanceId: INSTANCE_ID,
+      allowedZoneSuffix: '.example.org',
+      resolvePublisherKey: async () => publisherKp.publicJwk,
+      resolveAdapterKey: async () => adapterKp.publicJwk,
+    });
+    assert.equal(retryWhileReserved.ok, false);
+    assert.equal((retryWhileReserved as any).status, 409);
+
+    // Human fences the orphaned reservation -> recovery_required
+    const fenceRes = await fenceInterruptedOperationToRecovery(db, {
+      opId: p.data.opId,
+      expectedInstanceId: INSTANCE_ID,
+      expectedPlanHash: p.data.planHash,
+      expectedClaimId: 'cl_p1_stall',
+      actorSub: 'u_owner',
+      actorSid: 'sid_owner',
+      resolutionNote: 'Worker crashed between Phase 1 reservation and Phase 2 commit.',
+      confirmPhysicalAmbiguity: true,
+    });
+    assert.equal(fenceRes.ok, true);
+
+    // Wake up stalled Phase 2 -> must NOT mutate domain tables and must return 409 OPERATION_FENCED_OR_RECONCILED
+    releasePhase2();
+    const stalledRes = await stalledCommitPromise;
+    assert.equal(stalledRes.ok, false);
+    assert.equal((stalledRes as any).status, 409);
+    assert.equal((stalledRes as any).code, 'OPERATION_FENCED_OR_RECONCILED');
+    assert.equal(raw.prepare(`SELECT status FROM wb_local_installations WHERE slug = 'crm'`).get(), undefined);
+    assert.equal(raw.prepare(`SELECT status FROM wb_provisioned_hosts WHERE slug = 'crm'`).get(), undefined);
+    const jRow: any = raw.prepare(`SELECT state FROM wb_operation_journal WHERE op_id = ?`).get(p.data.opId);
+    assert.equal(jRow.state, 'recovery_required');
+  }
+
+  // 3. Concurrent race: commitOperationReceipt vs fenceInterruptedOperationToRecovery with read barrier -> strictly one winner
+  {
+    const { db, raw, env, ownerJwt, publisherKp, adapterKp, signDesc } = await setupFixture();
+    const crmDesc = await signDesc({ artifactType: 'app', slug: 'crm', version: '1.0.0', bundleSha256: DIGEST_CRM_V1 });
+    const crmMan = makeAppManifestV2({ slug: 'crm', name: 'CRM', version: '1.0.0' });
+    const p: any = await (await appsApp.fetch(new Request('https://api.example.org/plans', { method: 'POST', headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ operationType: 'install', signedDescriptorJwt: crmDesc, manifest: crmMan, targetOriginHost: 'crm.example.org' }) }), env)).json();
+    await appsApp.fetch(new Request(`https://api.example.org/plans/${p.data.opId}/approve`, { method: 'POST', headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ expectedPlanHash: p.data.planHash }) }), env);
+    await updatesApp.fetch(new Request(`https://api.example.org/operations/${p.data.opId}/claim`, { method: 'POST', headers: { Authorization: `Bearer ${EXECUTOR_TOKEN}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ expectedPlanHash: p.data.planHash, claimId: 'cl_race_f', claimNonce: 'n_race_f' }) }), env);
+    const apJwt = await signOperatorAdapterPlan({ schemaVersion: '1.0.0', planId: 'ap_race_f', slug: 'crm', instanceId: INSTANCE_ID, originHost: 'crm.example.org', workerScriptId: 'wb-app-crm', releaseDigest: DIGEST_CRM_V1, installationEpoch: 1, workersDevDisabled: true, previewUrlsDisabled: true, approvedBy: 'u_owner', approvedAt: nowSec }, adapterKp.kid, adapterKp.privateKey);
+    const okRcpt = await signOperationReceipt({ schemaVersion: '1.0.0', iss: EXECUTOR_ISSUER, aud: INSTANCE_ID, opId: p.data.opId, planHash: p.data.planHash, claimId: 'cl_race_f', receiptNonce: 'rc_race_f', outcome: 'succeeded', sideEffectsStarted: true, readinessVerified: true, readinessCheckedAt: new Date(nowSec * 1000).toISOString(), deploymentId: 'dep_race_f', observedAppVersion: '1.0.0', observedAppDigest: DIGEST_CRM_V1, signedAdapterPlanJwt: apJwt, iat: nowSec, exp: nowSec + 600 }, adapterKp.kid, adapterKp.privateKey);
+
+    let arrived = 0;
+    let releaseBarrier!: () => void;
+    const barrierGate = new Promise<void>((resolve) => { releaseBarrier = resolve; });
+    const barrierDb: D1Database = {
+      prepare(sql: string) {
+        const inner = db.prepare(sql) as any;
+        const wrapped: any = {
+          bind(...args: unknown[]) { inner.bind(...args); return wrapped; },
+          async first() {
+            const res = await inner.first();
+            if (sql.includes('SELECT * FROM wb_operation_journal WHERE op_id = ?1') && arrived < 2) {
+              arrived += 1;
+              if (arrived === 2) releaseBarrier();
+              await barrierGate;
+            }
+            return res;
+          },
+          all: () => inner.all(),
+          raw: () => inner.raw(),
+          run: () => inner.run(),
+          _execSync: () => inner._execSync(),
+        };
+        return wrapped;
+      },
+      batch: (stmts: any[]) => db.batch(stmts),
+      exec: (s: string) => db.exec(s),
+    } as unknown as D1Database;
+    const [rCommit, rFence] = await Promise.all([
+      commitOperationReceipt(barrierDb, {
+        opId: p.data.opId,
+        receiptJwt: okRcpt,
+        expectedIssuer: EXECUTOR_ISSUER,
+        expectedInstanceId: INSTANCE_ID,
+        allowedZoneSuffix: '.example.org',
+        resolvePublisherKey: async () => publisherKp.publicJwk,
+        resolveAdapterKey: async () => adapterKp.publicJwk,
+      }),
+      fenceInterruptedOperationToRecovery(barrierDb, {
+        opId: p.data.opId,
+        expectedInstanceId: INSTANCE_ID,
+        expectedPlanHash: p.data.planHash,
+        expectedClaimId: 'cl_race_f',
+        actorSub: 'u_owner',
+        actorSid: 'sid_owner',
+        resolutionNote: 'Concurrent operator fence during late receipt arrival.',
+        confirmPhysicalAmbiguity: true,
+      }),
+    ]);
+    assert.equal([rCommit.ok, rFence.ok].filter(Boolean).length, 1, 'Exactly one of commit or fence may win');
+    const jFinal: any = raw.prepare(`SELECT state FROM wb_operation_journal WHERE op_id = ?`).get(p.data.opId);
+    assert.ok(jFinal.state === 'succeeded' || jFinal.state === 'recovery_required');
+  }
+
+  // 4. Core update generic catch persists intermediate_mismatch AND /v1/public/instance-metadata fails closed 503
+  {
+    const { db, raw, env, ownerJwt, publisherKp, adapterKp, signDesc } = await setupFixture();
+    const coreDesc = await signDesc({ artifactType: 'core', slug: 'webbios-core', version: '2.1.0-rc.2', bundleSha256: DIGEST_CORE_V2, apiDigest: DIGEST_API_V2, dashboardDigest: DIGEST_DASH_V2 });
+    const pCore: any = await (await updatesApp.fetch(new Request('https://api.example.org/plans', { method: 'POST', headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ signedDescriptorJwt: coreDesc }) }), env)).json();
+    await updatesApp.fetch(new Request(`https://api.example.org/plans/${pCore.data.opId}/approve`, { method: 'POST', headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ expectedPlanHash: pCore.data.planHash }) }), env);
+    await updatesApp.fetch(new Request(`https://api.example.org/operations/${pCore.data.opId}/claim`, { method: 'POST', headers: { Authorization: `Bearer ${EXECUTOR_TOKEN}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ expectedPlanHash: pCore.data.planHash, claimId: 'cl_core_err', claimNonce: 'n_core_err' }) }), env);
+    const coreRcpt = await signOperationReceipt({ schemaVersion: '1.0.0', iss: EXECUTOR_ISSUER, aud: INSTANCE_ID, opId: pCore.data.opId, planHash: pCore.data.planHash, claimId: 'cl_core_err', receiptNonce: 'rc_core_err', outcome: 'succeeded', sideEffectsStarted: true, readinessVerified: true, readinessCheckedAt: new Date(nowSec * 1000).toISOString(), deploymentId: 'dep_core_err', observedCoreReleaseVersion: '2.1.0-rc.2', observedApiVersion: '2.1.0-rc.2', observedApiDigest: DIGEST_API_V2, observedDashboardVersion: '2.1.0-rc.2', observedDashboardDigest: DIGEST_DASH_V2, overlayConfigVersion: 2, overlayDigest: OVERLAY_V2, observedInstanceId: INSTANCE_ID, observedDomainMode: 'custom_domain', observedAdminOrigin: 'https://admin.example.org', observedApiOrigin: 'https://api.example.org', observedApiBaseUrl: 'https://api.example.org/v1/admin', iat: nowSec, exp: nowSec + 600 }, adapterKp.kid, adapterKp.privateKey);
+
+    let batchCalls = 0;
+    const coreFaultDb: D1Database = {
+      prepare: (sql: string) => db.prepare(sql),
+      exec: (s: string) => db.exec(s),
+      async batch(stmts: any[]) {
+        batchCalls += 1;
+        if (batchCalls === 1) {
+          throw new Error('INJECTED_CORE_COMMIT_ERROR');
+        }
+        return db.batch(stmts);
+      },
+    } as unknown as D1Database;
+
+    const errRes = await commitOperationReceipt(coreFaultDb, {
+      opId: pCore.data.opId,
+      receiptJwt: coreRcpt,
+      expectedIssuer: EXECUTOR_ISSUER,
+      expectedInstanceId: INSTANCE_ID,
+      expectedInstanceBinding: resolveInstanceBindingSnapshot(env),
+      resolvePublisherKey: async () => publisherKp.publicJwk,
+      resolveAdapterKey: async () => adapterKp.publicJwk,
+    });
+    assert.equal(errRes.ok, true);
+    assert.equal((errRes as any).finalState, 'recovery_required');
+
+    // Persisted observed Core state MUST be marked intermediate_mismatch (never left aligned!)
+    const storedCoreRow: any = raw.prepare(`SELECT value FROM wb_settings WHERE key = 'instance.runtime.observed_core'`).get();
+    assert.ok(storedCoreRow, 'Observed Core state must be persisted on generic catch');
+    const storedCore = JSON.parse(storedCoreRow.value);
+    assert.equal(storedCore.versionState, 'intermediate_mismatch');
+
+    // Public /instance-metadata must fail closed 503 CORE_INTERMEDIATE_MISMATCH
+    const mismatchMetaRes = await publicApp.fetch(new Request('https://api.example.org/instance-metadata'), env);
+    assert.equal(mismatchMetaRes.status, 503);
+    const mismatchMeta: any = await mismatchMetaRes.json();
+    assert.equal(mismatchMeta.configured, false);
+    assert.equal(mismatchMeta.error_code, 'CORE_INTERMEDIATE_MISMATCH');
+    assert.equal(mismatchMeta.recoveryRequired, true);
+  }
+
+  // 5. Public /instance-metadata never returns configured:true when digests or overlay metadata are missing
+  {
+    const { env } = await setupFixture();
+    const missingDigestMeta = await publicApp.fetch(
+      new Request('https://api.example.org/instance-metadata'),
+      { ...env, CORE_DASHBOARD_RELEASE_DIGEST: undefined }
+    );
+    assert.equal(missingDigestMeta.status, 503);
+    const body1: any = await missingDigestMeta.json();
+    assert.equal(body1.configured, false);
+    assert.equal(body1.error_code, 'INSTANCE_METADATA_INCOMPLETE');
+
+    const missingOverlayVer = await publicApp.fetch(
+      new Request('https://api.example.org/instance-metadata'),
+      { ...env, CORE_OVERLAY_CONFIG_VERSION: undefined }
+    );
+    assert.equal(missingOverlayVer.status, 503);
+    assert.equal(((await missingOverlayVer.json()) as any).error_code, 'INSTANCE_METADATA_INCOMPLETE');
+  }
+});
+
+test('Server /logout honest 409 on concurrent session rotation while preserving unrelated user sessions', async () => {
+  const { db, raw, env, ownerJwt } = await setupFixture();
+  const futureExp = new Date(Date.now() + 86400 * 1000).toISOString();
+
+  // Add an independent second session (Session B) for the SAME user
+  raw
+    .prepare(
+      `INSERT INTO wb_sessions (id, user_id, refresh_token, user_agent, ip_address, expires_at)
+       VALUES ('sid_owner_second', 'u_owner', 'rt_owner_second', 'browser-b', '127.0.0.2', ?)`
+    )
+    .run(futureExp);
+  const ownerJwtB = await sign(
+    { sub: 'u_owner', sid: 'sid_owner_second', role: 'owner', exp: Math.floor(Date.now() / 1000) + 3600 },
+    JWT_SECRET
+  );
+
+  // Inject rotation of Session A right AFTER authMiddleware verifies sid_owner and BEFORE /logout DELETE runs
+  let rotatedDuringLogout = false;
+  const raceDb: D1Database = {
+    prepare(sql: string) {
+      const inner = db.prepare(sql) as any;
+      const w: any = {
+        bind(...a: unknown[]) { inner.bind(...a); return w; },
+        first: () => inner.first(),
+        all: () => inner.all(),
+        raw: () => inner.raw(),
+        async run() {
+          if (sql.includes('DELETE FROM wb_sessions WHERE id = ?1') && !rotatedDuringLogout) {
+            rotatedDuringLogout = true;
+            const rotRes = await authApp.fetch(
+              new Request('https://api.example.org/refresh-token', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ refreshToken: 'rt_initial_owner' }),
+              }),
+              env
+            );
+            assert.equal(rotRes.status, 200);
+          }
+          return inner.run();
+        },
+      };
+      return w;
+    },
+    batch: (s: any[]) => db.batch(s),
+    exec: (s: string) => db.exec(s),
+  } as unknown as D1Database;
+
+  const logoutRes = await authApp.fetch(
+    new Request('https://api.example.org/logout', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerJwt}` },
+    }),
+    { ...env, DB: raceDb }
+  );
+  // Must return honest 409 (never fake 200 success) when exact session was concurrently rotated
+  assert.equal(logoutRes.status, 409);
+  const logoutJson: any = await logoutRes.json();
+  assert.equal(logoutJson.success, false);
+  assert.equal(logoutJson.revoked, false);
+  assert.equal(logoutJson.error_code, 'SESSION_ALREADY_ROTATED_OR_REVOKED');
+
+  // Unrelated Session B for the same user MUST remain completely intact and valid
+  const meSessionB = await authApp.fetch(
+    new Request('https://api.example.org/me', { headers: { Authorization: `Bearer ${ownerJwtB}` } }),
+    env
+  );
+  assert.equal(meSessionB.status, 200);
+
+  // Explicit logout of Session B revokes ONLY Session B (200 revoked:true)
+  const logoutB = await authApp.fetch(
+    new Request('https://api.example.org/logout', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerJwtB}` },
+    }),
+    env
+  );
+  assert.equal(logoutB.status, 200);
+  assert.equal(((await logoutB.json()) as any).revoked, true);
+  // Session A's rotated row still exists (logout B never deleted other sessions)
+  const remainingRows: any = raw.prepare(`SELECT COUNT(*) AS cnt FROM wb_sessions WHERE user_id = 'u_owner'`).get();
+  assert.equal(Number(remainingRows.cnt), 1);
 });

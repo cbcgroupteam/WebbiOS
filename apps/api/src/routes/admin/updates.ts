@@ -20,6 +20,7 @@ import {
   createOperationPlan,
   dispatchApprovedOperation,
   extractSignedCoreComponentDigests,
+  fenceInterruptedOperationToRecovery,
   fetchBoundedControlPlaneJson,
   getObservedCoreState,
   hasBlockingOperation,
@@ -55,7 +56,13 @@ const ALLOWED_APPROVE_FIELDS = new Set(['expectedPlanHash', 'approvalTtlSeconds'
 const ALLOWED_CLAIM_FIELDS = new Set(['expectedPlanHash', 'claimId', 'claimedBy', 'claimNonce']);
 const ALLOWED_VERIFY_FIELDS = new Set(['claimId', 'planHash']);
 const ALLOWED_RECEIPT_FIELDS = new Set(['receiptJwt']);
-const ALLOWED_RECONCILE_FIELDS = new Set(['resolutionNote', 'resetAppToDisabled']);
+const ALLOWED_FENCE_RECOVERY_FIELDS = new Set([
+  'expectedPlanHash',
+  'expectedClaimId',
+  'resolutionNote',
+  'confirmPhysicalAmbiguity',
+]);
+const ALLOWED_RECONCILE_FIELDS = new Set(['resolutionNote', 'resetAppToDisabled', 'confirmExternalExecutorStopped']);
 
 const SAFE_IDENTIFIER_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/;
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
@@ -802,6 +809,56 @@ app.post(
 );
 
 app.post(
+  '/operations/:opId/fence-recovery',
+  authMiddleware,
+  checkPermission('settings:edit'),
+  createBodyLimitMiddleware({ maxBytes: 4096, mode: 'json', maxJsonDepth: 3, requireNonEmptyJson: true }),
+  async (c) => {
+    const actor = getHumanPrincipal(c);
+    if (!actor) {
+      return jsonResponse(403, {
+        success: false,
+        error_code: 'HUMAN_SESSION_REQUIRED',
+        error: 'Fencing an interrupted execution requires a human session JWT.',
+      });
+    }
+    const identity = getInstanceIdentity(c.env);
+    if (!identity) {
+      return jsonResponse(503, { success: false, error_code: 'INSTANCE_UNCONFIGURED', error: 'CORE_INSTANCE_ID must be configured.' });
+    }
+
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      return jsonResponse(400, { success: false, error_code: 'INVALID_JSON_BODY', error: 'Malformed JSON body' });
+    }
+    if (!isPlainObject(body)) return jsonResponse(400, { success: false, error_code: 'INVALID_BODY', error: 'Body must be a JSON object' });
+    for (const k of Object.keys(body)) {
+      if (!ALLOWED_FENCE_RECOVERY_FIELDS.has(k)) {
+        return jsonResponse(400, { success: false, error_code: 'UNKNOWN_FIELDS', error: `Unsupported field: ${k}` });
+      }
+    }
+
+    const res = await fenceInterruptedOperationToRecovery(c.env.DB, {
+      opId: c.req.param('opId'),
+      expectedInstanceId: identity.instanceId,
+      expectedPlanHash: typeof body.expectedPlanHash === 'string' ? body.expectedPlanHash : '',
+      expectedClaimId: typeof body.expectedClaimId === 'string' ? body.expectedClaimId : '',
+      actorSub: actor.sub,
+      actorSid: actor.sid,
+      resolutionNote: typeof body.resolutionNote === 'string' ? body.resolutionNote : '',
+      confirmPhysicalAmbiguity: body.confirmPhysicalAmbiguity === true,
+    });
+    if (!res.ok) {
+      const err = res as { ok: false; status: 400 | 401 | 404 | 409 | 500; code: string; error: string };
+      return jsonResponse(err.status, { success: false, error_code: err.code, error: err.error });
+    }
+    return jsonResponse(200, { success: true, data: sanitizeOperationForAdmin(res.row) });
+  }
+);
+
+app.post(
   '/operations/:opId/reconcile',
   authMiddleware,
   checkPermission('settings:edit'),
@@ -831,6 +888,7 @@ app.post(
       actorSid: actor.sid,
       resolutionNote: typeof body.resolutionNote === 'string' ? body.resolutionNote : '',
       resetAppToDisabled: body.resetAppToDisabled === true,
+      confirmExternalExecutorStopped: body.confirmExternalExecutorStopped === true,
     });
     if (!res.ok) {
       const err = res as { ok: false; status: 400 | 401 | 404 | 409 | 500; code: string; error: string };

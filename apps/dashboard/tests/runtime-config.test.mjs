@@ -379,3 +379,85 @@ test('Lazy SDK proxy pattern binds method receiver (`this`) to resolved target (
   assert.equal(proxy.readPrivate(), 'ok-receiver');
   assert.equal(proxy.auth.ping(), 'ok-receiver');
 });
+
+test('Production runtime config requires aligned metadata, digest, overlay version correspondence, and rejects unverified or partial metadata', async () => {
+  const cfg = makeValidConfig();
+
+  // 1. overlayDigest is mandatory in production /webbios-config.json
+  const { overlayDigest: _omitted, ...cfgWithoutOverlay } = cfg;
+  const noOverlayRes = validateRuntimeConfigPayload(cfgWithoutOverlay, {
+    currentOrigin: cfg.adminOrigin,
+    allowHttpLocalhost: false,
+  });
+  assert.equal(noOverlayRes.ok, false);
+  assert.equal(noOverlayRes.code, 'INVALID_OVERLAY_DIGEST');
+
+  // 2. Skipping metadata verification is forbidden outside isolated local dev
+  const skipBlocked = await loadAndVerifyRuntimeConfig({
+    currentOrigin: cfg.adminOrigin,
+    isDev: false,
+    verifyInstanceMetadata: false,
+    fetchImpl: async () => jsonResponse(cfg),
+  });
+  assert.equal(skipBlocked.ok, false);
+  assert.equal(skipBlocked.code, 'METADATA_VERIFICATION_REQUIRED');
+
+  // 3. Reject unverified_local, intermediate_mismatch, missing/null digests, missing versions, and stale overlayConfigVersion
+  const invalidMetadataCases = [
+    { label: 'unverified_local', patch: { versionState: 'unverified_local' }, expectedCode: 'INSTANCE_METADATA_UNVERIFIED' },
+    { label: 'intermediate_mismatch', patch: { versionState: 'intermediate_mismatch' }, expectedCode: 'CORE_INTERMEDIATE_MISMATCH' },
+    { label: 'null-dashboard-digest', patch: { dashboardReleaseDigest: null }, expectedCode: 'DASHBOARD_RELEASE_MISMATCH' },
+    { label: 'empty-dashboard-digest', patch: { dashboardReleaseDigest: '' }, expectedCode: 'DASHBOARD_RELEASE_MISMATCH' },
+    { label: 'null-overlay-digest', patch: { overlayDigest: null }, expectedCode: 'OVERLAY_CONFIG_MISMATCH' },
+    { label: 'null-overlay-version', patch: { overlayConfigVersion: null }, expectedCode: 'OVERLAY_VERSION_MISMATCH' },
+    { label: 'stale-overlay-version', patch: { overlayConfigVersion: cfg.configVersion + 1 }, expectedCode: 'OVERLAY_VERSION_MISMATCH' },
+    { label: 'null-api-digest', patch: { apiReleaseDigest: null }, expectedCode: 'INSTANCE_METADATA_INCOMPLETE' },
+    { label: 'missing-core-version', patch: { coreReleaseVersion: null }, expectedCode: 'INSTANCE_METADATA_INCOMPLETE' },
+    { label: 'missing-api-version', patch: { apiVersion: '' }, expectedCode: 'INSTANCE_METADATA_INCOMPLETE' },
+    { label: 'missing-dashboard-version', patch: { dashboardVersion: null }, expectedCode: 'INSTANCE_METADATA_INCOMPLETE' },
+  ];
+
+  for (const tc of invalidMetadataCases) {
+    const res = await loadAndVerifyRuntimeConfig({
+      currentOrigin: cfg.adminOrigin,
+      fetchImpl: async (url) =>
+        url.endsWith(RUNTIME_CONFIG_PATH) ? jsonResponse(cfg) : jsonResponse(makeValidMetadata(cfg, tc.patch)),
+    });
+    assert.equal(res.ok, false, `Case "${tc.label}" must fail closed`);
+    assert.equal(res.code, tc.expectedCode, `Case "${tc.label}" expected ${tc.expectedCode}`);
+    assert.equal(res.recoveryRequired, true, `Case "${tc.label}" must signal recoveryRequired`);
+  }
+
+  // 4. Server 503 INSTANCE_METADATA_INCOMPLETE / CORE_INTERMEDIATE_MISMATCH fails closed with propagated error code
+  const server503Incomplete = await loadAndVerifyRuntimeConfig({
+    currentOrigin: cfg.adminOrigin,
+    fetchImpl: async (url) =>
+      url.endsWith(RUNTIME_CONFIG_PATH)
+        ? jsonResponse(cfg)
+        : jsonResponse(
+            { configured: false, error_code: 'INSTANCE_METADATA_INCOMPLETE', error: 'Incomplete metadata' },
+            503
+          ),
+  });
+  assert.equal(server503Incomplete.ok, false);
+  assert.equal(server503Incomplete.code, 'INSTANCE_METADATA_INCOMPLETE');
+
+  const server503Mismatch = await loadAndVerifyRuntimeConfig({
+    currentOrigin: cfg.adminOrigin,
+    fetchImpl: async (url) =>
+      url.endsWith(RUNTIME_CONFIG_PATH)
+        ? jsonResponse(cfg)
+        : jsonResponse(
+            {
+              configured: false,
+              error_code: 'CORE_INTERMEDIATE_MISMATCH',
+              recoveryRequired: true,
+              error: 'Intermediate mismatch',
+            },
+            503
+          ),
+  });
+  assert.equal(server503Mismatch.ok, false);
+  assert.equal(server503Mismatch.code, 'CORE_INTERMEDIATE_MISMATCH');
+  assert.equal(server503Mismatch.recoveryRequired, true);
+});

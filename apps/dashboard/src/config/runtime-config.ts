@@ -31,7 +31,7 @@ export interface InstanceRuntimeConfig {
   readonly issuedAt: string;
   readonly dashboardReleaseDigest: string;
   readonly coreReleaseDigest?: string;
-  readonly overlayDigest?: string;
+  readonly overlayDigest: string;
   readonly isIsolatedLocalDev: boolean;
 }
 
@@ -40,14 +40,14 @@ export interface RuntimeConfigMetadataSnapshot {
   readonly domainMode: InstanceDomainMode;
   readonly domainReadiness: 'verified' | 'pending' | 'failed';
   readonly transportProfile: 'custom_domain' | 'basic_t2';
-  readonly coreReleaseVersion: string | null;
-  readonly apiVersion: string | null;
-  readonly apiReleaseDigest: string | null;
-  readonly dashboardVersion: string | null;
-  readonly dashboardReleaseDigest: string | null;
-  readonly overlayConfigVersion: number | null;
-  readonly overlayDigest: string | null;
-  readonly versionState: 'aligned' | 'intermediate_mismatch' | 'unverified_local';
+  readonly coreReleaseVersion: string;
+  readonly apiVersion: string;
+  readonly apiReleaseDigest: string;
+  readonly dashboardVersion: string;
+  readonly dashboardReleaseDigest: string;
+  readonly overlayConfigVersion: number;
+  readonly overlayDigest: string;
+  readonly versionState: 'aligned';
 }
 
 export type RuntimeConfigLoadResult =
@@ -240,8 +240,8 @@ export function validateRuntimeConfigPayload(
   if (rec.coreReleaseDigest !== undefined && (typeof rec.coreReleaseDigest !== 'string' || !SHA256_HEX_RE.test(rec.coreReleaseDigest))) {
     return { ok: false, code: 'INVALID_CORE_DIGEST', error: 'coreReleaseDigest must be 64-char lowercase hex SHA-256' };
   }
-  if (rec.overlayDigest !== undefined && (typeof rec.overlayDigest !== 'string' || !SHA256_HEX_RE.test(rec.overlayDigest))) {
-    return { ok: false, code: 'INVALID_OVERLAY_DIGEST', error: 'overlayDigest must be 64-char lowercase hex SHA-256' };
+  if (typeof rec.overlayDigest !== 'string' || !SHA256_HEX_RE.test(rec.overlayDigest)) {
+    return { ok: false, code: 'INVALID_OVERLAY_DIGEST', error: 'overlayDigest must be a required 64-char lowercase hex SHA-256' };
   }
 
   return {
@@ -257,7 +257,7 @@ export function validateRuntimeConfigPayload(
       issuedAt: rec.issuedAt,
       dashboardReleaseDigest: rec.dashboardReleaseDigest,
       ...(rec.coreReleaseDigest ? { coreReleaseDigest: rec.coreReleaseDigest as string } : {}),
-      ...(rec.overlayDigest ? { overlayDigest: rec.overlayDigest as string } : {}),
+      overlayDigest: rec.overlayDigest,
       isIsolatedLocalDev: false,
     }),
   };
@@ -400,6 +400,7 @@ export async function loadAndVerifyRuntimeConfig(options: {
         configVersion: 1,
         issuedAt: new Date(0).toISOString(),
         dashboardReleaseDigest: '0'.repeat(64),
+        overlayDigest: '0'.repeat(64),
         isIsolatedLocalDev: true,
       }),
       metadata: null,
@@ -451,10 +452,17 @@ export async function loadAndVerifyRuntimeConfig(options: {
 
     const { config } = validated;
     if (options.verifyInstanceMetadata === false) {
-      return { ok: true, config, metadata: null };
+      if (options.isDev === true) {
+        return { ok: true, config, metadata: null };
+      }
+      return {
+        ok: false,
+        code: 'METADATA_VERIFICATION_REQUIRED',
+        error: 'Production runtime bootstrap requires aligned Core API instance metadata verification.',
+      };
     }
 
-    // Defense-in-depth unauthenticated cross-binding check (credentials strictly omitted)
+    // Mandatory pre-credential cross-binding and aligned release/overlay verification (credentials strictly omitted)
     const metaRes = await fetchFn(`${config.apiOrigin}/v1/public/instance-metadata`, {
       method: 'GET',
       cache: 'no-store',
@@ -463,6 +471,28 @@ export async function loadAndVerifyRuntimeConfig(options: {
       headers: { Accept: 'application/json' },
       signal: controller.signal,
     });
+    if (metaRes.status === 503) {
+      let errCode = 'INSTANCE_METADATA_UNAVAILABLE';
+      let errMsg = 'Core API instance metadata is unconfigured, incomplete, or mismatched.';
+      let recoveryRequired = true;
+      const errJsonRes = await readBoundedJsonResponse(
+        new Response(metaRes.body, { status: 200, headers: metaRes.headers }),
+        maxBytes
+      );
+      if (errJsonRes.ok && errJsonRes.data && typeof errJsonRes.data === 'object' && !Array.isArray(errJsonRes.data)) {
+        const parsedErr = errJsonRes.data as Record<string, unknown>;
+        if (typeof parsedErr.error_code === 'string' && parsedErr.error_code) {
+          errCode = parsedErr.error_code;
+        }
+        if (typeof parsedErr.error === 'string' && parsedErr.error) {
+          errMsg = parsedErr.error;
+        }
+        if (typeof parsedErr.recoveryRequired === 'boolean') {
+          recoveryRequired = parsedErr.recoveryRequired;
+        }
+      }
+      return { ok: false, code: errCode, error: errMsg, recoveryRequired };
+    }
     const metaJsonRes = await readBoundedJsonResponse(metaRes, maxBytes);
     if (!metaJsonRes.ok) {
       return {
@@ -492,37 +522,70 @@ export async function loadAndVerifyRuntimeConfig(options: {
         recoveryRequired: true,
       };
     }
-    // Detect intermediate mismatched Dashboard release or overlay during two-service rollout (R2-IR-01)
-    if (
-      typeof m.dashboardReleaseDigest === 'string' &&
-      m.dashboardReleaseDigest.length > 0 &&
-      m.dashboardReleaseDigest !== config.dashboardReleaseDigest
-    ) {
-      return {
-        ok: false,
-        code: 'DASHBOARD_RELEASE_MISMATCH',
-        error: 'Deployed Dashboard artifact digest does not match Core API observed Dashboard release (intermediate partial update — recovery check required).',
-        recoveryRequired: true,
-      };
-    }
-    if (
-      config.overlayDigest &&
-      typeof m.overlayDigest === 'string' &&
-      m.overlayDigest.length > 0 &&
-      m.overlayDigest !== config.overlayDigest
-    ) {
-      return {
-        ok: false,
-        code: 'OVERLAY_CONFIG_MISMATCH',
-        error: 'Instance deployment overlay digest differs from Core API observed overlay receipt.',
-        recoveryRequired: true,
-      };
-    }
     if (m.versionState === 'intermediate_mismatch') {
       return {
         ok: false,
         code: 'CORE_INTERMEDIATE_MISMATCH',
         error: 'Core API reports an intermediate version mismatch between API and Dashboard components.',
+        recoveryRequired: true,
+      };
+    }
+    // Enforce strictly aligned Core API metadata before any production login/credential activity;
+    // reject unverified_local, missing, or unknown version states fail-closed (no implicit bootstrap bypass).
+    if (m.versionState !== 'aligned') {
+      return {
+        ok: false,
+        code: 'INSTANCE_METADATA_UNVERIFIED',
+        error: 'Core API instance metadata is unverified; aligned release and overlay proof is required before credentials.',
+        recoveryRequired: true,
+      };
+    }
+    const coreReleaseVersion = typeof m.coreReleaseVersion === 'string' ? m.coreReleaseVersion.trim() : '';
+    const apiVersion = typeof m.apiVersion === 'string' ? m.apiVersion.trim() : '';
+    const dashboardVersion = typeof m.dashboardVersion === 'string' ? m.dashboardVersion.trim() : '';
+    const apiReleaseDigest = typeof m.apiReleaseDigest === 'string' ? m.apiReleaseDigest.trim() : '';
+    if (!coreReleaseVersion || !apiVersion || !dashboardVersion || !SHA256_HEX_RE.test(apiReleaseDigest)) {
+      return {
+        ok: false,
+        code: 'INSTANCE_METADATA_INCOMPLETE',
+        error: 'Core API metadata is missing required Core/API/Dashboard version or API release digest proof.',
+        recoveryRequired: true,
+      };
+    }
+    if (
+      typeof m.dashboardReleaseDigest !== 'string' ||
+      !SHA256_HEX_RE.test(m.dashboardReleaseDigest) ||
+      m.dashboardReleaseDigest !== config.dashboardReleaseDigest
+    ) {
+      return {
+        ok: false,
+        code: 'DASHBOARD_RELEASE_MISMATCH',
+        error: 'Deployed Dashboard artifact digest is missing or does not match Core API observed Dashboard release.',
+        recoveryRequired: true,
+      };
+    }
+    if (
+      typeof m.overlayConfigVersion !== 'number' ||
+      !Number.isInteger(m.overlayConfigVersion) ||
+      m.overlayConfigVersion < 1 ||
+      m.overlayConfigVersion !== config.configVersion
+    ) {
+      return {
+        ok: false,
+        code: 'OVERLAY_VERSION_MISMATCH',
+        error: 'Core API observed overlayConfigVersion is missing or does not match /webbios-config.json configVersion.',
+        recoveryRequired: true,
+      };
+    }
+    if (
+      typeof m.overlayDigest !== 'string' ||
+      !SHA256_HEX_RE.test(m.overlayDigest) ||
+      m.overlayDigest !== config.overlayDigest
+    ) {
+      return {
+        ok: false,
+        code: 'OVERLAY_CONFIG_MISMATCH',
+        error: 'Instance deployment overlay digest is missing or differs from Core API observed overlay receipt.',
         recoveryRequired: true,
       };
     }
@@ -532,14 +595,14 @@ export async function loadAndVerifyRuntimeConfig(options: {
       domainMode: config.domainMode,
       domainReadiness: m.domainReadiness === 'verified' || m.domainReadiness === 'failed' ? m.domainReadiness : 'pending',
       transportProfile: m.transportProfile === 'custom_domain' ? 'custom_domain' : 'basic_t2',
-      coreReleaseVersion: typeof m.coreReleaseVersion === 'string' ? m.coreReleaseVersion : null,
-      apiVersion: typeof m.apiVersion === 'string' ? m.apiVersion : null,
-      apiReleaseDigest: typeof m.apiReleaseDigest === 'string' ? m.apiReleaseDigest : null,
-      dashboardVersion: typeof m.dashboardVersion === 'string' ? m.dashboardVersion : null,
-      dashboardReleaseDigest: typeof m.dashboardReleaseDigest === 'string' ? m.dashboardReleaseDigest : null,
-      overlayConfigVersion: typeof m.overlayConfigVersion === 'number' ? m.overlayConfigVersion : null,
-      overlayDigest: typeof m.overlayDigest === 'string' ? m.overlayDigest : null,
-      versionState: m.versionState === 'aligned' ? 'aligned' : 'unverified_local',
+      coreReleaseVersion,
+      apiVersion,
+      apiReleaseDigest,
+      dashboardVersion,
+      dashboardReleaseDigest: m.dashboardReleaseDigest,
+      overlayConfigVersion: m.overlayConfigVersion,
+      overlayDigest: m.overlayDigest,
+      versionState: 'aligned',
     });
 
     return { ok: true, config, metadata };
