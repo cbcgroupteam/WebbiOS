@@ -5,6 +5,8 @@ import { sign } from 'hono/jwt';
 import { authMiddleware } from '../middlewares/auth';
 import { checkPermission } from '../middlewares/rbac';
 import { sanitizeCsvCell, formatCsvContent, formatTxtContent, exportData } from '../utils/export';
+import { ApiClient } from '../client';
+import { WebbiSDK } from '../index';
 
 const TEST_SECRET = 'sdk-test-only-local-jwt-secret-32-chars';
 
@@ -290,5 +292,62 @@ test('SDK export (R2-B1): pure CSV/TXT escaping, formula injection protection, U
     URL.createObjectURL = origCreate;
     URL.revokeObjectURL = origRevoke;
     (globalThis as any).document = origDoc;
+  }
+});
+
+test('SDK ApiClient endpoint validation (R2-IR-02) and auth.logout() contract', async () => {
+  // Explicit empty/whitespace endpoint always throws
+  assert.throws(() => new ApiClient({ endpoint: '' }), /explicit endpoint|non-empty URL/i);
+  assert.throws(() => new ApiClient({ endpoint: '   ' }), /explicit endpoint|non-empty URL/i);
+
+  // Strict mode throws when endpoint omitted
+  assert.throws(() => new ApiClient({ requireExplicitEndpoint: true }), /explicit.*endpoint/i);
+
+  // Non-localhost browser origin throws when endpoint omitted
+  const origWindow = (globalThis as any).window;
+  (globalThis as any).window = { location: { hostname: 'admin.example.org' } };
+  try {
+    assert.throws(() => new ApiClient({}), /explicit.*endpoint/i);
+  } finally {
+    if (origWindow === undefined) {
+      delete (globalThis as any).window;
+    } else {
+      (globalThis as any).window = origWindow;
+    }
+  }
+
+  // Backward-compatible Node omission default remains 127.0.0.1:8787/v1/admin
+  const nodeDefault = new ApiClient({});
+  assert.equal(nodeDefault.getEndpoint(), 'http://127.0.0.1:8787/v1/admin');
+
+  // auth.logout() posts to /auth/logout with bearer header
+  let capturedUrl = '';
+  let capturedMethod = '';
+  let capturedAuth = '';
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    capturedUrl = String(input);
+    capturedMethod = init?.method || '';
+    const headers = new Headers(init?.headers);
+    capturedAuth = headers.get('Authorization') || '';
+    return new Response(JSON.stringify({ success: true }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  try {
+    const sdk = new WebbiSDK({
+      endpoint: 'https://api.example.org/v1/admin',
+      token: 'tok_test_123',
+    });
+
+    const logoutRes = await sdk.auth.logout();
+    assert.equal(capturedUrl, 'https://api.example.org/v1/admin/auth/logout');
+    assert.equal(capturedMethod, 'POST');
+    assert.equal(capturedAuth, 'Bearer tok_test_123');
+    assert.equal(logoutRes.success, true);
+  } finally {
+    globalThis.fetch = origFetch;
   }
 });

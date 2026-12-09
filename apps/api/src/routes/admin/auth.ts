@@ -14,12 +14,25 @@ type Bindings = {
 
 const authApp = new Hono<{ Bindings: Bindings }>()
 
+const NO_STORE_AUTH_HEADERS = {
+  'Cache-Control': 'private, no-store',
+  Pragma: 'no-cache',
+  'X-Content-Type-Options': 'nosniff',
+  'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'",
+} as const
+
 authApp.post('/login', async (c) => {
-  const body = await c.req.json()
-  const { email, password } = body
+  let body: any
+  try {
+    body = await c.req.json()
+  } catch {
+    return c.json({ error: 'Malformed JSON body' }, 400, NO_STORE_AUTH_HEADERS)
+  }
+  const email = typeof body?.email === 'string' ? body.email : ''
+  const password = typeof body?.password === 'string' ? body.password : ''
 
   if (!email || !password) {
-    return c.json({ error: 'Email and password are required' }, 400)
+    return c.json({ error: 'Email and password are required' }, 400, NO_STORE_AUTH_HEADERS)
   }
 
   const db = getDb(c.env.DB)
@@ -111,11 +124,16 @@ authApp.post('/login', async (c) => {
 })
 
 authApp.post('/refresh-token', async (c) => {
-  const body = await c.req.json()
-  const { refreshToken } = body
+  let body: any
+  try {
+    body = await c.req.json()
+  } catch {
+    return c.json({ error: 'Malformed JSON body' }, 400, NO_STORE_AUTH_HEADERS)
+  }
+  const refreshToken = typeof body?.refreshToken === 'string' ? body.refreshToken.trim() : ''
 
   if (!refreshToken) {
-    return c.json({ error: 'Refresh token is required' }, 400)
+    return c.json({ error: 'Refresh token is required' }, 400, NO_STORE_AUTH_HEADERS)
   }
 
   const db = getDb(c.env.DB)
@@ -157,8 +175,21 @@ authApp.post('/refresh-token', async (c) => {
     return c.json({ error: 'Authentication service misconfigured' }, 500)
   }
 
-  // Token Rotation: Delete old session
-  await db.delete(wbSessions).where(eq(wbSessions.id, session.id))
+  // Atomic one-time session consumption (guards against concurrent/replayed refresh token rotation, D-LC-03)
+  const nowIso = new Date().toISOString()
+  const consumeRes = await c.env.DB.prepare(
+    `DELETE FROM wb_sessions WHERE id = ?1 AND user_id = ?2 AND refresh_token = ?3 AND expires_at > ?4`
+  )
+    .bind(session.id, session.userId, refreshToken, nowIso)
+    .run()
+
+  if (Number(consumeRes.meta?.changes ?? 0) !== 1) {
+    return c.json(
+      { error: 'Invalid, expired, or already rotated refresh token' },
+      401,
+      NO_STORE_AUTH_HEADERS
+    )
+  }
 
   // 5. Generate new tokens bound to rotated session ID
   const newSessionId = ulid()
@@ -189,7 +220,47 @@ authApp.post('/refresh-token', async (c) => {
   return c.json({
     accessToken: newAccessToken,
     refreshToken: newRefreshToken
-  })
+  }, 200, NO_STORE_AUTH_HEADERS)
+})
+
+/**
+ * Server-side session revocation bound strictly to the authenticated human session `(sid, sub)` (F-FIN-02, D-LC-03).
+ * Note: Already-minted short-lived ES256 delegation JWTs for downstream App Workers remain subject to their
+ * separate bounded TTL (<= 60s) / monotonic revocation_epoch contract (not claimed as global instant revocation).
+ */
+authApp.post('/logout', authMiddleware, async (c) => {
+  const userPayload = c.get('user')
+  if (
+    !userPayload ||
+    userPayload.authType !== 'jwt' ||
+    typeof userPayload.sid !== 'string' ||
+    !userPayload.sid.trim()
+  ) {
+    return c.json(
+      {
+        success: false,
+        error_code: 'HUMAN_SESSION_REQUIRED',
+        error: 'Logout requires an active session-bound JWT (revoke API keys via /v1/admin/api-keys).',
+      },
+      403,
+      NO_STORE_AUTH_HEADERS
+    )
+  }
+
+  await c.env.DB.prepare(`DELETE FROM wb_sessions WHERE id = ?1 AND user_id = ?2`)
+    .bind(userPayload.sid, userPayload.sub)
+    .run()
+
+  return c.json(
+    {
+      success: true,
+      revoked: true,
+      revokedSessionId: userPayload.sid,
+      message: 'Session revoked server-side',
+    },
+    200,
+    NO_STORE_AUTH_HEADERS
+  )
 })
 
 authApp.get('/me', authMiddleware, async (c) => {
@@ -273,6 +344,18 @@ authApp.post('/update-profile', authMiddleware, async (c) => {
 authApp.post('/change-password', authMiddleware, async (c) => {
   try {
     const userPayload = c.get('user')
+    if (
+      !userPayload ||
+      userPayload.authType !== 'jwt' ||
+      typeof userPayload.sid !== 'string' ||
+      !userPayload.sid.trim()
+    ) {
+      return c.json(
+        { success: false, error_code: 'HUMAN_SESSION_REQUIRED', error: 'Password change requires an active human session' },
+        403,
+        NO_STORE_AUTH_HEADERS
+      )
+    }
     const body = await c.req.json()
     const { currentPassword, newPassword } = body
     
@@ -301,8 +384,14 @@ authApp.post('/change-password', authMiddleware, async (c) => {
     const newHash = await hashPassword(newPassword)
     
     await db.update(wbUsers).set({ passwordHash: newHash }).where(eq(wbUsers.id, userPayload.sub))
-    
-    return c.json({ success: true, message: 'Password changed successfully' })
+    // Revoke all active D1 sessions for this user immediately upon password change (D-LC-03)
+    await c.env.DB.prepare(`DELETE FROM wb_sessions WHERE user_id = ?1`).bind(userPayload.sub).run()
+
+    return c.json(
+      { success: true, sessionsRevoked: true, message: 'Password changed and active sessions revoked' },
+      200,
+      NO_STORE_AUTH_HEADERS
+    )
   } catch (err: any) {
     return c.json({ success: false, error: err.message }, 500)
   }

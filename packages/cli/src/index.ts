@@ -6,6 +6,8 @@ import { initCommand } from './commands/init';
 import { packCommand } from './commands/pack';
 import { installCommand } from './commands/install';
 import { upgradeCommand } from './commands/upgrade';
+import { bootstrapCommand, BootstrapDomainMode } from './commands/bootstrap';
+import { applyPlanCommand } from './commands/apply-plan';
 
 async function runAction(fn: () => Promise<unknown>): Promise<void> {
   try {
@@ -90,6 +92,78 @@ export function createCliProgram(): Command {
     .action(async (opts: { planOnly?: boolean; cwd?: string }) => {
       await runAction(() => upgradeCommand({ planOnly: Boolean(opts.planOnly), cwd: opts.cwd }));
     });
+
+  program
+    .command('bootstrap')
+    .description('Generate offline instance runtime overlay, migration digest inventory, and local ES256 keypairs')
+    .requiredOption('--instance-id <id>', 'Unique instance identifier (2-64 chars)')
+    .option('--domain-mode <mode>', 'Domain deployment mode: free_domain or custom_domain', 'free_domain')
+    .requiredOption('--admin-origin <origin>', 'Exact HTTPS Dashboard admin origin')
+    .requiredOption('--api-base-url <url>', 'Exact canonical HTTPS Core Admin API URL ending in /v1/admin')
+    .requiredOption('--dashboard-release-digest <sha256>', '64-char hex SHA-256 digest of the immutable Dashboard release artifact')
+    .option('--core-release-digest <sha256>', 'Optional 64-char hex SHA-256 digest of the Core release descriptor')
+    .option('--config-version <n>', 'Positive integer runtime overlay version', '1')
+    .option('--out-dir <dir>', 'Local directory where overlay and 0600 keypairs will be written (offline only)')
+    .option('--overwrite', 'Explicitly allow replacing existing local output files', false)
+    .option('--plan-only', 'Validate inputs and inventory migrations without writing files or emitting keys', false)
+    .option('--cwd <dir>', 'Workspace directory to inspect for Core SQL migrations')
+    .action(
+      async (opts: {
+        instanceId: string;
+        domainMode?: string;
+        adminOrigin: string;
+        apiBaseUrl: string;
+        dashboardReleaseDigest: string;
+        coreReleaseDigest?: string;
+        configVersion?: string;
+        outDir?: string;
+        overwrite?: boolean;
+        planOnly?: boolean;
+        cwd?: string;
+      }) => {
+        await runAction(() =>
+          bootstrapCommand({
+            instanceId: opts.instanceId,
+            domainMode: opts.domainMode as BootstrapDomainMode,
+            adminOrigin: opts.adminOrigin,
+            apiBaseUrl: opts.apiBaseUrl,
+            dashboardReleaseDigest: opts.dashboardReleaseDigest,
+            coreReleaseDigest: opts.coreReleaseDigest,
+            configVersion: opts.configVersion ? Number(opts.configVersion) : 1,
+            outDir: opts.outDir,
+            overwrite: Boolean(opts.overwrite),
+            planOnly: Boolean(opts.planOnly),
+            cwd: opts.cwd,
+          })
+        );
+      }
+    );
+
+  program
+    .command('apply-plan')
+    .description('Offline verifier for canonical operation plans and optional .zip bundles (--plan-only); live execution is disabled')
+    .requiredOption('--plan <file>', 'Path to local operation plan JSON document')
+    .option('--archive <zip-file>', 'Optional local .zip release artifact to verify in memory against bundleSha256')
+    .option('--plan-only', 'Verify plan canonical hash and optional archive strictly offline without executing', false)
+    .option('--allow-draft-v2', 'Explicitly allow DRAFT schemaVersion 2.0.0 manifests when verifying an archive', false)
+    .option('--cwd <dir>', 'Working directory for resolving relative paths')
+    .action(
+      async (opts: {
+        plan: string;
+        archive?: string;
+        planOnly?: boolean;
+        allowDraftV2?: boolean;
+        cwd?: string;
+      }) => {
+        await runAction(() =>
+          applyPlanCommand(opts.plan, opts.archive, {
+            planOnly: Boolean(opts.planOnly),
+            allowDraftV2: Boolean(opts.allowDraftV2),
+            cwd: opts.cwd,
+          })
+        );
+      }
+    );
 
   return program;
 }

@@ -18,6 +18,34 @@ export interface Env {
   EVENTS_QUEUE?: Queue;
   INSTANCE_TYPE?: string;
   ALLOWED_ORIGINS?: string;
+  PUBLIC_ALLOWED_ORIGINS?: string;
+  ALLOWED_LOCAL_DEV_ORIGINS?: string;
+  // Instance Runtime Identity & Domain Mode (provider-neutral, non-secret)
+  CORE_ADMIN_ORIGIN?: string;
+  CORE_API_ORIGIN?: string;
+  CORE_DOMAIN_MODE?: string; // 'free_domain' | 'custom_domain'
+  CORE_DOMAIN_READINESS?: string; // 'verified' | 'pending' | 'failed'
+  CORE_TRANSPORT_PROFILE?: string; // 'custom_domain' | 'basic_t2'
+  // Observed Build / Release Metadata (distinct API vs Dashboard release identity)
+  CORE_RELEASE_VERSION?: string;
+  CORE_API_VERSION?: string;
+  CORE_API_RELEASE_DIGEST?: string;
+  CORE_DASHBOARD_VERSION?: string;
+  CORE_DASHBOARD_RELEASE_DIGEST?: string;
+  CORE_SDK_COMPAT_VERSION?: string;
+  CORE_OVERLAY_CONFIG_VERSION?: string;
+  CORE_OVERLAY_DIGEST?: string;
+  // Authenticated Control Plane Distribution & Release Verification (read-only discovery)
+  PLATFORM_CONTROL_PLANE_URL?: string;
+  PLATFORM_RELEASE_READ_TOKEN?: string;
+  RELEASE_PUBLISHER_JWKS_JSON?: string;
+  ADAPTER_SIGNING_JWKS_JSON?: string;
+  // Provider-neutral Executor Boundary (disabled fail-closed by default; zero CF creds in Core)
+  EXECUTOR_DISPATCH_ENABLED?: string;
+  EXECUTOR_DISPATCH_URL?: string;
+  EXECUTOR_DISPATCH_TOKEN?: string;
+  EXECUTOR_CLAIM_TOKEN_HASH?: string;
+  EXECUTOR_ISSUER?: string;
   // Foundation Gateway & Transport (WP-P2-02A)
   CORE_INSTANCE_ID?: string;
   CORE_ISSUER?: string;

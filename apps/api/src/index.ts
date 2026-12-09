@@ -3,60 +3,96 @@ import { cors } from 'hono/cors'
 import { authMiddleware } from './middlewares/auth'
 import { checkPermission } from './middlewares/rbac'
 
-type Bindings = {
-  DB: D1Database
-  JWT_SECRET: string
-  STORAGE: R2Bucket
-  CRM_API?: Fetcher
-  ALLOWED_ORIGINS?: string
-  CORE_INSTANCE_ID?: string
-  CORE_ISSUER?: string
-  CORE_SIGNING_PRIVATE_KEY_JWK?: string
-  CORE_SIGNING_KEY_ID?: string
-  GATEWAY_ALLOWED_ZONE_SUFFIX?: string
-  GATEWAY_REQUEST_TIMEOUT_MS?: string
-  PRIVATE_STORAGE?: R2Bucket
-  RELEASE_PUBLISHER_JWKS_JSON?: string
+import { Env } from './bindings'
+
+function parseExactOriginList(raw: string | undefined, opts: { localhostOnly?: boolean } = {}): Set<string> {
+  const result = new Set<string>()
+  if (!raw || typeof raw !== 'string') return result
+  for (const entry of raw.split(',')) {
+    const trimmed = entry.trim()
+    if (!trimmed || trimmed.includes('*')) continue
+    try {
+      const parsed = new URL(trimmed)
+      if (parsed.username || parsed.password || parsed.search || parsed.hash) continue
+      if (parsed.pathname !== '/' && parsed.pathname !== '') continue
+      const isLocalhost = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1'
+      if (opts.localhostOnly) {
+        if (isLocalhost && (parsed.protocol === 'http:' || parsed.protocol === 'https:')) {
+          result.add(parsed.origin)
+        }
+        continue
+      }
+      if (parsed.protocol === 'https:' || (parsed.protocol === 'http:' && isLocalhost)) {
+        result.add(parsed.origin)
+      }
+    } catch {
+      // Ignore malformed origin entry fail-closed
+    }
+  }
+  return result
 }
 
-const DEFAULT_ALLOWED_ORIGINS = [
-  'https://admin.webbios.dev',
-  'https://webbios.dev',
-  'https://docs.webbios.dev',
-  'https://wiki.webbios.dev',
-]
+export interface ResolveOriginOptions {
+  pathname?: string
+  publicAllowedOrigins?: string
+  allowedLocalDevOrigins?: string
+  adminOrigin?: string
+}
 
-export function resolveAllowedOrigin(origin: string | undefined, configuredOrigins?: string): string {
-  if (!origin) return ''
-  const allowlist = configuredOrigins
-    ? configuredOrigins.split(',').map((o) => o.trim()).filter(Boolean)
-    : DEFAULT_ALLOWED_ORIGINS
+/**
+ * Strict fail-closed CORS origin allowlist resolver (R2-IR-01).
+ * - Zero hardcoded developer-domain fallback when ALLOWED_ORIGINS is omitted.
+ * - Zero implicit localhost acceptance when ALLOWED_LOCAL_DEV_ORIGINS is omitted.
+ * - Scopes PUBLIC_ALLOWED_ORIGINS strictly to `/v1/public` storefront/public routes.
+ */
+export function resolveAllowedOrigin(
+  origin: string | undefined,
+  configuredOrigins?: string,
+  options: ResolveOriginOptions = {}
+): string {
+  if (!origin || typeof origin !== 'string') return ''
+  const trimmed = origin.trim()
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return ''
 
-  if (allowlist.includes(origin)) {
-    return origin
-  }
-
+  let normalizedOrigin: string
   try {
-    const parsed = new URL(origin)
-    if (
-      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
-      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
-    ) {
-      return origin
-    }
+    const parsed = new URL(trimmed)
+    if (parsed.username || parsed.password) return ''
+    if (parsed.origin !== trimmed) return ''
+    normalizedOrigin = parsed.origin
   } catch {
     return ''
   }
 
-  return ''
+  const allowed = parseExactOriginList(configuredOrigins)
+  for (const o of parseExactOriginList(options.adminOrigin)) {
+    allowed.add(o)
+  }
+  for (const o of parseExactOriginList(options.allowedLocalDevOrigins, { localhostOnly: true })) {
+    allowed.add(o)
+  }
+  const pathname = options.pathname || ''
+  if (pathname === '/v1/public' || pathname.startsWith('/v1/public/')) {
+    for (const o of parseExactOriginList(options.publicAllowedOrigins)) {
+      allowed.add(o)
+    }
+  }
+
+  return allowed.has(normalizedOrigin) ? normalizedOrigin : ''
 }
 
-const app = new Hono<{ Bindings: Bindings }>()
+const app = new Hono<{ Bindings: Env }>()
 
 app.use(
   '*',
   cors({
-    origin: (origin, c) => resolveAllowedOrigin(origin, c.env?.ALLOWED_ORIGINS),
+    origin: (origin, c) =>
+      resolveAllowedOrigin(origin, c.env?.ALLOWED_ORIGINS, {
+        pathname: new URL(c.req.url).pathname,
+        publicAllowedOrigins: c.env?.PUBLIC_ALLOWED_ORIGINS,
+        allowedLocalDevOrigins: c.env?.ALLOWED_LOCAL_DEV_ORIGINS,
+        adminOrigin: c.env?.CORE_ADMIN_ORIGIN,
+      }),
     allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     allowHeaders: ['Content-Type', 'Authorization', 'X-Correlation-Id', 'Idempotency-Key'],
     credentials: true,
@@ -65,12 +101,24 @@ app.use(
 )
 
 app.get('/', (c) => {
-  return c.json({
-    name: 'WebbiOS Core API',
-    version: '2.0.0',
-    architecture: '4-Layer',
-    status: 'online'
-  })
+  const coreVersion = (c.env?.CORE_RELEASE_VERSION || '').trim() || null
+  const apiVersion = (c.env?.CORE_API_VERSION || '').trim() || null
+  const observed = coreVersion || apiVersion
+  return c.json(
+    {
+      name: 'WebbiOS Core API',
+      version: observed ?? 'unverified-local',
+      apiVersion,
+      versionObserved: observed !== null,
+      architecture: '4-Layer',
+      status: 'online',
+    },
+    200,
+    {
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    }
+  )
 })
 
 // Runtime bootstrap endpoints are permanently disabled (fail-closed)
@@ -134,38 +182,39 @@ app.route('/v1/admin/ai', aiApp)
 app.route('/v1/admin/chatbot', chatbotApp)
 app.route('/v1/admin/themes', themesApp)
 
-// Gateway: Forward CRM requests to CRM Worker via Service Binding (authenticated + RBAC)
+// Legacy Containment: auth + RBAC-gated optional CRM Service Binding proxy (returns 404 when unbound;
+// new deployments bind zero static app service bindings and route through Generic App Gateway /v1/apps/:slug/*).
 app.all('/v1/admin/crm/*', authMiddleware, checkPermission('apps:view'), async (c) => {
-  const url = new URL(c.req.url);
-  const crmPath = url.pathname.replace('/v1/admin/crm', '') || '/';
-  const crmApi = c.env.CRM_API;
+  const url = new URL(c.req.url)
+  const crmPath = url.pathname.replace('/v1/admin/crm', '') || '/'
+  const crmApi = c.env.CRM_API
 
   if (crmApi) {
     try {
-      const targetUrl = new URL(crmPath + url.search, 'https://wb-api-crm.internal');
+      const targetUrl = new URL(crmPath + url.search, 'https://wb-api-crm.internal')
       const res = await crmApi.fetch(targetUrl.toString(), {
         method: c.req.method,
         headers: c.req.raw.headers,
         body: c.req.method !== 'GET' && c.req.method !== 'HEAD' ? c.req.raw.body : undefined,
-      });
+      })
 
       return new Response(res.body, {
         status: res.status,
         headers: res.headers,
-      });
-    } catch (err: any) {
-      console.warn('CRM Service binding error:', err);
-      return c.json({ success: false, error: 'CRM App Service Binding unavailable' }, 503);
+      })
+    } catch (err: unknown) {
+      console.warn('CRM Service binding error:', err)
+      return c.json({ success: false, error: 'CRM App Service Binding unavailable' }, 503)
     }
   }
 
-  return c.json({ success: false, error: 'CRM App Service Binding not bound' }, 404);
-});
+  return c.json({ success: false, error: 'CRM App Service Binding not bound' }, 404)
+})
 
 import { ragSyncHandler } from './cron/rag-sync';
 
 export default {
-  async fetch(request: Request, env: Bindings, ctx: ExecutionContext) {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext) {
     const url = new URL(request.url);
     
     // Route to API only if hostname starts with api. or path starts with /v1/ (runtime bootstrap routes are disabled)
@@ -177,10 +226,10 @@ export default {
     // They are served directly from Cloudflare Pages.
     return new Response('Not Found', { status: 404 });
   },
-  async scheduled(event: ScheduledEvent, env: Bindings, ctx: ExecutionContext) {
+  async scheduled(event: ScheduledEvent, env: Env, ctx: ExecutionContext) {
     await ragSyncHandler(env as any, ctx);
   },
-  async queue(batch: MessageBatch<any>, env: Bindings, ctx: ExecutionContext) {
+  async queue(batch: MessageBatch<any>, env: Env, ctx: ExecutionContext) {
     for (const message of batch.messages) {
       const eventData = message.body;
       console.log(`[Queue Consumer] Processing event: ${eventData?.event} (ID: ${eventData?.id})`, eventData);

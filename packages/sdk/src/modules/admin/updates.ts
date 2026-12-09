@@ -86,4 +86,53 @@ export class AdminUpdatesClient {
 
     return this.client.post('/updates/install', body);
   }
+
+  /** Fetch authoritative observed Core runtime status and version metadata. */
+  async getStatus() {
+    return this.client.get('/updates/status');
+  }
+
+  /** Run read-only release discovery for `dev` or `preview` channel (no automatic install). */
+  async checkUpdates(channel: 'dev' | 'preview' = 'preview') {
+    if (channel !== 'dev' && channel !== 'preview') {
+      throw new Error('Channel must be "dev" or "preview"');
+    }
+    return this.client.get(`/updates/check?channel=${encodeURIComponent(channel)}`);
+  }
+
+  /** Create an immutable signed Core update plan (`planned` state). */
+  async createPlan(payload: {
+    signedDescriptorJwt: string;
+    coreApiVersion?: string;
+    coreApiReleaseDigest?: string;
+    coreDashboardVersion?: string;
+    coreDashboardReleaseDigest?: string;
+    expectedOverlayConfigVersion?: number;
+    expiresInSeconds?: number;
+  }) {
+    return this.client.post('/updates/plans', payload);
+  }
+
+  /** Approve a planned Core update operation (human session JWT required). */
+  async approvePlan(opId: string, body: { expectedPlanHash?: string; approvalTtlSeconds?: number } = {}) {
+    return this.client.post(`/updates/plans/${encodeURIComponent(opId)}/approve`, body);
+  }
+
+  /** List instance lifecycle operations from the operation journal. */
+  async listOperations() {
+    return this.client.get('/updates/operations');
+  }
+
+  /** Read a single lifecycle operation status record by ID. */
+  async getOperation(opId: string) {
+    return this.client.get(`/updates/operations/${encodeURIComponent(opId)}`);
+  }
+
+  /** Explicitly reconcile an operation stuck in `recovery_required` (human session JWT required). */
+  async reconcileOperation(opId: string, resolutionNote: string, resetAppToDisabled = false) {
+    return this.client.post(`/updates/operations/${encodeURIComponent(opId)}/reconcile`, {
+      resolutionNote,
+      resetAppToDisabled,
+    });
+  }
 }

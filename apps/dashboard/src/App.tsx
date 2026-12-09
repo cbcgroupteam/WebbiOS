@@ -1,4 +1,4 @@
-import { useState, useEffect, createContext, useContext } from 'react';
+import { useState, useEffect, useRef, createContext, useContext } from 'react';
 import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import Login from './pages/Login';
 import ForgotPassword from './pages/ForgotPassword';
@@ -16,8 +16,8 @@ interface AuthContextType {
   token: string | null;
   user: any | null;
   permissions: string[];
-  login: (token: string, refreshToken: string, rememberMe: boolean) => void;
-  logout: () => void;
+  login: (token: string, refreshToken: string, rememberMe: boolean) => Promise<boolean>;
+  logout: (options?: { skipServerRevoke?: boolean }) => Promise<void>;
   refreshUser: () => Promise<void>;
 }
 
@@ -26,8 +26,8 @@ const AuthContext = createContext<AuthContextType>({
   token: null,
   user: null,
   permissions: [],
-  login: () => {},
-  logout: () => {},
+  login: async () => false,
+  logout: async () => {},
   refreshUser: async () => {}
 });
 
@@ -175,6 +175,7 @@ function App() {
   const [permissions, setPermissions] = useState<string[]>([]);
   const [isInitializing, setIsInitializing] = useState(true);
   const [publicSettings, setPublicSettings] = useState<any>({});
+  const logoutInFlightRef = useRef(false);
 
   // Initialize SDK with tokens and setup auto-refresh listener
   useEffect(() => {
@@ -197,7 +198,7 @@ function App() {
   const fetchPublicSettings = async () => {
     try {
       const publicEndpoint = resolveApiUrl().replace('/v1/admin', '/v1/public/settings');
-      const res = await fetch(publicEndpoint);
+      const res = await fetch(publicEndpoint, { credentials: 'omit', redirect: 'manual', cache: 'no-store' });
       if (res.ok) {
         const json = await res.json();
         if (json.data) {
@@ -253,7 +254,9 @@ function App() {
   }, []);
 
   useEffect(() => {
-    const handleForceLogout = () => logout();
+    const handleForceLogout = () => {
+      void logout({ skipServerRevoke: true });
+    };
     window.addEventListener('auth:logout', handleForceLogout);
     
     // Configure WebbiSDK to trigger this event on 401
@@ -264,16 +267,33 @@ function App() {
     };
   }, []);
 
-  const fetchUserInfo = async (t: string) => {
+  const clearLocalAuthState = () => {
+    removeToken('webbios_token');
+    removeToken('webbios_refresh_token');
+    setTokenState(null);
+    setRefreshTokenState(null);
+    setUser(null);
+    setPermissions([]);
+    setIsAuthenticated(false);
+    webbios.setToken('');
+    webbios.setRefreshToken('');
+  };
+
+  const fetchUserInfo = async (t: string): Promise<boolean> => {
     try {
       webbios.setToken(t);
       const res = await webbios.auth.me();
-      
+      if (!res || !res.user) {
+        clearLocalAuthState();
+        return false;
+      }
       setUser(res.user);
       setPermissions(res.permissions || []);
+      return true;
     } catch (err) {
       console.error('Failed to fetch user info', err);
-      logout();
+      clearLocalAuthState();
+      return false;
     } finally {
       setIsInitializing(false);
     }
@@ -283,25 +303,36 @@ function App() {
     if (token) await fetchUserInfo(token);
   };
 
-  const login = (newToken: string, newRefreshToken: string, rememberMe: boolean) => {
+  const login = async (newToken: string, newRefreshToken: string, rememberMe: boolean): Promise<boolean> => {
     setToken('webbios_token', newToken, rememberMe);
     setToken('webbios_refresh_token', newRefreshToken, rememberMe);
     setTokenState(newToken);
     setRefreshTokenState(newRefreshToken);
-    setIsAuthenticated(true);
     webbios.setToken(newToken);
     webbios.setRefreshToken(newRefreshToken);
-    fetchUserInfo(newToken);
+    const hydrated = await fetchUserInfo(newToken);
+    if (hydrated) {
+      setIsAuthenticated(true);
+      return true;
+    }
+    return false;
   };
 
-  const logout = () => {
-    removeToken('webbios_token');
-    removeToken('webbios_refresh_token');
-    setTokenState(null);
-    setRefreshTokenState(null);
-    setUser(null);
-    setPermissions([]);
-    setIsAuthenticated(false);
+  const logout = async (options: { skipServerRevoke?: boolean } = {}): Promise<void> => {
+    if (logoutInFlightRef.current) return;
+    logoutInFlightRef.current = true;
+    try {
+      const currentToken = getToken('webbios_token');
+      if (!options.skipServerRevoke && currentToken) {
+        webbios.setToken(currentToken);
+        await webbios.auth.logout().catch(() => {
+          // Proceed with clearing client state even if session already expired server-side
+        });
+      }
+    } finally {
+      clearLocalAuthState();
+      logoutInFlightRef.current = false;
+    }
   };
 
   if (isInitializing) {

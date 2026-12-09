@@ -4,9 +4,15 @@
 export interface WebbiSDKOptions {
   /**
    * The base URL for the WebbiOS API.
-   * Defaults to 'http://127.0.0.1:8787/v1/admin' in development.
+   * Defaults to 'http://127.0.0.1:8787/v1/admin' strictly in Node or localhost development when omitted.
+   * Outside localhost browsers (or when `requireExplicitEndpoint` is true), an explicit endpoint is required.
    */
   endpoint?: string;
+  /**
+   * Fail closed when `endpoint` is omitted or blank (recommended for production browser apps
+   * bootstrapped from verified instance runtime configuration).
+   */
+  requireExplicitEndpoint?: boolean;
   /**
    * Optional initial authentication token (JWT).
    */
@@ -394,7 +400,26 @@ export class ApiClient {
    * @param options - Initialization configuration.
    */
   constructor(options: WebbiSDKOptions = {}) {
-    this.endpoint = options.endpoint || 'http://127.0.0.1:8787/v1/admin';
+    const rawEndpoint = options.endpoint;
+    const trimmedEndpoint = typeof rawEndpoint === 'string' ? rawEndpoint.trim() : '';
+    if (rawEndpoint !== undefined && !trimmedEndpoint) {
+      throw new Error('WebbiSDK endpoint must be a non-empty URL');
+    }
+    if (!trimmedEndpoint) {
+      const browserHost =
+        typeof globalThis !== 'undefined' &&
+        typeof (globalThis as { window?: { location?: { hostname?: string } } }).window?.location?.hostname === 'string'
+          ? (globalThis as { window: { location: { hostname: string } } }).window.location.hostname
+          : null;
+      const isNonLocalBrowser =
+        browserHost !== null && browserHost !== '' && browserHost !== 'localhost' && browserHost !== '127.0.0.1';
+      if (options.requireExplicitEndpoint || isNonLocalBrowser) {
+        throw new Error('WebbiSDK requires an explicit trusted runtime endpoint URL');
+      }
+      this.endpoint = 'http://127.0.0.1:8787/v1/admin';
+    } else {
+      this.endpoint = trimmedEndpoint;
+    }
     this.token = options.token;
     this.refreshTimeoutMs = normalizePositiveTimeoutMs(
       options.refreshTimeoutMs,
