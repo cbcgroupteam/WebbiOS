@@ -154,11 +154,13 @@ import themesApp from './routes/admin/themes'
 
 import gatewayApp from './routes/gateway'
 import brokerApp from './routes/broker'
+import executorApp from './routes/executor'
 import publicApp from './routes/public'
 
-// Mount Generic App Gateway, Core JWKS & Core Broker BEFORE public catch-all (/:folder/:file)
+// Mount Generic App Gateway, Core JWKS, Core Broker & Executor Boundary BEFORE public catch-all (/:folder/:file)
 app.route('/', gatewayApp)
 app.route('/', brokerApp)
+app.route('/v1/executor', executorApp)
 app.route('/v1/public', publicApp)
 app.route('/v1/admin/auth', authApp)
 app.route('/v1/admin/dashboard', dashboardApp)

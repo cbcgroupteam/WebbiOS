@@ -1,11 +1,12 @@
 import { Hono } from 'hono'
 import { sign } from 'hono/jwt'
 import { getDb } from '../../db'
-import { wbUsers, wbSessions, wbRoles, wbRolePermissions, wbPermissions } from '@webbios/db/src/schema'
+import { wbUsers, wbSessions, wbRoles, wbRolePermissions, wbUserPermissions, wbPermissions } from '@webbios/db/src/schema'
 import { eq, lt } from 'drizzle-orm'
 import { verifyPassword, generateToken } from '../../utils/crypto'
 import { ulid } from 'ulid'
 import { authMiddleware } from '../../middlewares/auth'
+import { createBodyLimitMiddleware } from '../../middlewares/body-limit'
 
 type Bindings = {
   DB: D1Database
@@ -369,23 +370,31 @@ authApp.get('/me', authMiddleware, async (c) => {
 
   const user = userRecords[0]
   if (!user) {
-    return c.json({ error: 'User not found' }, 404)
+    return c.json({ error: 'User not found' }, 404, NO_STORE_AUTH_HEADERS)
   }
 
-  // Get permissions
+  // Get permissions (include both role permissions and direct user overrides, matching RBAC middleware)
   let permSlugs: string[] = []
   
   if (user.roleSlug === 'owner') {
     const allPerms = await db.select({ slug: wbPermissions.slug }).from(wbPermissions)
     permSlugs = allPerms.map(p => p.slug)
   } else {
-    const userPerms = await db.select({ slug: wbPermissions.slug })
+    const rolePerms = await db.select({ slug: wbPermissions.slug })
       .from(wbUsers)
       .innerJoin(wbRolePermissions, eq(wbUsers.roleId, wbRolePermissions.roleId))
       .innerJoin(wbPermissions, eq(wbRolePermissions.permissionId, wbPermissions.id))
       .where(eq(wbUsers.id, user.id))
-    
-    permSlugs = userPerms.map(p => p.slug)
+
+    const directPerms = await db.select({ slug: wbPermissions.slug })
+      .from(wbUserPermissions)
+      .innerJoin(wbPermissions, eq(wbUserPermissions.permissionId, wbPermissions.id))
+      .where(eq(wbUserPermissions.userId, user.id))
+
+    const merged = new Set<string>()
+    for (const p of rolePerms) merged.add(p.slug)
+    for (const p of directPerms) merged.add(p.slug)
+    permSlugs = Array.from(merged)
   }
 
   return c.json({
@@ -399,33 +408,62 @@ authApp.get('/me', authMiddleware, async (c) => {
       roleName: user.roleName
     },
     permissions: permSlugs
-  })
+  }, 200, NO_STORE_AUTH_HEADERS)
 })
 
-authApp.post('/update-profile', authMiddleware, async (c) => {
-  try {
-    const userPayload = c.get('user')
-    const body = await c.req.json()
-    const { firstName, lastName, avatarUrl } = body
-    
-    if (!firstName || !lastName) {
-      return c.json({ error: 'First name and last name are required' }, 400)
-    }
+authApp.post(
+  '/update-profile',
+  authMiddleware,
+  createBodyLimitMiddleware({ maxBytes: 8 * 1024, mode: 'json', maxJsonDepth: 3, requireNonEmptyJson: true }),
+  async (c) => {
+    try {
+      const userPayload = c.get('user')
+      const body = await c.req.json()
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return c.json({ success: false, error: 'Invalid profile payload' }, 400, NO_STORE_AUTH_HEADERS)
+      }
+      const firstName = typeof body.firstName === 'string' ? body.firstName.trim() : ''
+      const lastName = typeof body.lastName === 'string' ? body.lastName.trim() : ''
+      const avatarUrl = body.avatarUrl
 
-    const db = getDb(c.env.DB)
-    
-    const updateData: any = { firstName, lastName }
-    if (avatarUrl !== undefined) {
-      updateData.avatarUrl = avatarUrl
+      if (!firstName || !lastName || firstName.length > 100 || lastName.length > 100) {
+        return c.json({ success: false, error: 'First name and last name are required (max 100 chars)' }, 400, NO_STORE_AUTH_HEADERS)
+      }
+
+      const updateData: { firstName: string; lastName: string; avatarUrl?: string | null } = { firstName, lastName }
+      if (avatarUrl !== undefined) {
+        if (avatarUrl === null || avatarUrl === '') {
+          updateData.avatarUrl = null
+        } else if (typeof avatarUrl === 'string' && avatarUrl.trim().length <= 512) {
+          const trimmedAvatar = avatarUrl.trim()
+          const safeRelative = trimmedAvatar.startsWith('/') && !trimmedAvatar.startsWith('//') && !trimmedAvatar.includes('..')
+          let safeHttps = false
+          if (!safeRelative) {
+            try {
+              const parsed = new URL(trimmedAvatar)
+              safeHttps = parsed.protocol === 'https:' && !parsed.username && !parsed.password
+            } catch {
+              safeHttps = false
+            }
+          }
+          if (!safeRelative && !safeHttps) {
+            return c.json({ success: false, error: 'Invalid avatarUrl format' }, 400, NO_STORE_AUTH_HEADERS)
+          }
+          updateData.avatarUrl = trimmedAvatar
+        } else {
+          return c.json({ success: false, error: 'Invalid avatarUrl value' }, 400, NO_STORE_AUTH_HEADERS)
+        }
+      }
+
+      const db = getDb(c.env.DB)
+      await db.update(wbUsers).set(updateData).where(eq(wbUsers.id, userPayload.sub))
+
+      return c.json({ success: true, message: 'Profile updated successfully' }, 200, NO_STORE_AUTH_HEADERS)
+    } catch {
+      return c.json({ success: false, error: 'Failed to update profile' }, 500, NO_STORE_AUTH_HEADERS)
     }
-    
-    await db.update(wbUsers).set(updateData).where(eq(wbUsers.id, userPayload.sub))
-    
-    return c.json({ success: true, message: 'Profile updated successfully' })
-  } catch (err: any) {
-    return c.json({ success: false, error: err.message }, 500)
   }
-})
+)
 
 authApp.post('/change-password', authMiddleware, async (c) => {
   try {

@@ -1,7 +1,7 @@
 import { Hono } from 'hono'
 import { Env } from '../../bindings'
 import { getDb } from '../../db'
-import { wbLanguages, wbPermissions, wbRolePermissions, wbSettings, wbUsers } from '@webbios/db/src/schema'
+import { wbLanguages, wbPermissions, wbRolePermissions, wbUserPermissions, wbSettings, wbUsers } from '@webbios/db/src/schema'
 import { eq } from 'drizzle-orm'
 import { authMiddleware } from '../../middlewares/auth'
 import { checkPermission } from '../../middlewares/rbac'
@@ -53,14 +53,20 @@ async function resolveCallerPermissions(
   }
 
   const db = getDb(c.env.DB)
-  const rows = await db
+  const roleRows = await db
     .select({ slug: wbPermissions.slug })
     .from(wbUsers)
     .innerJoin(wbRolePermissions, eq(wbUsers.roleId, wbRolePermissions.roleId))
     .innerJoin(wbPermissions, eq(wbRolePermissions.permissionId, wbPermissions.id))
     .where(eq(wbUsers.id, principal.sub))
 
-  const permSet = new Set(rows.map((r) => r.slug))
+  const directRows = await db
+    .select({ slug: wbPermissions.slug })
+    .from(wbUserPermissions)
+    .innerJoin(wbPermissions, eq(wbUserPermissions.permissionId, wbPermissions.id))
+    .where(eq(wbUserPermissions.userId, principal.sub))
+
+  const permSet = new Set([...roleRows.map((r) => r.slug), ...directRows.map((r) => r.slug)])
   return {
     canViewDomains: permSet.has('settings:view') || permSet.has('settings:edit'),
     canManageDomains: isHumanJwt && permSet.has('settings:edit'),

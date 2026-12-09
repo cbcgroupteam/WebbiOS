@@ -13,7 +13,11 @@ import {
 import {
   DEFAULT_CORE_RELEASE_SLUG,
   OperationJournalRow,
+  RestoreObservedCoreEvidence,
+  StoppedExecutorEvidence,
   approveOperationPlan,
+  authenticateExecutorRequest,
+  canonicalJsonSerialize,
   captureInstalledAppsSnapshot,
   claimOperationPlan,
   commitOperationReceipt,
@@ -32,7 +36,7 @@ import {
   resolveNormalizedHttpsBaseUrl,
   sanitizeOperationForAdmin,
 } from '../../foundation/registry-repo';
-import { generateToken, timingSafeEqualStrings } from '../../utils/crypto';
+import { generateToken } from '../../utils/crypto';
 
 const MAX_INSTALL_BODY_BYTES = 8 * 1024; // 8 KiB
 const MAX_UPGRADE_DB_BODY_BYTES = 4 * 1024; // 4 KiB
@@ -53,7 +57,7 @@ const FORBIDDEN_CALLER_COMPONENT_FIELDS = new Set([
   'expectedOverlayConfigVersion',
 ]);
 const ALLOWED_APPROVE_FIELDS = new Set(['expectedPlanHash', 'approvalTtlSeconds']);
-const ALLOWED_CLAIM_FIELDS = new Set(['expectedPlanHash', 'claimId', 'claimedBy', 'claimNonce']);
+const ALLOWED_CLAIM_FIELDS = new Set(['expectedPlanHash', 'claimId', 'claimedBy', 'claimNonce', 'leaseTtlSeconds']);
 const ALLOWED_VERIFY_FIELDS = new Set(['claimId', 'planHash']);
 const ALLOWED_RECEIPT_FIELDS = new Set(['receiptJwt']);
 const ALLOWED_FENCE_RECOVERY_FIELDS = new Set([
@@ -62,7 +66,13 @@ const ALLOWED_FENCE_RECOVERY_FIELDS = new Set([
   'resolutionNote',
   'confirmPhysicalAmbiguity',
 ]);
-const ALLOWED_RECONCILE_FIELDS = new Set(['resolutionNote', 'resetAppToDisabled', 'confirmExternalExecutorStopped']);
+const ALLOWED_RECONCILE_FIELDS = new Set([
+  'resolutionNote',
+  'resetAppToDisabled',
+  'confirmExternalExecutorStopped',
+  'stoppedExecutorEvidence',
+  'restoreObservedCore',
+]);
 
 const SAFE_IDENTIFIER_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/;
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
@@ -124,34 +134,23 @@ function getInstanceIdentity(env: Env): { instanceId: string; lockKey: string } 
  */
 async function authenticateExecutorCaller(
   env: Env,
-  authHeader: string | undefined
-): Promise<{ ok: true } | { ok: false; status: 401 | 503; code: string; error: string }> {
-  const expectedHash = (env.EXECUTOR_CLAIM_TOKEN_HASH || '').trim().toLowerCase();
-  if (!SHA256_HEX_RE.test(expectedHash)) {
-    return {
-      ok: false,
-      status: 503,
-      code: 'EXECUTOR_BOUNDARY_UNCONFIGURED',
-      error: 'Executor boundary authentication hash is not configured.',
-    };
-  }
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    return { ok: false, status: 401, code: 'UNAUTHORIZED', error: 'Missing executor bearer token' };
-  }
-  const token = authHeader.slice(7).trim();
-  if (!token || token.startsWith('wb_sk_')) {
-    return { ok: false, status: 401, code: 'UNAUTHORIZED', error: 'Invalid executor credential' };
-  }
-  const actualHash = await sha256HexString(token);
-  if (!timingSafeEqualStrings(actualHash, expectedHash)) {
-    return { ok: false, status: 401, code: 'UNAUTHORIZED', error: 'Executor token mismatch' };
-  }
-  return { ok: true };
+  authHeader: string | undefined,
+  assertionHeader?: string | undefined,
+  method?: string,
+  pathname?: string
+): Promise<{ ok: true; authMode: 'es256_assertion' | 'bearer_hash'; principal: string } | { ok: false; status: 401 | 503; code: string; error: string }> {
+  return authenticateExecutorRequest({
+    env,
+    authHeader,
+    assertionHeader,
+    method,
+    pathname,
+  });
 }
 
 async function readObservedCoreSchemaVersion(
   db: D1Database
-): Promise<{ schemaVersion: string | null; appliedCount: number; schemaObserved: boolean }> {
+): Promise<{ schemaVersion: string | null; appliedCount: number; schemaObserved: boolean; schemaReadError?: boolean }> {
   try {
     const tableRow = (await db
       .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'd1_migrations' LIMIT 1`)
@@ -182,10 +181,10 @@ async function readObservedCoreSchemaVersion(
         schemaObserved: true,
       };
     }
+    return { schemaVersion: null, appliedCount: 0, schemaObserved: false };
   } catch {
-    // Fall through honestly
+    return { schemaVersion: null, appliedCount: 0, schemaObserved: false, schemaReadError: true };
   }
-  return { schemaVersion: null, appliedCount: 0, schemaObserved: false };
 }
 
 async function evaluateInstalledAppsCoreCompatibility(
@@ -210,6 +209,14 @@ async function evaluateInstalledAppsCoreCompatibility(
 }
 
 const app = new Hono<{ Bindings: Env }>();
+
+app.onError((_err, _c) => {
+  return jsonResponse(500, {
+    success: false,
+    error_code: 'ADMIN_UPDATES_INTERNAL_ERROR',
+    error: 'Internal error processing system update request.',
+  });
+});
 
 /**
  * Authoritative observed Core runtime status (RPL-01, RPL-04, R2-IR-01).
@@ -464,6 +471,13 @@ app.post(
     }
 
     const observed = await getObservedCoreState(c.env.DB, c.env);
+    if (observed.versionState === 'db_error' || observed.versionState === 'corrupt_state') {
+      return jsonResponse(503, {
+        success: false,
+        error_code: observed.errorCode || 'OBSERVED_CORE_STATE_UNVERIFIABLE',
+        error: 'Cannot plan Core update while persisted Core runtime state is unreadable or corrupt.',
+      });
+    }
     const currentVersion = observed.coreReleaseVersion || observed.apiVersion;
     if (
       observed.versionState !== 'aligned' ||
@@ -532,7 +546,7 @@ app.post(
       manifestJson: null,
       routesAllowlistJson: null,
       dependenciesJson: null,
-      assetIntegrityJson: JSON.stringify(descriptor.assetIntegrityManifest),
+      assetIntegrityJson: canonicalJsonSerialize(descriptor.assetIntegrityManifest),
       descriptorJwt,
       targetOriginHost: null,
       resourceRefs: [],
@@ -621,13 +635,14 @@ app.post(
       opId: c.req.param('opId'),
       expectedInstanceId: identity.instanceId,
       expectedPlanHash,
+      expectedArtifactType: 'core',
       approvedBySub: actor.sub,
       approvedBySid: actor.sid,
       approvalNonce: generateToken(16),
       approvalTtlSeconds,
     });
     if (!appRes.ok) {
-      const err = appRes as { ok: false; status: 400 | 404 | 409 | 500; code: string; error: string };
+      const err = appRes as { ok: false; status: 400 | 403 | 404 | 409 | 500; code: string; error: string };
       return jsonResponse(err.status, { success: false, error_code: err.code, error: err.error });
     }
 
@@ -653,6 +668,48 @@ app.post(
   }
 );
 
+app.post(
+  '/plans/:opId/redispatch',
+  authMiddleware,
+  checkPermission('settings:edit'),
+  async (c) => {
+    const actor = getHumanPrincipal(c);
+    if (!actor) {
+      return jsonResponse(403, { success: false, error_code: 'HUMAN_SESSION_REQUIRED', error: 'Re-dispatching plans requires a human session JWT.' });
+    }
+    const identity = getInstanceIdentity(c.env);
+    if (!identity) {
+      return jsonResponse(503, { success: false, error_code: 'INSTANCE_UNCONFIGURED', error: 'CORE_INSTANCE_ID must be configured.' });
+    }
+    const opId = c.req.param('opId');
+    const row = (await c.env.DB.prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
+      .bind(opId)
+      .first()) as OperationJournalRow | null;
+    if (!row) return jsonResponse(404, { success: false, error_code: 'OPERATION_NOT_FOUND', error: 'Operation not found' });
+    if (row.state !== 'approved') {
+      return jsonResponse(409, { success: false, error_code: 'OPERATION_NOT_APPROVED', error: `Only approved operations can be re-dispatched (state=${row.state}).` });
+    }
+    const dispatch = await dispatchApprovedOperation({
+      enabled: c.env.EXECUTOR_DISPATCH_ENABLED === 'true',
+      dispatchUrl: c.env.EXECUTOR_DISPATCH_URL,
+      dispatchToken: c.env.EXECUTOR_DISPATCH_TOKEN,
+      instanceId: identity.instanceId,
+      opId: row.op_id,
+      planHash: row.plan_hash,
+      nowIso: new Date().toISOString(),
+    });
+    await recordOperationDispatch(c.env.DB, {
+      opId: row.op_id,
+      expectedPlanHash: row.plan_hash,
+      dispatch,
+    });
+    const refreshed = (await c.env.DB.prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
+      .bind(row.op_id)
+      .first()) as OperationJournalRow;
+    return jsonResponse(200, { success: true, data: sanitizeOperationForAdmin(refreshed), dispatch });
+  }
+);
+
 // ============================================================
 // Provider-Neutral Authenticated Executor Boundary (D-LC-04)
 // ============================================================
@@ -661,7 +718,14 @@ app.post(
   '/operations/:opId/claim',
   createBodyLimitMiddleware({ maxBytes: 4096, mode: 'json', maxJsonDepth: 3, requireNonEmptyJson: true }),
   async (c) => {
-    const auth = await authenticateExecutorCaller(c.env, c.req.header('authorization'));
+    const reqUrl = new URL(c.req.url);
+    const auth = await authenticateExecutorCaller(
+      c.env,
+      c.req.header('authorization'),
+      c.req.header('x-webbios-executor-assertion'),
+      'POST',
+      reqUrl.pathname
+    );
     if (!auth.ok) {
       const err = auth as { ok: false; status: 401 | 503; code: string; error: string };
       return jsonResponse(err.status, { success: false, error_code: err.code, error: err.error });
@@ -695,12 +759,18 @@ app.post(
       expectedInstanceId: identity.instanceId,
       expectedPlanHash: typeof body.expectedPlanHash === 'string' ? body.expectedPlanHash.trim() : '',
       claimId: typeof body.claimId === 'string' ? body.claimId.trim() : '',
-      claimedBy: typeof body.claimedBy === 'string' ? body.claimedBy.trim().slice(0, 64) : 'executor',
+      claimedBy:
+        auth.authMode === 'es256_assertion'
+          ? auth.principal
+          : typeof body.claimedBy === 'string' && body.claimedBy.trim()
+            ? body.claimedBy.trim().slice(0, 64)
+            : 'executor',
       claimNonce: typeof body.claimNonce === 'string' ? body.claimNonce.trim() : '',
       resolvePublisherKey: async (kid) => publisherKeys.get(kid) ?? null,
       coreEnv: c.env,
       customDomainReady,
       expectedInstanceBinding: resolveInstanceBindingSnapshot(c.env),
+      leaseTtlSeconds: typeof body.leaseTtlSeconds === 'number' ? body.leaseTtlSeconds : undefined,
     });
     if (!res.ok) {
       const err = res as { ok: false; status: 400 | 401 | 404 | 409 | 500 | 503; code: string; error: string };
@@ -712,6 +782,8 @@ app.post(
       plan: res.envelope.plan,
       approval: res.envelope.approval,
       approvalHash: res.envelope.approvalHash,
+      effectiveInstallationEpoch: res.effectiveInstallationEpoch,
+      leaseExpiresAt: res.leaseExpiresAt,
     });
   }
 );
@@ -720,7 +792,14 @@ app.post(
   '/operations/:opId/verifying',
   createBodyLimitMiddleware({ maxBytes: 4096, mode: 'json', maxJsonDepth: 3, requireNonEmptyJson: true }),
   async (c) => {
-    const auth = await authenticateExecutorCaller(c.env, c.req.header('authorization'));
+    const reqUrl = new URL(c.req.url);
+    const auth = await authenticateExecutorCaller(
+      c.env,
+      c.req.header('authorization'),
+      c.req.header('x-webbios-executor-assertion'),
+      'POST',
+      reqUrl.pathname
+    );
     if (!auth.ok) {
       const err = auth as { ok: false; status: 401 | 503; code: string; error: string };
       return jsonResponse(err.status, { success: false, error_code: err.code, error: err.error });
@@ -754,9 +833,16 @@ app.post(
 
 app.post(
   '/operations/:opId/receipt',
-  createBodyLimitMiddleware({ maxBytes: 32 * 1024, mode: 'json', maxJsonDepth: 4, requireNonEmptyJson: true }),
+  createBodyLimitMiddleware({ maxBytes: 48 * 1024, mode: 'json', maxJsonDepth: 5, requireNonEmptyJson: true }),
   async (c) => {
-    const auth = await authenticateExecutorCaller(c.env, c.req.header('authorization'));
+    const reqUrl = new URL(c.req.url);
+    const auth = await authenticateExecutorCaller(
+      c.env,
+      c.req.header('authorization'),
+      c.req.header('x-webbios-executor-assertion'),
+      'POST',
+      reqUrl.pathname
+    );
     if (!auth.ok) {
       const err = auth as { ok: false; status: 401 | 503; code: string; error: string };
       return jsonResponse(err.status, { success: false, error_code: err.code, error: err.error });
@@ -862,7 +948,7 @@ app.post(
   '/operations/:opId/reconcile',
   authMiddleware,
   checkPermission('settings:edit'),
-  createBodyLimitMiddleware({ maxBytes: 4096, mode: 'json', maxJsonDepth: 3, requireNonEmptyJson: true }),
+  createBodyLimitMiddleware({ maxBytes: 8192, mode: 'json', maxJsonDepth: 4, requireNonEmptyJson: true }),
   async (c) => {
     const actor = getHumanPrincipal(c);
     if (!actor) {
@@ -889,6 +975,13 @@ app.post(
       resolutionNote: typeof body.resolutionNote === 'string' ? body.resolutionNote : '',
       resetAppToDisabled: body.resetAppToDisabled === true,
       confirmExternalExecutorStopped: body.confirmExternalExecutorStopped === true,
+      stoppedExecutorEvidence: isPlainObject(body.stoppedExecutorEvidence)
+        ? (body.stoppedExecutorEvidence as unknown as StoppedExecutorEvidence)
+        : null,
+      restoreObservedCore: isPlainObject(body.restoreObservedCore)
+        ? (body.restoreObservedCore as unknown as RestoreObservedCoreEvidence)
+        : null,
+      coreEnv: c.env,
     });
     if (!res.ok) {
       const err = res as { ok: false; status: 400 | 401 | 404 | 409 | 500; code: string; error: string };

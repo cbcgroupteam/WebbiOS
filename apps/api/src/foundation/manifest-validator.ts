@@ -1103,6 +1103,8 @@ export function satisfiesSemVerRange(version: string, range: string): boolean {
   const unionGroups = trimmedRange.split('||').map((g) => g.trim());
   if (unionGroups.some((g) => !g)) return false;
 
+  let anyGroupMatched = false;
+
   for (const group of unionGroups) {
     const tokens = group.split(/\s+/).filter(Boolean);
     if (tokens.length === 0) return false;
@@ -1156,8 +1158,10 @@ export function satisfiesSemVerRange(version: string, range: string): boolean {
     if (target.prerelease.length > 0 && !groupAllowsPrerelease) {
       continue;
     }
-    if (groupMatches) return true;
+    if (groupMatches) {
+      anyGroupMatched = true;
+    }
   }
 
-  return false;
+  return anyGroupMatched;
 }

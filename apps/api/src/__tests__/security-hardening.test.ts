@@ -679,3 +679,32 @@ test('R2-B / R16 Core Update safety & anti-recreation: updates.ts removes CRM DD
   assert.equal(releaseYml.includes('PLATFORM_REGISTER_URL'), false)
   assert.equal(/\bcurl\b/.test(releaseYml), false)
 })
+
+test('WP-LC-02 Stage 1 static security guard: public Core API exposes zero private identifiers, mounts /v1/executor fail-closed, and blocks cross-type approvals', async () => {
+  const { readFileSync } = await import('node:fs')
+  const { resolve } = await import('node:path')
+
+  const execSrc = readFileSync(resolve('apps/api/src/routes/executor.ts'), 'utf8')
+  const indexSrc = readFileSync(resolve('apps/api/src/index.ts'), 'utf8')
+  const regSrc = readFileSync(resolve('apps/api/src/foundation/registry-repo.ts'), 'utf8')
+
+  assert.ok(indexSrc.includes("app.route('/v1/executor', executorApp)"))
+  assert.ok(execSrc.includes('authenticateExecutorRequest'))
+  assert.ok(execSrc.includes('validatePublicEs256Jwk'))
+  assert.ok(regSrc.includes('CROSS_OPERATION_TYPE_FORBIDDEN'))
+  assert.ok(regSrc.includes('OBSERVED_CORE_DB_READ_FAILED'))
+  assert.ok(regSrc.includes('OBSERVED_CORE_STATE_CORRUPT'))
+  assert.ok(regSrc.includes('STOPPED_EXECUTOR_EVIDENCE_REQUIRED'))
+  const genericHex32InfraId = /\b[0-9a-f]{32}\b/i
+  const genericUuidInfraId = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i
+  const genericInfraAssignment = /\b(?:account_id|zone_id|database_id|namespace_id)\s*[:=]\s*['"][0-9a-f-]{16,}['"]/i
+  const syntheticHex32Fixture = 'a1b2c3d4'.repeat(4)
+  const syntheticUuidFixture = ['00000000', '0000', '4000', '8000', '000000000001'].join('-')
+  assert.equal(genericHex32InfraId.test(syntheticHex32Fixture), true)
+  assert.equal(genericUuidInfraId.test(syntheticUuidFixture), true)
+  assert.equal(genericInfraAssignment.test(`account_id = "${syntheticHex32Fixture}"`), true)
+  const runtimePublicSources = `${execSrc}\n${indexSrc}\n${regSrc}`
+  assert.equal(genericHex32InfraId.test(runtimePublicSources), false)
+  assert.equal(genericUuidInfraId.test(runtimePublicSources), false)
+  assert.equal(genericInfraAssignment.test(runtimePublicSources), false)
+})

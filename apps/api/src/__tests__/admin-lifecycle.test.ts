@@ -9,19 +9,22 @@ import workerDefault from '../index';
 import authApp from '../routes/admin/auth';
 import appsApp from '../routes/admin/apps';
 import updatesApp from '../routes/admin/updates';
+import executorApp from '../routes/executor';
 import settingsApp from '../routes/admin/settings';
 import publicApp from '../routes/public';
 import { hashPassword, sha256Hex } from '../utils/crypto';
-import { generateEs256KeyPair } from '../foundation/delegation-jwt';
-import { signReleaseDescriptor } from '../foundation/manifest-validator';
+import { generateEs256KeyPair, signEs256CompactJwt } from '../foundation/delegation-jwt';
+import { satisfiesSemVerRange, signReleaseDescriptor } from '../foundation/manifest-validator';
 import {
   CORE_API_ARTIFACT_KEY,
   CORE_DASHBOARD_ARTIFACT_KEY,
+  EXECUTOR_ASSERTION_TYP,
   approveOperationPlan,
   claimOperationPlan,
   commitOperationReceipt,
   dispatchApprovedOperation,
   fenceInterruptedOperationToRecovery,
+  getObservedCoreState,
   reconcileOperationRecovery,
   resolveInstanceBindingSnapshot,
   signOperationReceipt,
@@ -1035,6 +1038,12 @@ test('D-LC-01/02/04, DP-04 & LC-06: full app plan -> approve -> claim -> receipt
       body: JSON.stringify({
         resolutionNote: 'Verified worker deployment stayed on version 1.0.0 cleanly.',
         resetAppToDisabled: true,
+        confirmExternalExecutorStopped: true,
+        stoppedExecutorEvidence: {
+          observedStatus: 'complete',
+          claimId: 'claim_12',
+          verifiedAt: new Date(Date.now() + 5000).toISOString(),
+        },
       }),
     }),
     env
@@ -1644,6 +1653,7 @@ test('LC-F01: mandatory expectedPlanHash on approval, stale dual-approved instal
     opId: cp2.data.opId,
     expectedInstanceId: INSTANCE_ID,
     expectedPlanHash: cp2.data.planHash,
+    expectedArtifactType: 'core',
     approvedBySub: 'u_owner',
     approvedBySid: 'sid_owner',
     approvalNonce: 'an_cp2',
@@ -1953,9 +1963,10 @@ test('LC-F02: durable single-winner receipt reservation stops concurrent conflic
     const epochInRec: any = fx.raw.prepare(`SELECT revocation_epoch FROM wb_local_installations WHERE slug = 'crm'`).get();
 
     const recBarrierDb = wrapWithReadBarrier(fx.db, 'SELECT * FROM wb_operation_journal WHERE op_id = ?1', 2);
+    const stopEv = { observedStatus: 'errored' as const, claimId: 'cl_race', verifiedAt: new Date(Date.now() + 5000).toISOString() };
     const [rec1, rec2] = await Promise.all([
-      reconcileOperationRecovery(recBarrierDb, { opId: fx.opId, expectedInstanceId: INSTANCE_ID, actorSub: 'u_owner', actorSid: 'sid_owner', resolutionNote: 'Operator A confirmed state cleanly.', resetAppToDisabled: true }),
-      reconcileOperationRecovery(recBarrierDb, { opId: fx.opId, expectedInstanceId: INSTANCE_ID, actorSub: 'u_owner_b', actorSid: 'sid_owner_b', resolutionNote: 'Operator B confirmed state cleanly.', resetAppToDisabled: true }),
+      reconcileOperationRecovery(recBarrierDb, { opId: fx.opId, expectedInstanceId: INSTANCE_ID, actorSub: 'u_owner', actorSid: 'sid_owner', resolutionNote: 'Operator A confirmed state cleanly.', resetAppToDisabled: true, confirmExternalExecutorStopped: true, stoppedExecutorEvidence: stopEv }),
+      reconcileOperationRecovery(recBarrierDb, { opId: fx.opId, expectedInstanceId: INSTANCE_ID, actorSub: 'u_owner_b', actorSid: 'sid_owner_b', resolutionNote: 'Operator B confirmed state cleanly.', resetAppToDisabled: true, confirmExternalExecutorStopped: true, stoppedExecutorEvidence: stopEv }),
     ]);
     assert.equal([rec1, rec2].filter((r) => r.ok).length, 1);
     assert.equal([rec1, rec2].filter((r) => !r.ok).length, 1);
@@ -2406,8 +2417,23 @@ test('Interrupted claim & receipt reservation fenced recovery: fences stale exec
     assert.equal(recMissingConfirm.status, 400);
     assert.equal(((await recMissingConfirm.json()) as any).error_code, 'EXTERNAL_EXECUTOR_STOP_CONFIRMATION_REQUIRED');
 
-    // Reconcile WITH explicit confirmExternalExecutorStopped: true succeeds -> compensated
-    const recOk = await updatesApp.fetch(new Request(`https://api.example.org/operations/${p.data.opId}/reconcile`, { method: 'POST', headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ resolutionNote: 'Verified external executor stopped and Cloudflare account clean.', confirmExternalExecutorStopped: true }) }), env);
+    // Reconcile WITH explicit confirmExternalExecutorStopped: true + bound stoppedExecutorEvidence succeeds -> compensated
+    const recOk = await updatesApp.fetch(
+      new Request(`https://api.example.org/operations/${p.data.opId}/reconcile`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          resolutionNote: 'Verified external executor stopped and Cloudflare account clean.',
+          confirmExternalExecutorStopped: true,
+          stoppedExecutorEvidence: {
+            observedStatus: 'errored',
+            claimId: 'cl_stuck_1',
+            verifiedAt: new Date(Date.now() + 5000).toISOString(),
+          },
+        }),
+      }),
+      env
+    );
     assert.equal(recOk.status, 200);
     assert.equal(((await recOk.json()) as any).data.state, 'compensated');
 
@@ -2725,4 +2751,527 @@ test('Server /logout honest 409 on concurrent session rotation while preserving 
   // Session A's rotated row still exists (logout B never deleted other sessions)
   const remainingRows: any = raw.prepare(`SELECT COUNT(*) AS cnt FROM wb_sessions WHERE user_id = 'u_owner'`).get();
   assert.equal(Number(remainingRows.cnt), 1);
+});
+
+test('WP-LC-02 Stage 1 (LC-R3-01 & LC-AUD-01..10): fail-closed observed_core errors, cross-type approve block, Core recovery exit, quiesce effectiveEpoch, receipt resource/migration/key/perm/menu sync & /v1/executor ES256 auth', async () => {
+  const { db, raw, env, ownerJwt, publisherKp, adapterKp, signDesc } = await setupFixture();
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  // 1. LC-R3-01: D1 query failure & corrupt JSON in wb_settings MUST fail closed (never fall back to env aligned)
+  const failingDb = {
+    prepare() {
+      return {
+        bind() {
+          return {
+            async first() {
+              throw new Error('D1_SQLITE_BUSY');
+            },
+          };
+        },
+      };
+    },
+  } as unknown as D1Database;
+  const dbErrState = await getObservedCoreState(failingDb, env);
+  assert.equal(dbErrState.versionState, 'db_error');
+  assert.equal(dbErrState.errorCode, 'OBSERVED_CORE_DB_READ_FAILED');
+  const dbErrMeta = await publicApp.fetch(new Request('https://api.example.org/instance-metadata'), { ...env, DB: failingDb });
+  assert.equal(dbErrMeta.status, 503);
+  assert.equal(((await dbErrMeta.json()) as any).error_code, 'OBSERVED_CORE_DB_READ_FAILED');
+
+  // Absent DB binding on /instance-metadata MUST fail closed 503 (no inline aligned fallback)
+  const noDbMeta = await publicApp.fetch(new Request('https://api.example.org/instance-metadata'), { ...env, DB: undefined as any });
+  assert.equal(noDbMeta.status, 503);
+  assert.equal(((await noDbMeta.json()) as any).error_code, 'INSTANCE_METADATA_DB_UNAVAILABLE');
+
+  // Corrupt JSON in wb_settings['instance.runtime.observed_core'] MUST fail closed corrupt_state (even with valid env)
+  raw.prepare(`INSERT OR REPLACE INTO wb_settings (key, value, group_name) VALUES ('instance.runtime.observed_core', '{corrupt', 'system')`).run();
+  const corruptState = await getObservedCoreState(db, env);
+  assert.equal(corruptState.versionState, 'corrupt_state');
+  const corruptMeta = await publicApp.fetch(new Request('https://api.example.org/instance-metadata'), env);
+  assert.equal(corruptMeta.status, 503);
+  assert.equal(((await corruptMeta.json()) as any).error_code, 'OBSERVED_CORE_STATE_CORRUPT');
+  // Clean up corrupt row for remaining assertions
+  raw.prepare(`DELETE FROM wb_settings WHERE key = 'instance.runtime.observed_core'`).run();
+
+  // SemVer union range with malformed trailing branch MUST fail closed
+  assert.equal(satisfiesSemVerRange('2.1.0', '^2.0.0 || not-a-semver'), false);
+
+  // 2. LC-AUD-01: Cross-type approval MUST be rejected 403 at RBAC & CAS boundary
+  const coreDesc = await signDesc({
+    artifactType: 'core',
+    slug: 'webbios-core',
+    version: '2.1.0-rc.2',
+    bundleSha256: DIGEST_CORE_V2,
+    apiDigest: DIGEST_API_V2,
+    dashboardDigest: DIGEST_DASH_V2,
+  });
+  const corePlanRes = await updatesApp.fetch(
+    new Request('https://api.example.org/plans', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ signedDescriptorJwt: coreDesc }),
+    }),
+    env
+  );
+  assert.equal(corePlanRes.status, 201);
+  const corePlan: any = await corePlanRes.json();
+
+  // Attempting to approve a core_update plan via /v1/admin/apps/plans/:opId/approve -> 403 CROSS_OPERATION_TYPE_FORBIDDEN
+  const crossApproveCoreViaApps = await appsApp.fetch(
+    new Request(`https://api.example.org/plans/${corePlan.data.opId}/approve`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expectedPlanHash: corePlan.data.planHash }),
+    }),
+    env
+  );
+  assert.equal(crossApproveCoreViaApps.status, 403);
+  assert.equal(((await crossApproveCoreViaApps.json()) as any).error_code, 'CROSS_OPERATION_TYPE_FORBIDDEN');
+
+  // 3. LC-AUD-02: Core recovery_required -> safe verified reconcile restores aligned state without fabricating arbitrary digests
+  const approveCoreOk = await updatesApp.fetch(
+    new Request(`https://api.example.org/plans/${corePlan.data.opId}/approve`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expectedPlanHash: corePlan.data.planHash }),
+    }),
+    env
+  );
+  assert.equal(approveCoreOk.status, 200);
+
+  // Dedicated /v1/executor/* with rotatable ES256 assertion + pull queue + heartbeat
+  const execKp = { ...(await generateEs256KeyPair()), kid: 'exec-auth-k1' };
+  const execEnv: Env = {
+    ...env,
+    EXECUTOR_AUTH_JWKS_JSON: JSON.stringify({ keys: [{ ...execKp.publicJwk, kid: execKp.kid }] }),
+  };
+  const signExecAssertion = async (method: string, pathname: string) =>
+    signEs256CompactJwt(
+      { alg: 'ES256', typ: EXECUTOR_ASSERTION_TYP, kid: execKp.kid },
+      {
+        iss: EXECUTOR_ISSUER,
+        aud: INSTANCE_ID,
+        sub: 'native-executor-01',
+        jti: `ea_${crypto.randomUUID().slice(0, 12)}`,
+        htm: method,
+        htu: pathname,
+        iat: nowSec,
+        exp: nowSec + 45,
+      },
+      execKp.privateKey
+    );
+
+  // Pull queue lists approved core plan
+  const pullPath = '/operations';
+  const pullRes = await executorApp.fetch(
+    new Request(`https://api.example.org${pullPath}?state=approved`, {
+      headers: { 'X-WebbiOS-Executor-Assertion': await signExecAssertion('GET', pullPath) },
+    }),
+    execEnv
+  );
+  assert.equal(pullRes.status, 200);
+  const pullJson: any = await pullRes.json();
+  assert.equal(pullJson.data.length, 1);
+  assert.equal(pullJson.data[0].opId, corePlan.data.opId);
+
+  // Claim via /v1/executor/operations/:opId/claim using ES256 assertion + heartbeat
+  const claimPath = `/operations/${corePlan.data.opId}/claim`;
+  const claimRes = await executorApp.fetch(
+    new Request(`https://api.example.org${claimPath}`, {
+      method: 'POST',
+      headers: {
+        'X-WebbiOS-Executor-Assertion': await signExecAssertion('POST', claimPath),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ expectedPlanHash: corePlan.data.planHash, claimId: 'cl_core_rec_1', claimNonce: 'cn_core_1' }),
+    }),
+    execEnv
+  );
+  assert.equal(claimRes.status, 200);
+  const claimJson: any = await claimRes.json();
+  assert.equal(claimJson.authMode, 'es256_assertion');
+  assert.ok(claimJson.leaseExpiresAt);
+
+  const hbPath = `/operations/${corePlan.data.opId}/heartbeat`;
+  const hbRes = await executorApp.fetch(
+    new Request(`https://api.example.org${hbPath}`, {
+      method: 'POST',
+      headers: {
+        'X-WebbiOS-Executor-Assertion': await signExecAssertion('POST', hbPath),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ claimId: 'cl_core_rec_1', planHash: corePlan.data.planHash }),
+    }),
+    execEnv
+  );
+  assert.equal(hbRes.status, 200);
+
+  // Fence stuck core update -> intermediate_mismatch -> blocks app plans (LC-AUD-07)
+  const fenceCore = await updatesApp.fetch(
+    new Request(`https://api.example.org/operations/${corePlan.data.opId}/fence-recovery`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        expectedPlanHash: corePlan.data.planHash,
+        expectedClaimId: 'cl_core_rec_1',
+        resolutionNote: 'Core workflow crashed mid-rollout; fencing before recovery.',
+        confirmPhysicalAmbiguity: true,
+      }),
+    }),
+    execEnv
+  );
+  assert.equal(fenceCore.status, 200);
+
+  // Reconcile with fabricated/unmatched restoreObservedCore -> 409 CORE_RESTORE_IDENTITY_UNVERIFIED
+  const fakeRestore = await updatesApp.fetch(
+    new Request(`https://api.example.org/operations/${corePlan.data.opId}/reconcile`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        resolutionNote: 'Attempting invalid arbitrary Core restore.',
+        confirmExternalExecutorStopped: true,
+        stoppedExecutorEvidence: { observedStatus: 'errored', claimId: 'cl_core_rec_1', verifiedAt: new Date(Date.now() + 5000).toISOString() },
+        restoreObservedCore: {
+          coreReleaseVersion: '9.9.9',
+          apiVersion: '9.9.9',
+          apiReleaseDigest: 'f'.repeat(64),
+          dashboardVersion: '9.9.9',
+          dashboardReleaseDigest: 'e'.repeat(64),
+          overlayConfigVersion: 99,
+          overlayDigest: 'd'.repeat(64),
+          verifiedAt: new Date(Date.now() + 5000).toISOString(),
+        },
+      }),
+    }),
+    execEnv
+  );
+  assert.equal(fakeRestore.status, 409);
+  assert.equal(((await fakeRestore.json()) as any).error_code, 'CORE_RESTORE_IDENTITY_UNVERIFIED');
+
+  // Reconcile with verified baseline matching pre-plan Core state -> 200 & restores /instance-metadata to aligned!
+  const validRestore = await updatesApp.fetch(
+    new Request(`https://api.example.org/operations/${corePlan.data.opId}/reconcile`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        resolutionNote: 'Verified Core Worker & Pages remain cleanly on 2.1.0-rc.1 baseline.',
+        confirmExternalExecutorStopped: true,
+        stoppedExecutorEvidence: { observedStatus: 'errored', claimId: 'cl_core_rec_1', verifiedAt: new Date(Date.now() + 5000).toISOString() },
+        restoreObservedCore: {
+          coreReleaseVersion: env.CORE_RELEASE_VERSION!,
+          apiVersion: env.CORE_API_VERSION!,
+          apiReleaseDigest: env.CORE_API_RELEASE_DIGEST!,
+          dashboardVersion: env.CORE_DASHBOARD_VERSION!,
+          dashboardReleaseDigest: env.CORE_DASHBOARD_RELEASE_DIGEST!,
+          overlayConfigVersion: Number(env.CORE_OVERLAY_CONFIG_VERSION),
+          overlayDigest: env.CORE_OVERLAY_DIGEST!,
+          verifiedAt: new Date(Date.now() + 5000).toISOString(),
+        },
+      }),
+    }),
+    execEnv
+  );
+  assert.equal(validRestore.status, 200);
+  const metaRestored = await publicApp.fetch(new Request('https://api.example.org/instance-metadata'), execEnv);
+  assert.equal(metaRestored.status, 200);
+
+  // 4. LC-AUD-03 + LC-AUD-04 + LC-AUD-05: Mandatory targetOriginHost/zoneSuffix, signed provisionedResources/migrations/clientKey/perms/menus, and quiesceOnDeploy effectiveInstallationEpoch!
+  const crmManV1 = makeAppManifestV2({ slug: 'crm', name: 'CRM', version: '1.0.0' });
+  crmManV1.menus = [{ id: 'crm-home', labelKey: 'CRM', route: '/apps/crm', icon: 'users', permissionSlug: 'crm.items.read' } as any];
+  const crmMigSha = '7'.repeat(64);
+  const crmDescV1 = await signReleaseDescriptor(
+    {
+      schemaVersion: '1.0.0',
+      releaseId: 'rel_crm_100',
+      artifactType: 'app',
+      slug: 'crm',
+      version: '1.0.0',
+      bundleSha256: DIGEST_CRM_V1,
+      migrationsDigests: [{ id: '0001_init', sha256: crmMigSha }],
+      assetIntegrityManifest: { 'dist/index.js': DIGEST_CRM_V1 },
+      issuedAt: nowSec,
+      publisher: 'first-party',
+    },
+    publisherKp.kid,
+    publisherKp.privateKey
+  );
+
+  // Omitting targetOriginHost rejected 400 (LC-AUD-05)
+  const missingHostPlan = await appsApp.fetch(
+    new Request('https://api.example.org/plans', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ operationType: 'install', signedDescriptorJwt: crmDescV1, manifest: crmManV1 }),
+    }),
+    execEnv
+  );
+  assert.equal(missingHostPlan.status, 400);
+  assert.equal(((await missingHostPlan.json()) as any).error_code, 'TARGET_ORIGIN_HOST_REQUIRED');
+
+  // Valid install plan (NO pre-provisioned resourceRefs supplied by human!)
+  const pCrm1: any = await (
+    await appsApp.fetch(
+      new Request('https://api.example.org/plans', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ operationType: 'install', signedDescriptorJwt: crmDescV1, manifest: crmManV1, targetOriginHost: 'crm.example.org' }),
+      }),
+      execEnv
+    )
+  ).json();
+  // Cross-type approval of app plan via /updates/plans/:opId/approve -> 403
+  const crossApproveAppViaUpdates = await updatesApp.fetch(
+    new Request(`https://api.example.org/plans/${pCrm1.data.opId}/approve`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expectedPlanHash: pCrm1.data.planHash }),
+    }),
+    execEnv
+  );
+  assert.equal(crossApproveAppViaUpdates.status, 403);
+
+  await appsApp.fetch(
+    new Request(`https://api.example.org/plans/${pCrm1.data.opId}/approve`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expectedPlanHash: pCrm1.data.planHash }),
+    }),
+    execEnv
+  );
+  const c1Res: any = await (
+    await executorApp.fetch(
+      new Request(`https://api.example.org/operations/${pCrm1.data.opId}/claim`, {
+        method: 'POST',
+        headers: { 'X-WebbiOS-Executor-Assertion': await signExecAssertion('POST', `/operations/${pCrm1.data.opId}/claim`), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ expectedPlanHash: pCrm1.data.planHash, claimId: 'cl_crm_1', claimNonce: 'cn_crm_1' }),
+      }),
+      execEnv
+    )
+  ).json();
+  assert.equal(c1Res.effectiveInstallationEpoch, 1);
+
+  const crmClientKp = { ...(await generateEs256KeyPair()), kid: 'crm-client-k1' };
+  const ap1Jwt = await signOperatorAdapterPlan(
+    {
+      schemaVersion: '1.0.0',
+      planId: 'ap_crm_100',
+      slug: 'crm',
+      instanceId: INSTANCE_ID,
+      originHost: 'crm.example.org',
+      workerScriptId: 'wb-dev-crm',
+      releaseDigest: DIGEST_CRM_V1,
+      installationEpoch: c1Res.effectiveInstallationEpoch,
+      workersDevDisabled: true,
+      previewUrlsDisabled: true,
+      approvedBy: 'u_owner',
+      approvedAt: nowSec,
+    },
+    adapterKp.kid,
+    adapterKp.privateKey
+  );
+  const r1Jwt = await signOperationReceipt(
+    {
+      schemaVersion: '1.0.0',
+      iss: EXECUTOR_ISSUER,
+      aud: INSTANCE_ID,
+      opId: pCrm1.data.opId,
+      planHash: pCrm1.data.planHash,
+      claimId: 'cl_crm_1',
+      receiptNonce: 'rc_crm_100',
+      outcome: 'succeeded',
+      sideEffectsStarted: true,
+      readinessVerified: true,
+      readinessCheckedAt: new Date(nowSec * 1000).toISOString(),
+      deploymentId: 'dep_crm_100',
+      observedAppVersion: '1.0.0',
+      observedAppDigest: DIGEST_CRM_V1,
+      signedAdapterPlanJwt: ap1Jwt,
+      provisionedResources: [{ logicalName: 'primary_db', resourceType: 'd1', physicalRef: 'd1-crm-real-uuid' }],
+      appliedMigrations: [{ id: '0001_init', sha256: crmMigSha }],
+      appClientPublicKey: { kid: crmClientKp.kid, publicJwk: crmClientKp.publicJwk },
+      iat: nowSec,
+      exp: nowSec + 600,
+    },
+    adapterKp.kid,
+    adapterKp.privateKey
+  );
+  const rc1Res = await executorApp.fetch(
+    new Request(`https://api.example.org/operations/${pCrm1.data.opId}/receipt`, {
+      method: 'POST',
+      headers: { 'X-WebbiOS-Executor-Assertion': await signExecAssertion('POST', `/operations/${pCrm1.data.opId}/receipt`), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ receiptJwt: r1Jwt }),
+    }),
+    execEnv
+  );
+  assert.equal(rc1Res.status, 200);
+  assert.equal(((await rc1Res.json()) as any).finalState, 'succeeded');
+
+  // Verify atomic persistence of resource, migration journal, client key, permissions & menus!
+  assert.equal((raw.prepare(`SELECT physical_ref FROM wb_local_resources WHERE slug='crm' AND logical_name='primary_db'`).get() as any)?.physical_ref, 'd1-crm-real-uuid');
+  assert.equal((raw.prepare(`SELECT sha256 FROM wb_migration_journal WHERE owner_slug='crm' AND migration_id='0001_init'`).get() as any)?.sha256, crmMigSha);
+  assert.equal((raw.prepare(`SELECT state FROM wb_app_client_keys WHERE slug='crm' AND kid=?`).get(crmClientKp.kid) as any)?.state, 'active');
+  assert.equal((raw.prepare(`SELECT slug FROM wb_permissions WHERE slug='crm.items.read'`).get() as any)?.slug, 'crm.items.read');
+  assert.equal((raw.prepare(`SELECT app_slug, is_visible FROM wb_menus WHERE id='crm:crm-home'`).get() as any)?.is_visible, 1);
+
+  // LC-AUD-03: Update with quiesceOnDeploy: true -> claim returns effectiveInstallationEpoch = 2 -> receipt activates cleanly!
+  const crmManV2 = makeAppManifestV2({ slug: 'crm', name: 'CRM', version: '1.1.0' });
+  const crmDescV2 = await signDesc({ artifactType: 'app', slug: 'crm', version: '1.1.0', bundleSha256: DIGEST_CRM_V11 });
+  const pCrm2: any = await (
+    await appsApp.fetch(
+      new Request('https://api.example.org/plans', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ operationType: 'update', signedDescriptorJwt: crmDescV2, manifest: crmManV2, targetOriginHost: 'crm.example.org', quiesceOnDeploy: true }),
+      }),
+      execEnv
+    )
+  ).json();
+  await appsApp.fetch(
+    new Request(`https://api.example.org/plans/${pCrm2.data.opId}/approve`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expectedPlanHash: pCrm2.data.planHash }),
+    }),
+    execEnv
+  );
+  const c2Res: any = await (
+    await executorApp.fetch(
+      new Request(`https://api.example.org/operations/${pCrm2.data.opId}/claim`, {
+        method: 'POST',
+        headers: { 'X-WebbiOS-Executor-Assertion': await signExecAssertion('POST', `/operations/${pCrm2.data.opId}/claim`), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ expectedPlanHash: pCrm2.data.planHash, claimId: 'cl_crm_2', claimNonce: 'cn_crm_2' }),
+      }),
+      execEnv
+    )
+  ).json();
+  assert.equal(c2Res.effectiveInstallationEpoch, 2, 'quiesceOnDeploy must return post-quiesce epoch = 2');
+
+  const ap2Jwt = await signOperatorAdapterPlan(
+    {
+      schemaVersion: '1.0.0',
+      planId: 'ap_crm_110',
+      slug: 'crm',
+      instanceId: INSTANCE_ID,
+      originHost: 'crm.example.org',
+      workerScriptId: 'wb-dev-crm',
+      releaseDigest: DIGEST_CRM_V11,
+      installationEpoch: c2Res.effectiveInstallationEpoch,
+      workersDevDisabled: true,
+      previewUrlsDisabled: true,
+      approvedBy: 'u_owner',
+      approvedAt: nowSec + 1,
+    },
+    adapterKp.kid,
+    adapterKp.privateKey
+  );
+  const r2Jwt = await signOperationReceipt(
+    {
+      schemaVersion: '1.0.0',
+      iss: EXECUTOR_ISSUER,
+      aud: INSTANCE_ID,
+      opId: pCrm2.data.opId,
+      planHash: pCrm2.data.planHash,
+      claimId: 'cl_crm_2',
+      receiptNonce: 'rc_crm_110',
+      outcome: 'succeeded',
+      sideEffectsStarted: true,
+      readinessVerified: true,
+      readinessCheckedAt: new Date((nowSec + 1) * 1000).toISOString(),
+      deploymentId: 'dep_crm_110',
+      observedAppVersion: '1.1.0',
+      observedAppDigest: DIGEST_CRM_V11,
+      signedAdapterPlanJwt: ap2Jwt,
+      iat: nowSec + 1,
+      exp: nowSec + 601,
+    },
+    adapterKp.kid,
+    adapterKp.privateKey
+  );
+  const rc2Res = await executorApp.fetch(
+    new Request(`https://api.example.org/operations/${pCrm2.data.opId}/receipt`, {
+      method: 'POST',
+      headers: { 'X-WebbiOS-Executor-Assertion': await signExecAssertion('POST', `/operations/${pCrm2.data.opId}/receipt`), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ receiptJwt: r2Jwt }),
+    }),
+    execEnv
+  );
+  assert.equal(rc2Res.status, 200);
+  assert.equal(((await rc2Res.json()) as any).finalState, 'succeeded');
+  const crmFinalRow: any = raw.prepare(`SELECT status, observed_version, revocation_epoch FROM wb_local_installations WHERE slug='crm'`).get();
+  assert.equal(crmFinalRow.status, 'active');
+  assert.equal(crmFinalRow.observed_version, '1.1.0');
+  assert.equal(crmFinalRow.revocation_epoch, 2);
+
+  // LC-AUD-06: Atomic disable/enable/uninstall syncs wb_menus visibility & cleanup
+  const disableCrm = await appsApp.fetch(
+    new Request('https://api.example.org/crm/disable', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerJwt}` },
+    }),
+    execEnv
+  );
+  assert.equal(disableCrm.status, 200);
+  assert.equal((raw.prepare(`SELECT is_visible FROM wb_menus WHERE id='crm:crm-home'`).get() as any)?.is_visible, 0);
+
+  const enableCrm = await appsApp.fetch(
+    new Request('https://api.example.org/crm/enable', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerJwt}` },
+    }),
+    execEnv
+  );
+  assert.equal(enableCrm.status, 200);
+  assert.equal((raw.prepare(`SELECT is_visible FROM wb_menus WHERE id='crm:crm-home'`).get() as any)?.is_visible, 1);
+
+  // Guarded per-App client key rotation via /v1/executor/apps/:slug/client-keys
+  const crmClientKp2 = { ...(await generateEs256KeyPair()), kid: 'crm-client-k2' };
+  const keyRegPath = '/apps/crm/client-keys';
+  const keyRegRes = await executorApp.fetch(
+    new Request(`https://api.example.org${keyRegPath}`, {
+      method: 'POST',
+      headers: {
+        'X-WebbiOS-Executor-Assertion': await signExecAssertion('POST', keyRegPath),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ kid: crmClientKp2.kid, publicJwk: crmClientKp2.publicJwk, activate: true }),
+    }),
+    execEnv
+  );
+  assert.equal(keyRegRes.status, 201);
+  assert.equal((raw.prepare(`SELECT state FROM wb_app_client_keys WHERE slug='crm' AND kid=?`).get(crmClientKp2.kid) as any)?.state, 'active');
+
+  const uninstallCrm = await appsApp.fetch(
+    new Request('https://api.example.org/crm', {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${ownerJwt}` },
+    }),
+    execEnv
+  );
+  assert.equal(uninstallCrm.status, 200);
+  assert.equal(raw.prepare(`SELECT id FROM wb_menus WHERE app_slug='crm'`).get(), undefined);
+  // Retained D1 resource survives uninstall
+  assert.equal((raw.prepare(`SELECT status FROM wb_local_resources WHERE slug='crm' AND logical_name='primary_db'`).get() as any)?.status, 'retained');
+
+  // LC-AUD-08: wb_user_permissions overrides merged cleanly in /auth/me & /settings
+  raw.prepare(`INSERT INTO wb_users (id, email, password_hash, first_name, last_name, role_id, status) VALUES ('u_staff', 'staff@example.org', 'hash', 'Staff', 'User', 'r_staff', 'active')`).run();
+  raw.prepare(`INSERT INTO wb_sessions (id, user_id, refresh_token, expires_at) VALUES ('sid_staff', 'u_staff', 'rt_staff', '2099-01-01T00:00:00.000Z')`).run();
+  raw.prepare(`INSERT INTO wb_permissions (id, name, slug, group_name, description) VALUES ('p_settings_view', 'View settings', 'settings:view', 'settings', 'View settings')`).run();
+  raw.prepare(`INSERT INTO wb_user_permissions (user_id, permission_id) VALUES ('u_staff', 'p_settings_view')`).run();
+  const staffJwt = await sign({ sub: 'u_staff', sid: 'sid_staff', role: 'staff', exp: nowSec + 3600 }, JWT_SECRET);
+  const meStaffRes = await authApp.fetch(
+    new Request('https://api.example.org/me', { headers: { Authorization: `Bearer ${staffJwt}` } }),
+    execEnv
+  );
+  assert.equal(meStaffRes.status, 200);
+  assert.equal(meStaffRes.headers.get('cache-control'), 'private, no-store');
+  const meStaffJson: any = await meStaffRes.json();
+  assert.ok(Array.isArray(meStaffJson.permissions) && meStaffJson.permissions.includes('settings:view'));
+  const settingsStaffRes = await settingsApp.fetch(
+    new Request('https://api.example.org/domain-status', { headers: { Authorization: `Bearer ${staffJwt}` } }),
+    execEnv
+  );
+  assert.equal(settingsStaffRes.status, 200);
+  const settingsStaffJson: any = await settingsStaffRes.json();
+  assert.equal(settingsStaffJson.data.canViewDomains, true);
+  assert.equal(settingsStaffJson.data.canManageDomains, false);
 });

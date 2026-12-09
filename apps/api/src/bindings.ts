@@ -1,19 +1,19 @@
 export interface Env {
   DB: D1Database;
   JWT_SECRET: string;
-  STORAGE: R2Bucket;
-  CACHE_KV: KVNamespace;
-  CLOUDFLARE_API_TOKEN: string;
-  CLOUDFLARE_ACCOUNT_ID: string;
-  WORKER_NAME: string;
+  STORAGE?: R2Bucket;
+  CACHE_KV?: KVNamespace;
+  CLOUDFLARE_API_TOKEN?: string;
+  CLOUDFLARE_ACCOUNT_ID?: string;
+  WORKER_NAME?: string;
   SHOP_ID?: string;
   // Workers AI binding (free tier, zero-latency)
   AI?: Ai;
-  // Service Bindings — App Workers
-  CRM_API: Fetcher;
+  // Legacy optional Service Bindings — kept optional for backward type compatibility only
+  CRM_API?: Fetcher;
   PM_API?: Fetcher;
   CHATBOT_API?: Fetcher;
-  VECTOR_INDEX: VectorizeIndex;
+  VECTOR_INDEX?: VectorizeIndex;
   // Cloudflare Queues - Event Bus
   EVENTS_QUEUE?: Queue;
   INSTANCE_TYPE?: string;
@@ -45,6 +45,9 @@ export interface Env {
   EXECUTOR_DISPATCH_URL?: string;
   EXECUTOR_DISPATCH_TOKEN?: string;
   EXECUTOR_CLAIM_TOKEN_HASH?: string;
+  EXECUTOR_CLAIM_TOKEN_HASHES?: string;
+  EXECUTOR_AUTH_JWKS_JSON?: string;
+  EXECUTOR_LEASE_TTL_SECONDS?: string;
   EXECUTOR_ISSUER?: string;
   // Foundation Gateway & Transport (WP-P2-02A)
   CORE_INSTANCE_ID?: string;

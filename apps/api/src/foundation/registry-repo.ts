@@ -36,6 +36,7 @@ import {
   validateAppManifestV2,
   verifySignedReleaseDescriptor,
 } from './manifest-validator';
+import { timingSafeEqualStrings } from '../utils/crypto';
 
 export const ADAPTER_PLAN_TYP = 'wb-adapter-plan+jwt';
 
@@ -121,7 +122,8 @@ function isSqliteConstraintError(err: unknown): boolean {
 
 export function isValidProvisionedOriginHost(
   host: string,
-  allowedZoneSuffix?: string
+  allowedZoneSuffix?: string,
+  options: { requireZoneSuffix?: boolean } = {}
 ): { ok: true; normalizedHost: string } | { ok: false; error: string } {
   if (typeof host !== 'string') {
     return { ok: false, error: 'originHost must be a string' };
@@ -146,10 +148,13 @@ export function isValidProvisionedOriginHost(
   if (!DNS_HOSTNAME_RE.test(normalized)) {
     return { ok: false, error: `Invalid DNS hostname format: "${normalized}"` };
   }
-  if (allowedZoneSuffix) {
-    const suffix = allowedZoneSuffix.trim().toLowerCase().replace(/^\.+/, '');
-    if (!normalized.endsWith(`.${suffix}`)) {
-      return { ok: false, error: `originHost "${normalized}" is outside allowed instance zone ".${suffix}"` };
+  const cleanSuffix = typeof allowedZoneSuffix === 'string' ? allowedZoneSuffix.trim().toLowerCase().replace(/^\.+/, '') : '';
+  if (options.requireZoneSuffix && !cleanSuffix) {
+    return { ok: false, error: 'GATEWAY_ALLOWED_ZONE_SUFFIX must be configured before binding custom domain hosts' };
+  }
+  if (cleanSuffix) {
+    if (!DNS_HOSTNAME_RE.test(cleanSuffix) || !normalized.endsWith(`.${cleanSuffix}`)) {
+      return { ok: false, error: `originHost "${normalized}" is outside allowed instance zone ".${cleanSuffix}"` };
     }
   }
   return { ok: true, normalizedHost: normalized };
@@ -1532,6 +1537,43 @@ export interface OperationClaimPayload {
   claimedBy: string;
   claimedAt: string;
   claimNonce: string;
+  effectiveInstallationEpoch?: number | null;
+  leaseExpiresAt?: string | null;
+  lastHeartbeatAt?: string | null;
+}
+
+export interface StoppedExecutorEvidence {
+  observedStatus: 'terminated' | 'errored' | 'complete' | 'manual_verified';
+  claimId: string;
+  verifiedAt: string;
+  executorInstanceId?: string | null;
+}
+
+export interface RestoreObservedCoreEvidence {
+  coreReleaseVersion: string;
+  apiVersion: string;
+  apiReleaseDigest: string;
+  dashboardVersion: string;
+  dashboardReleaseDigest: string;
+  overlayConfigVersion: number;
+  overlayDigest: string;
+  verifiedAt: string;
+}
+
+export interface ReceiptProvisionedResource {
+  logicalName: string;
+  resourceType: 'd1' | 'r2' | 'kv';
+  physicalRef: string;
+}
+
+export interface ReceiptAppliedMigration {
+  id: string;
+  sha256: string;
+}
+
+export interface ReceiptAppClientPublicKey {
+  kid: string;
+  publicJwk: Es256PublicJwk;
 }
 
 export interface OperationDispatchRecord {
@@ -1570,6 +1612,9 @@ export interface OperationReceiptPayload {
   observedApiOrigin?: string | null;
   observedApiBaseUrl?: string | null;
   signedAdapterPlanJwt?: string | null;
+  provisionedResources?: ReceiptProvisionedResource[] | null;
+  appliedMigrations?: ReceiptAppliedMigration[] | null;
+  appClientPublicKey?: ReceiptAppClientPublicKey | null;
   failureCode?: string | null;
   failureMessage?: string | null;
   iat: number;
@@ -1620,6 +1665,8 @@ export interface OperationJournalEnvelope {
     resolutionNote: string;
     appResetToDisabled: boolean;
     externalExecutorStopConfirmed?: boolean;
+    stoppedExecutorEvidence?: StoppedExecutorEvidence | null;
+    coreRestoredVersion?: string | null;
   } | null;
   steps: OperationStepLog[];
 }
@@ -1633,11 +1680,12 @@ export interface ObservedCoreRuntimeRecord {
   sdkCompatVersion: string | null;
   overlayConfigVersion: number | null;
   overlayDigest: string | null;
-  versionState: 'aligned' | 'intermediate_mismatch' | 'unverified_local';
+  versionState: 'aligned' | 'intermediate_mismatch' | 'unverified_local' | 'corrupt_state' | 'db_error';
   lastDeploymentId: string | null;
   lastOpId: string | null;
   observedAt: string | null;
-  source: 'receipt_verified' | 'env_metadata' | 'unverified';
+  source: 'receipt_verified' | 'env_metadata' | 'unverified' | 'corrupt_state' | 'db_error';
+  errorCode?: string;
 }
 
 const MAX_RECEIPT_LIFETIME_SEC = 600;
@@ -1993,7 +2041,15 @@ export async function hasBlockingOperation(
 
 export async function disableLocalInstallationGuarded(
   db: D1Database,
-  params: { slug: string; instanceLockKey: string; nowIso?: string }
+  params: {
+    slug: string;
+    instanceLockKey: string;
+    actorSub?: string;
+    actorSid?: string;
+    auditId?: string;
+    route?: string;
+    nowIso?: string;
+  }
 ): Promise<
   | { ok: true; revocationEpoch: number }
   | { ok: false; status: 400 | 404 | 409 | 500; code: string; error: string; dependents?: string[] }
@@ -2024,17 +2080,106 @@ export async function disableLocalInstallationGuarded(
       dependents: revRes.dependents,
     };
   }
-  const res = await disableLocalInstallation(db, params.slug, params.nowIso ?? new Date().toISOString());
-  if (!res.ok) {
-    const err = res as { ok: false; error: string };
-    return { ok: false, status: 404, code: 'DISABLE_FAILED', error: err.error };
+  const current = (await db
+    .prepare(`SELECT slug, status, revocation_epoch, updated_at FROM wb_local_installations WHERE slug = ?1 LIMIT 1`)
+    .bind(params.slug)
+    .first()) as Pick<LocalInstallationRecord, 'slug' | 'status' | 'revocation_epoch' | 'updated_at'> | null;
+  if (!current) {
+    return { ok: false, status: 404, code: 'DISABLE_FAILED', error: `Installation not found: ${params.slug}` };
   }
-  return res;
+  if (current.status === 'recovery_required' || current.status === 'uninstalled') {
+    return {
+      ok: false,
+      status: 409,
+      code: 'INVALID_STATE_TRANSITION',
+      error: `Cannot disable "${params.slug}" from status "${current.status}"`,
+    };
+  }
+  const activeCntRow = (await db
+    .prepare(`SELECT COUNT(*) AS cnt FROM wb_local_installations WHERE status = 'active'`)
+    .first()) as { cnt: number } | null;
+  const activeCount = Number(activeCntRow?.cnt ?? 0);
+  const nowIso = nextMonotonicIso(params.nowIso ?? new Date().toISOString(), current.updated_at);
+  const nextEpoch = current.revocation_epoch + 1;
+
+  const stmts: D1PreparedStatement[] = [
+    db
+      .prepare(
+        `UPDATE wb_local_installations
+         SET status = 'disabled',
+             revocation_epoch = revocation_epoch + 1,
+             updated_at = ?1
+         WHERE slug = ?2
+           AND status = ?3
+           AND revocation_epoch = ?4
+           AND updated_at = ?5
+           AND (SELECT COUNT(*) FROM wb_local_installations a WHERE a.status = 'active') = ?6
+           AND NOT EXISTS (
+             SELECT 1 FROM wb_operation_journal j
+             WHERE j.instance_lock_key = ?7
+               AND j.state IN ('locked_executing', 'verifying', 'recovery_required')
+           )`
+      )
+      .bind(nowIso, params.slug, current.status, current.revocation_epoch, current.updated_at, activeCount, params.instanceLockKey),
+    db
+      .prepare(
+        `UPDATE wb_menus
+         SET is_visible = 0
+         WHERE app_slug = ?1
+           AND EXISTS (
+             SELECT 1 FROM wb_local_installations i
+             WHERE i.slug = ?1 AND i.status = 'disabled' AND i.revocation_epoch = ?2 AND i.updated_at = ?3
+           )`
+      )
+      .bind(params.slug, nextEpoch, nowIso),
+  ];
+
+  if (params.actorSub && params.auditId) {
+    stmts.push(
+      db
+        .prepare(
+          `INSERT INTO wb_audit_logs (id, user_id, action, resource_type, resource_id, resource_title, changes, route, created_at)
+           SELECT ?1, ?2, 'disable', 'app_installation', ?3, ?3, ?4, ?5, ?6
+           WHERE EXISTS (
+             SELECT 1 FROM wb_local_installations i
+             WHERE i.slug = ?3 AND i.status = 'disabled' AND i.revocation_epoch = ?7 AND i.updated_at = ?6
+           )`
+        )
+        .bind(
+          params.auditId,
+          params.actorSub,
+          params.slug,
+          JSON.stringify({ to: 'disabled', revocationEpoch: nextEpoch, actorSid: params.actorSid ?? null }),
+          params.route ?? '/v1/admin/apps/disable',
+          nowIso,
+          nextEpoch
+        )
+    );
+  }
+
+  const batchRes = await db.batch(stmts);
+  if (Number(batchRes[0]?.meta?.changes ?? 0) !== 1) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'DISABLE_CONFLICT',
+      error: `Concurrent state change, active lock, or dependency change prevented disabling "${params.slug}"`,
+    };
+  }
+  return { ok: true, revocationEpoch: nextEpoch };
 }
 
 export async function uninstallLocalInstallationGuarded(
   db: D1Database,
-  params: { slug: string; instanceLockKey: string; nowIso?: string }
+  params: {
+    slug: string;
+    instanceLockKey: string;
+    actorSub?: string;
+    actorSid?: string;
+    auditId?: string;
+    route?: string;
+    nowIso?: string;
+  }
 ): Promise<
   | { ok: true; revocationEpoch: number; dataRetained: true }
   | { ok: false; status: 400 | 404 | 409 | 500; code: string; error: string; dependents?: string[] }
@@ -2065,12 +2210,114 @@ export async function uninstallLocalInstallationGuarded(
       dependents: revRes.dependents,
     };
   }
-  const res = await uninstallLocalInstallationRetainData(db, params.slug, params.nowIso ?? new Date().toISOString());
-  if (!res.ok) {
-    const err = res as { ok: false; error: string };
-    return { ok: false, status: 404, code: 'UNINSTALL_FAILED', error: err.error };
+  const current = (await db
+    .prepare(`SELECT slug, status, revocation_epoch, updated_at FROM wb_local_installations WHERE slug = ?1 LIMIT 1`)
+    .bind(params.slug)
+    .first()) as Pick<LocalInstallationRecord, 'slug' | 'status' | 'revocation_epoch' | 'updated_at'> | null;
+  if (!current) {
+    return { ok: false, status: 404, code: 'UNINSTALL_FAILED', error: `Installation not found: ${params.slug}` };
   }
-  return res;
+  if (current.status === 'uninstalled') {
+    return { ok: false, status: 409, code: 'ALREADY_UNINSTALLED', error: `App "${params.slug}" is already uninstalled` };
+  }
+  const activeCntRow = (await db
+    .prepare(`SELECT COUNT(*) AS cnt FROM wb_local_installations WHERE status = 'active'`)
+    .first()) as { cnt: number } | null;
+  const activeCount = Number(activeCntRow?.cnt ?? 0);
+  const nowIso = nextMonotonicIso(params.nowIso ?? new Date().toISOString(), current.updated_at);
+  const nextEpoch = current.revocation_epoch + 1;
+
+  const stmts: D1PreparedStatement[] = [
+    db
+      .prepare(
+        `UPDATE wb_local_installations
+         SET status = 'uninstalled',
+             observed_version = NULL,
+             observed_digest = NULL,
+             revocation_epoch = revocation_epoch + 1,
+             updated_at = ?1
+         WHERE slug = ?2
+           AND status = ?3
+           AND revocation_epoch = ?4
+           AND updated_at = ?5
+           AND (SELECT COUNT(*) FROM wb_local_installations a WHERE a.status = 'active') = ?6
+           AND NOT EXISTS (
+             SELECT 1 FROM wb_operation_journal j
+             WHERE j.instance_lock_key = ?7
+               AND j.state IN ('locked_executing', 'verifying', 'recovery_required')
+           )`
+      )
+      .bind(nowIso, params.slug, current.status, current.revocation_epoch, current.updated_at, activeCount, params.instanceLockKey),
+    db
+      .prepare(
+        `UPDATE wb_provisioned_hosts
+         SET status = 'revoked',
+             revoked_at = ?1
+         WHERE slug = ?2
+           AND EXISTS (
+             SELECT 1 FROM wb_local_installations i
+             WHERE i.slug = ?2 AND i.status = 'uninstalled' AND i.revocation_epoch = ?3 AND i.updated_at = ?1
+           )`
+      )
+      .bind(nowIso, params.slug, nextEpoch),
+    db
+      .prepare(
+        `UPDATE wb_local_resources
+         SET status = 'retained',
+             updated_at = ?1
+         WHERE slug = ?2
+           AND status = 'active'
+           AND EXISTS (
+             SELECT 1 FROM wb_local_installations i
+             WHERE i.slug = ?2 AND i.status = 'uninstalled' AND i.revocation_epoch = ?3 AND i.updated_at = ?1
+           )`
+      )
+      .bind(nowIso, params.slug, nextEpoch),
+    db
+      .prepare(
+        `DELETE FROM wb_menus
+         WHERE app_slug = ?1
+           AND EXISTS (
+             SELECT 1 FROM wb_local_installations i
+             WHERE i.slug = ?1 AND i.status = 'uninstalled' AND i.revocation_epoch = ?2 AND i.updated_at = ?3
+           )`
+      )
+      .bind(params.slug, nextEpoch, nowIso),
+  ];
+
+  if (params.actorSub && params.auditId) {
+    stmts.push(
+      db
+        .prepare(
+          `INSERT INTO wb_audit_logs (id, user_id, action, resource_type, resource_id, resource_title, changes, route, created_at)
+           SELECT ?1, ?2, 'uninstall', 'app_installation', ?3, ?3, ?4, ?5, ?6
+           WHERE EXISTS (
+             SELECT 1 FROM wb_local_installations i
+             WHERE i.slug = ?3 AND i.status = 'uninstalled' AND i.revocation_epoch = ?7 AND i.updated_at = ?6
+           )`
+        )
+        .bind(
+          params.auditId,
+          params.actorSub,
+          params.slug,
+          JSON.stringify({ to: 'uninstalled', dataRetained: true, revocationEpoch: nextEpoch, actorSid: params.actorSid ?? null }),
+          params.route ?? '/v1/admin/apps/uninstall',
+          nowIso,
+          nextEpoch
+        )
+    );
+  }
+
+  const batchRes = await db.batch(stmts);
+  if (Number(batchRes[0]?.meta?.changes ?? 0) !== 1) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'UNINSTALL_CONFLICT',
+      error: `Concurrent state change, active lock, or dependency change prevented uninstalling "${params.slug}"`,
+    };
+  }
+  return { ok: true, revocationEpoch: nextEpoch, dataRetained: true };
 }
 
 /**
@@ -2197,6 +2444,17 @@ export async function enableLocalInstallationGuarded(
         params.expectedInstanceId,
         params.instanceLockKey
       ),
+    db
+      .prepare(
+        `UPDATE wb_menus
+         SET is_visible = 1
+         WHERE app_slug = ?1
+           AND EXISTS (
+             SELECT 1 FROM wb_local_installations
+             WHERE slug = ?1 AND status = 'active' AND updated_at = ?2 AND revocation_epoch = ?3
+           )`
+      )
+      .bind(params.slug, effectiveNow, current.revocation_epoch),
     db
       .prepare(
         `INSERT INTO wb_audit_logs (id, user_id, action, resource_type, resource_id, resource_title, changes, route, created_at)
@@ -2421,6 +2679,7 @@ export async function approveOperationPlan(
     opId: string;
     expectedInstanceId: string;
     expectedPlanHash: string;
+    expectedArtifactType: 'app' | 'core';
     approvedBySub: string;
     approvedBySid: string;
     approvalNonce: string;
@@ -2429,7 +2688,7 @@ export async function approveOperationPlan(
   }
 ): Promise<
   | { ok: true; row: OperationJournalRow; envelope: OperationJournalEnvelope }
-  | { ok: false; status: 400 | 404 | 409 | 500; code: string; error: string }
+  | { ok: false; status: 400 | 403 | 404 | 409 | 500; code: string; error: string }
 > {
   // Explicit expectedPlanHash is mandatory on approval to defeat TOCTOU / blind plan sign-off (LC-F01)
   const suppliedHash = typeof params.expectedPlanHash === 'string' ? params.expectedPlanHash.trim().toLowerCase() : '';
@@ -2448,6 +2707,18 @@ export async function approveOperationPlan(
   if (!row) {
     return { ok: false, status: 404, code: 'OPERATION_NOT_FOUND', error: `Operation not found: ${params.opId}` };
   }
+  const isCoreOpRow = row.operation_type === 'core_update';
+  if (
+    (params.expectedArtifactType === 'core' && !isCoreOpRow) ||
+    (params.expectedArtifactType === 'app' && isCoreOpRow)
+  ) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'CROSS_OPERATION_TYPE_FORBIDDEN',
+      error: `Approval route for "${params.expectedArtifactType}" cannot approve operation_type "${row.operation_type}".`,
+    };
+  }
   if (row.state !== 'planned') {
     return {
       ok: false,
@@ -2459,6 +2730,14 @@ export async function approveOperationPlan(
   const envelope = parseOperationEnvelope(row.steps_json);
   if (!envelope) {
     return { ok: false, status: 500, code: 'CORRUPT_OPERATION_ENVELOPE', error: 'Operation envelope is malformed' };
+  }
+  if (envelope.plan.artifactType !== params.expectedArtifactType) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'CROSS_OPERATION_TYPE_FORBIDDEN',
+      error: `Plan artifactType "${envelope.plan.artifactType}" does not match required "${params.expectedArtifactType}".`,
+    };
   }
   if (envelope.plan.instanceId !== params.expectedInstanceId) {
     return { ok: false, status: 409, code: 'INSTANCE_MISMATCH', error: 'Operation does not belong to this instance' };
@@ -2497,6 +2776,11 @@ export async function approveOperationPlan(
     steps: [...envelope.steps, { at: nowIso, state: 'approved', event: 'PLAN_APPROVED' }],
   };
 
+  const opTypeGuardSql =
+    params.expectedArtifactType === 'core'
+      ? `AND operation_type = 'core_update'`
+      : `AND operation_type IN ('install', 'update', 'reinstall')`;
+
   const res = await db
     .prepare(
       `UPDATE wb_operation_journal
@@ -2507,6 +2791,7 @@ export async function approveOperationPlan(
          AND state = 'planned'
          AND plan_hash = ?4
          AND updated_at = ?5
+         ${opTypeGuardSql}
          AND NOT EXISTS (
            SELECT 1 FROM wb_operation_journal j
            WHERE j.instance_lock_key = wb_operation_journal.instance_lock_key
@@ -2671,10 +2956,17 @@ export async function claimOperationPlan(
     coreEnv: CoreRuntimeEnvInput;
     customDomainReady?: boolean;
     expectedInstanceBinding?: InstanceBindingSnapshot | null;
+    leaseTtlSeconds?: number;
     nowIso?: string;
   }
 ): Promise<
-  | { ok: true; row: OperationJournalRow; envelope: OperationJournalEnvelope }
+  | {
+      ok: true;
+      row: OperationJournalRow;
+      envelope: OperationJournalEnvelope;
+      effectiveInstallationEpoch: number | null;
+      leaseExpiresAt: string;
+    }
   | { ok: false; status: 400 | 404 | 409 | 500 | 503; code: string; error: string }
 > {
   if (!SAFE_ID_RE.test(params.claimId) || !SAFE_ID_RE.test(params.claimNonce)) {
@@ -2784,6 +3076,16 @@ export async function claimOperationPlan(
   }
 
   let quiesceEpoch: number | null = null;
+  let effectiveInstallationEpoch: number | null = null;
+
+  if (liveCore.versionState === 'db_error' || liveCore.versionState === 'corrupt_state') {
+    return {
+      ok: false,
+      status: 503,
+      code: liveCore.errorCode || 'OBSERVED_CORE_STATE_UNVERIFIABLE',
+      error: 'Cannot claim operation while persisted Core runtime state is unreadable or corrupt.',
+    };
+  }
 
   if (plan.artifactType === 'app') {
     if (params.customDomainReady !== true) {
@@ -2854,6 +3156,7 @@ export async function claimOperationPlan(
       }
       const slugP = nextBind(plan.targetSlug);
       extraClauses.push(`AND NOT EXISTS (SELECT 1 FROM wb_local_installations i WHERE i.slug = ${slugP})`);
+      effectiveInstallationEpoch = 1;
     } else if (plan.operationType === 'update' || plan.operationType === 'reinstall') {
       if (!liveApp) {
         return {
@@ -2991,6 +3294,12 @@ export async function claimOperationPlan(
         extraClauses.push(`AND (SELECT COUNT(*) FROM wb_local_installations a WHERE a.status = 'active') = ${cntP}`);
         quiesceEpoch = liveApp.revocation_epoch;
       }
+      effectiveInstallationEpoch =
+        plan.operationType === 'reinstall'
+          ? liveApp.revocation_epoch + 1
+          : quiesceEpoch !== null
+            ? quiesceEpoch + 1
+            : liveApp.revocation_epoch;
     } else {
       return { ok: false, status: 409, code: 'UNSUPPORTED_CLAIM_OPERATION', error: `Unsupported app claim op "${plan.operationType}"` };
     }
@@ -3163,11 +3472,16 @@ export async function claimOperationPlan(
     }
   }
 
+  const leaseTtlSec = Math.max(30, Math.min(1800, Math.floor(params.leaseTtlSeconds ?? 300)));
+  const leaseExpiresAt = new Date(Date.parse(nowIso) + leaseTtlSec * 1000).toISOString();
   const claim: OperationClaimPayload = {
     claimId: params.claimId,
     claimedBy: params.claimedBy,
     claimedAt: nowIso,
     claimNonce: params.claimNonce,
+    effectiveInstallationEpoch,
+    leaseExpiresAt,
+    lastHeartbeatAt: nowIso,
   };
   const nextEnvelope: OperationJournalEnvelope = {
     ...envelope,
@@ -3249,7 +3563,236 @@ export async function claimOperationPlan(
     .prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
     .bind(row.op_id)
     .first()) as OperationJournalRow;
-  return { ok: true, row: updated, envelope: nextEnvelope };
+  return { ok: true, row: updated, envelope: nextEnvelope, effectiveInstallationEpoch, leaseExpiresAt };
+}
+
+export async function renewOperationLease(
+  db: D1Database,
+  params: {
+    opId: string;
+    expectedInstanceId: string;
+    claimId: string;
+    planHash: string;
+    leaseTtlSeconds?: number;
+    nowIso?: string;
+  }
+): Promise<
+  | { ok: true; row: OperationJournalRow; leaseExpiresAt: string }
+  | { ok: false; status: 400 | 404 | 409; code: string; error: string }
+> {
+  if (!SAFE_ID_RE.test(params.claimId) || !SHA256_HEX_RE.test(params.planHash)) {
+    return { ok: false, status: 400, code: 'INVALID_HEARTBEAT_PARAMS', error: 'Invalid claimId or planHash' };
+  }
+  const row = (await db
+    .prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
+    .bind(params.opId)
+    .first()) as OperationJournalRow | null;
+  if (!row) return { ok: false, status: 404, code: 'OPERATION_NOT_FOUND', error: 'Operation not found' };
+  if (row.state !== 'locked_executing' && row.state !== 'verifying') {
+    return { ok: false, status: 409, code: 'LEASE_NOT_ACTIVE', error: `Operation is in state "${row.state}"` };
+  }
+  const envelope = parseOperationEnvelope(row.steps_json);
+  if (!envelope || !envelope.claim) {
+    return { ok: false, status: 409, code: 'CORRUPT_OPERATION_ENVELOPE', error: 'Operation envelope has no active claim' };
+  }
+  if (
+    envelope.plan.instanceId !== params.expectedInstanceId ||
+    row.plan_hash !== params.planHash ||
+    envelope.claim.claimId !== params.claimId
+  ) {
+    return { ok: false, status: 409, code: 'LEASE_BINDING_MISMATCH', error: 'Heartbeat claimId/planHash/instance mismatch' };
+  }
+  const nowIso = nextMonotonicIso(params.nowIso ?? new Date().toISOString(), row.updated_at);
+  const ttlSec = Math.max(30, Math.min(1800, Math.floor(params.leaseTtlSeconds ?? 300)));
+  const leaseExpiresAt = new Date(Date.parse(nowIso) + ttlSec * 1000).toISOString();
+  const nextEnvelope: OperationJournalEnvelope = {
+    ...envelope,
+    claim: {
+      ...envelope.claim,
+      leaseExpiresAt,
+      lastHeartbeatAt: nowIso,
+    },
+  };
+  const res = await db
+    .prepare(
+      `UPDATE wb_operation_journal
+       SET steps_json = ?1, updated_at = ?2
+       WHERE op_id = ?3 AND state IN ('locked_executing', 'verifying') AND plan_hash = ?4 AND updated_at = ?5`
+    )
+    .bind(JSON.stringify(nextEnvelope), nowIso, row.op_id, row.plan_hash, row.updated_at)
+    .run();
+  if (Number(res.meta?.changes ?? 0) !== 1) {
+    return { ok: false, status: 409, code: 'LEASE_RENEW_CONFLICT', error: 'Concurrent state change during lease heartbeat' };
+  }
+  const updated = (await db
+    .prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
+    .bind(row.op_id)
+    .first()) as OperationJournalRow;
+  return { ok: true, row: updated, leaseExpiresAt };
+}
+
+export async function listApprovedOperationsForExecutor(
+  db: D1Database,
+  expectedInstanceId: string,
+  limit = 20
+): Promise<Array<{ opId: string; operationType: string; targetSlug: string; targetVersion: string | null; planHash: string; approvalExpiresAt: string | null; updatedAt: string }>> {
+  const safeLimit = Math.max(1, Math.min(50, Math.floor(limit)));
+  const lockKey = `instance:${expectedInstanceId}`;
+  const res = await db
+    .prepare(
+      `SELECT * FROM wb_operation_journal
+       WHERE instance_lock_key = ?1 AND state = 'approved'
+       ORDER BY updated_at ASC LIMIT ?2`
+    )
+    .bind(lockKey, safeLimit)
+    .all();
+  const nowMs = Date.now();
+  const items: Array<{ opId: string; operationType: string; targetSlug: string; targetVersion: string | null; planHash: string; approvalExpiresAt: string | null; updatedAt: string }> = [];
+  for (const row of (res.results ?? []) as unknown as OperationJournalRow[]) {
+    const env = parseOperationEnvelope(row.steps_json);
+    if (!env || env.plan.instanceId !== expectedInstanceId || !env.approval) continue;
+    const expMs = Date.parse(env.approval.approvalExpiresAt);
+    if (!Number.isFinite(expMs) || expMs <= nowMs) continue;
+    items.push({
+      opId: row.op_id,
+      operationType: row.operation_type,
+      targetSlug: row.target_slug,
+      targetVersion: env.plan.targetVersion ?? null,
+      planHash: row.plan_hash,
+      approvalExpiresAt: env.approval.approvalExpiresAt,
+      updatedAt: row.updated_at,
+    });
+  }
+  return items;
+}
+
+export const EXECUTOR_ASSERTION_TYP = 'wb-executor-auth+jwt';
+
+/**
+ * Rotatable fail-closed Executor caller authentication:
+ * 1. Preferred: Short-lived ES256 `X-WebbiOS-Executor-Assertion` JWT signed by a trusted key in
+ *    `EXECUTOR_AUTH_JWKS_JSON` (or `ADAPTER_SIGNING_JWKS_JSON` when `EXECUTOR_AUTH_JWKS_JSON` is set),
+ *    bound to `iss === EXECUTOR_ISSUER`, `aud === CORE_INSTANCE_ID`, `exp - iat <= 60s`, and method/path.
+ * 2. Rotatable Bearer token fallback: matches any 64-hex SHA-256 entry in `EXECUTOR_CLAIM_TOKEN_HASHES`
+ *    (comma-separated for zero-downtime rotation) or `EXECUTOR_CLAIM_TOKEN_HASH`.
+ * Completely isolated from Admin JWTs and `wb_sk_*` API keys.
+ */
+export async function authenticateExecutorRequest(params: {
+  env: {
+    CORE_INSTANCE_ID?: string;
+    EXECUTOR_ISSUER?: string;
+    EXECUTOR_AUTH_JWKS_JSON?: string;
+    EXECUTOR_CLAIM_TOKEN_HASH?: string;
+    EXECUTOR_CLAIM_TOKEN_HASHES?: string;
+  };
+  authHeader: string | undefined;
+  assertionHeader?: string | undefined;
+  method?: string;
+  pathname?: string;
+  nowSec?: number;
+}): Promise<
+  | { ok: true; authMode: 'es256_assertion' | 'bearer_hash'; principal: string; kid?: string }
+  | { ok: false; status: 401 | 503; code: string; error: string }
+> {
+  const jwks = parseTrustedJwksJson(params.env.EXECUTOR_AUTH_JWKS_JSON);
+  const hashSet = new Set<string>();
+  const singleHash = (params.env.EXECUTOR_CLAIM_TOKEN_HASH || '').trim().toLowerCase();
+  if (SHA256_HEX_RE.test(singleHash)) hashSet.add(singleHash);
+  if (typeof params.env.EXECUTOR_CLAIM_TOKEN_HASHES === 'string') {
+    for (const part of params.env.EXECUTOR_CLAIM_TOKEN_HASHES.split(',')) {
+      const cleaned = part.trim().toLowerCase();
+      if (SHA256_HEX_RE.test(cleaned)) hashSet.add(cleaned);
+    }
+  }
+
+  if (!jwks && hashSet.size === 0) {
+    return {
+      ok: false,
+      status: 503,
+      code: 'EXECUTOR_BOUNDARY_UNCONFIGURED',
+      error: 'Executor boundary authentication (EXECUTOR_AUTH_JWKS_JSON or EXECUTOR_CLAIM_TOKEN_HASH[ES]) is not configured.',
+    };
+  }
+
+  const assertionJwt = (params.assertionHeader || '').trim();
+  if (assertionJwt) {
+    if (!jwks) {
+      return { ok: false, status: 401, code: 'EXECUTOR_JWKS_NOT_ENABLED', error: 'ES256 executor assertions are not configured.' };
+    }
+    const expectedIssuer = (params.env.EXECUTOR_ISSUER || '').trim();
+    const expectedInstanceId = (params.env.CORE_INSTANCE_ID || '').trim();
+    if (!expectedIssuer || !expectedInstanceId) {
+      return { ok: false, status: 503, code: 'EXECUTOR_ISSUER_UNCONFIGURED', error: 'EXECUTOR_ISSUER and CORE_INSTANCE_ID are required for ES256 executor auth.' };
+    }
+    const parsed = parseCompactJwtUnverified(assertionJwt);
+    if (!parsed) return { ok: false, status: 401, code: 'MALFORMED_EXECUTOR_ASSERTION', error: 'Malformed executor assertion JWT' };
+    const { header, payload, signingInput, signatureBytes } = parsed;
+    if (header.alg !== 'ES256' || header.typ !== EXECUTOR_ASSERTION_TYP || typeof header.kid !== 'string' || !SAFE_ID_RE.test(header.kid)) {
+      return { ok: false, status: 401, code: 'INVALID_EXECUTOR_ASSERTION_HEADER', error: 'Invalid executor assertion header' };
+    }
+    const pubJwk = jwks.get(header.kid);
+    if (!pubJwk) {
+      return { ok: false, status: 401, code: 'UNTRUSTED_EXECUTOR_KID', error: 'Unknown or revoked executor signing key' };
+    }
+    let key: CryptoKey;
+    try {
+      key = await importEs256PublicKey(pubJwk);
+    } catch {
+      return { ok: false, status: 401, code: 'INVALID_EXECUTOR_KEY', error: 'Executor signing key could not be imported' };
+    }
+    const sigOk = await verifyEs256Signature(signingInput, signatureBytes, key);
+    if (!sigOk) {
+      return { ok: false, status: 401, code: 'INVALID_EXECUTOR_SIGNATURE', error: 'Executor assertion signature verification failed' };
+    }
+    const nowSec = params.nowSec ?? Math.floor(Date.now() / 1000);
+    const iat = Number(payload.iat);
+    const exp = Number(payload.exp);
+    if (
+      payload.iss !== expectedIssuer ||
+      payload.aud !== expectedInstanceId ||
+      typeof payload.sub !== 'string' ||
+      !SAFE_ID_RE.test(payload.sub) ||
+      typeof payload.jti !== 'string' ||
+      !SAFE_ID_RE.test(payload.jti) ||
+      !Number.isFinite(iat) ||
+      !Number.isFinite(exp) ||
+      exp <= iat ||
+      exp - iat > 65 ||
+      iat > nowSec + 5 ||
+      exp <= nowSec - 5
+    ) {
+      return { ok: false, status: 401, code: 'INVALID_EXECUTOR_CLAIMS', error: 'Executor assertion claims or lifetime invalid' };
+    }
+    if (params.method && typeof payload.htm === 'string' && payload.htm.toUpperCase() !== params.method.toUpperCase()) {
+      return { ok: false, status: 401, code: 'EXECUTOR_METHOD_MISMATCH', error: 'Executor assertion HTTP method mismatch' };
+    }
+    if (params.pathname && typeof payload.htu === 'string' && payload.htu !== params.pathname) {
+      return { ok: false, status: 401, code: 'EXECUTOR_PATH_MISMATCH', error: 'Executor assertion HTTP path mismatch' };
+    }
+    return { ok: true, authMode: 'es256_assertion', principal: payload.sub, kid: header.kid };
+  }
+
+  if (hashSet.size === 0) {
+    return { ok: false, status: 401, code: 'EXECUTOR_ASSERTION_REQUIRED', error: 'X-WebbiOS-Executor-Assertion is required.' };
+  }
+  if (!params.authHeader || !params.authHeader.startsWith('Bearer ')) {
+    return { ok: false, status: 401, code: 'UNAUTHORIZED', error: 'Missing executor bearer token' };
+  }
+  const token = params.authHeader.slice(7).trim();
+  if (!token || token.startsWith('wb_sk_')) {
+    return { ok: false, status: 401, code: 'UNAUTHORIZED', error: 'Invalid executor credential' };
+  }
+  const actualHash = await sha256HexString(token);
+  let matched = false;
+  for (const candidate of hashSet) {
+    if (timingSafeEqualStrings(actualHash, candidate)) {
+      matched = true;
+    }
+  }
+  if (!matched) {
+    return { ok: false, status: 401, code: 'UNAUTHORIZED', error: 'Executor token mismatch' };
+  }
+  return { ok: true, authMode: 'bearer_hash', principal: 'executor-bearer' };
 }
 
 export async function markOperationVerifying(
@@ -3337,7 +3880,12 @@ export async function verifySignedOperationReceipt(params: {
   if (!pubJwk) {
     return { ok: false, code: 'UNTRUSTED_RECEIPT_KEY', error: 'Receipt signing key is not trusted' };
   }
-  const cryptoKey = await importEs256PublicKey(pubJwk);
+  let cryptoKey: CryptoKey;
+  try {
+    cryptoKey = await importEs256PublicKey(pubJwk);
+  } catch {
+    return { ok: false, code: 'INVALID_RECEIPT_KEY', error: 'Receipt signing key is invalid or unsupported' };
+  }
   const validSig = await verifyEs256Signature(signingInput, signatureBytes, cryptoKey);
   if (!validSig) {
     return { ok: false, code: 'INVALID_RECEIPT_SIGNATURE', error: 'Operation receipt signature verification failed' };
@@ -3399,31 +3947,180 @@ export async function getObservedCoreState(
     CORE_OVERLAY_DIGEST?: string;
   }
 ): Promise<ObservedCoreRuntimeRecord> {
+  // LC-R3-01: Strictly distinguish genuine initial row absence from D1 read failure or corrupt persisted state.
+  // Never fall back to static env.CORE_* when D1 errors or stored JSON is corrupt/invalid.
+  let row: { value: string } | null;
   try {
-    const row = (await db
+    row = (await db
       .prepare(`SELECT value FROM wb_settings WHERE key = ?1 LIMIT 1`)
       .bind(OBSERVED_CORE_SETTING_KEY)
       .first()) as { value: string } | null;
-    if (row && typeof row.value === 'string' && row.value.trim()) {
-      const parsed = JSON.parse(row.value) as ObservedCoreRuntimeRecord;
-      if (parsed && typeof parsed === 'object') {
-        const envApiVer = env.CORE_API_VERSION?.trim() || null;
-        const envApiDig = env.CORE_API_RELEASE_DIGEST?.trim() || null;
-        // Detect live mismatch between running Worker env digest and last committed receipt
-        const apiMismatch = Boolean(envApiDig && parsed.apiReleaseDigest && envApiDig !== parsed.apiReleaseDigest);
+  } catch {
+    return {
+      coreReleaseVersion: null,
+      apiVersion: null,
+      apiReleaseDigest: null,
+      dashboardVersion: null,
+      dashboardReleaseDigest: null,
+      sdkCompatVersion: null,
+      overlayConfigVersion: null,
+      overlayDigest: null,
+      versionState: 'db_error',
+      lastDeploymentId: null,
+      lastOpId: null,
+      observedAt: null,
+      source: 'db_error',
+      errorCode: 'OBSERVED_CORE_DB_READ_FAILED',
+    };
+  }
+
+  if (row !== null) {
+    let parsedRaw: unknown;
+    try {
+      if (typeof row.value !== 'string' || !row.value.trim()) {
+        throw new Error('empty_observed_core_value');
+      }
+      parsedRaw = JSON.parse(row.value);
+    } catch {
+      return {
+        coreReleaseVersion: null,
+        apiVersion: null,
+        apiReleaseDigest: null,
+        dashboardVersion: null,
+        dashboardReleaseDigest: null,
+        sdkCompatVersion: null,
+        overlayConfigVersion: null,
+        overlayDigest: null,
+        versionState: 'corrupt_state',
+        lastDeploymentId: null,
+        lastOpId: null,
+        observedAt: null,
+        source: 'corrupt_state',
+        errorCode: 'OBSERVED_CORE_STATE_CORRUPT',
+      };
+    }
+
+    const allowedPersistedStates = new Set(['aligned', 'intermediate_mismatch', 'unverified_local']);
+    if (!parsedRaw || typeof parsedRaw !== 'object' || Array.isArray(parsedRaw)) {
+      return {
+        coreReleaseVersion: null,
+        apiVersion: null,
+        apiReleaseDigest: null,
+        dashboardVersion: null,
+        dashboardReleaseDigest: null,
+        sdkCompatVersion: null,
+        overlayConfigVersion: null,
+        overlayDigest: null,
+        versionState: 'corrupt_state',
+        lastDeploymentId: null,
+        lastOpId: null,
+        observedAt: null,
+        source: 'corrupt_state',
+        errorCode: 'OBSERVED_CORE_STATE_CORRUPT',
+      };
+    }
+    const parsed = parsedRaw as Partial<ObservedCoreRuntimeRecord>;
+    if (typeof parsed.versionState !== 'string' || !allowedPersistedStates.has(parsed.versionState)) {
+      return {
+        coreReleaseVersion: null,
+        apiVersion: null,
+        apiReleaseDigest: null,
+        dashboardVersion: null,
+        dashboardReleaseDigest: null,
+        sdkCompatVersion: null,
+        overlayConfigVersion: null,
+        overlayDigest: null,
+        versionState: 'corrupt_state',
+        lastDeploymentId: null,
+        lastOpId: null,
+        observedAt: null,
+        source: 'corrupt_state',
+        errorCode: 'OBSERVED_CORE_STATE_CORRUPT',
+      };
+    }
+
+    const persistedCoreVer = typeof parsed.coreReleaseVersion === 'string' && parsed.coreReleaseVersion.trim() ? parsed.coreReleaseVersion.trim() : null;
+    const persistedApiVer = typeof parsed.apiVersion === 'string' && parsed.apiVersion.trim() ? parsed.apiVersion.trim() : null;
+    const persistedApiDig = typeof parsed.apiReleaseDigest === 'string' && parsed.apiReleaseDigest.trim() ? parsed.apiReleaseDigest.trim() : null;
+    const persistedDashVer = typeof parsed.dashboardVersion === 'string' && parsed.dashboardVersion.trim() ? parsed.dashboardVersion.trim() : null;
+    const persistedDashDig = typeof parsed.dashboardReleaseDigest === 'string' && parsed.dashboardReleaseDigest.trim() ? parsed.dashboardReleaseDigest.trim() : null;
+    const persistedOverlayVer =
+      typeof parsed.overlayConfigVersion === 'number' && Number.isInteger(parsed.overlayConfigVersion) && parsed.overlayConfigVersion >= 1
+        ? parsed.overlayConfigVersion
+        : null;
+    const persistedOverlayDig = typeof parsed.overlayDigest === 'string' && parsed.overlayDigest.trim() ? parsed.overlayDigest.trim() : null;
+
+    if (parsed.versionState === 'aligned') {
+      const validAlignedRecord = Boolean(
+        persistedCoreVer &&
+          persistedApiVer &&
+          persistedApiDig &&
+          SHA256_HEX_RE.test(persistedApiDig) &&
+          persistedDashVer &&
+          persistedDashDig &&
+          SHA256_HEX_RE.test(persistedDashDig) &&
+          persistedOverlayVer !== null &&
+          persistedOverlayDig &&
+          SHA256_HEX_RE.test(persistedOverlayDig)
+      );
+      if (!validAlignedRecord) {
         return {
-          ...parsed,
-          apiVersion: envApiVer || parsed.apiVersion,
-          apiReleaseDigest: envApiDig || parsed.apiReleaseDigest,
-          sdkCompatVersion: env.CORE_SDK_COMPAT_VERSION?.trim() || parsed.sdkCompatVersion,
-          versionState: apiMismatch ? 'intermediate_mismatch' : parsed.versionState,
+          coreReleaseVersion: null,
+          apiVersion: null,
+          apiReleaseDigest: null,
+          dashboardVersion: null,
+          dashboardReleaseDigest: null,
+          sdkCompatVersion: null,
+          overlayConfigVersion: null,
+          overlayDigest: null,
+          versionState: 'corrupt_state',
+          lastDeploymentId: null,
+          lastOpId: null,
+          observedAt: null,
+          source: 'corrupt_state',
+          errorCode: 'OBSERVED_CORE_STATE_CORRUPT',
         };
       }
     }
-  } catch {
-    // Fall through honestly to env metadata / unverified
+
+    // Compare ALL present live Worker env identities against persisted receipt-verified state
+    const envCoreVer = env.CORE_RELEASE_VERSION?.trim() || null;
+    const envApiVer = env.CORE_API_VERSION?.trim() || null;
+    const envApiDig = env.CORE_API_RELEASE_DIGEST?.trim() || null;
+    const envDashVer = env.CORE_DASHBOARD_VERSION?.trim() || null;
+    const envDashDig = env.CORE_DASHBOARD_RELEASE_DIGEST?.trim() || null;
+    const envOverlayVerRaw = env.CORE_OVERLAY_CONFIG_VERSION ? Number.parseInt(env.CORE_OVERLAY_CONFIG_VERSION, 10) : NaN;
+    const envOverlayVer = Number.isInteger(envOverlayVerRaw) && envOverlayVerRaw >= 1 ? envOverlayVerRaw : null;
+    const envOverlayDig = env.CORE_OVERLAY_DIGEST?.trim() || null;
+
+    const liveEnvMismatch = Boolean(
+      (envCoreVer && persistedCoreVer && envCoreVer !== persistedCoreVer) ||
+        (envApiVer && persistedApiVer && envApiVer !== persistedApiVer) ||
+        (envApiDig && persistedApiDig && envApiDig !== persistedApiDig) ||
+        (envDashVer && persistedDashVer && envDashVer !== persistedDashVer) ||
+        (envDashDig && persistedDashDig && envDashDig !== persistedDashDig) ||
+        (envOverlayVer !== null && persistedOverlayVer !== null && envOverlayVer !== persistedOverlayVer) ||
+        (envOverlayDig && persistedOverlayDig && envOverlayDig !== persistedOverlayDig)
+    );
+
+    return {
+      coreReleaseVersion: persistedCoreVer,
+      apiVersion: envApiVer || persistedApiVer,
+      apiReleaseDigest: envApiDig || persistedApiDig,
+      dashboardVersion: persistedDashVer,
+      dashboardReleaseDigest: persistedDashDig,
+      sdkCompatVersion: env.CORE_SDK_COMPAT_VERSION?.trim() || (typeof parsed.sdkCompatVersion === 'string' ? parsed.sdkCompatVersion : null),
+      overlayConfigVersion: persistedOverlayVer,
+      overlayDigest: persistedOverlayDig,
+      versionState: liveEnvMismatch ? 'intermediate_mismatch' : (parsed.versionState as 'aligned' | 'intermediate_mismatch' | 'unverified_local'),
+      lastDeploymentId: typeof parsed.lastDeploymentId === 'string' ? parsed.lastDeploymentId : null,
+      lastOpId: typeof parsed.lastOpId === 'string' ? parsed.lastOpId : null,
+      observedAt: typeof parsed.observedAt === 'string' ? parsed.observedAt : null,
+      source: parsed.source === 'receipt_verified' || parsed.source === 'env_metadata' ? parsed.source : 'receipt_verified',
+    };
   }
 
+  // Genuine initial absence (`row === null` before first Core update receipt) -> inspect env bootstrap metadata
   const coreReleaseVersion = env.CORE_RELEASE_VERSION?.trim() || null;
   const apiVersion = env.CORE_API_VERSION?.trim() || null;
   const apiReleaseDigest = env.CORE_API_RELEASE_DIGEST?.trim() || null;
@@ -4109,7 +4806,117 @@ export async function commitOperationReceipt(
         }
       }
 
+      // LC-AUD-04: Validate & merge signed provisionedResources + appliedMigrations + appClientPublicKey + manifest permissions/menus
+      let parsedManifestForSync: ReturnType<typeof validateAppManifestV2> extends infer R ? (R extends { ok: true; manifest: infer M } ? M : never) | null : null = null;
+      if (plan.manifestJson) {
+        let rawManifestObj: unknown;
+        try {
+          rawManifestObj = JSON.parse(plan.manifestJson);
+        } catch {
+          return await commitRecoveryAtomically('CORRUPT_PLAN_MANIFEST', 'Stored plan manifest JSON is malformed.');
+        }
+        const mCheck = validateAppManifestV2(rawManifestObj);
+        if (!mCheck.ok) {
+          return await commitRecoveryAtomically('INVALID_PLAN_MANIFEST', 'Stored plan manifest failed v2 validation during commit.');
+        }
+        parsedManifestForSync = mCheck.manifest;
+      }
+
+      // Build allowed declared resource set from manifest (prevent executor injecting undeclared resources)
+      const declaredResources = new Set<string>();
+      if (parsedManifestForSync?.resources) {
+        if (parsedManifestForSync.resources.d1?.logicalName) {
+          declaredResources.add(`d1:${parsedManifestForSync.resources.d1.logicalName}`);
+        }
+        for (const r of parsedManifestForSync.resources.r2 || []) declaredResources.add(`r2:${r.logicalName}`);
+        for (const k of parsedManifestForSync.resources.kv || []) declaredResources.add(`kv:${k.logicalName}`);
+      }
+
+      const mergedResources = new Map<string, { logicalName: string; resourceType: 'd1' | 'r2' | 'kv'; physicalRef: string }>();
       for (const resRef of plan.resourceRefs) {
+        mergedResources.set(`${resRef.resourceType}:${resRef.logicalName}`, resRef);
+      }
+      if (receipt.provisionedResources !== undefined && receipt.provisionedResources !== null) {
+        if (!Array.isArray(receipt.provisionedResources) || receipt.provisionedResources.length > 16) {
+          return await commitRecoveryAtomically('INVALID_RECEIPT_RESOURCES', 'Receipt provisionedResources exceeds bounds or is invalid.');
+        }
+        for (const pr of receipt.provisionedResources) {
+          if (
+            !pr ||
+            typeof pr !== 'object' ||
+            typeof pr.logicalName !== 'string' ||
+            typeof pr.physicalRef !== 'string' ||
+            !SAFE_ID_RE.test(pr.logicalName.trim()) ||
+            !SAFE_ID_RE.test(pr.physicalRef.trim()) ||
+            (pr.resourceType !== 'd1' && pr.resourceType !== 'r2' && pr.resourceType !== 'kv')
+          ) {
+            return await commitRecoveryAtomically('INVALID_RECEIPT_RESOURCES', 'Receipt provisionedResources contains malformed entry.');
+          }
+          const key = `${pr.resourceType}:${pr.logicalName.trim()}`;
+          if (declaredResources.size > 0 && !declaredResources.has(key)) {
+            return await commitRecoveryAtomically('UNDECLARED_RECEIPT_RESOURCE', `Receipt resource "${key}" is not declared in approved manifest.`);
+          }
+          const prev = mergedResources.get(key);
+          if (prev && prev.physicalRef !== pr.physicalRef.trim()) {
+            return await commitRecoveryAtomically('RESOURCE_REF_CONFLICT', `Receipt physicalRef for "${key}" conflicts with planned resourceRef.`);
+          }
+          mergedResources.set(key, {
+            logicalName: pr.logicalName.trim(),
+            resourceType: pr.resourceType,
+            physicalRef: pr.physicalRef.trim(),
+          });
+        }
+      }
+
+      // Validate signed appliedMigrations against Layer 2A descriptor.migrationsDigests
+      const verifiedMigrations: Array<{ id: string; sha256: string }> = [];
+      if (receipt.appliedMigrations !== undefined && receipt.appliedMigrations !== null) {
+        if (!Array.isArray(receipt.appliedMigrations) || receipt.appliedMigrations.length > 64) {
+          return await commitRecoveryAtomically('INVALID_RECEIPT_MIGRATIONS', 'Receipt appliedMigrations is invalid.');
+        }
+        const expectedById = new Map((descriptor.migrationsDigests || []).map((m) => [m.id, m.sha256.toLowerCase()]));
+        for (const am of receipt.appliedMigrations) {
+          if (
+            !am ||
+            typeof am !== 'object' ||
+            typeof am.id !== 'string' ||
+            typeof am.sha256 !== 'string' ||
+            !SAFE_ID_RE.test(am.id.trim()) ||
+            !SHA256_HEX_RE.test(am.sha256.trim().toLowerCase())
+          ) {
+            return await commitRecoveryAtomically('INVALID_RECEIPT_MIGRATIONS', 'Receipt appliedMigrations contains malformed entry.');
+          }
+          const migId = am.id.trim();
+          const migSha = am.sha256.trim().toLowerCase();
+          const expectedSha = expectedById.get(migId);
+          if (!expectedSha || expectedSha !== migSha) {
+            return await commitRecoveryAtomically('MIGRATION_DIGEST_MISMATCH', `Migration "${migId}" digest does not match signed descriptor.`);
+          }
+          verifiedMigrations.push({ id: migId, sha256: migSha });
+        }
+        if (expectedById.size > 0 && verifiedMigrations.length < expectedById.size) {
+          return await commitRecoveryAtomically('INCOMPLETE_MIGRATIONS_REPORTED', 'Receipt did not attest all migrations declared in signed descriptor.');
+        }
+      } else if (Array.isArray(descriptor.migrationsDigests) && descriptor.migrationsDigests.length > 0 && receipt.provisionedResources) {
+        return await commitRecoveryAtomically('MISSING_APPLIED_MIGRATIONS', 'Signed descriptor declares migrations that must be attested in receipt.');
+      }
+
+      // Validate optional appClientPublicKey (strictly public ES256 JWK, zero private `d`)
+      let verifiedClientKey: { kid: string; publicJwk: Es256PublicJwk } | null = null;
+      if (receipt.appClientPublicKey !== undefined && receipt.appClientPublicKey !== null) {
+        const ck = receipt.appClientPublicKey;
+        if (
+          typeof ck !== 'object' ||
+          typeof ck.kid !== 'string' ||
+          !SAFE_ID_RE.test(ck.kid.trim()) ||
+          !validatePublicEs256Jwk(ck.publicJwk)
+        ) {
+          return await commitRecoveryAtomically('INVALID_APP_CLIENT_KEY', 'Receipt appClientPublicKey must be a valid public-only ES256 JWK.');
+        }
+        verifiedClientKey = { kid: ck.kid.trim(), publicJwk: ck.publicJwk };
+      }
+
+      for (const resRef of mergedResources.values()) {
         stmts.push(
           db
             .prepare(
@@ -4143,6 +4950,108 @@ export async function commitOperationReceipt(
           )
           .bind(commitIso, plan.targetSlug, ...winnerGuardArgs)
       );
+
+      for (const mig of verifiedMigrations) {
+        stmts.push(
+          db
+            .prepare(
+              `INSERT INTO wb_migration_journal (id, owner_slug, migration_id, sha256, status, applied_at)
+               SELECT ?, ?, ?, ?, 'applied', ?
+               WHERE ${winnerGuardSql}
+               ON CONFLICT(owner_slug, migration_id) DO UPDATE
+               SET sha256 = excluded.sha256,
+                   status = 'applied',
+                   applied_at = excluded.applied_at
+               WHERE ${winnerGuardSql}`
+            )
+            .bind(
+              `${plan.targetSlug}:${mig.id}`,
+              plan.targetSlug,
+              mig.id,
+              mig.sha256,
+              commitIso,
+              ...winnerGuardArgs,
+              ...winnerGuardArgs
+            )
+        );
+      }
+
+      if (verifiedClientKey) {
+        stmts.push(
+          db
+            .prepare(
+              `INSERT INTO wb_app_client_keys (id, slug, kid, alg, public_jwk_json, state, activated_at, created_at, updated_at)
+               SELECT ?, ?, ?, 'ES256', ?, 'active', ?, ?, ?
+               WHERE ${winnerGuardSql}
+               ON CONFLICT(slug, kid) DO UPDATE
+               SET public_jwk_json = excluded.public_jwk_json,
+                   state = 'active',
+                   activated_at = excluded.activated_at,
+                   updated_at = excluded.updated_at
+               WHERE wb_app_client_keys.state != 'revoked' AND ${winnerGuardSql}`
+            )
+            .bind(
+              `${plan.targetSlug}:${verifiedClientKey.kid}`,
+              plan.targetSlug,
+              verifiedClientKey.kid,
+              JSON.stringify(verifiedClientKey.publicJwk),
+              commitIso,
+              commitIso,
+              commitIso,
+              ...winnerGuardArgs,
+              ...winnerGuardArgs
+            )
+        );
+      }
+
+      if (parsedManifestForSync) {
+        for (const perm of parsedManifestForSync.permissions || []) {
+          stmts.push(
+            db
+              .prepare(
+                `INSERT OR IGNORE INTO wb_permissions (id, name, slug, group_name, description, sort_order, translations)
+                 SELECT ?, ?, ?, ?, ?, 0, '{}'
+                 WHERE ${winnerGuardSql}`
+              )
+              .bind(
+                `perm_${plan.targetSlug}_${perm.slug.replace(/[^a-zA-Z0-9._-]/g, '_')}`,
+                perm.slug,
+                perm.slug,
+                plan.targetSlug,
+                perm.description || perm.slug,
+                ...winnerGuardArgs
+              )
+          );
+        }
+        for (let idx = 0; idx < (parsedManifestForSync.menus || []).length; idx += 1) {
+          const menu = parsedManifestForSync.menus[idx];
+          stmts.push(
+            db
+              .prepare(
+                `INSERT INTO wb_menus (id, label, icon, path, parent_id, permission_slug, app_slug, is_visible)
+                 SELECT ?, ?, ?, ?, NULL, ?, ?, 1
+                 WHERE ${winnerGuardSql}
+                 ON CONFLICT(id) DO UPDATE
+                 SET label = excluded.label,
+                     icon = excluded.icon,
+                     path = excluded.path,
+                     permission_slug = excluded.permission_slug,
+                     is_visible = 1
+                 WHERE wb_menus.app_slug = excluded.app_slug AND ${winnerGuardSql}`
+              )
+              .bind(
+                `${plan.targetSlug}:${menu.id}`,
+                menu.labelKey,
+                menu.icon || 'box',
+                menu.route,
+                menu.permissionSlug,
+                plan.targetSlug,
+                ...winnerGuardArgs,
+                ...winnerGuardArgs
+              )
+          );
+        }
+      }
 
       stmts.push(
         db
@@ -4346,13 +5255,13 @@ export async function commitOperationReceipt(
       .bind(row.op_id)
       .first()) as OperationJournalRow;
     return { ok: true, finalState: 'succeeded', row: updated };
-  } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : 'Receipt commit error';
+  } catch {
+    const sanitizedMsg = 'Internal database or verification error during receipt commit; transitioned fail-closed to recovery_required.';
     const failClosedCore =
       plan.artifactType === 'core'
         ? buildFailClosedCoreMismatchRecord(nextMonotonicIso(new Date().toISOString(), reserveIso))
         : undefined;
-    return await commitRecoveryAtomically('COMMIT_EXCEPTION_RECOVERY_REQUIRED', msg, failClosedCore);
+    return await commitRecoveryAtomically('COMMIT_EXCEPTION_RECOVERY_REQUIRED', sanitizedMsg, failClosedCore);
   }
 }
 
@@ -4618,11 +5527,14 @@ export async function reconcileOperationRecovery(
     resolutionNote: string;
     resetAppToDisabled?: boolean;
     confirmExternalExecutorStopped?: boolean;
+    stoppedExecutorEvidence?: StoppedExecutorEvidence | null;
+    restoreObservedCore?: RestoreObservedCoreEvidence | null;
+    coreEnv?: CoreRuntimeEnvInput;
     nowIso?: string;
   }
 ): Promise<
   | { ok: true; row: OperationJournalRow }
-  | { ok: false; status: 400 | 404 | 409; code: string; error: string }
+  | { ok: false; status: 400 | 404 | 409 | 500; code: string; error: string }
 > {
   const note = params.resolutionNote.trim();
   if (!note || note.length < 8 || note.length > 500) {
@@ -4637,18 +5549,159 @@ export async function reconcileOperationRecovery(
     return { ok: false, status: 409, code: 'NOT_IN_RECOVERY', error: `Operation is in state "${row.state}", not "recovery_required"` };
   }
   const envelope = parseOperationEnvelope(row.steps_json);
-  if (!envelope || envelope.plan.instanceId !== params.expectedInstanceId) {
+  if (!envelope) {
+    return { ok: false, status: 500, code: 'CORRUPT_OPERATION_ENVELOPE', error: 'Operation journal envelope is malformed; refusing unsafe reconcile.' };
+  }
+  if (envelope.plan.instanceId !== params.expectedInstanceId) {
     return { ok: false, status: 409, code: 'INSTANCE_MISMATCH', error: 'Operation does not belong to this instance' };
   }
-  if (envelope.interruptionFence && params.confirmExternalExecutorStopped !== true) {
-    return {
-      ok: false,
-      status: 400,
-      code: 'EXTERNAL_EXECUTOR_STOP_CONFIRMATION_REQUIRED',
-      error:
-        'Reconciling a fenced interrupted operation requires explicit confirmExternalExecutorStopped: true after verifying no external executor remains active.',
+
+  // 3P-F03: Require explicit stopped-executor confirmation & bound claim evidence for ALL recovery_required ops with an active claim
+  const allowedStoppedStatuses = new Set(['terminated', 'errored', 'complete', 'manual_verified']);
+  let validatedStopEvidence: StoppedExecutorEvidence | null = null;
+  if (envelope.claim || envelope.interruptionFence) {
+    if (params.confirmExternalExecutorStopped !== true) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'EXTERNAL_EXECUTOR_STOP_CONFIRMATION_REQUIRED',
+        error:
+          'Reconciling a recovery_required operation requires explicit confirmExternalExecutorStopped: true after verifying no external executor remains active.',
+      };
+    }
+    const ev = params.stoppedExecutorEvidence;
+    if (
+      !ev ||
+      typeof ev !== 'object' ||
+      !allowedStoppedStatuses.has(ev.observedStatus) ||
+      typeof ev.claimId !== 'string' ||
+      !SAFE_ID_RE.test(ev.claimId.trim()) ||
+      typeof ev.verifiedAt !== 'string' ||
+      !Number.isFinite(Date.parse(ev.verifiedAt))
+    ) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'STOPPED_EXECUTOR_EVIDENCE_REQUIRED',
+        error: 'Reconciliation requires structured stoppedExecutorEvidence (observedStatus, claimId, verifiedAt).',
+      };
+    }
+    const expectedClaimId = envelope.interruptionFence?.claimId || envelope.claim?.claimId;
+    if (expectedClaimId && ev.claimId.trim() !== expectedClaimId) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'STOPPED_EXECUTOR_CLAIM_MISMATCH',
+        error: 'stoppedExecutorEvidence.claimId does not match the claimed operation.',
+      };
+    }
+    if (envelope.claim && Date.parse(ev.verifiedAt) < Date.parse(envelope.claim.claimedAt)) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'STOPPED_EXECUTOR_TIMESTAMP_INVALID',
+        error: 'stoppedExecutorEvidence.verifiedAt cannot predate operation claim.',
+      };
+    }
+    validatedStopEvidence = {
+      observedStatus: ev.observedStatus,
+      claimId: ev.claimId.trim(),
+      verifiedAt: ev.verifiedAt,
+      executorInstanceId: typeof ev.executorInstanceId === 'string' && ev.executorInstanceId.trim() ? ev.executorInstanceId.trim().slice(0, 128) : null,
     };
   }
+
+  // LC-AUD-02: Safe atomic Core recovery exit — never allows fabricating an arbitrary aligned Core state.
+  // Verified restoreObservedCore MUST strictly match either the pre-plan baseline OR the signed target release,
+  // AND must not contradict live running Worker env.CORE_API_RELEASE_DIGEST / CORE_API_VERSION.
+  let restoredCoreRecord: ObservedCoreRuntimeRecord | null = null;
+  if (params.restoreObservedCore !== undefined && params.restoreObservedCore !== null) {
+    if (envelope.plan.artifactType !== 'core') {
+      return {
+        ok: false,
+        status: 400,
+        code: 'RESTORE_CORE_ONLY_FOR_CORE_OP',
+        error: 'restoreObservedCore is permitted only when reconciling a core_update operation.',
+      };
+    }
+    const rc = params.restoreObservedCore;
+    if (
+      typeof rc !== 'object' ||
+      !rc.coreReleaseVersion?.trim() ||
+      !rc.apiVersion?.trim() ||
+      !SHA256_HEX_RE.test(rc.apiReleaseDigest || '') ||
+      !rc.dashboardVersion?.trim() ||
+      !SHA256_HEX_RE.test(rc.dashboardReleaseDigest || '') ||
+      typeof rc.overlayConfigVersion !== 'number' ||
+      !Number.isInteger(rc.overlayConfigVersion) ||
+      rc.overlayConfigVersion < 1 ||
+      !SHA256_HEX_RE.test(rc.overlayDigest || '') ||
+      !Number.isFinite(Date.parse(rc.verifiedAt || ''))
+    ) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'INVALID_CORE_RESTORE_EVIDENCE',
+        error: 'restoreObservedCore requires complete verified Core/API/Dashboard/overlay versions, 64-hex digests, and verifiedAt.',
+      };
+    }
+    const matchesPrePlanBaseline = Boolean(
+      envelope.plan.expectedCoreReleaseVersion &&
+        rc.coreReleaseVersion === envelope.plan.expectedCoreReleaseVersion &&
+        rc.apiReleaseDigest === envelope.plan.expectedPrevCoreApiDigest &&
+        rc.dashboardReleaseDigest === envelope.plan.expectedPrevCoreDashboardDigest &&
+        rc.overlayConfigVersion === envelope.plan.expectedPrevOverlayConfigVersion &&
+        rc.overlayDigest === envelope.plan.expectedPrevOverlayDigest
+    );
+    const matchesSignedTarget = Boolean(
+      rc.coreReleaseVersion === envelope.plan.targetVersion &&
+        rc.apiVersion === envelope.plan.coreApiVersion &&
+        rc.apiReleaseDigest === envelope.plan.coreApiReleaseDigest &&
+        rc.dashboardVersion === envelope.plan.coreDashboardVersion &&
+        rc.dashboardReleaseDigest === envelope.plan.coreDashboardReleaseDigest &&
+        rc.overlayConfigVersion === envelope.plan.expectedOverlayConfigVersion
+    );
+    if (!matchesPrePlanBaseline && !matchesSignedTarget) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'CORE_RESTORE_IDENTITY_UNVERIFIED',
+        error: 'restoreObservedCore does not match either the pre-plan Core baseline or the signed target release.',
+      };
+    }
+    if (params.coreEnv?.CORE_API_RELEASE_DIGEST?.trim() && params.coreEnv.CORE_API_RELEASE_DIGEST.trim() !== rc.apiReleaseDigest) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'CORE_RESTORE_LIVE_ENV_MISMATCH',
+        error: 'restoreObservedCore apiReleaseDigest contradicts currently running Core API Worker env digest.',
+      };
+    }
+    if (params.coreEnv?.CORE_API_VERSION?.trim() && params.coreEnv.CORE_API_VERSION.trim() !== rc.apiVersion) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'CORE_RESTORE_LIVE_ENV_MISMATCH',
+        error: 'restoreObservedCore apiVersion contradicts currently running Core API Worker env version.',
+      };
+    }
+    restoredCoreRecord = {
+      coreReleaseVersion: rc.coreReleaseVersion.trim(),
+      apiVersion: rc.apiVersion.trim(),
+      apiReleaseDigest: rc.apiReleaseDigest.trim(),
+      dashboardVersion: rc.dashboardVersion.trim(),
+      dashboardReleaseDigest: rc.dashboardReleaseDigest.trim(),
+      sdkCompatVersion: params.coreEnv?.CORE_SDK_COMPAT_VERSION?.trim() || null,
+      overlayConfigVersion: rc.overlayConfigVersion,
+      overlayDigest: rc.overlayDigest.trim(),
+      versionState: 'aligned',
+      lastDeploymentId: null,
+      lastOpId: row.op_id,
+      observedAt: rc.verifiedAt,
+      source: 'receipt_verified',
+    };
+  }
+
   const nowIso = nextMonotonicIso(params.nowIso ?? new Date().toISOString(), row.updated_at);
   const resetApp = Boolean(params.resetAppToDisabled && envelope.plan.artifactType === 'app');
   const nextEnvelope: OperationJournalEnvelope = {
@@ -4659,7 +5712,8 @@ export async function reconcileOperationRecovery(
       reconciledAt: nowIso,
       resolutionNote: note,
       appResetToDisabled: resetApp,
-      ...(envelope.interruptionFence ? { externalExecutorStopConfirmed: true } : {}),
+      ...(validatedStopEvidence ? { externalExecutorStopConfirmed: true, stoppedExecutorEvidence: validatedStopEvidence } : {}),
+      ...(restoredCoreRecord ? { coreRestoredVersion: restoredCoreRecord.coreReleaseVersion } : {}),
     },
     steps: [...envelope.steps, { at: nowIso, state: 'compensated', event: 'OPERATOR_RECONCILED', detail: note }],
   };
@@ -4682,6 +5736,20 @@ export async function reconcileOperationRecovery(
              AND EXISTS (SELECT 1 FROM wb_operation_journal WHERE op_id = ?3 AND state = 'compensated' AND updated_at = ?1)`
         )
         .bind(nowIso, envelope.plan.targetSlug, row.op_id)
+    );
+  }
+  if (restoredCoreRecord) {
+    const coreRecJson = JSON.stringify({ ...restoredCoreRecord, observedAt: nowIso });
+    stmts.push(
+      db
+        .prepare(
+          `INSERT INTO wb_settings (key, value, group_name, created_at, updated_at)
+           SELECT ?1, ?2, 'system', ?3, ?3
+           WHERE EXISTS (SELECT 1 FROM wb_operation_journal WHERE op_id = ?4 AND state = 'compensated' AND updated_at = ?3)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+           WHERE EXISTS (SELECT 1 FROM wb_operation_journal WHERE op_id = ?4 AND state = 'compensated' AND updated_at = ?3)`
+        )
+        .bind(OBSERVED_CORE_SETTING_KEY, coreRecJson, nowIso, row.op_id)
     );
   }
   const batchRes = await db.batch(stmts);

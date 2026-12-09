@@ -142,45 +142,34 @@ publicApp.get('/instance-metadata', async (c) => {
   const transportProfile: 'custom_domain' | 'basic_t2' =
     domainMode === 'custom_domain' && domainReadiness === 'verified' ? 'custom_domain' : 'basic_t2'
 
-  const observed = c.env?.DB
-    ? await getObservedCoreState(c.env.DB, c.env)
-    : (() => {
-        const coreReleaseVersion = c.env?.CORE_RELEASE_VERSION?.trim() || null
-        const apiVersion = c.env?.CORE_API_VERSION?.trim() || null
-        const apiReleaseDigest = c.env?.CORE_API_RELEASE_DIGEST?.trim() || null
-        const dashboardVersion = c.env?.CORE_DASHBOARD_VERSION?.trim() || null
-        const dashboardReleaseDigest = c.env?.CORE_DASHBOARD_RELEASE_DIGEST?.trim() || null
-        const parsedOverlayVer = c.env?.CORE_OVERLAY_CONFIG_VERSION
-          ? Number.parseInt(c.env.CORE_OVERLAY_CONFIG_VERSION, 10)
-          : NaN
-        const overlayConfigVersion = Number.isInteger(parsedOverlayVer) && parsedOverlayVer >= 1 ? parsedOverlayVer : null
-        const overlayDigest = c.env?.CORE_OVERLAY_DIGEST?.trim() || null
-        const sha256Re = /^[a-f0-9]{64}$/
-        const completeAligned = Boolean(
-          coreReleaseVersion &&
-            apiVersion &&
-            apiReleaseDigest &&
-            sha256Re.test(apiReleaseDigest) &&
-            dashboardVersion &&
-            dashboardReleaseDigest &&
-            sha256Re.test(dashboardReleaseDigest) &&
-            overlayConfigVersion !== null &&
-            overlayDigest &&
-            sha256Re.test(overlayDigest)
-        )
-        return {
-          coreReleaseVersion,
-          apiVersion,
-          apiReleaseDigest,
-          dashboardVersion,
-          dashboardReleaseDigest,
-          overlayConfigVersion,
-          overlayDigest,
-          versionState: completeAligned ? ('aligned' as const) : ('unverified_local' as const),
-        }
-      })()
+  if (!c.env?.DB) {
+    return new Response(
+      JSON.stringify({
+        configured: false,
+        error_code: 'INSTANCE_METADATA_DB_UNAVAILABLE',
+        recoveryRequired: true,
+        versionState: 'db_error',
+        error: 'Core API D1 binding is required to verify observed instance runtime state.',
+      }),
+      { status: 503, headers: securityHeaders }
+    )
+  }
+
+  const observed = await getObservedCoreState(c.env.DB, c.env)
 
   const sha256HexRe = /^[a-f0-9]{64}$/
+  if (observed.versionState === 'db_error' || observed.versionState === 'corrupt_state') {
+    return new Response(
+      JSON.stringify({
+        configured: false,
+        error_code: observed.errorCode || (observed.versionState === 'db_error' ? 'OBSERVED_CORE_DB_READ_FAILED' : 'OBSERVED_CORE_STATE_CORRUPT'),
+        recoveryRequired: true,
+        versionState: observed.versionState,
+        error: 'Core API failed to verify persisted runtime state fail-closed.',
+      }),
+      { status: 503, headers: securityHeaders }
+    )
+  }
   if (observed.versionState === 'intermediate_mismatch') {
     return new Response(
       JSON.stringify({
@@ -265,9 +254,9 @@ publicApp.get('/settings', async (c) => {
       result[s.key] = s.value
     }
     
-    return c.json({ success: true, data: result })
-  } catch (err: any) {
-    return c.json({ success: false, error: err.message }, 500)
+    return c.json({ success: true, data: result }, 200, { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' })
+  } catch {
+    return c.json({ success: false, error: 'Failed to load public settings' }, 500, { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' })
   }
 })
 
@@ -296,8 +285,8 @@ publicApp.get('/wiki-resolve', async (c) => {
     }
 
     return c.json({ success: true, data: result });
-  } catch (err: any) {
-    return c.json({ success: false, error: err.message }, 500);
+  } catch {
+    return c.json({ success: false, error: 'Failed to resolve public document' }, 500, { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
   }
 });
 
@@ -388,8 +377,8 @@ publicApp.get('/wiki-data', async (c) => {
         documentTranslations: documentTranslations
       }
     });
-  } catch (err: any) {
-    return c.json({ success: false, error: err.message }, 500);
+  } catch {
+    return c.json({ success: false, error: 'Failed to load public document data' }, 500, { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
   }
 });
 

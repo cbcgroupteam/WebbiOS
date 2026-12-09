@@ -4,7 +4,8 @@ import { Env } from '../../bindings';
 import { authMiddleware } from '../../middlewares/auth';
 import { checkPermission } from '../../middlewares/rbac';
 import { createBodyLimitMiddleware } from '../../middlewares/body-limit';
-import { sha256HexString } from '../../foundation/delegation-jwt';
+import { sha256HexString, validatePublicEs256Jwk } from '../../foundation/delegation-jwt';
+import { activateAppClientKey, registerAppClientKey } from '../../foundation/key-lifecycle';
 import {
   compareSemVer,
   isValidCanonicalReleaseSlug,
@@ -50,6 +51,10 @@ const ALLOWED_PLAN_FIELDS = new Set([
   'expiresInSeconds',
 ]);
 const ALLOWED_APPROVE_FIELDS = new Set(['expectedPlanHash', 'approvalTtlSeconds']);
+const ALLOWED_CLIENT_KEY_FIELDS = new Set(['kid', 'publicJwk', 'activate', 'overlapSeconds']);
+const SAFE_RESOURCE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{1,127}$/;
+const KID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{2,63}$/;
+const SLUG_RE = /^[a-z][a-z0-9-]{1,31}$/;
 
 const SECURITY_HEADERS = {
   'Cache-Control': 'private, no-store',
@@ -86,6 +91,23 @@ function isCustomDomainTransportReady(env: Env): boolean {
 }
 
 const app = new Hono<{ Bindings: Env }>();
+
+app.onError((_err, _c) => {
+  return new Response(
+    JSON.stringify({
+      success: false,
+      error_code: 'ADMIN_APPS_INTERNAL_ERROR',
+      error: 'Internal error processing application lifecycle request.',
+    }),
+    {
+      status: 500,
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        ...SECURITY_HEADERS,
+      },
+    }
+  );
+});
 
 app.use('*', authMiddleware);
 
@@ -157,20 +179,23 @@ app.get('/', checkPermission('apps:view'), async (c) => {
       let name = row.slug;
       let publisher = 'unknown';
       let dependencies: unknown = { required: [], optional: [] };
+      let metadataCorrupt = false;
       try {
         const m = JSON.parse(row.manifest_json) as { identity?: { name?: string; publisher?: string } };
         if (m.identity?.name) name = m.identity.name;
         if (m.identity?.publisher) publisher = m.identity.publisher;
       } catch {
-        // Keep fail-safe defaults
+        metadataCorrupt = true;
       }
       try {
         dependencies = JSON.parse(row.dependencies_json);
       } catch {
+        metadataCorrupt = true;
         dependencies = { required: [], optional: [] };
       }
       const counts = countMap.get(row.slug) ?? { active: 0, retained: 0 };
       const inSync =
+        !metadataCorrupt &&
         row.observed_version !== null &&
         row.observed_digest !== null &&
         row.observed_version === row.desired_version &&
@@ -180,6 +205,7 @@ app.get('/', checkPermission('apps:view'), async (c) => {
         slug: row.slug,
         name,
         publisher,
+        metadataCorrupt,
         releaseId: row.release_id,
         desiredVersion: row.desired_version,
         observedVersion: row.observed_version,
@@ -427,18 +453,53 @@ app.post(
       );
     }
 
-    // Target originHost validation strictly preserves ADR-TRANSPORT-001 (never accepts workers.dev/pages.dev)
-    let normalizedOriginHost: string | null = null;
-    if (rec.targetOriginHost !== undefined && rec.targetOriginHost !== null) {
-      const hostRes = isValidProvisionedOriginHost(String(rec.targetOriginHost), c.env.GATEWAY_ALLOWED_ZONE_SUFFIX);
-      if (!hostRes.ok) {
-        return c.json({ success: false, error_code: 'INVALID_ORIGIN_HOST', error: (hostRes as { ok: false; error: string }).error }, 400, SECURITY_HEADERS);
-      }
-      normalizedOriginHost = hostRes.normalizedHost;
+    // Target originHost & zone suffix validation strictly preserves ADR-TRANSPORT-001 (T2 mandatory binding)
+    if (typeof rec.targetOriginHost !== 'string' || !rec.targetOriginHost.trim()) {
+      return c.json(
+        {
+          success: false,
+          error_code: 'TARGET_ORIGIN_HOST_REQUIRED',
+          error: 'T2 custom_domain plans require an explicit targetOriginHost bound inside the plan hash.',
+        },
+        400,
+        SECURITY_HEADERS
+      );
     }
+    const hostRes = isValidProvisionedOriginHost(rec.targetOriginHost, c.env.GATEWAY_ALLOWED_ZONE_SUFFIX, {
+      requireZoneSuffix: true,
+    });
+    if (!hostRes.ok) {
+      return c.json({ success: false, error_code: 'INVALID_ORIGIN_HOST', error: (hostRes as { ok: false; error: string }).error }, 400, SECURITY_HEADERS);
+    }
+    const normalizedOriginHost = hostRes.normalizedHost;
 
-    // Core compatibility check against observed runtime Core version
+    // Core compatibility & aligned state check against observed runtime Core state (LC-R3-01 / LC-AUD-07)
     const observedCore = await getObservedCoreState(c.env.DB, c.env);
+    if (
+      observedCore.versionState === 'db_error' ||
+      observedCore.versionState === 'corrupt_state'
+    ) {
+      return c.json(
+        {
+          success: false,
+          error_code: observedCore.errorCode || 'OBSERVED_CORE_STATE_UNVERIFIABLE',
+          error: 'Cannot plan app lifecycle operation while Core observed runtime state is unreadable or corrupt.',
+        },
+        503,
+        SECURITY_HEADERS
+      );
+    }
+    if (observedCore.versionState === 'intermediate_mismatch') {
+      return c.json(
+        {
+          success: false,
+          error_code: 'CORE_STATE_NOT_ALIGNED',
+          error: 'Cannot plan app lifecycle operation while Core is in intermediate_mismatch.',
+        },
+        409,
+        SECURITY_HEADERS
+      );
+    }
     const activeCoreVersion = observedCore.coreReleaseVersion || observedCore.apiVersion;
     if (!activeCoreVersion) {
       return c.json(
@@ -526,17 +587,27 @@ app.post(
           return c.json({ success: false, error_code: 'INVALID_RESOURCE_REFS', error: 'Invalid resourceRef entry' }, 400, SECURITY_HEADERS);
         }
         const entry = item as Record<string, unknown>;
+        const logicalName = typeof entry.logicalName === 'string' ? entry.logicalName.trim() : '';
+        const physicalRef = typeof entry.physicalRef === 'string' ? entry.physicalRef.trim() : '';
         if (
-          typeof entry.logicalName !== 'string' ||
-          typeof entry.physicalRef !== 'string' ||
+          !SAFE_RESOURCE_ID_RE.test(logicalName) ||
+          !SAFE_RESOURCE_ID_RE.test(physicalRef) ||
           (entry.resourceType !== 'd1' && entry.resourceType !== 'r2' && entry.resourceType !== 'kv')
         ) {
-          return c.json({ success: false, error_code: 'INVALID_RESOURCE_REFS', error: 'Each resourceRef needs logicalName, resourceType, and physicalRef' }, 400, SECURITY_HEADERS);
+          return c.json(
+            {
+              success: false,
+              error_code: 'INVALID_RESOURCE_REFS',
+              error: 'Each resourceRef needs valid logicalName, resourceType (d1|r2|kv), and physicalRef',
+            },
+            400,
+            SECURITY_HEADERS
+          );
         }
         resourceRefs.push({
-          logicalName: entry.logicalName.trim(),
+          logicalName,
           resourceType: entry.resourceType,
-          physicalRef: entry.physicalRef.trim(),
+          physicalRef,
         });
       }
     }
@@ -701,13 +772,14 @@ app.post(
       opId,
       expectedInstanceId: identity.instanceId,
       expectedPlanHash,
+      expectedArtifactType: 'app',
       approvedBySub: actor.sub,
       approvedBySid: actor.sid,
       approvalNonce: generateToken(16),
       approvalTtlSeconds,
     });
     if (!appRes.ok) {
-      const err = appRes as { ok: false; status: 400 | 404 | 409 | 500; code: string; error: string };
+      const err = appRes as { ok: false; status: 400 | 403 | 404 | 409 | 500; code: string; error: string };
       return c.json({ success: false, error_code: err.code, error: err.error }, err.status, SECURITY_HEADERS);
     }
 
@@ -755,7 +827,14 @@ async function handleDisable(c: any, slug: string) {
   if (!identity) {
     return c.json({ success: false, error_code: 'INSTANCE_UNCONFIGURED', error: 'CORE_INSTANCE_ID must be configured.' }, 503, SECURITY_HEADERS);
   }
-  const res = await disableLocalInstallationGuarded(c.env.DB, { slug, instanceLockKey: identity.lockKey });
+  const res = await disableLocalInstallationGuarded(c.env.DB, {
+    slug,
+    instanceLockKey: identity.lockKey,
+    actorSub: actor.sub,
+    actorSid: actor.sid,
+    auditId: `aud_${ulid()}`,
+    route: c.req.path,
+  });
   if (!res.ok) {
     const err = res as { ok: false; status: 400 | 404 | 409 | 500; code: string; error: string; dependents?: string[] };
     return c.json(
@@ -764,20 +843,6 @@ async function handleDisable(c: any, slug: string) {
       SECURITY_HEADERS
     );
   }
-  await c.env.DB.prepare(`UPDATE wb_menus SET is_visible = 0 WHERE app_slug = ?1`).bind(slug).run();
-  await c.env.DB.prepare(
-    `INSERT INTO wb_audit_logs (id, user_id, action, resource_type, resource_id, resource_title, changes, route, created_at)
-     VALUES (?1, ?2, 'disable', 'app_installation', ?3, ?3, ?4, ?5, ?6)`
-  )
-    .bind(
-      `aud_${ulid()}`,
-      actor.sub,
-      slug,
-      JSON.stringify({ to: 'disabled', revocationEpoch: res.revocationEpoch, actorSid: actor.sid }),
-      c.req.path,
-      new Date().toISOString()
-    )
-    .run();
 
   return c.json(
     { success: true, slug, status: 'disabled', revocationEpoch: res.revocationEpoch, dataRetained: true },
@@ -816,7 +881,6 @@ async function handleEnable(c: any, slug: string) {
       SECURITY_HEADERS
     );
   }
-  await c.env.DB.prepare(`UPDATE wb_menus SET is_visible = 1 WHERE app_slug = ?1`).bind(slug).run();
   return c.json(
     {
       success: true,
@@ -860,6 +924,63 @@ app.get('/:slug/resources', checkPermission('apps:view'), async (c) => {
   return c.json({ success: true, data: resources }, 200, SECURITY_HEADERS);
 });
 
+app.post(
+  '/:slug/client-keys',
+  checkPermission('apps:manage'),
+  createBodyLimitMiddleware({ maxBytes: 8192, mode: 'json', maxJsonDepth: 4, requireNonEmptyJson: true }),
+  async (c) => {
+    const actor = getHumanPrincipal(c);
+    if (!actor) {
+      return c.json(
+        { success: false, error_code: 'HUMAN_SESSION_REQUIRED', error: 'Registering app client keys requires a human session JWT.' },
+        403,
+        SECURITY_HEADERS
+      );
+    }
+    const slug = (c.req.param('slug') || '').trim();
+    if (!SLUG_RE.test(slug)) {
+      return c.json({ success: false, error_code: 'INVALID_SLUG', error: 'Invalid app slug' }, 400, SECURITY_HEADERS);
+    }
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ success: false, error_code: 'INVALID_JSON_BODY', error: 'Malformed JSON body' }, 400, SECURITY_HEADERS);
+    }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return c.json({ success: false, error_code: 'INVALID_BODY', error: 'Body must be a JSON object' }, 400, SECURITY_HEADERS);
+    }
+    const rec = body as Record<string, unknown>;
+    for (const k of Object.keys(rec)) {
+      if (!ALLOWED_CLIENT_KEY_FIELDS.has(k)) {
+        return c.json({ success: false, error_code: 'UNKNOWN_FIELDS', error: `Unsupported field: ${k}` }, 400, SECURITY_HEADERS);
+      }
+    }
+    const kid = typeof rec.kid === 'string' ? rec.kid.trim() : '';
+    if (!KID_RE.test(kid) || !validatePublicEs256Jwk(rec.publicJwk)) {
+      return c.json(
+        { success: false, error_code: 'INVALID_CLIENT_PUBLIC_KEY', error: 'kid and public-only ES256 JWK are required.' },
+        400,
+        SECURITY_HEADERS
+      );
+    }
+    try {
+      await registerAppClientKey(c.env.DB, { slug, kid, publicJwk: rec.publicJwk });
+    } catch {
+      return c.json({ success: false, error_code: 'CLIENT_KEY_CONFLICT', error: 'Client key registration failed or duplicate kid.' }, 409, SECURITY_HEADERS);
+    }
+    if (rec.activate !== false) {
+      const overlapSeconds = typeof rec.overlapSeconds === 'number' ? rec.overlapSeconds : 120;
+      const act = await activateAppClientKey(c.env.DB, { slug, kid, overlapSeconds });
+      if (!act.ok) {
+        return c.json({ success: false, error_code: 'CLIENT_KEY_ACTIVATE_FAILED', error: (act as { ok: false; error: string }).error }, 409, SECURITY_HEADERS);
+      }
+      return c.json({ success: true, slug, kid, state: 'active', retiredPreviousUntil: act.retiredPreviousUntil }, 201, SECURITY_HEADERS);
+    }
+    return c.json({ success: true, slug, kid, state: 'pending' }, 201, SECURITY_HEADERS);
+  }
+);
+
 /**
  * Non-destructive uninstall against Local Installation Registry (LC-05, DP-04):
  * - Blocks if active reverse dependents exist (409 REVERSE_DEPENDENCY_ACTIVE).
@@ -881,7 +1002,14 @@ app.delete('/:id', checkPermission('apps:manage'), async (c) => {
   }
 
   const slug = c.req.param('id');
-  const res = await uninstallLocalInstallationGuarded(c.env.DB, { slug, instanceLockKey: identity.lockKey });
+  const res = await uninstallLocalInstallationGuarded(c.env.DB, {
+    slug,
+    instanceLockKey: identity.lockKey,
+    actorSub: actor.sub,
+    actorSid: actor.sid,
+    auditId: `aud_${ulid()}`,
+    route: c.req.path,
+  });
   if (!res.ok) {
     const err = res as { ok: false; status: 400 | 404 | 409 | 500; code: string; error: string; dependents?: string[] };
     return c.json(
@@ -890,21 +1018,6 @@ app.delete('/:id', checkPermission('apps:manage'), async (c) => {
       SECURITY_HEADERS
     );
   }
-
-  await c.env.DB.prepare(`DELETE FROM wb_menus WHERE app_slug = ?1`).bind(slug).run();
-  await c.env.DB.prepare(
-    `INSERT INTO wb_audit_logs (id, user_id, action, resource_type, resource_id, resource_title, changes, route, created_at)
-     VALUES (?1, ?2, 'uninstall', 'app_installation', ?3, ?3, ?4, ?5, ?6)`
-  )
-    .bind(
-      `aud_${ulid()}`,
-      actor.sub,
-      slug,
-      JSON.stringify({ to: 'uninstalled', dataRetained: true, revocationEpoch: res.revocationEpoch, actorSid: actor.sid }),
-      c.req.path,
-      new Date().toISOString()
-    )
-    .run();
 
   return c.json(
     {
