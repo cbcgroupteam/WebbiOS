@@ -14,10 +14,12 @@ import {
   DEFAULT_CORE_RELEASE_SLUG,
   OperationJournalRow,
   approveOperationPlan,
+  captureInstalledAppsSnapshot,
   claimOperationPlan,
   commitOperationReceipt,
   createOperationPlan,
   dispatchApprovedOperation,
+  extractSignedCoreComponentDigests,
   fetchBoundedControlPlaneJson,
   getObservedCoreState,
   hasBlockingOperation,
@@ -25,6 +27,7 @@ import {
   parseTrustedJwksJson,
   reconcileOperationRecovery,
   recordOperationDispatch,
+  resolveInstanceBindingSnapshot,
   resolveNormalizedHttpsBaseUrl,
   sanitizeOperationForAdmin,
 } from '../../foundation/registry-repo';
@@ -38,14 +41,15 @@ const MAX_PLAN_BODY_BYTES = 32 * 1024;
 const ALLOWED_INSTALL_KEYS = new Set(['shopId', 'version', 'targetId', 'type', 'previousVersion']);
 const ALLOWED_UPDATE_TYPES = new Set(['core', 'app', 'theme']);
 const ALLOWED_DISCOVERY_CHANNELS = new Set(['dev', 'preview']);
-const ALLOWED_CORE_PLAN_FIELDS = new Set([
-  'signedDescriptorJwt',
+// Caller-supplied component versions/digests/overlay version are strictly forbidden (LC-F03):
+// target Core API & Dashboard identities are extracted exclusively from the publisher-signed Layer 2A descriptor.
+const ALLOWED_CORE_PLAN_FIELDS = new Set(['signedDescriptorJwt', 'expiresInSeconds']);
+const FORBIDDEN_CALLER_COMPONENT_FIELDS = new Set([
   'coreApiVersion',
   'coreApiReleaseDigest',
   'coreDashboardVersion',
   'coreDashboardReleaseDigest',
   'expectedOverlayConfigVersion',
-  'expiresInSeconds',
 ]);
 const ALLOWED_APPROVE_FIELDS = new Set(['expectedPlanHash', 'approvalTtlSeconds']);
 const ALLOWED_CLAIM_FIELDS = new Set(['expectedPlanHash', 'claimId', 'claimedBy', 'claimNonce']);
@@ -292,6 +296,7 @@ app.get('/check', authMiddleware, checkPermission('settings:view'), async (c) =>
   }
 
   let signatureVerified = false;
+  let hasSignedComponentDigests = false;
   const publisherKeys = parseTrustedJwksJson(c.env.RELEASE_PUBLISHER_JWKS_JSON);
   if (publisherKeys) {
     if (!descriptorJwt) {
@@ -309,6 +314,7 @@ app.get('/check', authMiddleware, checkPermission('settings:view'), async (c) =>
       return jsonResponse(502, { success: false, error_code: 'DESCRIPTOR_CHANNEL_MISMATCH', error: 'Signed descriptor does not match channel metadata' });
     }
     signatureVerified = true;
+    hasSignedComponentDigests = extractSignedCoreComponentDigests(verifyRes.descriptor).ok;
   }
 
   const observed = await getObservedCoreState(c.env.DB, c.env);
@@ -337,6 +343,8 @@ app.get('/check', authMiddleware, checkPermission('settings:view'), async (c) =>
       hasUpdate: comparison === 1,
       isDowngrade: comparison === -1,
       signatureVerified,
+      hasSignedComponentDigests,
+      planEligible: signatureVerified && hasSignedComponentDigests && allAppsCompatible && comparison === 1,
       allAppsCompatible,
       appCompatibility,
     },
@@ -397,6 +405,13 @@ app.post(
       return jsonResponse(400, { success: false, error_code: 'INVALID_BODY', error: 'Body must be a JSON object' });
     }
     for (const k of Object.keys(body)) {
+      if (FORBIDDEN_CALLER_COMPONENT_FIELDS.has(k)) {
+        return jsonResponse(400, {
+          success: false,
+          error_code: 'CALLER_SUPPLIED_COMPONENT_IDENTITY_FORBIDDEN',
+          error: `Field "${k}" cannot be supplied by caller; Core component identities are derived strictly from the publisher-signed release descriptor.`,
+        });
+      }
       if (!ALLOWED_CORE_PLAN_FIELDS.has(k)) {
         return jsonResponse(400, { success: false, error_code: 'UNKNOWN_FIELDS', error: `Unsupported field: ${k}` });
       }
@@ -420,9 +435,52 @@ app.post(
       });
     }
 
+    // Fail-closed LC-F03: extract distinct API & Dashboard digests exclusively from publisher-signed assetIntegrityManifest
+    const compRes = extractSignedCoreComponentDigests(descriptor);
+    if (!compRes.ok) {
+      const err = compRes as { ok: false; code: string; error: string };
+      return jsonResponse(503, { success: false, deferred: true, error_code: err.code, error: err.error });
+    }
+    const { apiDigest: coreApiDigest, dashboardDigest: coreDashDigest } = compRes as {
+      ok: true;
+      apiDigest: string;
+      dashboardDigest: string;
+    };
+
+    const instanceBinding = resolveInstanceBindingSnapshot(c.env);
+    if (!instanceBinding) {
+      return jsonResponse(503, {
+        success: false,
+        error_code: 'INSTANCE_CONFIG_INCOMPLETE',
+        error: 'Complete instance runtime binding (CORE_INSTANCE_ID, CORE_DOMAIN_MODE, CORE_ADMIN_ORIGIN, CORE_API_ORIGIN) is required before planning a Core update.',
+      });
+    }
+
     const observed = await getObservedCoreState(c.env.DB, c.env);
     const currentVersion = observed.coreReleaseVersion || observed.apiVersion;
-    if (currentVersion && compareSemVer(descriptor.version, currentVersion) <= 0) {
+    if (
+      observed.versionState !== 'aligned' ||
+      !currentVersion ||
+      !observed.apiVersion ||
+      !observed.apiReleaseDigest ||
+      !SHA256_HEX_RE.test(observed.apiReleaseDigest) ||
+      !observed.dashboardVersion ||
+      !observed.dashboardReleaseDigest ||
+      !SHA256_HEX_RE.test(observed.dashboardReleaseDigest) ||
+      typeof observed.overlayConfigVersion !== 'number' ||
+      !Number.isInteger(observed.overlayConfigVersion) ||
+      observed.overlayConfigVersion < 1 ||
+      !observed.overlayDigest ||
+      !SHA256_HEX_RE.test(observed.overlayDigest)
+    ) {
+      return jsonResponse(observed.versionState === 'intermediate_mismatch' ? 409 : 503, {
+        success: false,
+        error_code: observed.versionState === 'intermediate_mismatch' ? 'CORE_STATE_NOT_ALIGNED' : 'INSTANCE_CONFIG_INCOMPLETE',
+        error:
+          'Authoritative aligned baseline Core API, Dashboard, and overlay identity (versions, 64-hex digests, overlayConfigVersion) is required before planning a Core update.',
+      });
+    }
+    if (compareSemVer(descriptor.version, currentVersion) <= 0) {
       return jsonResponse(409, {
         success: false,
         error_code: 'DOWNGRADE_BLOCKED',
@@ -430,6 +488,14 @@ app.post(
       });
     }
 
+    const installedAppsSnapshot = await captureInstalledAppsSnapshot(c.env.DB);
+    if (installedAppsSnapshot.some((a) => a.status === 'recovery_required')) {
+      return jsonResponse(409, {
+        success: false,
+        error_code: 'APP_RECOVERY_REQUIRED',
+        error: 'Cannot plan Core update while an installed app requires operator recovery.',
+      });
+    }
     const appCompat = await evaluateInstalledAppsCoreCompatibility(c.env.DB, descriptor.version);
     const incompatible = appCompat.filter((a) => !a.compatible);
     if (incompatible.length > 0) {
@@ -441,18 +507,7 @@ app.post(
       });
     }
 
-    const coreApiDigest = typeof body.coreApiReleaseDigest === 'string' ? body.coreApiReleaseDigest.trim() : null;
-    const coreDashDigest = typeof body.coreDashboardReleaseDigest === 'string' ? body.coreDashboardReleaseDigest.trim() : null;
-    if ((coreApiDigest && !SHA256_HEX_RE.test(coreApiDigest)) || (coreDashDigest && !SHA256_HEX_RE.test(coreDashDigest))) {
-      return jsonResponse(400, { success: false, error_code: 'INVALID_COMPONENT_DIGEST', error: 'Component digests must be 64-char lowercase hex SHA-256.' });
-    }
-    const expectedOverlayConfigVersion =
-      typeof body.expectedOverlayConfigVersion === 'number' &&
-      Number.isInteger(body.expectedOverlayConfigVersion) &&
-      body.expectedOverlayConfigVersion >= 1
-        ? body.expectedOverlayConfigVersion
-        : null;
-
+    const expectedOverlayConfigVersion = observed.overlayConfigVersion + 1;
     const nowMs = Date.now();
     const ttlSec = Math.max(60, Math.min(3600, Math.floor(typeof body.expiresInSeconds === 'number' ? body.expiresInSeconds : 900)));
     const planRes = await createOperationPlan(c.env.DB, {
@@ -474,15 +529,23 @@ app.post(
       descriptorJwt,
       targetOriginHost: null,
       resourceRefs: [],
-      coreApiVersion: typeof body.coreApiVersion === 'string' ? body.coreApiVersion.trim() : null,
+      coreApiVersion: descriptor.version,
       coreApiReleaseDigest: coreApiDigest,
-      coreDashboardVersion: typeof body.coreDashboardVersion === 'string' ? body.coreDashboardVersion.trim() : null,
+      coreDashboardVersion: descriptor.version,
       coreDashboardReleaseDigest: coreDashDigest,
       expectedOverlayConfigVersion,
       expectedStatus: observed.versionState,
       expectedRevocationEpoch: null,
+      expectedDesiredVersion: currentVersion,
       expectedObservedVersion: currentVersion,
       expectedObservedDigest: observed.apiReleaseDigest,
+      expectedCoreReleaseVersion: currentVersion,
+      expectedPrevCoreApiDigest: observed.apiReleaseDigest,
+      expectedPrevCoreDashboardDigest: observed.dashboardReleaseDigest,
+      expectedPrevOverlayConfigVersion: observed.overlayConfigVersion,
+      expectedPrevOverlayDigest: observed.overlayDigest,
+      expectedInstanceBinding: instanceBinding,
+      expectedInstalledAppsSnapshot: installedAppsSnapshot,
       quiesceOnDeploy: false,
       createdBySub: actor.sub,
       createdBySid: actor.sid,
@@ -511,7 +574,7 @@ app.post(
     maxBytes: 4096,
     mode: 'json',
     maxJsonDepth: 3,
-    requireNonEmptyJson: false,
+    requireNonEmptyJson: true,
   }),
   async (c) => {
     const actor = getHumanPrincipal(c);
@@ -523,25 +586,29 @@ app.post(
       return jsonResponse(503, { success: false, error_code: 'INSTANCE_UNCONFIGURED', error: 'CORE_INSTANCE_ID must be configured.' });
     }
 
-    let expectedPlanHash: string | undefined;
+    let expectedPlanHash = '';
     let approvalTtlSeconds: number | undefined;
-    const raw = await c.req.text();
-    if (raw.trim()) {
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(raw);
-      } catch {
-        return jsonResponse(400, { success: false, error_code: 'INVALID_JSON_BODY', error: 'Malformed JSON body' });
-      }
-      if (!isPlainObject(parsed)) return jsonResponse(400, { success: false, error_code: 'INVALID_BODY', error: 'Body must be a JSON object' });
-      for (const k of Object.keys(parsed)) {
-        if (!ALLOWED_APPROVE_FIELDS.has(k)) {
-          return jsonResponse(400, { success: false, error_code: 'UNKNOWN_FIELDS', error: `Unsupported field: ${k}` });
-        }
-      }
-      if (typeof parsed.expectedPlanHash === 'string') expectedPlanHash = parsed.expectedPlanHash.trim();
-      if (typeof parsed.approvalTtlSeconds === 'number') approvalTtlSeconds = parsed.approvalTtlSeconds;
+    let parsed: unknown;
+    try {
+      parsed = await c.req.json();
+    } catch {
+      return jsonResponse(400, { success: false, error_code: 'INVALID_JSON_BODY', error: 'Malformed JSON body' });
     }
+    if (!isPlainObject(parsed)) return jsonResponse(400, { success: false, error_code: 'INVALID_BODY', error: 'Body must be a JSON object' });
+    for (const k of Object.keys(parsed)) {
+      if (!ALLOWED_APPROVE_FIELDS.has(k)) {
+        return jsonResponse(400, { success: false, error_code: 'UNKNOWN_FIELDS', error: `Unsupported field: ${k}` });
+      }
+    }
+    if (typeof parsed.expectedPlanHash !== 'string' || !parsed.expectedPlanHash.trim()) {
+      return jsonResponse(400, {
+        success: false,
+        error_code: 'MISSING_EXPECTED_PLAN_HASH',
+        error: 'Explicit expectedPlanHash is required to approve a Core update plan.',
+      });
+    }
+    expectedPlanHash = parsed.expectedPlanHash.trim();
+    if (typeof parsed.approvalTtlSeconds === 'number') approvalTtlSeconds = parsed.approvalTtlSeconds;
 
     const appRes = await approveOperationPlan(c.env.DB, {
       opId: c.req.param('opId'),
@@ -605,6 +672,17 @@ app.post(
     for (const k of Object.keys(body)) {
       if (!ALLOWED_CLAIM_FIELDS.has(k)) return jsonResponse(400, { success: false, error_code: 'UNKNOWN_FIELDS', error: `Unsupported field: ${k}` });
     }
+    const publisherKeys = parseTrustedJwksJson(c.env.RELEASE_PUBLISHER_JWKS_JSON);
+    if (!publisherKeys) {
+      return jsonResponse(503, {
+        success: false,
+        error_code: 'PUBLISHER_JWKS_UNCONFIGURED',
+        error: 'RELEASE_PUBLISHER_JWKS_JSON must be configured to verify release trust at claim time.',
+      });
+    }
+    const customDomainReady =
+      (c.env.CORE_DOMAIN_MODE || 'free_domain').trim() === 'custom_domain' &&
+      (c.env.CORE_DOMAIN_READINESS || 'pending').trim() === 'verified';
     const res = await claimOperationPlan(c.env.DB, {
       opId: c.req.param('opId'),
       expectedInstanceId: identity.instanceId,
@@ -612,9 +690,13 @@ app.post(
       claimId: typeof body.claimId === 'string' ? body.claimId.trim() : '',
       claimedBy: typeof body.claimedBy === 'string' ? body.claimedBy.trim().slice(0, 64) : 'executor',
       claimNonce: typeof body.claimNonce === 'string' ? body.claimNonce.trim() : '',
+      resolvePublisherKey: async (kid) => publisherKeys.get(kid) ?? null,
+      coreEnv: c.env,
+      customDomainReady,
+      expectedInstanceBinding: resolveInstanceBindingSnapshot(c.env),
     });
     if (!res.ok) {
-      const err = res as { ok: false; status: 400 | 401 | 404 | 409 | 500; code: string; error: string };
+      const err = res as { ok: false; status: 400 | 401 | 404 | 409 | 500 | 503; code: string; error: string };
       return jsonResponse(err.status, { success: false, error_code: err.code, error: err.error });
     }
     return jsonResponse(200, {
@@ -702,6 +784,7 @@ app.post(
       expectedIssuer,
       expectedInstanceId: identity.instanceId,
       allowedZoneSuffix: c.env.GATEWAY_ALLOWED_ZONE_SUFFIX,
+      expectedInstanceBinding: resolveInstanceBindingSnapshot(c.env),
       resolvePublisherKey: async (kid) => publisherKeys.get(kid) ?? null,
       resolveAdapterKey: async (kid) => adapterKeys.get(kid) ?? null,
     });

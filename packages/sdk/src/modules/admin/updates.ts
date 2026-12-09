@@ -100,21 +100,16 @@ export class AdminUpdatesClient {
     return this.client.get(`/updates/check?channel=${encodeURIComponent(channel)}`);
   }
 
-  /** Create an immutable signed Core update plan (`planned` state). */
+  /** Create an immutable signed Core update plan (`planned` state). Component digests are derived strictly from the signed release descriptor. */
   async createPlan(payload: {
     signedDescriptorJwt: string;
-    coreApiVersion?: string;
-    coreApiReleaseDigest?: string;
-    coreDashboardVersion?: string;
-    coreDashboardReleaseDigest?: string;
-    expectedOverlayConfigVersion?: number;
     expiresInSeconds?: number;
   }) {
     return this.client.post('/updates/plans', payload);
   }
 
-  /** Approve a planned Core update operation (human session JWT required). */
-  async approvePlan(opId: string, body: { expectedPlanHash?: string; approvalTtlSeconds?: number } = {}) {
+  /** Approve a planned Core update operation (human session JWT and explicit expectedPlanHash required). */
+  async approvePlan(opId: string, body: { expectedPlanHash: string; approvalTtlSeconds?: number }) {
     return this.client.post(`/updates/plans/${encodeURIComponent(opId)}/approve`, body);
   }
 

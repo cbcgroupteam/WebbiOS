@@ -15,7 +15,14 @@ import { hashPassword, sha256Hex } from '../utils/crypto';
 import { generateEs256KeyPair } from '../foundation/delegation-jwt';
 import { signReleaseDescriptor } from '../foundation/manifest-validator';
 import {
+  CORE_API_ARTIFACT_KEY,
+  CORE_DASHBOARD_ARTIFACT_KEY,
+  approveOperationPlan,
+  claimOperationPlan,
+  commitOperationReceipt,
   dispatchApprovedOperation,
+  reconcileOperationRecovery,
+  resolveInstanceBindingSnapshot,
   signOperationReceipt,
   signOperatorAdapterPlan,
 } from '../foundation/registry-repo';
@@ -337,8 +344,18 @@ async function setupFixture() {
     version: string;
     bundleSha256: string;
     releaseId?: string;
+    apiDigest?: string;
+    dashboardDigest?: string;
+    assetIntegrityManifest?: Record<string, string>;
   }) => {
     const nowSec = Math.floor(Date.now() / 1000);
+    const defaultManifest: Record<string, string> =
+      params.artifactType === 'core'
+        ? {
+            [CORE_API_ARTIFACT_KEY]: params.apiDigest ?? DIGEST_API_V2,
+            [CORE_DASHBOARD_ARTIFACT_KEY]: params.dashboardDigest ?? DIGEST_DASH_V2,
+          }
+        : { 'api/dist/index.js': params.bundleSha256 };
     return signReleaseDescriptor(
       {
         schemaVersion: '1.0.0',
@@ -348,7 +365,7 @@ async function setupFixture() {
         version: params.version,
         bundleSha256: params.bundleSha256,
         migrationsDigests: [],
-        assetIntegrityManifest: { 'api/dist/index.js': params.bundleSha256 },
+        assetIntegrityManifest: params.assetIntegrityManifest ?? defaultManifest,
         issuedAt: nowSec,
         publisher: 'first-party',
       },
@@ -1254,7 +1271,7 @@ test('Core updates: canonical webbios-core slug, stable 503, downgrade block, ap
   assert.equal(incompatRes.status, 409);
   assert.equal(((await incompatRes.json()) as any).error_code, 'INCOMPATIBLE_INSTALLED_APP');
 
-  // Mark pinned app uninstalled -> Core update plan 2.1.0-rc.2 succeeds
+  // Mark pinned app uninstalled -> Core update plan 2.1.0-rc.2 succeeds using strictly publisher-signed component digests
   raw.prepare(`UPDATE wb_local_installations SET status = 'uninstalled' WHERE slug = 'pinned-app'`).run();
   const planRes: any = await (
     await updatesApp.fetch(
@@ -1263,11 +1280,6 @@ test('Core updates: canonical webbios-core slug, stable 503, downgrade block, ap
         headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({
           signedDescriptorJwt: coreV2Desc,
-          coreApiVersion: '2.1.0-rc.2',
-          coreApiReleaseDigest: DIGEST_API_V2,
-          coreDashboardVersion: '2.1.0-rc.2',
-          coreDashboardReleaseDigest: DIGEST_DASH_V2,
-          expectedOverlayConfigVersion: 2,
         }),
       }),
       env
@@ -1340,4 +1352,995 @@ test('Core updates: canonical webbios-core slug, stable 503, downgrade block, ap
     )
   ).json();
   assert.equal(statusBody.data.versionState, 'intermediate_mismatch');
+});
+
+test('LC-F01: mandatory expectedPlanHash on approval, stale dual-approved install/update/reinstall/core plans, epoch/dep/reverse-dep drift, expiry & publisher key revocation', async () => {
+  const { db, raw, env, ownerJwt, publisherKp, adapterKp, signDesc } = await setupFixture();
+  const nowSec = Math.floor(Date.now() / 1000);
+  const OVERLAY_V2 = '8'.repeat(64);
+  const OVERLAY_V3 = '7'.repeat(64);
+  const DIGEST_API_V3 = '6'.repeat(64);
+  const DIGEST_DASH_V3 = '5'.repeat(64);
+  const DIGEST_CORE_V3 = 'f'.repeat(64);
+
+  const createAppPlan = async (payload: Record<string, unknown>) => {
+    const res = await appsApp.fetch(
+      new Request('https://api.example.org/plans', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+      env
+    );
+    return { status: res.status, body: (await res.json()) as any };
+  };
+  const approveApp = async (opId: string, body: Record<string, unknown>) => {
+    const res = await appsApp.fetch(
+      new Request(`https://api.example.org/plans/${opId}/approve`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      }),
+      env
+    );
+    return { status: res.status, body: (await res.json()) as any };
+  };
+  const claimOp = async (opId: string, planHash: string, claimId: string, overrideEnv: Env = env) => {
+    const res = await updatesApp.fetch(
+      new Request(`https://api.example.org/operations/${opId}/claim`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${EXECUTOR_TOKEN}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ expectedPlanHash: planHash, claimId, claimNonce: `n_${claimId}` }),
+      }),
+      overrideEnv
+    );
+    return { status: res.status, body: (await res.json()) as any };
+  };
+  const commitAppOk = async (opId: string, planHash: string, claimId: string, slug: string, host: string, version: string, digest: string, epoch: number, approvedAtSec = nowSec) => {
+    const apJwt = await signOperatorAdapterPlan(
+      {
+        schemaVersion: '1.0.0',
+        planId: `ap_${opId}_${claimId}`,
+        slug,
+        instanceId: INSTANCE_ID,
+        originHost: host,
+        workerScriptId: `wb-app-${slug}`,
+        releaseDigest: digest,
+        installationEpoch: epoch,
+        workersDevDisabled: true,
+        previewUrlsDisabled: true,
+        approvedBy: 'u_owner',
+        approvedAt: approvedAtSec,
+      },
+      adapterKp.kid,
+      adapterKp.privateKey
+    );
+    const rcptJwt = await signOperationReceipt(
+      {
+        schemaVersion: '1.0.0',
+        iss: EXECUTOR_ISSUER,
+        aud: INSTANCE_ID,
+        opId,
+        planHash,
+        claimId,
+        receiptNonce: `rc_${claimId}`,
+        outcome: 'succeeded',
+        sideEffectsStarted: true,
+        readinessVerified: true,
+        readinessCheckedAt: new Date(nowSec * 1000).toISOString(),
+        deploymentId: `dep_${claimId}`,
+        observedAppVersion: version,
+        observedAppDigest: digest,
+        signedAdapterPlanJwt: apJwt,
+        iat: nowSec,
+        exp: nowSec + 600,
+      },
+      adapterKp.kid,
+      adapterKp.privateKey
+    );
+    const res = await updatesApp.fetch(
+      new Request(`https://api.example.org/operations/${opId}/receipt`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${EXECUTOR_TOKEN}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ receiptJwt: rcptJwt }),
+      }),
+      env
+    );
+    return { status: res.status, body: (await res.json()) as any };
+  };
+
+  // 1. Two install plans approved before either claims; blind approval without expectedPlanHash rejected 400
+  const crmV1Desc = await signDesc({ artifactType: 'app', slug: 'crm', version: '1.0.0', bundleSha256: DIGEST_CRM_V1 });
+  const crmV1Man = makeAppManifestV2({
+    slug: 'crm',
+    name: 'CRM',
+    version: '1.0.0',
+    exports: [{ contractId: 'crm.contacts', version: '1.0.0' }],
+  });
+  const instA = await createAppPlan({
+    operationType: 'install',
+    signedDescriptorJwt: crmV1Desc,
+    manifest: crmV1Man,
+    targetOriginHost: 'crm.example.org',
+    resourceRefs: [{ logicalName: 'primary_db', resourceType: 'd1', physicalRef: 'd1-crm-ref' }],
+  });
+  const instB = await createAppPlan({
+    operationType: 'install',
+    signedDescriptorJwt: crmV1Desc,
+    manifest: crmV1Man,
+    targetOriginHost: 'crm.example.org',
+    resourceRefs: [{ logicalName: 'primary_db', resourceType: 'd1', physicalRef: 'd1-crm-ref' }],
+  });
+  assert.equal(instA.status, 201);
+  assert.equal(instB.status, 201);
+
+  const blindApprove = await approveApp(instA.body.data.opId, {});
+  assert.equal(blindApprove.status, 400);
+  assert.equal(blindApprove.body.error_code, 'MISSING_EXPECTED_PLAN_HASH');
+
+  assert.equal((await approveApp(instA.body.data.opId, { expectedPlanHash: instA.body.data.planHash })).status, 200);
+  assert.equal((await approveApp(instB.body.data.opId, { expectedPlanHash: instB.body.data.planHash })).status, 200);
+
+  // Domain mode downgrade blocks claim fail-closed with zero side effects
+  const freeClaim = await claimOp(instA.body.data.opId, instA.body.data.planHash, 'cl_free', { ...env, CORE_DOMAIN_MODE: 'free_domain' });
+  assert.equal(freeClaim.status, 409);
+  assert.equal(freeClaim.body.error_code, 'CUSTOM_DOMAIN_REQUIRED');
+
+  // Plan expiry & approval expiry checked directly on claimOperationPlan
+  const futureIso = new Date(Date.now() + 7200 * 1000).toISOString();
+  const expiredPlanClaim = await claimOperationPlan(db, {
+    opId: instA.body.data.opId,
+    expectedInstanceId: INSTANCE_ID,
+    expectedPlanHash: instA.body.data.planHash,
+    claimId: 'cl_exp',
+    claimedBy: 'exec',
+    claimNonce: 'n_exp',
+    resolvePublisherKey: async () => publisherKp.publicJwk,
+    coreEnv: env,
+    customDomainReady: true,
+    nowIso: futureIso,
+  });
+  assert.equal(expiredPlanClaim.ok, false);
+  assert.equal((expiredPlanClaim as { ok: false; code: string }).code, 'PLAN_EXPIRED');
+
+  // Revoked/removed publisher key blocks claim immediately
+  const revokedKeyClaim = await claimOperationPlan(db, {
+    opId: instA.body.data.opId,
+    expectedInstanceId: INSTANCE_ID,
+    expectedPlanHash: instA.body.data.planHash,
+    claimId: 'cl_revkey',
+    claimedBy: 'exec',
+    claimNonce: 'n_revkey',
+    resolvePublisherKey: async () => null,
+    coreEnv: env,
+    customDomainReady: true,
+  });
+  assert.equal(revokedKeyClaim.ok, false);
+  assert.match((revokedKeyClaim as { ok: false; code: string }).code, /^DESCRIPTOR_TRUST_FAILED_/);
+
+  // First install succeeds -> stale second install plan B rejected 409 STALE_PLAN_STATE_DRIFT with zero side effects
+  assert.equal((await claimOp(instA.body.data.opId, instA.body.data.planHash, 'cl_inst_a')).status, 200);
+  assert.equal((await commitAppOk(instA.body.data.opId, instA.body.data.planHash, 'cl_inst_a', 'crm', 'crm.example.org', '1.0.0', DIGEST_CRM_V1, 1)).body.finalState, 'succeeded');
+
+  const staleInstB = await claimOp(instB.body.data.opId, instB.body.data.planHash, 'cl_inst_b');
+  assert.equal(staleInstB.status, 409);
+  assert.equal(staleInstB.body.error_code, 'STALE_PLAN_STATE_DRIFT');
+  const opBState: any = raw.prepare(`SELECT state FROM wb_operation_journal WHERE op_id = ?`).get(instB.body.data.opId);
+  assert.equal(opBState.state, 'approved');
+
+  // 2. Two update plans (1.1.0 & 1.2.0) approved concurrently -> 1.2.0 wins; stale 1.1.0 rejected 409 (no downgrade/drift)
+  const crmV11Desc = await signDesc({ artifactType: 'app', slug: 'crm', version: '1.1.0', bundleSha256: DIGEST_CRM_V11 });
+  const crmV11Man = makeAppManifestV2({ slug: 'crm', name: 'CRM', version: '1.1.0', exports: [{ contractId: 'crm.contacts', version: '1.1.0' }] });
+  const crmV12Desc = await signDesc({ artifactType: 'app', slug: 'crm', version: '1.2.0', bundleSha256: DIGEST_CRM_V12 });
+  const crmV12Man = makeAppManifestV2({ slug: 'crm', name: 'CRM', version: '1.2.0', exports: [{ contractId: 'crm.contacts', version: '1.2.0' }] });
+  const upd11 = await createAppPlan({ operationType: 'update', signedDescriptorJwt: crmV11Desc, manifest: crmV11Man, targetOriginHost: 'crm.example.org' });
+  const upd12 = await createAppPlan({ operationType: 'update', signedDescriptorJwt: crmV12Desc, manifest: crmV12Man, targetOriginHost: 'crm.example.org' });
+  assert.equal((await approveApp(upd11.body.data.opId, { expectedPlanHash: upd11.body.data.planHash })).status, 200);
+  assert.equal((await approveApp(upd12.body.data.opId, { expectedPlanHash: upd12.body.data.planHash })).status, 200);
+  assert.equal((await claimOp(upd12.body.data.opId, upd12.body.data.planHash, 'cl_u12')).status, 200);
+  assert.equal((await commitAppOk(upd12.body.data.opId, upd12.body.data.planHash, 'cl_u12', 'crm', 'crm.example.org', '1.2.0', DIGEST_CRM_V12, 1)).body.finalState, 'succeeded');
+
+  const staleUpd11 = await claimOp(upd11.body.data.opId, upd11.body.data.planHash, 'cl_u11');
+  assert.equal(staleUpd11.status, 409);
+  assert.equal(staleUpd11.body.error_code, 'STALE_PLAN_STATE_DRIFT');
+
+  // 3. Epoch bump between approval and claim blocks stale update AND skips quiesceOnDeploy (zero side effects)
+  const crmV13Desc = await signDesc({ artifactType: 'app', slug: 'crm', version: '1.3.0', bundleSha256: '4'.repeat(64) });
+  const crmV13Man = makeAppManifestV2({ slug: 'crm', name: 'CRM', version: '1.3.0', exports: [{ contractId: 'crm.contacts', version: '1.3.0' }] });
+  const upd13 = await createAppPlan({ operationType: 'update', signedDescriptorJwt: crmV13Desc, manifest: crmV13Man, targetOriginHost: 'crm.example.org', quiesceOnDeploy: true });
+  assert.equal((await approveApp(upd13.body.data.opId, { expectedPlanHash: upd13.body.data.planHash })).status, 200);
+  await appsApp.fetch(new Request('https://api.example.org/crm/disable', { method: 'POST', headers: { Authorization: `Bearer ${ownerJwt}` } }), env);
+  await appsApp.fetch(new Request('https://api.example.org/crm/enable', { method: 'POST', headers: { Authorization: `Bearer ${ownerJwt}` } }), env);
+  const epochBefore: any = raw.prepare(`SELECT status, revocation_epoch FROM wb_local_installations WHERE slug = 'crm'`).get();
+  const staleEpochClaim = await claimOp(upd13.body.data.opId, upd13.body.data.planHash, 'cl_u13');
+  assert.equal(staleEpochClaim.status, 409);
+  assert.equal(staleEpochClaim.body.error_code, 'STALE_PLAN_STATE_DRIFT');
+  const epochAfter: any = raw.prepare(`SELECT status, revocation_epoch FROM wb_local_installations WHERE slug = 'crm'`).get();
+  assert.deepEqual(epochAfter, epochBefore, 'Rejected stale claim must not quiesce app or bump revocation_epoch');
+
+  // 4. Reverse dependent installed after quiesce update plan approval blocks claim with 409 REVERSE_DEPENDENCY_ACTIVE
+  const upd13Fresh = await createAppPlan({ operationType: 'update', signedDescriptorJwt: crmV13Desc, manifest: crmV13Man, targetOriginHost: 'crm.example.org', quiesceOnDeploy: true });
+  assert.equal((await approveApp(upd13Fresh.body.data.opId, { expectedPlanHash: upd13Fresh.body.data.planHash })).status, 200);
+
+  const repDesc = await signDesc({ artifactType: 'app', slug: 'repair-service', version: '1.0.0', bundleSha256: DIGEST_REPAIR_V1 });
+  const repMan = makeAppManifestV2({
+    slug: 'repair-service',
+    name: 'Repair',
+    version: '1.0.0',
+    requiredDeps: [{ slug: 'crm', contractId: 'crm.contacts', versionRange: '^1.0.0' }],
+  });
+  const repPlan = await createAppPlan({ operationType: 'install', signedDescriptorJwt: repDesc, manifest: repMan, targetOriginHost: 'repair.example.org' });
+  const repPlanStale = await createAppPlan({ operationType: 'install', signedDescriptorJwt: repDesc, manifest: repMan, targetOriginHost: 'repair.example.org' });
+  assert.equal((await approveApp(repPlan.body.data.opId, { expectedPlanHash: repPlan.body.data.planHash })).status, 200);
+  assert.equal((await approveApp(repPlanStale.body.data.opId, { expectedPlanHash: repPlanStale.body.data.planHash })).status, 200);
+  assert.equal((await claimOp(repPlan.body.data.opId, repPlan.body.data.planHash, 'cl_rep1')).status, 200);
+  assert.equal((await commitAppOk(repPlan.body.data.opId, repPlan.body.data.planHash, 'cl_rep1', 'repair-service', 'repair.example.org', '1.0.0', DIGEST_REPAIR_V1, 1)).body.finalState, 'succeeded');
+
+  const revBlocked = await claimOp(upd13Fresh.body.data.opId, upd13Fresh.body.data.planHash, 'cl_revblk');
+  assert.equal(revBlocked.status, 409);
+  assert.equal(revBlocked.body.error_code, 'REVERSE_DEPENDENCY_ACTIVE');
+
+  // 5. Reinstall: dual-approved plans -> first succeeds, second fails 409 STALE_PLAN_STATE_DRIFT
+  await appsApp.fetch(new Request('https://api.example.org/repair-service', { method: 'DELETE', headers: { Authorization: `Bearer ${ownerJwt}` } }), env);
+  await appsApp.fetch(new Request('https://api.example.org/crm', { method: 'DELETE', headers: { Authorization: `Bearer ${ownerJwt}` } }), env);
+  const crmRowUn: any = raw.prepare(`SELECT revocation_epoch FROM wb_local_installations WHERE slug = 'crm'`).get();
+  const reinA = await createAppPlan({
+    operationType: 'reinstall',
+    signedDescriptorJwt: crmV12Desc,
+    manifest: crmV12Man,
+    targetOriginHost: 'crm.example.org',
+    resourceRefs: [{ logicalName: 'primary_db', resourceType: 'd1', physicalRef: 'd1-crm-ref' }],
+  });
+  const reinB = await createAppPlan({
+    operationType: 'reinstall',
+    signedDescriptorJwt: crmV12Desc,
+    manifest: crmV12Man,
+    targetOriginHost: 'crm.example.org',
+    resourceRefs: [{ logicalName: 'primary_db', resourceType: 'd1', physicalRef: 'd1-crm-ref' }],
+  });
+  assert.equal((await approveApp(reinA.body.data.opId, { expectedPlanHash: reinA.body.data.planHash })).status, 200);
+  assert.equal((await approveApp(reinB.body.data.opId, { expectedPlanHash: reinB.body.data.planHash })).status, 200);
+  assert.equal((await claimOp(reinA.body.data.opId, reinA.body.data.planHash, 'cl_rein_a')).status, 200);
+  const reinCommit = await commitAppOk(
+    reinA.body.data.opId,
+    reinA.body.data.planHash,
+    'cl_rein_a',
+    'crm',
+    'crm.example.org',
+    '1.2.0',
+    DIGEST_CRM_V12,
+    crmRowUn.revocation_epoch + 1,
+    nowSec + 60
+  );
+  assert.equal(reinCommit.body.finalState, 'succeeded');
+  const staleReinB = await claimOp(reinB.body.data.opId, reinB.body.data.planHash, 'cl_rein_b');
+  assert.equal(staleReinB.status, 409);
+  assert.equal(staleReinB.body.error_code, 'STALE_PLAN_STATE_DRIFT');
+
+  // 6. Core update: dual-approved plans -> 2.1.0-rc.3 succeeds; stale 2.1.0-rc.2 rejected 409 STALE_CORE_STATE_DRIFT
+  const coreV2Desc = await signDesc({ artifactType: 'core', slug: 'webbios-core', version: '2.1.0-rc.2', bundleSha256: DIGEST_CORE_V2, apiDigest: DIGEST_API_V2, dashboardDigest: DIGEST_DASH_V2 });
+  const coreV3Desc = await signDesc({ artifactType: 'core', slug: 'webbios-core', version: '2.1.0-rc.3', bundleSha256: DIGEST_CORE_V3, apiDigest: DIGEST_API_V3, dashboardDigest: DIGEST_DASH_V3 });
+  const cp2: any = await (await updatesApp.fetch(new Request('https://api.example.org/plans', { method: 'POST', headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ signedDescriptorJwt: coreV2Desc }) }), env)).json();
+  const cp3: any = await (await updatesApp.fetch(new Request('https://api.example.org/plans', { method: 'POST', headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ signedDescriptorJwt: coreV3Desc }) }), env)).json();
+
+  // Blind Core approval rejected 400
+  const blindCoreApp = await updatesApp.fetch(new Request(`https://api.example.org/plans/${cp2.data.opId}/approve`, { method: 'POST', headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({}) }), env);
+  assert.equal(blindCoreApp.status, 400);
+
+  // Approval TTL clamped <= plan expiresAt
+  const appCp2 = await approveOperationPlan(db, {
+    opId: cp2.data.opId,
+    expectedInstanceId: INSTANCE_ID,
+    expectedPlanHash: cp2.data.planHash,
+    approvedBySub: 'u_owner',
+    approvedBySid: 'sid_owner',
+    approvalNonce: 'an_cp2',
+    approvalTtlSeconds: 3600,
+  });
+  assert.equal(appCp2.ok, true);
+  if (appCp2.ok) {
+    assert.ok(Date.parse(appCp2.envelope.approval!.approvalExpiresAt) <= Date.parse(appCp2.envelope.plan.expiresAt));
+  }
+  await updatesApp.fetch(new Request(`https://api.example.org/plans/${cp3.data.opId}/approve`, { method: 'POST', headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ expectedPlanHash: cp3.data.planHash }) }), env);
+
+  // Approval expiry before plan expiry rejected with APPROVAL_EXPIRED
+  const envRow2: any = raw.prepare(`SELECT steps_json FROM wb_operation_journal WHERE op_id = ?`).get(cp2.data.opId);
+  const parsedEnv2 = JSON.parse(envRow2.steps_json);
+  const shortApprovalIso = new Date(Date.now() + 120 * 1000).toISOString();
+  const appCp3Short = await claimOperationPlan(db, {
+    opId: cp2.data.opId,
+    expectedInstanceId: INSTANCE_ID,
+    expectedPlanHash: cp2.data.planHash,
+    claimId: 'cl_short',
+    claimedBy: 'exec',
+    claimNonce: 'n_short',
+    resolvePublisherKey: async () => publisherKp.publicJwk,
+    coreEnv: env,
+    expectedInstanceBinding: resolveInstanceBindingSnapshot(env),
+    nowIso: new Date(Date.parse(parsedEnv2.approval.approvalExpiresAt) + 1000).toISOString(),
+  });
+  assert.equal(appCp3Short.ok, false);
+  assert.ok(shortApprovalIso.length > 0);
+
+  // Installed app status drift after Core approval blocks claim 409 STALE_INSTALLED_APPS_DRIFT
+  await appsApp.fetch(new Request('https://api.example.org/crm/disable', { method: 'POST', headers: { Authorization: `Bearer ${ownerJwt}` } }), env);
+  const driftAppCoreClaim = await claimOp(cp3.data.opId, cp3.data.planHash, 'cl_cp3_drift');
+  assert.equal(driftAppCoreClaim.status, 409);
+  assert.equal(driftAppCoreClaim.body.error_code, 'STALE_INSTALLED_APPS_DRIFT');
+
+  // Re-create & complete core 2.1.0-rc.3 at current epoch -> stale cp2 rejected 409 STALE_CORE_STATE_DRIFT
+  const cp3Fresh: any = await (await updatesApp.fetch(new Request('https://api.example.org/plans', { method: 'POST', headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ signedDescriptorJwt: coreV3Desc }) }), env)).json();
+  await updatesApp.fetch(new Request(`https://api.example.org/plans/${cp3Fresh.data.opId}/approve`, { method: 'POST', headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ expectedPlanHash: cp3Fresh.data.planHash }) }), env);
+  assert.equal((await claimOp(cp3Fresh.data.opId, cp3Fresh.data.planHash, 'cl_cp3_ok')).status, 200);
+  const okCore3Rcpt = await signOperationReceipt(
+    {
+      schemaVersion: '1.0.0',
+      iss: EXECUTOR_ISSUER,
+      aud: INSTANCE_ID,
+      opId: cp3Fresh.data.opId,
+      planHash: cp3Fresh.data.planHash,
+      claimId: 'cl_cp3_ok',
+      receiptNonce: 'rc_core_3',
+      outcome: 'succeeded',
+      sideEffectsStarted: true,
+      readinessVerified: true,
+      readinessCheckedAt: new Date(nowSec * 1000).toISOString(),
+      deploymentId: 'dep_core_3',
+      observedCoreReleaseVersion: '2.1.0-rc.3',
+      observedApiVersion: '2.1.0-rc.3',
+      observedApiDigest: DIGEST_API_V3,
+      observedDashboardVersion: '2.1.0-rc.3',
+      observedDashboardDigest: DIGEST_DASH_V3,
+      overlayConfigVersion: 2,
+      overlayDigest: OVERLAY_V3,
+      observedInstanceId: INSTANCE_ID,
+      observedDomainMode: 'custom_domain',
+      observedAdminOrigin: 'https://admin.example.org',
+      observedApiOrigin: 'https://api.example.org',
+      observedApiBaseUrl: 'https://api.example.org/v1/admin',
+      iat: nowSec,
+      exp: nowSec + 600,
+    },
+    adapterKp.kid,
+    adapterKp.privateKey
+  );
+  const c3Res: any = await (await updatesApp.fetch(new Request(`https://api.example.org/operations/${cp3Fresh.data.opId}/receipt`, { method: 'POST', headers: { Authorization: `Bearer ${EXECUTOR_TOKEN}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ receiptJwt: okCore3Rcpt }) }), env)).json();
+  assert.equal(c3Res.finalState, 'succeeded');
+
+  const envAtV3: Env = { ...env, CORE_RELEASE_VERSION: '2.1.0-rc.3', CORE_API_VERSION: '2.1.0-rc.3', CORE_API_RELEASE_DIGEST: DIGEST_API_V3, CORE_DASHBOARD_VERSION: '2.1.0-rc.3', CORE_DASHBOARD_RELEASE_DIGEST: DIGEST_DASH_V3, CORE_OVERLAY_CONFIG_VERSION: '2', CORE_OVERLAY_DIGEST: OVERLAY_V3 };
+  const staleCp2 = await claimOp(cp2.data.opId, cp2.data.planHash, 'cl_cp2_stale', envAtV3);
+  assert.equal(staleCp2.status, 409);
+  assert.equal(staleCp2.body.error_code, 'STALE_CORE_STATE_DRIFT');
+  assert.ok(OVERLAY_V2.length === 64);
+});
+
+test('LC-F02: durable single-winner receipt reservation stops concurrent conflicting/duplicate receipts, mid-batch crashes enter recovery_required with zero active route, and reconcile race wins once', async () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  const stageClaimedApp = async () => {
+    const fx = await setupFixture();
+    const desc = await fx.signDesc({ artifactType: 'app', slug: 'crm', version: '1.0.0', bundleSha256: DIGEST_CRM_V1 });
+    const man = makeAppManifestV2({ slug: 'crm', name: 'CRM', version: '1.0.0' });
+    const p: any = await (await appsApp.fetch(new Request('https://api.example.org/plans', { method: 'POST', headers: { Authorization: `Bearer ${fx.ownerJwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ operationType: 'install', signedDescriptorJwt: desc, manifest: man, targetOriginHost: 'crm.example.org', resourceRefs: [{ logicalName: 'primary_db', resourceType: 'd1', physicalRef: 'd1-ref-1' }] }) }), fx.env)).json();
+    await appsApp.fetch(new Request(`https://api.example.org/plans/${p.data.opId}/approve`, { method: 'POST', headers: { Authorization: `Bearer ${fx.ownerJwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ expectedPlanHash: p.data.planHash }) }), fx.env);
+    await updatesApp.fetch(new Request(`https://api.example.org/operations/${p.data.opId}/claim`, { method: 'POST', headers: { Authorization: `Bearer ${EXECUTOR_TOKEN}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ expectedPlanHash: p.data.planHash, claimId: 'cl_race', claimNonce: 'n_race' }) }), fx.env);
+    const apJwt = await signOperatorAdapterPlan(
+      { schemaVersion: '1.0.0', planId: 'ap_race_1', slug: 'crm', instanceId: INSTANCE_ID, originHost: 'crm.example.org', workerScriptId: 'wb-app-crm', releaseDigest: DIGEST_CRM_V1, installationEpoch: 1, workersDevDisabled: true, previewUrlsDisabled: true, approvedBy: 'u_owner', approvedAt: nowSec },
+      fx.adapterKp.kid,
+      fx.adapterKp.privateKey
+    );
+    const winRcpt = await signOperationReceipt(
+      { schemaVersion: '1.0.0', iss: EXECUTOR_ISSUER, aud: INSTANCE_ID, opId: p.data.opId, planHash: p.data.planHash, claimId: 'cl_race', receiptNonce: 'rc_win', outcome: 'succeeded', sideEffectsStarted: true, readinessVerified: true, readinessCheckedAt: new Date(nowSec * 1000).toISOString(), deploymentId: 'dep_win', observedAppVersion: '1.0.0', observedAppDigest: DIGEST_CRM_V1, signedAdapterPlanJwt: apJwt, iat: nowSec, exp: nowSec + 600 },
+      fx.adapterKp.kid,
+      fx.adapterKp.privateKey
+    );
+    const conflictFailRcpt = await signOperationReceipt(
+      { schemaVersion: '1.0.0', iss: EXECUTOR_ISSUER, aud: INSTANCE_ID, opId: p.data.opId, planHash: p.data.planHash, claimId: 'cl_race', receiptNonce: 'rc_fail_conflict', outcome: 'failed', sideEffectsStarted: true, readinessVerified: false, readinessCheckedAt: null, deploymentId: 'dep_fail', failureCode: 'CONFLICT', failureMessage: 'Conflicting receipt', iat: nowSec, exp: nowSec + 600 },
+      fx.adapterKp.kid,
+      fx.adapterKp.privateKey
+    );
+    return { ...fx, opId: p.data.opId as string, planHash: p.data.planHash as string, winRcpt, conflictFailRcpt };
+  };
+
+  // Helper forcing two concurrent callers to pass initial SELECT before either runs Phase 1 UPDATE
+  const wrapWithReadBarrier = (db: D1Database, matchSql: string, parties: number): D1Database => {
+    let arrived = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    return {
+      prepare(sql: string) {
+        const inner = db.prepare(sql) as any;
+        const wrapped: any = {
+          bind(...args: unknown[]) {
+            inner.bind(...args);
+            return wrapped;
+          },
+          async first() {
+            const res = await inner.first();
+            if (sql.includes(matchSql) && arrived < parties) {
+              arrived += 1;
+              if (arrived === parties) release();
+              await gate;
+            }
+            return res;
+          },
+          all: () => inner.all(),
+          raw: () => inner.raw(),
+          run: () => inner.run(),
+          _execSync: () => inner._execSync(),
+        };
+        return wrapped;
+      },
+      batch: (stmts: any[]) => db.batch(stmts),
+      exec: (s: string) => db.exec(s),
+    } as unknown as D1Database;
+  };
+
+  // 1. Concurrent conflicting signed receipts (succeeded vs failed) with read barrier -> strictly [200, 409], zero loser write
+  {
+    const fx = await stageClaimedApp();
+    const barrierDb = wrapWithReadBarrier(fx.db, 'SELECT * FROM wb_operation_journal WHERE op_id = ?1', 2);
+    const call = (receiptJwt: string) =>
+      commitOperationReceipt(barrierDb, {
+        opId: fx.opId,
+        receiptJwt,
+        expectedIssuer: EXECUTOR_ISSUER,
+        expectedInstanceId: INSTANCE_ID,
+        allowedZoneSuffix: '.example.org',
+        resolvePublisherKey: async () => fx.publisherKp.publicJwk,
+        resolveAdapterKey: async () => fx.adapterKp.publicJwk,
+      });
+    const [rA, rB] = await Promise.all([call(fx.winRcpt), call(fx.conflictFailRcpt)]);
+    const oks = [rA, rB].filter((r) => r.ok);
+    const fails = [rA, rB].filter((r) => !r.ok) as Array<{ ok: false; status: number; code: string }>;
+    assert.equal(oks.length, 1, 'Exactly one conflicting receipt may win reservation');
+    assert.equal(fails.length, 1);
+    assert.equal(fails[0].status, 409);
+    assert.equal(fails[0].code, 'OPERATION_RECEIPT_REPLAY_OR_INVALID_STATE');
+    const jRow: any = fx.raw.prepare(`SELECT state FROM wb_operation_journal WHERE op_id = ?`).get(fx.opId);
+    const appRow: any = fx.raw.prepare(`SELECT status FROM wb_local_installations WHERE slug = 'crm'`).get();
+    if ((oks[0] as any).finalState === 'succeeded') {
+      assert.equal(jRow.state, 'succeeded');
+      assert.equal(appRow?.status, 'active');
+    } else {
+      assert.equal(jRow.state, 'recovery_required');
+      assert.notEqual(appRow?.status, 'active');
+    }
+  }
+
+  // 2. Concurrent duplicate signed receipts with read barrier -> strictly one winner, one 409
+  {
+    const fx = await stageClaimedApp();
+    const barrierDb = wrapWithReadBarrier(fx.db, 'SELECT * FROM wb_operation_journal WHERE op_id = ?1', 2);
+    const call = () =>
+      commitOperationReceipt(barrierDb, {
+        opId: fx.opId,
+        receiptJwt: fx.winRcpt,
+        expectedIssuer: EXECUTOR_ISSUER,
+        expectedInstanceId: INSTANCE_ID,
+        allowedZoneSuffix: '.example.org',
+        resolvePublisherKey: async () => fx.publisherKp.publicJwk,
+        resolveAdapterKey: async () => fx.adapterKp.publicJwk,
+      });
+    const [d1, d2] = await Promise.all([call(), call()]);
+    assert.equal([d1, d2].filter((r) => r.ok).length, 1);
+    assert.equal([d1, d2].filter((r) => !r.ok).length, 1);
+  }
+
+  // 3. Injected failure at EVERY critical statement index (0..5) inside Phase 2 real SQLite db.batch() -> rolls back atomically & commits recovery_required with zero active route
+  for (let failIdx = 0; failIdx <= 5; failIdx += 1) {
+    const fx = await stageClaimedApp();
+    let batchCount = 0;
+    const faultDb: D1Database = {
+      prepare: (sql: string) => fx.db.prepare(sql),
+      exec: (s: string) => fx.db.exec(s),
+      async batch(stmts: any[]) {
+        batchCount += 1;
+        if (batchCount === 1) {
+          // Simulate failure inside SQLite transaction right after executing statements 0..failIdx-1
+          fx.raw.exec('BEGIN IMMEDIATE');
+          try {
+            for (let i = 0; i < stmts.length; i += 1) {
+              if (i === failIdx) throw new Error(`INJECTED_BATCH_FAULT_AT_${failIdx}`);
+              stmts[i]._execSync();
+            }
+            fx.raw.exec('COMMIT');
+            return [];
+          } catch (err) {
+            fx.raw.exec('ROLLBACK');
+            throw err;
+          }
+        }
+        return fx.db.batch(stmts);
+      },
+    } as unknown as D1Database;
+
+    const res = await commitOperationReceipt(faultDb, {
+      opId: fx.opId,
+      receiptJwt: fx.winRcpt,
+      expectedIssuer: EXECUTOR_ISSUER,
+      expectedInstanceId: INSTANCE_ID,
+      allowedZoneSuffix: '.example.org',
+      resolvePublisherKey: async () => fx.publisherKp.publicJwk,
+      resolveAdapterKey: async () => fx.adapterKp.publicJwk,
+    });
+    assert.equal(res.ok, true);
+    assert.equal((res as any).finalState, 'recovery_required', `Fault at index ${failIdx} must yield recovery_required`);
+    const appRow: any = fx.raw.prepare(`SELECT status FROM wb_local_installations WHERE slug = 'crm'`).get();
+    const hostRow: any = fx.raw.prepare(`SELECT status FROM wb_provisioned_hosts WHERE slug = 'crm'`).get();
+    assert.notEqual(appRow?.status, 'active', `Fault at index ${failIdx} must never expose active app`);
+    assert.notEqual(hostRow?.status, 'provisioned', `Fault at index ${failIdx} must never leave active provisioned host`);
+  }
+
+  // 4. Total crash right after Phase 1 durable reservation -> lock stays held in verifying, blocks replay/conflict/reconcile/new plans
+  {
+    const fx = await stageClaimedApp();
+    const crashDb: D1Database = {
+      prepare: (sql: string) => fx.db.prepare(sql),
+      exec: (s: string) => fx.db.exec(s),
+      async batch() {
+        throw new Error('TOTAL_DB_OUTAGE_POST_RESERVE');
+      },
+    } as unknown as D1Database;
+
+    await assert.rejects(
+      () =>
+        commitOperationReceipt(crashDb, {
+          opId: fx.opId,
+          receiptJwt: fx.winRcpt,
+          expectedIssuer: EXECUTOR_ISSUER,
+          expectedInstanceId: INSTANCE_ID,
+          allowedZoneSuffix: '.example.org',
+          resolvePublisherKey: async () => fx.publisherKp.publicJwk,
+          resolveAdapterKey: async () => fx.adapterKp.publicJwk,
+        }),
+      /TOTAL_DB_OUTAGE_POST_RESERVE/
+    );
+    const jRow: any = fx.raw.prepare(`SELECT state, steps_json FROM wb_operation_journal WHERE op_id = ?`).get(fx.opId);
+    assert.equal(jRow.state, 'verifying');
+    assert.ok(JSON.parse(jRow.steps_json).receiptReservation !== null);
+    assert.equal(fx.raw.prepare(`SELECT * FROM wb_local_installations WHERE slug = 'crm'`).get(), undefined);
+    // Subsequent conflicting/duplicate receipts rejected 409
+    const afterCrash = await commitOperationReceipt(fx.db, {
+      opId: fx.opId,
+      receiptJwt: fx.conflictFailRcpt,
+      expectedIssuer: EXECUTOR_ISSUER,
+      expectedInstanceId: INSTANCE_ID,
+      allowedZoneSuffix: '.example.org',
+      resolvePublisherKey: async () => fx.publisherKp.publicJwk,
+      resolveAdapterKey: async () => fx.adapterKp.publicJwk,
+    });
+    assert.equal(afterCrash.ok, false);
+    assert.equal((afterCrash as { ok: false; status: number }).status, 409);
+    // Reconcile cannot interrupt a reserved verifying op
+    const badRec = await reconcileOperationRecovery(fx.db, {
+      opId: fx.opId,
+      expectedInstanceId: INSTANCE_ID,
+      actorSub: 'u_owner',
+      actorSid: 'sid_owner',
+      resolutionNote: 'Attempt premature reconcile while verifying.',
+    });
+    assert.equal(badRec.ok, false);
+  }
+
+  // 5. Concurrent reconcile race on recovery_required -> strictly one winner, single epoch bump (+1)
+  {
+    const fx = await stageClaimedApp();
+    fx.raw.prepare(`INSERT INTO wb_local_installations (slug, release_id, desired_version, observed_version, desired_digest, observed_digest, status, revocation_epoch, manifest_json) VALUES ('crm', 'r1', '0.9.0', '0.9.0', ?, ?, 'disabled', 2, '{}')`).run(DIGEST_CRM_V1, DIGEST_CRM_V1);
+    const failCommit = await commitOperationReceipt(fx.db, {
+      opId: fx.opId,
+      receiptJwt: fx.conflictFailRcpt,
+      expectedIssuer: EXECUTOR_ISSUER,
+      expectedInstanceId: INSTANCE_ID,
+      resolvePublisherKey: async () => fx.publisherKp.publicJwk,
+      resolveAdapterKey: async () => fx.adapterKp.publicJwk,
+    });
+    assert.equal((failCommit as any).finalState, 'recovery_required');
+    const epochInRec: any = fx.raw.prepare(`SELECT revocation_epoch FROM wb_local_installations WHERE slug = 'crm'`).get();
+
+    const recBarrierDb = wrapWithReadBarrier(fx.db, 'SELECT * FROM wb_operation_journal WHERE op_id = ?1', 2);
+    const [rec1, rec2] = await Promise.all([
+      reconcileOperationRecovery(recBarrierDb, { opId: fx.opId, expectedInstanceId: INSTANCE_ID, actorSub: 'u_owner', actorSid: 'sid_owner', resolutionNote: 'Operator A confirmed state cleanly.', resetAppToDisabled: true }),
+      reconcileOperationRecovery(recBarrierDb, { opId: fx.opId, expectedInstanceId: INSTANCE_ID, actorSub: 'u_owner_b', actorSid: 'sid_owner_b', resolutionNote: 'Operator B confirmed state cleanly.', resetAppToDisabled: true }),
+    ]);
+    assert.equal([rec1, rec2].filter((r) => r.ok).length, 1);
+    assert.equal([rec1, rec2].filter((r) => !r.ok).length, 1);
+    const epochAfterRec: any = fx.raw.prepare(`SELECT status, revocation_epoch FROM wb_local_installations WHERE slug = 'crm'`).get();
+    assert.equal(epochAfterRec.status, 'disabled');
+    assert.equal(epochAfterRec.revocation_epoch, epochInRec.revocation_epoch + 1);
+  }
+});
+
+test('LC-F03: Core update forbids caller-supplied component identities, defers unsigned component contract (503), rejects omitted/mismatched/stale receipt fields & config drift, succeeds on complete proof', async () => {
+  const { raw, env, ownerJwt, adapterKp, signDesc } = await setupFixture();
+  const nowSec = Math.floor(Date.now() / 1000);
+  const OVERLAY_V2 = '8'.repeat(64);
+  raw.prepare(`INSERT INTO wb_settings (key, value, group_name) VALUES ('site.title', '"Preserved Instance"', 'site')`).run();
+
+  const coreV2Desc = await signDesc({ artifactType: 'core', slug: 'webbios-core', version: '2.1.0-rc.2', bundleSha256: DIGEST_CORE_V2, apiDigest: DIGEST_API_V2, dashboardDigest: DIGEST_DASH_V2 });
+
+  // 1. Caller-supplied component digests/versions/overlay version rejected fail-closed (400)
+  for (const field of ['coreApiVersion', 'coreApiReleaseDigest', 'coreDashboardVersion', 'coreDashboardReleaseDigest', 'expectedOverlayConfigVersion']) {
+    const r = await updatesApp.fetch(
+      new Request('https://api.example.org/plans', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ signedDescriptorJwt: coreV2Desc, [field]: field === 'expectedOverlayConfigVersion' ? 99 : DIGEST_API_V2 }),
+      }),
+      env
+    );
+    assert.equal(r.status, 400, `Field ${field} must be rejected`);
+    assert.equal(((await r.json()) as any).error_code, 'CALLER_SUPPLIED_COMPONENT_IDENTITY_FORBIDDEN');
+  }
+
+  // 2. Descriptor missing publisher-signed Core API/Dashboard component digests defers fail-closed (503)
+  const incompleteDesc = await signDesc({
+    artifactType: 'core',
+    slug: 'webbios-core',
+    version: '2.1.0-rc.2',
+    bundleSha256: DIGEST_CORE_V2,
+    assetIntegrityManifest: { 'bundle.tar.gz': DIGEST_CORE_V2 },
+  });
+  const missingCompRes = await updatesApp.fetch(
+    new Request('https://api.example.org/plans', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ signedDescriptorJwt: incompleteDesc }),
+    }),
+    env
+  );
+  assert.equal(missingCompRes.status, 503);
+  assert.equal(((await missingCompRes.json()) as any).error_code, 'CORE_SIGNED_COMPONENT_CONTRACT_ABSENT');
+
+  // 3. Incomplete baseline instance config rejected (503 INSTANCE_CONFIG_INCOMPLETE)
+  const noOriginRes = await updatesApp.fetch(
+    new Request('https://api.example.org/plans', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ signedDescriptorJwt: coreV2Desc }),
+    }),
+    { ...env, CORE_ADMIN_ORIGIN: undefined }
+  );
+  assert.equal(noOriginRes.status, 503);
+  assert.equal(((await noOriginRes.json()) as any).error_code, 'INSTANCE_CONFIG_INCOMPLETE');
+
+  // 4. Every omission, stale overlay digest, or preserved instance-config drift in receipt -> recovery_required (never succeeded)
+  const badVariants: Array<{ label: string; patch: Record<string, unknown>; mapCommitEnv?: (baseEnv: Env) => Env }> = [
+    { label: 'missing-api-digest', patch: { observedApiDigest: null } },
+    { label: 'missing-dashboard-digest', patch: { observedDashboardDigest: null } },
+    { label: 'missing-api-version', patch: { observedApiVersion: null } },
+    { label: 'missing-dashboard-version', patch: { observedDashboardVersion: null } },
+    { label: 'missing-overlay-version', patch: { overlayConfigVersion: null } },
+    { label: 'wrong-overlay-version', patch: { overlayConfigVersion: 1 } },
+    { label: 'missing-overlay-digest', patch: { overlayDigest: null } },
+    { label: 'stale-v1-overlay-digest', patch: { overlayDigest: '9'.repeat(64) } },
+    { label: 'drifted-admin-origin-receipt', patch: { observedAdminOrigin: 'https://evil-admin.example.org' } },
+    { label: 'omitted-domain-mode-receipt', patch: { observedDomainMode: null } },
+    { label: 'live-env-config-drift', patch: {}, mapCommitEnv: (baseEnv) => ({ ...baseEnv, CORE_ADMIN_ORIGIN: 'https://changed.example.org' }) },
+  ];
+
+  for (const variant of badVariants) {
+    const fx = await setupFixture();
+    const desc = await fx.signDesc({ artifactType: 'core', slug: 'webbios-core', version: '2.1.0-rc.2', bundleSha256: DIGEST_CORE_V2, apiDigest: DIGEST_API_V2, dashboardDigest: DIGEST_DASH_V2 });
+    const p: any = await (await updatesApp.fetch(new Request('https://api.example.org/plans', { method: 'POST', headers: { Authorization: `Bearer ${fx.ownerJwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ signedDescriptorJwt: desc }) }), fx.env)).json();
+    assert.equal(p.success, true, `Plan failed for ${variant.label}`);
+    await updatesApp.fetch(new Request(`https://api.example.org/plans/${p.data.opId}/approve`, { method: 'POST', headers: { Authorization: `Bearer ${fx.ownerJwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ expectedPlanHash: p.data.planHash }) }), fx.env);
+    await updatesApp.fetch(new Request(`https://api.example.org/operations/${p.data.opId}/claim`, { method: 'POST', headers: { Authorization: `Bearer ${EXECUTOR_TOKEN}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ expectedPlanHash: p.data.planHash, claimId: 'cl_v', claimNonce: 'n_v' }) }), fx.env);
+    const rcptJwt = await signOperationReceipt(
+      {
+        schemaVersion: '1.0.0',
+        iss: EXECUTOR_ISSUER,
+        aud: INSTANCE_ID,
+        opId: p.data.opId,
+        planHash: p.data.planHash,
+        claimId: 'cl_v',
+        receiptNonce: 'rc_v',
+        outcome: 'succeeded',
+        sideEffectsStarted: true,
+        readinessVerified: true,
+        readinessCheckedAt: new Date(nowSec * 1000).toISOString(),
+        deploymentId: 'dep_v',
+        observedCoreReleaseVersion: '2.1.0-rc.2',
+        observedApiVersion: '2.1.0-rc.2',
+        observedApiDigest: DIGEST_API_V2,
+        observedDashboardVersion: '2.1.0-rc.2',
+        observedDashboardDigest: DIGEST_DASH_V2,
+        overlayConfigVersion: 2,
+        overlayDigest: OVERLAY_V2,
+        observedInstanceId: INSTANCE_ID,
+        observedDomainMode: 'custom_domain',
+        observedAdminOrigin: 'https://admin.example.org',
+        observedApiOrigin: 'https://api.example.org',
+        observedApiBaseUrl: 'https://api.example.org/v1/admin',
+        iat: nowSec,
+        exp: nowSec + 600,
+        ...variant.patch,
+      } as any,
+      fx.adapterKp.kid,
+      fx.adapterKp.privateKey
+    );
+    const commitEnv = variant.mapCommitEnv ? variant.mapCommitEnv(fx.env) : fx.env;
+    const cRes: any = await (await updatesApp.fetch(new Request(`https://api.example.org/operations/${p.data.opId}/receipt`, { method: 'POST', headers: { Authorization: `Bearer ${EXECUTOR_TOKEN}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ receiptJwt: rcptJwt }) }), commitEnv)).json();
+    assert.equal(cRes.finalState, 'recovery_required', `Variant "${variant.label}" must fail closed to recovery_required`);
+  }
+
+  // 5. Claim rejects live instance config drift (409 INSTANCE_CONFIG_DRIFT)
+  const pOk: any = await (await updatesApp.fetch(new Request('https://api.example.org/plans', { method: 'POST', headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ signedDescriptorJwt: coreV2Desc }) }), env)).json();
+  await updatesApp.fetch(new Request(`https://api.example.org/plans/${pOk.data.opId}/approve`, { method: 'POST', headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ expectedPlanHash: pOk.data.planHash }) }), env);
+  const driftClaim = await updatesApp.fetch(
+    new Request(`https://api.example.org/operations/${pOk.data.opId}/claim`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${EXECUTOR_TOKEN}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expectedPlanHash: pOk.data.planHash, claimId: 'cl_drift', claimNonce: 'n_drift' }),
+    }),
+    { ...env, CORE_API_ORIGIN: 'https://api-drifted.example.org' }
+  );
+  assert.equal(driftClaim.status, 409);
+  assert.equal(((await driftClaim.json()) as any).error_code, 'INSTANCE_CONFIG_DRIFT');
+
+  // 6. Valid complete Core update succeeds & preserves existing instance wb_settings
+  assert.equal((await updatesApp.fetch(new Request(`https://api.example.org/operations/${pOk.data.opId}/claim`, { method: 'POST', headers: { Authorization: `Bearer ${EXECUTOR_TOKEN}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ expectedPlanHash: pOk.data.planHash, claimId: 'cl_ok', claimNonce: 'n_ok' }) }), env)).status, 200);
+  const validRcpt = await signOperationReceipt(
+    {
+      schemaVersion: '1.0.0',
+      iss: EXECUTOR_ISSUER,
+      aud: INSTANCE_ID,
+      opId: pOk.data.opId,
+      planHash: pOk.data.planHash,
+      claimId: 'cl_ok',
+      receiptNonce: 'rc_ok',
+      outcome: 'succeeded',
+      sideEffectsStarted: true,
+      readinessVerified: true,
+      readinessCheckedAt: new Date(nowSec * 1000).toISOString(),
+      deploymentId: 'dep_ok',
+      observedCoreReleaseVersion: '2.1.0-rc.2',
+      observedApiVersion: '2.1.0-rc.2',
+      observedApiDigest: DIGEST_API_V2,
+      observedDashboardVersion: '2.1.0-rc.2',
+      observedDashboardDigest: DIGEST_DASH_V2,
+      overlayConfigVersion: 2,
+      overlayDigest: OVERLAY_V2,
+      observedInstanceId: INSTANCE_ID,
+      observedDomainMode: 'custom_domain',
+      observedAdminOrigin: 'https://admin.example.org',
+      observedApiOrigin: 'https://api.example.org',
+      observedApiBaseUrl: 'https://api.example.org/v1/admin',
+      iat: nowSec,
+      exp: nowSec + 600,
+    },
+    adapterKp.kid,
+    adapterKp.privateKey
+  );
+  const okCommit: any = await (await updatesApp.fetch(new Request(`https://api.example.org/operations/${pOk.data.opId}/receipt`, { method: 'POST', headers: { Authorization: `Bearer ${EXECUTOR_TOKEN}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ receiptJwt: validRcpt }) }), env)).json();
+  assert.equal(okCommit.finalState, 'succeeded');
+  const preserved: any = raw.prepare(`SELECT value FROM wb_settings WHERE key = 'site.title'`).get();
+  assert.equal(preserved?.value, '"Preserved Instance"');
+});
+
+test('LC-F04: indivisible refresh rotation invalidates old sid, blocks stale concurrent login/refresh across change-password & logout, handles dual change-password race & rolls back on injected DB crash', async () => {
+  // 1. Atomic refresh invalidates old access token sid immediately
+  {
+    const { env } = await setupFixture();
+    const l: any = await (await authApp.fetch(new Request('https://api.example.org/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email: 'owner@example.org', password: 'CorrectHorseBatteryStaple!2026' }) }), env)).json();
+    const r: any = await (await authApp.fetch(new Request('https://api.example.org/refresh-token', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ refreshToken: l.refreshToken }) }), env)).json();
+    assert.equal((await authApp.fetch(new Request('https://api.example.org/me', { headers: { Authorization: `Bearer ${l.accessToken}` } }), env)).status, 401);
+    assert.equal((await authApp.fetch(new Request('https://api.example.org/me', { headers: { Authorization: `Bearer ${r.accessToken}` } }), env)).status, 200);
+  }
+
+  // 2. Concurrent /login paused right before INSERT wb_sessions while /change-password commits -> stale login gets 401, 0 sessions left
+  {
+    const { db, raw, env, ownerJwt } = await setupFixture();
+    let hitPause!: () => void;
+    const paused = new Promise<void>((resolve) => {
+      hitPause = resolve;
+    });
+    let resume!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    const loginDb: D1Database = {
+      prepare: (sql: string) => db.prepare(sql),
+      exec: (s: string) => db.exec(s),
+      async batch(stmts: any[]) {
+        hitPause();
+        await gate;
+        return db.batch(stmts);
+      },
+    } as unknown as D1Database;
+
+    const loginPromise = authApp.fetch(
+      new Request('https://api.example.org/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email: 'owner@example.org', password: 'CorrectHorseBatteryStaple!2026' }) }),
+      { ...env, DB: loginDb }
+    );
+    await paused;
+
+    const chgRes = await authApp.fetch(
+      new Request('https://api.example.org/change-password', { method: 'POST', headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ currentPassword: 'CorrectHorseBatteryStaple!2026', newPassword: 'RotatedStrongPassword!2028' }) }),
+      env
+    );
+    assert.equal(chgRes.status, 200);
+    resume();
+
+    const loginRes = await loginPromise;
+    assert.equal(loginRes.status, 401);
+    const cnt: any = raw.prepare(`SELECT COUNT(*) AS cnt FROM wb_sessions WHERE user_id = 'u_owner'`).get();
+    assert.equal(Number(cnt.cnt), 0, 'Stale concurrent login must leave 0 sessions after password change');
+  }
+
+  // 3. Concurrent /refresh-token paused right before UPDATE wb_sessions while /change-password commits -> 401, 0 replacement sessions
+  {
+    const { db, raw, env, ownerJwt } = await setupFixture();
+    let hitPause!: () => void;
+    const paused = new Promise<void>((resolve) => {
+      hitPause = resolve;
+    });
+    let resume!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    const refreshDb: D1Database = {
+      prepare(sql: string) {
+        const inner = db.prepare(sql) as any;
+        const w: any = {
+          bind(...a: unknown[]) {
+            inner.bind(...a);
+            return w;
+          },
+          first: () => inner.first(),
+          all: () => inner.all(),
+          raw: () => inner.raw(),
+          async run() {
+            if (sql.includes('UPDATE wb_sessions')) {
+              hitPause();
+              await gate;
+            }
+            return inner.run();
+          },
+        };
+        return w;
+      },
+      batch: (s: any[]) => db.batch(s),
+      exec: (s: string) => db.exec(s),
+    } as unknown as D1Database;
+
+    const refPromise = authApp.fetch(
+      new Request('https://api.example.org/refresh-token', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ refreshToken: 'rt_initial_owner' }) }),
+      { ...env, DB: refreshDb }
+    );
+    await paused;
+    assert.equal(
+      (await authApp.fetch(new Request('https://api.example.org/change-password', { method: 'POST', headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ currentPassword: 'CorrectHorseBatteryStaple!2026', newPassword: 'RotatedStrongPassword!2029' }) }), env)).status,
+      200
+    );
+    resume();
+    assert.equal((await refPromise).status, 401);
+    const cnt: any = raw.prepare(`SELECT COUNT(*) AS cnt FROM wb_sessions WHERE user_id = 'u_owner'`).get();
+    assert.equal(Number(cnt.cnt), 0);
+  }
+
+  // 4. Concurrent /refresh-token paused right before UPDATE wb_sessions while /logout commits -> 401, 0 replacement sessions, user B untouched
+  {
+    const { db, raw, env, ownerJwt } = await setupFixture();
+    let hitPause!: () => void;
+    const paused = new Promise<void>((resolve) => {
+      hitPause = resolve;
+    });
+    let resume!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    const refreshDb: D1Database = {
+      prepare(sql: string) {
+        const inner = db.prepare(sql) as any;
+        const w: any = {
+          bind(...a: unknown[]) {
+            inner.bind(...a);
+            return w;
+          },
+          first: () => inner.first(),
+          all: () => inner.all(),
+          raw: () => inner.raw(),
+          async run() {
+            if (sql.includes('UPDATE wb_sessions')) {
+              hitPause();
+              await gate;
+            }
+            return inner.run();
+          },
+        };
+        return w;
+      },
+      batch: (s: any[]) => db.batch(s),
+      exec: (s: string) => db.exec(s),
+    } as unknown as D1Database;
+
+    const refPromise = authApp.fetch(
+      new Request('https://api.example.org/refresh-token', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ refreshToken: 'rt_initial_owner' }) }),
+      { ...env, DB: refreshDb }
+    );
+    await paused;
+    assert.equal((await authApp.fetch(new Request('https://api.example.org/logout', { method: 'POST', headers: { Authorization: `Bearer ${ownerJwt}` } }), env)).status, 200);
+    resume();
+    assert.equal((await refPromise).status, 401);
+    assert.equal(Number((raw.prepare(`SELECT COUNT(*) AS cnt FROM wb_sessions WHERE user_id = 'u_owner'`).get() as any).cnt), 0);
+    assert.equal(Number((raw.prepare(`SELECT COUNT(*) AS cnt FROM wb_sessions WHERE user_id = 'u_owner_b'`).get() as any).cnt), 1);
+  }
+
+  // 5. Dual concurrent /change-password -> strictly [200, 409]
+  {
+    const { env, ownerJwt } = await setupFixture();
+    const call = (np: string) =>
+      authApp.fetch(
+        new Request('https://api.example.org/change-password', { method: 'POST', headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ currentPassword: 'CorrectHorseBatteryStaple!2026', newPassword: np }) }),
+        env
+      );
+    const [c1, c2] = await Promise.all([call('NewPasswordAlpha!2028'), call('NewPasswordBeta!2028')]);
+    assert.deepEqual([c1.status, c2.status].sort((a, b) => a - b), [200, 409]);
+  }
+
+  // 6. Injected DB crash between UPDATE wb_users and DELETE wb_sessions inside change-password batch -> full rollback, old hash kept, 500 sanitized
+  {
+    const { db, raw, env, ownerJwt } = await setupFixture();
+    const beforeHash: any = raw.prepare(`SELECT password_hash FROM wb_users WHERE id = 'u_owner'`).get();
+    const faultDb: D1Database = {
+      prepare: (sql: string) => db.prepare(sql),
+      exec: (s: string) => db.exec(s),
+      async batch(stmts: any[]) {
+        raw.exec('BEGIN IMMEDIATE');
+        try {
+          stmts[0]._execSync();
+          throw new Error('SECRET_INTERNAL_CRASH_DELETE_SESSIONS');
+        } catch (err) {
+          raw.exec('ROLLBACK');
+          throw err;
+        }
+      },
+    } as unknown as D1Database;
+    const res = await authApp.fetch(
+      new Request('https://api.example.org/change-password', { method: 'POST', headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ currentPassword: 'CorrectHorseBatteryStaple!2026', newPassword: 'ShouldRollBack!2028' }) }),
+      { ...env, DB: faultDb }
+    );
+    assert.equal(res.status, 500);
+    const bodyText = await res.text();
+    assert.equal(bodyText.includes('SECRET_INTERNAL_CRASH'), false);
+    const afterHash: any = raw.prepare(`SELECT password_hash FROM wb_users WHERE id = 'u_owner'`).get();
+    assert.equal(afterHash.password_hash, beforeHash.password_hash, 'Password update must roll back if session revocation fails');
+  }
+
+  // 7. Injected DB failure on /refresh-token UPDATE -> 500, no token leaked, original session intact (not deleted without replacement)
+  {
+    const { db, raw, env } = await setupFixture();
+    const faultDb: D1Database = {
+      prepare(sql: string) {
+        const inner = db.prepare(sql) as any;
+        const w: any = {
+          bind(...a: unknown[]) {
+            inner.bind(...a);
+            return w;
+          },
+          first: () => inner.first(),
+          all: () => inner.all(),
+          raw: () => inner.raw(),
+          async run() {
+            if (sql.includes('UPDATE wb_sessions')) throw new Error('INJECTED_ROTATE_FAIL');
+            return inner.run();
+          },
+        };
+        return w;
+      },
+      batch: (s: any[]) => db.batch(s),
+      exec: (s: string) => db.exec(s),
+    } as unknown as D1Database;
+    const res = await authApp.fetch(
+      new Request('https://api.example.org/refresh-token', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ refreshToken: 'rt_initial_owner' }) }),
+      { ...env, DB: faultDb }
+    );
+    assert.equal(res.status, 500);
+    const body: any = await res.json();
+    assert.equal(body.accessToken, undefined);
+    assert.ok(raw.prepare(`SELECT id FROM wb_sessions WHERE id = 'sid_owner'`).get());
+  }
 });

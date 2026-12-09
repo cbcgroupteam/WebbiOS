@@ -30,8 +30,10 @@ import {
 } from './delegation-jwt';
 import {
   ReleaseDescriptorPayload,
+  compareSemVer,
   isValidCanonicalReleaseSlug,
   satisfiesSemVerRange,
+  validateAppManifestV2,
   verifySignedReleaseDescriptor,
 } from './manifest-validator';
 
@@ -1221,6 +1223,8 @@ export async function resolveActiveRouteTarget(
 export const OPERATION_ENVELOPE_VERSION = '1.0.0' as const;
 export const OPERATION_RECEIPT_TYP = 'wb-operation-receipt+jwt' as const;
 export const DEFAULT_CORE_RELEASE_SLUG = 'webbios-core' as const;
+export const CORE_API_ARTIFACT_KEY = 'apps/api/dist/index.js' as const;
+export const CORE_DASHBOARD_ARTIFACT_KEY = 'apps/dashboard/dist/index.html' as const;
 export const OBSERVED_CORE_SETTING_KEY = 'instance.runtime.observed_core' as const;
 export const DOMAIN_GUIDANCE_SEEN_PREFIX = 'ui.domain_guidance_seen.' as const;
 export const RESERVED_SETTING_PREFIXES = Object.freeze([
@@ -1280,6 +1284,194 @@ export interface LocalResourceRecord {
   updated_at: string;
 }
 
+export interface InstanceBindingSnapshot {
+  instanceId: string;
+  domainMode: 'free_domain' | 'custom_domain';
+  domainReadiness: 'verified' | 'pending' | 'failed';
+  adminOrigin: string;
+  apiOrigin: string;
+  apiBaseUrl: string;
+}
+
+export interface DependencySnapshotEntry {
+  slug: string;
+  status: string;
+  observedVersion: string | null;
+  revocationEpoch: number;
+}
+
+export interface InstalledAppSnapshotEntry {
+  slug: string;
+  status: string;
+  desiredVersion: string;
+  observedVersion: string | null;
+  revocationEpoch: number;
+}
+
+export interface RetainedResourceSnapshotEntry {
+  logicalName: string;
+  resourceType: 'd1' | 'r2' | 'kv';
+  physicalRef: string;
+  status: string;
+}
+
+export interface OperationReceiptReservation {
+  kid: string;
+  receiptNonce: string;
+  receiptSha256: string;
+  reservedAt: string;
+}
+
+export interface CoreRuntimeEnvInput {
+  CORE_RELEASE_VERSION?: string;
+  CORE_API_VERSION?: string;
+  CORE_API_RELEASE_DIGEST?: string;
+  CORE_DASHBOARD_VERSION?: string;
+  CORE_DASHBOARD_RELEASE_DIGEST?: string;
+  CORE_SDK_COMPAT_VERSION?: string;
+  CORE_OVERLAY_CONFIG_VERSION?: string;
+  CORE_OVERLAY_DIGEST?: string;
+}
+
+export function extractSignedCoreComponentDigests(
+  descriptor: ReleaseDescriptorPayload
+):
+  | { ok: true; apiDigest: string; dashboardDigest: string }
+  | { ok: false; code: 'CORE_SIGNED_COMPONENT_CONTRACT_ABSENT'; error: string } {
+  if (descriptor.artifactType !== 'core' || descriptor.slug !== DEFAULT_CORE_RELEASE_SLUG) {
+    return {
+      ok: false,
+      code: 'CORE_SIGNED_COMPONENT_CONTRACT_ABSENT',
+      error: 'Descriptor is not a canonical webbios-core release descriptor.',
+    };
+  }
+  const manifest = descriptor.assetIntegrityManifest;
+  const rawApi = manifest && typeof manifest === 'object' ? manifest[CORE_API_ARTIFACT_KEY] : undefined;
+  const rawDash = manifest && typeof manifest === 'object' ? manifest[CORE_DASHBOARD_ARTIFACT_KEY] : undefined;
+  const apiDigest = typeof rawApi === 'string' ? rawApi.trim().toLowerCase() : '';
+  const dashboardDigest = typeof rawDash === 'string' ? rawDash.trim().toLowerCase() : '';
+  if (!SHA256_HEX_RE.test(apiDigest) || !SHA256_HEX_RE.test(dashboardDigest)) {
+    return {
+      ok: false,
+      code: 'CORE_SIGNED_COMPONENT_CONTRACT_ABSENT',
+      error:
+        `Signed Layer 2A release descriptor lacks required publisher-signed SHA-256 digests for ` +
+        `"${CORE_API_ARTIFACT_KEY}" and "${CORE_DASHBOARD_ARTIFACT_KEY}". ` +
+        'Core update planning/dispatch is deferred fail-closed (caller-supplied component digests are forbidden).',
+    };
+  }
+  return { ok: true, apiDigest, dashboardDigest };
+}
+
+function normalizeExactHttpsOrigin(raw: string | undefined): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || /[\u0000-\u001f\u007f\\]/.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.origin !== trimmed) {
+      return null;
+    }
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+export function resolveInstanceBindingSnapshot(env: {
+  CORE_INSTANCE_ID?: string;
+  CORE_DOMAIN_MODE?: string;
+  CORE_DOMAIN_READINESS?: string;
+  CORE_ADMIN_ORIGIN?: string;
+  CORE_API_ORIGIN?: string;
+}): InstanceBindingSnapshot | null {
+  const instanceId = (env.CORE_INSTANCE_ID || '').trim();
+  const adminOrigin = normalizeExactHttpsOrigin(env.CORE_ADMIN_ORIGIN);
+  const apiOrigin = normalizeExactHttpsOrigin(env.CORE_API_ORIGIN);
+  if (!instanceId || !SAFE_ID_RE.test(instanceId) || !adminOrigin || !apiOrigin) {
+    return null;
+  }
+  const rawMode = (env.CORE_DOMAIN_MODE || 'free_domain').trim();
+  if (rawMode !== 'free_domain' && rawMode !== 'custom_domain') {
+    return null;
+  }
+  const rawReadiness = (env.CORE_DOMAIN_READINESS || (rawMode === 'free_domain' ? 'verified' : 'pending')).trim();
+  if (rawReadiness !== 'verified' && rawReadiness !== 'pending' && rawReadiness !== 'failed') {
+    return null;
+  }
+  return {
+    instanceId,
+    domainMode: rawMode,
+    domainReadiness: rawReadiness,
+    adminOrigin,
+    apiOrigin,
+    apiBaseUrl: `${apiOrigin}/v1/admin`,
+  };
+}
+
+export function isSameInstanceBinding(
+  a: InstanceBindingSnapshot | null | undefined,
+  b: InstanceBindingSnapshot | null | undefined
+): boolean {
+  if (!a || !b) return false;
+  return (
+    a.instanceId === b.instanceId &&
+    a.domainMode === b.domainMode &&
+    a.domainReadiness === b.domainReadiness &&
+    a.adminOrigin === b.adminOrigin &&
+    a.apiOrigin === b.apiOrigin &&
+    a.apiBaseUrl === b.apiBaseUrl
+  );
+}
+
+export async function captureDependencySnapshot(
+  db: D1Database,
+  requiredDeps: Array<{ slug: string }>
+): Promise<DependencySnapshotEntry[]> {
+  const slugs = Array.from(new Set(requiredDeps.map((d) => d.slug).filter((s) => s && s !== 'core'))).sort();
+  const entries: DependencySnapshotEntry[] = [];
+  for (const slug of slugs) {
+    const row = (await db
+      .prepare(`SELECT slug, status, observed_version, revocation_epoch FROM wb_local_installations WHERE slug = ?1 LIMIT 1`)
+      .bind(slug)
+      .first()) as { slug: string; status: string; observed_version: string | null; revocation_epoch: number } | null;
+    if (row) {
+      entries.push({
+        slug: row.slug,
+        status: row.status,
+        observedVersion: row.observed_version ?? null,
+        revocationEpoch: Number(row.revocation_epoch),
+      });
+    }
+  }
+  return entries;
+}
+
+export async function captureInstalledAppsSnapshot(db: D1Database): Promise<InstalledAppSnapshotEntry[]> {
+  const res = await db
+    .prepare(
+      `SELECT slug, status, desired_version, observed_version, revocation_epoch
+       FROM wb_local_installations
+       WHERE status != 'uninstalled'
+       ORDER BY slug ASC`
+    )
+    .all();
+  const rows = (res.results ?? []) as unknown as Array<{
+    slug: string;
+    status: string;
+    desired_version: string;
+    observed_version: string | null;
+    revocation_epoch: number;
+  }>;
+  return rows.map((r) => ({
+    slug: r.slug,
+    status: r.status,
+    desiredVersion: r.desired_version,
+    observedVersion: r.observed_version ?? null,
+    revocationEpoch: Number(r.revocation_epoch),
+  }));
+}
+
 export interface ImmutableOperationPlanPayload {
   schemaVersion: '1.0.0';
   opId: string;
@@ -1306,8 +1498,18 @@ export interface ImmutableOperationPlanPayload {
   expectedOverlayConfigVersion: number | null;
   expectedStatus: string | null;
   expectedRevocationEpoch: number | null;
+  expectedDesiredVersion?: string | null;
   expectedObservedVersion: string | null;
   expectedObservedDigest: string | null;
+  expectedCoreReleaseVersion?: string | null;
+  expectedPrevCoreApiDigest?: string | null;
+  expectedPrevCoreDashboardDigest?: string | null;
+  expectedPrevOverlayConfigVersion?: number | null;
+  expectedPrevOverlayDigest?: string | null;
+  expectedInstanceBinding?: InstanceBindingSnapshot | null;
+  expectedDependencySnapshot?: DependencySnapshotEntry[];
+  expectedInstalledAppsSnapshot?: InstalledAppSnapshotEntry[];
+  expectedRetainedResourcesSnapshot?: RetainedResourceSnapshotEntry[];
   quiesceOnDeploy: boolean;
   createdBySub: string;
   createdBySid: string;
@@ -1362,6 +1564,11 @@ export interface OperationReceiptPayload {
   observedDashboardDigest?: string | null;
   overlayConfigVersion?: number | null;
   overlayDigest?: string | null;
+  observedInstanceId?: string | null;
+  observedDomainMode?: 'free_domain' | 'custom_domain' | null;
+  observedAdminOrigin?: string | null;
+  observedApiOrigin?: string | null;
+  observedApiBaseUrl?: string | null;
   signedAdapterPlanJwt?: string | null;
   failureCode?: string | null;
   failureMessage?: string | null;
@@ -1383,6 +1590,7 @@ export interface OperationJournalEnvelope {
   approvalHash: string | null;
   dispatch: OperationDispatchRecord | null;
   claim: OperationClaimPayload | null;
+  receiptReservation?: OperationReceiptReservation | null;
   receipt: {
     kid: string;
     receiptNonce: string;
@@ -2140,6 +2348,7 @@ export async function createOperationPlan(
     approvalHash: null,
     dispatch: null,
     claim: null,
+    receiptReservation: null,
     receipt: null,
     reconciliation: null,
     steps: [{ at: plan.createdAt, state: 'planned', event: 'PLAN_CREATED' }],
@@ -2200,7 +2409,7 @@ export async function approveOperationPlan(
   params: {
     opId: string;
     expectedInstanceId: string;
-    expectedPlanHash?: string;
+    expectedPlanHash: string;
     approvedBySub: string;
     approvedBySid: string;
     approvalNonce: string;
@@ -2211,6 +2420,16 @@ export async function approveOperationPlan(
   | { ok: true; row: OperationJournalRow; envelope: OperationJournalEnvelope }
   | { ok: false; status: 400 | 404 | 409 | 500; code: string; error: string }
 > {
+  // Explicit expectedPlanHash is mandatory on approval to defeat TOCTOU / blind plan sign-off (LC-F01)
+  const suppliedHash = typeof params.expectedPlanHash === 'string' ? params.expectedPlanHash.trim().toLowerCase() : '';
+  if (!suppliedHash || !SHA256_HEX_RE.test(suppliedHash)) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'MISSING_EXPECTED_PLAN_HASH',
+      error: 'Approval requires an explicit 64-character hex expectedPlanHash matching the target plan.',
+    };
+  }
   const row = (await db
     .prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
     .bind(params.opId)
@@ -2237,23 +2456,27 @@ export async function approveOperationPlan(
   if (recomputedPlanHash !== row.plan_hash) {
     return { ok: false, status: 409, code: 'PLAN_HASH_TAMPERED', error: 'Stored operation plan failed integrity hash check' };
   }
-  if (params.expectedPlanHash && params.expectedPlanHash !== row.plan_hash) {
+  if (suppliedHash !== row.plan_hash) {
     return { ok: false, status: 409, code: 'PLAN_HASH_MISMATCH', error: 'Provided expectedPlanHash does not match stored plan' };
   }
 
   const nowIso = nextMonotonicIso(params.nowIso ?? new Date().toISOString(), row.updated_at);
-  if (Date.parse(nowIso) >= Date.parse(envelope.plan.expiresAt)) {
+  const nowMs = Date.parse(nowIso);
+  const planExpiresMs = Date.parse(envelope.plan.expiresAt);
+  if (!Number.isFinite(planExpiresMs) || nowMs >= planExpiresMs) {
     return { ok: false, status: 409, code: 'PLAN_EXPIRED', error: 'Operation plan has expired and cannot be approved' };
   }
 
   const ttlSec = Math.max(60, Math.min(3600, Math.floor(params.approvalTtlSeconds ?? 900)));
+  // Clamp approval expiry so it never outlives the underlying plan expiry window
+  const approvalExpiresMs = Math.min(nowMs + ttlSec * 1000, planExpiresMs);
   const approval: OperationApprovalPayload = {
     expectedPlanHash: row.plan_hash,
     approvedBySub: params.approvedBySub,
     approvedBySid: params.approvedBySid,
     approvedAt: nowIso,
     approvalNonce: params.approvalNonce,
-    approvalExpiresAt: new Date(Date.parse(nowIso) + ttlSec * 1000).toISOString(),
+    approvalExpiresAt: new Date(approvalExpiresMs).toISOString(),
   };
   const approvalHash = await sha256HexString(canonicalJsonSerialize({ planHash: row.plan_hash, approval }));
   const nextEnvelope: OperationJournalEnvelope = {
@@ -2433,11 +2656,15 @@ export async function claimOperationPlan(
     claimId: string;
     claimedBy: string;
     claimNonce: string;
+    resolvePublisherKey: (kid: string) => Promise<Es256PublicJwk | null>;
+    coreEnv: CoreRuntimeEnvInput;
+    customDomainReady?: boolean;
+    expectedInstanceBinding?: InstanceBindingSnapshot | null;
     nowIso?: string;
   }
 ): Promise<
   | { ok: true; row: OperationJournalRow; envelope: OperationJournalEnvelope }
-  | { ok: false; status: 400 | 404 | 409 | 500; code: string; error: string }
+  | { ok: false; status: 400 | 404 | 409 | 500 | 503; code: string; error: string }
 > {
   if (!SAFE_ID_RE.test(params.claimId) || !SAFE_ID_RE.test(params.claimNonce)) {
     return { ok: false, status: 400, code: 'INVALID_CLAIM_PARAMETERS', error: 'Invalid claimId or claimNonce' };
@@ -2464,23 +2691,465 @@ export async function claimOperationPlan(
   if (envelope.claim !== null) {
     return { ok: false, status: 409, code: 'OPERATION_ALREADY_CLAIMED', error: 'Operation plan was already consumed' };
   }
-  if (envelope.plan.instanceId !== params.expectedInstanceId) {
+  const plan = envelope.plan;
+  if (plan.instanceId !== params.expectedInstanceId) {
     return { ok: false, status: 409, code: 'INSTANCE_MISMATCH', error: 'Operation belongs to a different instance' };
   }
-  const recomputedPlanHash = await sha256HexString(canonicalJsonSerialize(envelope.plan));
+  const recomputedPlanHash = await sha256HexString(canonicalJsonSerialize(plan));
   const recomputedApprovalHash = await sha256HexString(
     canonicalJsonSerialize({ planHash: recomputedPlanHash, approval: envelope.approval })
   );
   if (recomputedPlanHash !== row.plan_hash || recomputedApprovalHash !== envelope.approvalHash) {
     return { ok: false, status: 409, code: 'PLAN_OR_APPROVAL_TAMPERED', error: 'Plan or approval digest verification failed' };
   }
-  if (params.expectedPlanHash !== row.plan_hash) {
+  if (params.expectedPlanHash !== row.plan_hash || envelope.approval.expectedPlanHash !== row.plan_hash) {
     return { ok: false, status: 409, code: 'PLAN_HASH_MISMATCH', error: 'Claim planHash does not match approved plan' };
   }
 
-  const nowIso = nextMonotonicIso(params.nowIso ?? new Date().toISOString(), row.updated_at);
-  if (Date.parse(nowIso) >= Date.parse(envelope.approval.approvalExpiresAt)) {
-    return { ok: false, status: 409, code: 'APPROVAL_EXPIRED', error: 'Operation approval has expired' };
+  // Enforce BOTH plan expiry and approval expiry against actual current time and monotonic row time (LC-F01)
+  const wallNowIso = params.nowIso ?? new Date().toISOString();
+  const nowIso = nextMonotonicIso(wallNowIso, row.updated_at);
+  const checkMs = Math.max(Date.parse(wallNowIso), Date.parse(nowIso));
+  if (!Number.isFinite(Date.parse(plan.expiresAt)) || checkMs >= Date.parse(plan.expiresAt)) {
+    return { ok: false, status: 409, code: 'PLAN_EXPIRED', error: 'Operation plan has expired and cannot be claimed' };
+  }
+  if (
+    !Number.isFinite(Date.parse(envelope.approval.approvalExpiresAt)) ||
+    checkMs >= Date.parse(envelope.approval.approvalExpiresAt)
+  ) {
+    return { ok: false, status: 409, code: 'APPROVAL_EXPIRED', error: 'Operation approval has expired and cannot be claimed' };
+  }
+
+  // Re-verify publisher ES256 release descriptor against current trusted publisher JWKS right before claim.
+  // Contract boundary: Under the official Layer 2A offline descriptor contract (schemaVersion 1.0.0), this proves
+  // signature validity against active (non-revoked) publisher keys and slug/version/releaseId/bundleSha256 immutability;
+  // online per-release revocation polling requires a separate ratified revocation feed contract.
+  const descCheck = await verifySignedReleaseDescriptor({
+    descriptorJwt: plan.descriptorJwt,
+    resolvePublisherKey: params.resolvePublisherKey,
+  });
+  if (!descCheck.ok) {
+    const err = descCheck as { ok: false; code: string; error: string };
+    return { ok: false, status: 409, code: `DESCRIPTOR_TRUST_FAILED_${err.code}`, error: err.error };
+  }
+  const { descriptor } = descCheck as { ok: true; kid: string; descriptor: ReleaseDescriptorPayload };
+  if (
+    descriptor.artifactType !== plan.artifactType ||
+    descriptor.slug !== plan.targetSlug ||
+    descriptor.version !== plan.targetVersion ||
+    descriptor.releaseId !== plan.targetReleaseId ||
+    descriptor.bundleSha256 !== plan.targetDigest
+  ) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'DESCRIPTOR_PLAN_MISMATCH',
+      error: 'Signed release descriptor no longer matches plan target identity',
+    };
+  }
+
+  const rawObservedRow = (await db
+    .prepare(`SELECT value FROM wb_settings WHERE key = ?1 LIMIT 1`)
+    .bind(OBSERVED_CORE_SETTING_KEY)
+    .first()) as { value: string } | null;
+  const rawObservedValue = rawObservedRow ? rawObservedRow.value : null;
+  const liveCore = await getObservedCoreState(db, params.coreEnv);
+  const liveCoreVersion = liveCore.coreReleaseVersion || liveCore.apiVersion;
+
+  const extraClauses: string[] = [];
+  const extraBinds: unknown[] = [];
+  const nextBind = (val: unknown) => {
+    extraBinds.push(val);
+    return `?${5 + extraBinds.length}`;
+  };
+
+  if (rawObservedValue === null) {
+    const kP = nextBind(OBSERVED_CORE_SETTING_KEY);
+    extraClauses.push(`AND NOT EXISTS (SELECT 1 FROM wb_settings s WHERE s.key = ${kP})`);
+  } else {
+    const kP = nextBind(OBSERVED_CORE_SETTING_KEY);
+    const vP = nextBind(rawObservedValue);
+    extraClauses.push(`AND EXISTS (SELECT 1 FROM wb_settings s WHERE s.key = ${kP} AND s.value = ${vP})`);
+  }
+
+  let quiesceEpoch: number | null = null;
+
+  if (plan.artifactType === 'app') {
+    if (params.customDomainReady !== true) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'CUSTOM_DOMAIN_REQUIRED',
+        error: 'Instance must remain in verified custom_domain mode when claiming an app lifecycle plan.',
+      };
+    }
+    if (liveCore.versionState === 'intermediate_mismatch' || !liveCoreVersion) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'CORE_STATE_NOT_READY',
+        error: 'Cannot claim app plan while Core observed version is missing or in intermediate_mismatch.',
+      };
+    }
+    if (plan.expectedCoreReleaseVersion !== undefined && liveCoreVersion !== plan.expectedCoreReleaseVersion) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'STALE_CORE_VERSION_DRIFT',
+        error: `Observed Core version drifted from "${String(plan.expectedCoreReleaseVersion)}" to "${liveCoreVersion}".`,
+      };
+    }
+    if (!plan.manifestJson || !plan.manifestSha256) {
+      return { ok: false, status: 409, code: 'MISSING_PLAN_MANIFEST', error: 'App plan missing canonical manifest payload' };
+    }
+    const recomputedManifestHash = await sha256HexString(plan.manifestJson);
+    if (recomputedManifestHash !== plan.manifestSha256) {
+      return { ok: false, status: 409, code: 'MANIFEST_HASH_TAMPERED', error: 'Stored plan manifest failed digest verification' };
+    }
+    let parsedManifestObj: unknown;
+    try {
+      parsedManifestObj = JSON.parse(plan.manifestJson);
+    } catch {
+      return { ok: false, status: 409, code: 'MALFORMED_PLAN_MANIFEST', error: 'Stored plan manifest is malformed JSON' };
+    }
+    const manifestRes = validateAppManifestV2(parsedManifestObj);
+    if (!manifestRes.ok) {
+      return { ok: false, status: 409, code: 'INVALID_APP_MANIFEST', error: 'Stored plan manifest failed v2 validation' };
+    }
+    const manifest = (manifestRes as { ok: true; manifest: any }).manifest;
+    if (!satisfiesSemVerRange(liveCoreVersion, manifest.compatibility.core)) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'INCOMPATIBLE_CORE_VERSION',
+        error: `App requires Core "${manifest.compatibility.core}", live observed Core is "${liveCoreVersion}".`,
+      };
+    }
+
+    const liveApp = (await db
+      .prepare(`SELECT * FROM wb_local_installations WHERE slug = ?1 LIMIT 1`)
+      .bind(plan.targetSlug)
+      .first()) as LocalInstallationRecord | null;
+
+    const expectedDesired = plan.expectedDesiredVersion ?? null;
+    if (plan.operationType === 'install') {
+      if (plan.expectedStatus !== 'not_installed' || liveApp !== null) {
+        return {
+          ok: false,
+          status: 409,
+          code: 'STALE_PLAN_STATE_DRIFT',
+          error: `Install plan for "${plan.targetSlug}" is stale (current status: "${liveApp?.status ?? 'unexpected'}").`,
+        };
+      }
+      const slugP = nextBind(plan.targetSlug);
+      extraClauses.push(`AND NOT EXISTS (SELECT 1 FROM wb_local_installations i WHERE i.slug = ${slugP})`);
+    } else if (plan.operationType === 'update' || plan.operationType === 'reinstall') {
+      if (!liveApp) {
+        return {
+          ok: false,
+          status: 409,
+          code: 'STALE_PLAN_STATE_DRIFT',
+          error: `${plan.operationType} plan for "${plan.targetSlug}" is stale (installation row missing).`,
+        };
+      }
+      if (plan.operationType === 'reinstall' && liveApp.status !== 'uninstalled') {
+        return {
+          ok: false,
+          status: 409,
+          code: 'STALE_PLAN_STATE_DRIFT',
+          error: `Reinstall plan requires "uninstalled" state, found "${liveApp.status}".`,
+        };
+      }
+      if (
+        plan.operationType === 'update' &&
+        liveApp.status !== 'installed_inactive' &&
+        liveApp.status !== 'disabled' &&
+        liveApp.status !== 'active'
+      ) {
+        return {
+          ok: false,
+          status: 409,
+          code: 'STALE_PLAN_STATE_DRIFT',
+          error: `Update plan cannot run from live status "${liveApp.status}".`,
+        };
+      }
+      if (
+        liveApp.status !== plan.expectedStatus ||
+        liveApp.revocation_epoch !== plan.expectedRevocationEpoch ||
+        (expectedDesired !== null && liveApp.desired_version !== expectedDesired) ||
+        (liveApp.observed_version ?? null) !== plan.expectedObservedVersion ||
+        (liveApp.observed_digest ?? null) !== plan.expectedObservedDigest
+      ) {
+        return {
+          ok: false,
+          status: 409,
+          code: 'STALE_PLAN_STATE_DRIFT',
+          error: `Live installation snapshot for "${plan.targetSlug}" drifted since plan creation (status/epoch/version/digest mismatch).`,
+        };
+      }
+      const semCmp = compareSemVer(plan.targetVersion, liveApp.desired_version);
+      if ((plan.operationType === 'update' && semCmp <= 0) || (plan.operationType === 'reinstall' && semCmp < 0)) {
+        return {
+          ok: false,
+          status: 409,
+          code: 'DOWNGRADE_BLOCKED',
+          error: `Target version "${plan.targetVersion}" violates anti-downgrade policy against "${liveApp.desired_version}".`,
+        };
+      }
+      const slugP = nextBind(plan.targetSlug);
+      const stP = nextBind(liveApp.status);
+      const epP = nextBind(liveApp.revocation_epoch);
+      const dvP = nextBind(liveApp.desired_version);
+      const ovCond =
+        liveApp.observed_version === null
+          ? 'i.observed_version IS NULL'
+          : `i.observed_version = ${nextBind(liveApp.observed_version)}`;
+      const odCond =
+        liveApp.observed_digest === null
+          ? 'i.observed_digest IS NULL'
+          : `i.observed_digest = ${nextBind(liveApp.observed_digest)}`;
+      extraClauses.push(
+        `AND EXISTS (SELECT 1 FROM wb_local_installations i WHERE i.slug = ${slugP} AND i.status = ${stP} AND i.revocation_epoch = ${epP} AND i.desired_version = ${dvP} AND ${ovCond} AND ${odCond})`
+      );
+
+      if (plan.operationType === 'reinstall') {
+        const retainCheck = await validateRetainedResourcesForReinstall(db, plan.targetSlug, plan.resourceRefs);
+        if (!retainCheck.ok) {
+          const err = retainCheck as { ok: false; code: string; error: string };
+          return { ok: false, status: 409, code: err.code, error: err.error };
+        }
+        const liveRetained = (retainCheck as { ok: true; retained: LocalResourceRecord[] }).retained
+          .map((r) => ({
+            logicalName: r.logical_name,
+            resourceType: r.resource_type,
+            physicalRef: r.physical_ref,
+            status: r.status,
+          }))
+          .sort((a, b) => `${a.resourceType}:${a.logicalName}`.localeCompare(`${b.resourceType}:${b.logicalName}`));
+        if (plan.expectedRetainedResourcesSnapshot !== undefined) {
+          const expectedSorted = [...plan.expectedRetainedResourcesSnapshot].sort((a, b) =>
+            `${a.resourceType}:${a.logicalName}`.localeCompare(`${b.resourceType}:${b.logicalName}`)
+          );
+          if (canonicalJsonSerialize(liveRetained) !== canonicalJsonSerialize(expectedSorted)) {
+            return {
+              ok: false,
+              status: 409,
+              code: 'STALE_RETAINED_RESOURCES_DRIFT',
+              error: `Retained resources for "${plan.targetSlug}" changed since reinstall plan creation.`,
+            };
+          }
+        }
+        const slugCntP = nextBind(plan.targetSlug);
+        const retCntP = nextBind(liveRetained.length);
+        extraClauses.push(
+          `AND (SELECT COUNT(*) FROM wb_local_resources rr WHERE rr.slug = ${slugCntP} AND rr.status = 'retained') = ${retCntP}`
+        );
+        const slugPurgeP = nextBind(plan.targetSlug);
+        extraClauses.push(
+          `AND NOT EXISTS (SELECT 1 FROM wb_local_resources rr WHERE rr.slug = ${slugPurgeP} AND rr.status = 'purged')`
+        );
+        for (const rr of liveRetained) {
+          const rs = nextBind(plan.targetSlug);
+          const rl = nextBind(rr.logicalName);
+          const rt = nextBind(rr.resourceType);
+          const rp = nextBind(rr.physicalRef);
+          extraClauses.push(
+            `AND EXISTS (SELECT 1 FROM wb_local_resources rr WHERE rr.slug = ${rs} AND rr.logical_name = ${rl} AND rr.resource_type = ${rt} AND rr.physical_ref = ${rp} AND rr.status = 'retained')`
+          );
+        }
+      }
+
+      if (plan.quiesceOnDeploy && liveApp.status === 'active') {
+        const revDeps = await findActiveReverseDependents(db, plan.targetSlug);
+        if (!revDeps.ok) {
+          const err = revDeps as { ok: false; code: string; error: string };
+          return { ok: false, status: 500, code: err.code, error: err.error };
+        }
+        if (revDeps.dependents.length > 0) {
+          return {
+            ok: false,
+            status: 409,
+            code: 'REVERSE_DEPENDENCY_ACTIVE',
+            error: `Cannot quiesce "${plan.targetSlug}" while active dependent app(s) rely on it: ${revDeps.dependents.join(', ')}`,
+          };
+        }
+        const activeCountRow = (await db
+          .prepare(`SELECT COUNT(*) AS cnt FROM wb_local_installations WHERE status = 'active'`)
+          .first()) as { cnt: number } | null;
+        const cntP = nextBind(Number(activeCountRow?.cnt ?? 0));
+        extraClauses.push(`AND (SELECT COUNT(*) FROM wb_local_installations a WHERE a.status = 'active') = ${cntP}`);
+        quiesceEpoch = liveApp.revocation_epoch;
+      }
+    } else {
+      return { ok: false, status: 409, code: 'UNSUPPORTED_CLAIM_OPERATION', error: `Unsupported app claim op "${plan.operationType}"` };
+    }
+
+    const depCheck = await checkRequiredDependencies(db, manifest.dependencies.required);
+    if (!depCheck.ok) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'MISSING_REQUIRED_DEPENDENCY',
+        error: 'One or more required dependency contracts are missing, inactive, or incompatible at claim time.',
+      };
+    }
+    const liveDepSnapshot = await captureDependencySnapshot(db, manifest.dependencies.required);
+    if (plan.expectedDependencySnapshot !== undefined) {
+      if (canonicalJsonSerialize(liveDepSnapshot) !== canonicalJsonSerialize(plan.expectedDependencySnapshot)) {
+        return {
+          ok: false,
+          status: 409,
+          code: 'STALE_DEPENDENCY_SNAPSHOT_DRIFT',
+          error: 'Required dependency version, status, or revocation epoch drifted since plan creation.',
+        };
+      }
+    }
+    for (const dep of liveDepSnapshot) {
+      const ds = nextBind(dep.slug);
+      const de = nextBind(dep.revocationEpoch);
+      const dov =
+        dep.observedVersion === null
+          ? 'd.observed_version IS NULL'
+          : `d.observed_version = ${nextBind(dep.observedVersion)}`;
+      extraClauses.push(
+        `AND EXISTS (SELECT 1 FROM wb_local_installations d WHERE d.slug = ${ds} AND d.status = 'active' AND d.revocation_epoch = ${de} AND ${dov})`
+      );
+    }
+
+    if (plan.targetOriginHost) {
+      const hostConflict = (await db
+        .prepare(`SELECT slug FROM wb_provisioned_hosts WHERE origin_host = ?1 AND slug != ?2 LIMIT 1`)
+        .bind(plan.targetOriginHost, plan.targetSlug)
+        .first()) as { slug: string } | null;
+      if (hostConflict) {
+        return {
+          ok: false,
+          status: 409,
+          code: 'ORIGIN_HOST_CONFLICT',
+          error: `Target originHost "${plan.targetOriginHost}" is already claimed by "${hostConflict.slug}".`,
+        };
+      }
+      const hP = nextBind(plan.targetOriginHost);
+      const hsP = nextBind(plan.targetSlug);
+      extraClauses.push(`AND NOT EXISTS (SELECT 1 FROM wb_provisioned_hosts h WHERE h.origin_host = ${hP} AND h.slug != ${hsP})`);
+    }
+  } else {
+    // Core update plan re-verification under instance lock (LC-F01 & LC-F03)
+    const compRes = extractSignedCoreComponentDigests(descriptor);
+    if (!compRes.ok) {
+      const err = compRes as { ok: false; code: string; error: string };
+      return { ok: false, status: 503, code: err.code, error: err.error };
+    }
+    const { apiDigest, dashboardDigest } = compRes as { ok: true; apiDigest: string; dashboardDigest: string };
+    if (
+      plan.coreApiVersion !== descriptor.version ||
+      plan.coreDashboardVersion !== descriptor.version ||
+      plan.coreApiReleaseDigest !== apiDigest ||
+      plan.coreDashboardReleaseDigest !== dashboardDigest
+    ) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'PLAN_COMPONENT_DIGEST_DRIFT',
+        error: 'Core update plan component identities do not match publisher-signed descriptor digests.',
+      };
+    }
+    if (!isSameInstanceBinding(plan.expectedInstanceBinding, params.expectedInstanceBinding)) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'INSTANCE_CONFIG_DRIFT',
+        error: 'Live instance runtime configuration drifted since the Core update plan was created.',
+      };
+    }
+    if (liveCore.versionState !== 'aligned' || !liveCoreVersion) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'CORE_STATE_NOT_ALIGNED',
+        error: `Cannot claim Core update while observed Core state is "${liveCore.versionState}".`,
+      };
+    }
+    if (
+      plan.expectedStatus !== 'aligned' ||
+      liveCoreVersion !== plan.expectedObservedVersion ||
+      liveCore.apiReleaseDigest !== plan.expectedObservedDigest ||
+      (plan.expectedPrevCoreApiDigest && liveCore.apiReleaseDigest !== plan.expectedPrevCoreApiDigest) ||
+      (plan.expectedPrevCoreDashboardDigest && liveCore.dashboardReleaseDigest !== plan.expectedPrevCoreDashboardDigest) ||
+      (plan.expectedPrevOverlayConfigVersion !== undefined &&
+        liveCore.overlayConfigVersion !== plan.expectedPrevOverlayConfigVersion) ||
+      (plan.expectedPrevOverlayDigest !== undefined && liveCore.overlayDigest !== plan.expectedPrevOverlayDigest)
+    ) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'STALE_CORE_STATE_DRIFT',
+        error: 'Observed Core API, Dashboard, or overlay snapshot drifted since plan creation.',
+      };
+    }
+    if (compareSemVer(plan.targetVersion, liveCoreVersion) <= 0) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'DOWNGRADE_BLOCKED',
+        error: `Target Core version "${plan.targetVersion}" must be strictly greater than live "${liveCoreVersion}".`,
+      };
+    }
+    const liveApps = await captureInstalledAppsSnapshot(db);
+    if (liveApps.some((a) => a.status === 'recovery_required')) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'APP_RECOVERY_REQUIRED',
+        error: 'Cannot claim Core update while an installed app requires operator recovery.',
+      };
+    }
+    if (plan.expectedInstalledAppsSnapshot !== undefined) {
+      if (canonicalJsonSerialize(liveApps) !== canonicalJsonSerialize(plan.expectedInstalledAppsSnapshot)) {
+        return {
+          ok: false,
+          status: 409,
+          code: 'STALE_INSTALLED_APPS_DRIFT',
+          error: 'Installed app inventory changed since Core update plan creation; create a new plan.',
+        };
+      }
+    }
+    const appManifestRows = await db
+      .prepare(`SELECT slug, manifest_json FROM wb_local_installations WHERE status != 'uninstalled'`)
+      .all();
+    for (const r of (appManifestRows.results ?? []) as unknown as Array<{ slug: string; manifest_json: string }>) {
+      let coreRange = '';
+      try {
+        const parsed = JSON.parse(r.manifest_json) as { compatibility?: { core?: string } };
+        coreRange = typeof parsed?.compatibility?.core === 'string' ? parsed.compatibility.core : '';
+      } catch {
+        coreRange = '';
+      }
+      if (!coreRange || !satisfiesSemVerRange(plan.targetVersion, coreRange)) {
+        return {
+          ok: false,
+          status: 409,
+          code: 'INCOMPATIBLE_INSTALLED_APP',
+          error: `Core update to "${plan.targetVersion}" blocked by incompatible installed app "${r.slug}".`,
+        };
+      }
+    }
+    const cntP = nextBind(liveApps.length);
+    extraClauses.push(`AND (SELECT COUNT(*) FROM wb_local_installations i WHERE i.status != 'uninstalled') = ${cntP}`);
+    extraClauses.push(`AND NOT EXISTS (SELECT 1 FROM wb_local_installations i WHERE i.status = 'recovery_required')`);
+    for (const appSnap of liveApps) {
+      const as = nextBind(appSnap.slug);
+      const ast = nextBind(appSnap.status);
+      const adv = nextBind(appSnap.desiredVersion);
+      const aep = nextBind(appSnap.revocationEpoch);
+      const aov =
+        appSnap.observedVersion === null
+          ? 'i.observed_version IS NULL'
+          : `i.observed_version = ${nextBind(appSnap.observedVersion)}`;
+      extraClauses.push(
+        `AND EXISTS (SELECT 1 FROM wb_local_installations i WHERE i.slug = ${as} AND i.status = ${ast} AND i.desired_version = ${adv} AND i.revocation_epoch = ${aep} AND ${aov})`
+      );
+    }
   }
 
   const claim: OperationClaimPayload = {
@@ -2492,38 +3161,38 @@ export async function claimOperationPlan(
   const nextEnvelope: OperationJournalEnvelope = {
     ...envelope,
     claim,
+    receiptReservation: null,
     steps: [
       ...envelope.steps,
       {
         at: nowIso,
         state: 'locked_executing',
-        event: envelope.plan.quiesceOnDeploy ? 'PLAN_CLAIMED_AND_APP_QUIESCED' : 'PLAN_CLAIMED',
+        event: quiesceEpoch !== null ? 'PLAN_CLAIMED_AND_APP_QUIESCED' : 'PLAN_CLAIMED',
       },
     ],
   };
 
   try {
+    const claimSql = `UPDATE wb_operation_journal
+       SET state = 'locked_executing',
+           steps_json = ?1,
+           updated_at = ?2
+       WHERE op_id = ?3
+         AND state = 'approved'
+         AND plan_hash = ?4
+         AND updated_at = ?5
+         AND NOT EXISTS (
+           SELECT 1 FROM wb_operation_journal j
+           WHERE j.instance_lock_key = wb_operation_journal.instance_lock_key
+             AND j.state IN ('locked_executing', 'verifying', 'recovery_required')
+         )
+         ${extraClauses.join('\n         ')}`;
+
     const statements: D1PreparedStatement[] = [
-      db
-        .prepare(
-          `UPDATE wb_operation_journal
-           SET state = 'locked_executing',
-               steps_json = ?1,
-               updated_at = ?2
-           WHERE op_id = ?3
-             AND state = 'approved'
-             AND plan_hash = ?4
-             AND updated_at = ?5
-             AND NOT EXISTS (
-               SELECT 1 FROM wb_operation_journal j
-               WHERE j.instance_lock_key = wb_operation_journal.instance_lock_key
-                 AND j.state IN ('locked_executing', 'verifying', 'recovery_required')
-             )`
-        )
-        .bind(JSON.stringify(nextEnvelope), nowIso, row.op_id, row.plan_hash, row.updated_at),
+      db.prepare(claimSql).bind(JSON.stringify(nextEnvelope), nowIso, row.op_id, row.plan_hash, row.updated_at, ...extraBinds),
     ];
 
-    if (envelope.plan.artifactType === 'app' && envelope.plan.quiesceOnDeploy) {
+    if (plan.artifactType === 'app' && quiesceEpoch !== null) {
       statements.push(
         db
           .prepare(
@@ -2533,12 +3202,13 @@ export async function claimOperationPlan(
                  updated_at = ?1
              WHERE slug = ?2
                AND status = 'active'
+               AND revocation_epoch = ?3
                AND EXISTS (
                  SELECT 1 FROM wb_operation_journal j
-                 WHERE j.op_id = ?3 AND j.state = 'locked_executing' AND j.updated_at = ?1
+                 WHERE j.op_id = ?4 AND j.state = 'locked_executing' AND j.updated_at = ?1
                )`
           )
-          .bind(nowIso, envelope.plan.targetSlug, row.op_id)
+          .bind(nowIso, plan.targetSlug, quiesceEpoch, row.op_id)
       );
     }
 
@@ -2547,8 +3217,9 @@ export async function claimOperationPlan(
       return {
         ok: false,
         status: 409,
-        code: 'CLAIM_LOCK_CONFLICT',
-        error: 'Operation already claimed, another operation holds the instance lock, or instance requires recovery',
+        code: 'CLAIM_LOCK_OR_STATE_CONFLICT',
+        error:
+          'Operation claim rejected: concurrent state drift, plan already claimed, active instance lock held, or instance requires recovery (zero side effects).',
       };
     }
   } catch (err: unknown) {
@@ -2601,7 +3272,12 @@ export async function markOperationVerifying(
     .prepare(
       `UPDATE wb_operation_journal
        SET state = 'verifying', steps_json = ?1, updated_at = ?2
-       WHERE op_id = ?3 AND state = 'locked_executing' AND plan_hash = ?4 AND updated_at = ?5`
+       WHERE op_id = ?3
+         AND state = 'locked_executing'
+         AND plan_hash = ?4
+         AND updated_at = ?5
+         AND json_extract(steps_json, '$.receipt') IS NULL
+         AND json_extract(steps_json, '$.receiptReservation') IS NULL`
     )
     .bind(JSON.stringify(nextEnvelope), nowIso, row.op_id, row.plan_hash, row.updated_at)
     .run();
@@ -2699,17 +3375,6 @@ export async function verifySignedOperationReceipt(params: {
   return { ok: true, kid: header.kid, receipt: payload as unknown as OperationReceiptPayload };
 }
 
-async function persistObservedCoreState(db: D1Database, record: ObservedCoreRuntimeRecord, nowIso: string): Promise<void> {
-  await db
-    .prepare(
-      `INSERT INTO wb_settings (key, value, group_name, created_at, updated_at)
-       VALUES (?1, ?2, 'system', ?3, ?3)
-       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
-    )
-    .bind(OBSERVED_CORE_SETTING_KEY, JSON.stringify(record), nowIso)
-    .run();
-}
-
 export async function getObservedCoreState(
   db: D1Database,
   env: {
@@ -2757,6 +3422,18 @@ export async function getObservedCoreState(
   const parsedOverlayVer = env.CORE_OVERLAY_CONFIG_VERSION ? Number.parseInt(env.CORE_OVERLAY_CONFIG_VERSION, 10) : NaN;
   const overlayConfigVersion = Number.isInteger(parsedOverlayVer) && parsedOverlayVer >= 1 ? parsedOverlayVer : null;
   const overlayDigest = env.CORE_OVERLAY_DIGEST?.trim() || null;
+  const hasCompleteAligned = Boolean(
+    coreReleaseVersion &&
+      apiVersion &&
+      apiReleaseDigest &&
+      SHA256_HEX_RE.test(apiReleaseDigest) &&
+      dashboardVersion &&
+      dashboardReleaseDigest &&
+      SHA256_HEX_RE.test(dashboardReleaseDigest) &&
+      overlayConfigVersion !== null &&
+      overlayDigest &&
+      SHA256_HEX_RE.test(overlayDigest)
+  );
   const hasAny = Boolean(coreReleaseVersion || apiVersion || apiReleaseDigest || dashboardVersion || dashboardReleaseDigest);
 
   return {
@@ -2768,7 +3445,7 @@ export async function getObservedCoreState(
     sdkCompatVersion,
     overlayConfigVersion,
     overlayDigest,
-    versionState: hasAny ? 'aligned' : 'unverified_local',
+    versionState: hasCompleteAligned ? 'aligned' : 'unverified_local',
     lastDeploymentId: null,
     lastOpId: null,
     observedAt: null,
@@ -2790,6 +3467,7 @@ export async function commitOperationReceipt(
     expectedIssuer: string;
     expectedInstanceId: string;
     allowedZoneSuffix?: string;
+    expectedInstanceBinding?: InstanceBindingSnapshot | null;
     resolvePublisherKey: (kid: string) => Promise<Es256PublicJwk | null>;
     resolveAdapterKey: (kid: string) => Promise<Es256PublicJwk | null>;
     nowIso?: string;
@@ -2798,6 +3476,7 @@ export async function commitOperationReceipt(
   | { ok: true; finalState: 'succeeded' | 'failed' | 'recovery_required'; row: OperationJournalRow; detail?: string }
   | { ok: false; status: 400 | 401 | 404 | 409; code: string; error: string }
 > {
+  // Phase 0: Pure cryptographic & envelope verification (ZERO DB mutations).
   const nowMs = params.nowIso ? Date.parse(params.nowIso) : Date.now();
   const verified = await verifySignedOperationReceipt({
     receiptJwt: params.receiptJwt,
@@ -2810,7 +3489,7 @@ export async function commitOperationReceipt(
     const err = verified as { ok: false; code: string; error: string };
     return { ok: false, status: 401, code: err.code, error: err.error };
   }
-  const { kid, receipt } = verified;
+  const { kid, receipt } = verified as { ok: true; kid: string; receipt: OperationReceiptPayload };
   if (receipt.opId !== params.opId) {
     return { ok: false, status: 409, code: 'RECEIPT_OP_MISMATCH', error: 'Receipt opId does not match URL parameter' };
   }
@@ -2831,32 +3510,92 @@ export async function commitOperationReceipt(
     };
   }
   const envelope = parseOperationEnvelope(row.steps_json);
-  if (!envelope || !envelope.claim || envelope.receipt !== null) {
+  if (
+    !envelope ||
+    !envelope.claim ||
+    envelope.receipt !== null ||
+    (envelope.receiptReservation !== undefined && envelope.receiptReservation !== null)
+  ) {
     return {
       ok: false,
       status: 409,
       code: 'OPERATION_RECEIPT_REPLAY_OR_INVALID_STATE',
-      error: 'Operation has no active claim or receipt was already committed',
+      error: 'Operation has no active claim or receipt consumption is already reserved/committed',
     };
   }
-  if (envelope.plan.instanceId !== params.expectedInstanceId || row.plan_hash !== receipt.planHash) {
+  const plan = envelope.plan;
+  if (plan.instanceId !== params.expectedInstanceId || row.plan_hash !== receipt.planHash) {
     return { ok: false, status: 409, code: 'RECEIPT_PLAN_MISMATCH', error: 'Receipt does not match stored plan hash/instance' };
   }
   if (envelope.claim.claimId !== receipt.claimId) {
     return { ok: false, status: 409, code: 'RECEIPT_CLAIM_MISMATCH', error: 'Receipt claimId does not match active claim' };
   }
 
-  const nowIso = nextMonotonicIso(params.nowIso ?? new Date().toISOString(), row.updated_at);
-  let finalState: 'succeeded' | 'failed' | 'recovery_required' = 'failed';
-  let detail = '';
+  const receiptSha256 = await sha256HexString(params.receiptJwt);
+  const reserveIso = nextMonotonicIso(params.nowIso ?? new Date().toISOString(), row.updated_at);
+  const commitIso = nextMonotonicIso(reserveIso, reserveIso);
+  const reservation: OperationReceiptReservation = {
+    kid,
+    receiptNonce: receipt.receiptNonce,
+    receiptSha256,
+    reservedAt: reserveIso,
+  };
+  const reservedEnvelope: OperationJournalEnvelope = {
+    ...envelope,
+    receiptReservation: reservation,
+    steps: [
+      ...envelope.steps,
+      { at: reserveIso, state: 'verifying', event: 'RECEIPT_COMMIT_RESERVED', detail: receipt.receiptNonce },
+    ],
+  };
 
-  const finalizeJournal = async (
+  // Phase 1: Durable single-winner receipt reservation via atomic CAS BEFORE ANY domain-table mutation (LC-F02).
+  // Holds state = 'verifying' so uq_wb_op_journal_active_lock stays active until terminal finalization.
+  // Any concurrent duplicate or conflicting signed receipt gets changes === 0 and exits 409 with zero mutations.
+  const reserveRes = await db
+    .prepare(
+      `UPDATE wb_operation_journal
+       SET state = 'verifying',
+           steps_json = ?1,
+           updated_at = ?2
+       WHERE op_id = ?3
+         AND state IN ('locked_executing', 'verifying')
+         AND plan_hash = ?4
+         AND updated_at = ?5
+         AND json_extract(steps_json, '$.receipt') IS NULL
+         AND json_extract(steps_json, '$.receiptReservation') IS NULL`
+    )
+    .bind(JSON.stringify(reservedEnvelope), reserveIso, row.op_id, row.plan_hash, row.updated_at)
+    .run();
+
+  if (Number(reserveRes.meta?.changes ?? 0) !== 1) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'OPERATION_RECEIPT_REPLAY_OR_INVALID_STATE',
+      error: 'Concurrent receipt commit already reserved or finalized this operation (zero loser mutations).',
+    };
+  }
+
+  const winnerGuardSql = `EXISTS (
+    SELECT 1 FROM wb_operation_journal j
+    WHERE j.op_id = ?
+      AND j.state = 'verifying'
+      AND j.plan_hash = ?
+      AND j.updated_at = ?
+      AND json_extract(j.steps_json, '$.receipt') IS NULL
+      AND json_extract(j.steps_json, '$.receiptReservation.receiptSha256') = ?
+  )`;
+  const winnerGuardArgs = [row.op_id, row.plan_hash, reserveIso, receiptSha256] as const;
+
+  const buildFinalEnvelope = (
     targetState: 'succeeded' | 'failed' | 'recovery_required',
     event: string,
-    note: string
-  ) => {
-    const nextEnvelope: OperationJournalEnvelope = {
-      ...envelope,
+    note: string,
+    atIso: string
+  ): string => {
+    const finalEnv: OperationJournalEnvelope = {
+      ...reservedEnvelope,
       receipt: {
         kid,
         receiptNonce: receipt.receiptNonce,
@@ -2865,212 +3604,667 @@ export async function commitOperationReceipt(
         readinessVerified: receipt.readinessVerified,
         readinessCheckedAt: receipt.readinessCheckedAt ?? null,
         deploymentId: receipt.deploymentId ?? null,
-        receivedAt: nowIso,
+        receivedAt: atIso,
         failureCode: receipt.failureCode ?? null,
         failureMessage: receipt.failureMessage ?? (note || null),
       },
-      steps: [...envelope.steps, { at: nowIso, state: targetState, event, detail: note }],
+      steps: [...reservedEnvelope.steps, { at: atIso, state: targetState, event, detail: note }],
     };
-    const updateRes = await db
+    return JSON.stringify(finalEnv);
+  };
+
+  const buildFinalizeJournalStmt = (
+    targetState: 'succeeded' | 'failed' | 'recovery_required',
+    event: string,
+    note: string,
+    atIso: string,
+    extraPredicateSql = '',
+    extraPredicateArgs: unknown[] = []
+  ) =>
+    db
       .prepare(
         `UPDATE wb_operation_journal
-         SET state = ?1, steps_json = ?2, updated_at = ?3
-         WHERE op_id = ?4
-           AND state IN ('locked_executing', 'verifying')
-           AND plan_hash = ?5
-           AND updated_at = ?6`
+         SET state = ?, steps_json = ?, updated_at = ?
+         WHERE op_id = ?
+           AND state = 'verifying'
+           AND plan_hash = ?
+           AND updated_at = ?
+           AND json_extract(steps_json, '$.receipt') IS NULL
+           AND json_extract(steps_json, '$.receiptReservation.receiptSha256') = ?
+           ${extraPredicateSql}`
       )
-      .bind(targetState, JSON.stringify(nextEnvelope), nowIso, row.op_id, row.plan_hash, row.updated_at)
-      .run();
-    if (Number(updateRes.meta?.changes ?? 0) !== 1) {
-      return null;
+      .bind(
+        targetState,
+        buildFinalEnvelope(targetState, event, note, atIso),
+        atIso,
+        row.op_id,
+        row.plan_hash,
+        reserveIso,
+        receiptSha256,
+        ...extraPredicateArgs
+      );
+
+  const buildPersistCoreStmt = (record: ObservedCoreRuntimeRecord, atIso: string) =>
+    db
+      .prepare(
+        `INSERT INTO wb_settings (key, value, group_name, created_at, updated_at)
+         SELECT ?, ?, 'system', ?, ?
+         WHERE ${winnerGuardSql}
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+         WHERE ${winnerGuardSql}`
+      )
+      .bind(
+        OBSERVED_CORE_SETTING_KEY,
+        JSON.stringify(record),
+        atIso,
+        atIso,
+        ...winnerGuardArgs,
+        ...winnerGuardArgs
+      );
+
+  const commitRecoveryAtomically = async (
+    event: string,
+    note: string,
+    coreRecord?: ObservedCoreRuntimeRecord
+  ): Promise<{ ok: true; finalState: 'recovery_required'; row: OperationJournalRow; detail: string }> => {
+    const recIso = nextMonotonicIso(new Date().toISOString(), reserveIso);
+    const stmts: D1PreparedStatement[] = [];
+    if (plan.artifactType === 'app') {
+      // On failed app updates where Phase 2 never modified the intact pre-update host digest,
+      // revoke only hosts bound to the failed target digest or mismatched with observed/desired digest;
+      // routing remains completely blocked because status transitions to 'recovery_required' and revocation_epoch increments.
+      if (plan.operationType === 'update') {
+        stmts.push(
+          db
+            .prepare(
+              `UPDATE wb_provisioned_hosts
+               SET status = 'revoked',
+                   revoked_at = ?
+               WHERE slug = ?
+                 AND (
+                   release_digest = ?
+                   OR NOT EXISTS (
+                     SELECT 1 FROM wb_local_installations i
+                     WHERE i.slug = wb_provisioned_hosts.slug
+                       AND i.observed_digest IS NOT NULL
+                       AND i.desired_digest = i.observed_digest
+                       AND wb_provisioned_hosts.release_digest = i.observed_digest
+                   )
+                 )
+                 AND ${winnerGuardSql}`
+            )
+            .bind(recIso, plan.targetSlug, plan.targetDigest, ...winnerGuardArgs)
+        );
+      } else {
+        stmts.push(
+          db
+            .prepare(
+              `UPDATE wb_provisioned_hosts
+               SET status = 'revoked',
+                   revoked_at = ?
+               WHERE slug = ? AND ${winnerGuardSql}`
+            )
+            .bind(recIso, plan.targetSlug, ...winnerGuardArgs)
+        );
+      }
+      stmts.push(
+        db
+          .prepare(
+            `UPDATE wb_local_installations
+             SET status = 'recovery_required',
+                 revocation_epoch = revocation_epoch + 1,
+                 updated_at = ?
+             WHERE slug = ? AND status != 'uninstalled' AND ${winnerGuardSql}`
+          )
+          .bind(recIso, plan.targetSlug, ...winnerGuardArgs)
+      );
+    } else if (coreRecord) {
+      stmts.push(buildPersistCoreStmt(coreRecord, recIso));
     }
-    return (await db
+    stmts.push(buildFinalizeJournalStmt('recovery_required', event, note, recIso));
+    const recRes = await db.batch(stmts);
+    const journalChanges = Number(recRes[recRes.length - 1]?.meta?.changes ?? 0);
+    if (journalChanges !== 1) {
+      throw new Error('RECOVERY_FINALIZE_CAS_FAILED');
+    }
+    const updated = (await db
       .prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
       .bind(row.op_id)
       .first()) as OperationJournalRow;
+    return { ok: true, finalState: 'recovery_required', row: updated, detail: note };
   };
 
-  // Reserve single-winner journal slot at `verifying` when claiming from `locked_executing` before mutating installation rows
-  if (receipt.outcome !== 'succeeded' || !receipt.readinessVerified) {
-    finalState = receipt.sideEffectsStarted ? 'recovery_required' : 'failed';
-    detail =
-      receipt.failureMessage ||
-      (!receipt.readinessVerified
-        ? 'Readiness check was not verified; activation blocked fail-closed.'
-        : 'Executor reported failure.');
-    if (finalState === 'recovery_required' && envelope.plan.artifactType === 'app') {
-      await markInstallationRecoveryRequired(db, envelope.plan.targetSlug, nowIso);
-    }
-    if (finalState === 'recovery_required' && envelope.plan.artifactType === 'core') {
-      await persistObservedCoreState(
-        db,
-        {
-          coreReleaseVersion: receipt.observedCoreReleaseVersion ?? null,
-          apiVersion: receipt.observedApiVersion ?? null,
-          apiReleaseDigest: receipt.observedApiDigest ?? null,
-          dashboardVersion: receipt.observedDashboardVersion ?? null,
-          dashboardReleaseDigest: receipt.observedDashboardDigest ?? null,
-          sdkCompatVersion: null,
-          overlayConfigVersion: receipt.overlayConfigVersion ?? null,
-          overlayDigest: receipt.overlayDigest ?? null,
-          versionState: 'intermediate_mismatch',
-          lastDeploymentId: receipt.deploymentId ?? null,
-          lastOpId: row.op_id,
-          observedAt: nowIso,
-          source: 'receipt_verified',
-        },
-        nowIso
-      );
-    }
-    const updated = await finalizeJournal(
-      finalState,
-      finalState === 'recovery_required' ? 'PARTIAL_FAILURE_RECOVERY_REQUIRED' : 'FAILED_BEFORE_SIDE_EFFECTS',
-      detail
-    );
-    if (!updated) {
-      return { ok: false, status: 409, code: 'OPERATION_RECEIPT_REPLAY_OR_INVALID_STATE', error: 'Concurrent receipt commit detected' };
-    }
-    return { ok: true, finalState, row: updated, detail };
-  }
-
-  // `receipt.outcome === 'succeeded' && receipt.readinessVerified === true`
-  const plan = envelope.plan;
-  if (plan.artifactType === 'app') {
-    if (receipt.observedAppVersion !== plan.targetVersion || receipt.observedAppDigest !== plan.targetDigest) {
-      await markInstallationRecoveryRequired(db, plan.targetSlug, nowIso);
-      const updated = await finalizeJournal(
-        'recovery_required',
-        'OBSERVED_RELEASE_MISMATCH',
-        'Observed app version/digest does not match approved plan; marked recovery_required.'
-      );
-      if (!updated) {
-        return { ok: false, status: 409, code: 'OPERATION_RECEIPT_REPLAY_OR_INVALID_STATE', error: 'Concurrent receipt commit detected' };
+  // Phase 2: Execute ALL domain writes and journal finalization inside ONE atomic db.batch(),
+  // guarded on the durable winner reservation token. Any exception transitions fail-closed to recovery_required
+  // without automatic rollback and without leaving any active route exposed.
+  try {
+    if (receipt.outcome !== 'succeeded' || !receipt.readinessVerified) {
+      const targetState: 'failed' | 'recovery_required' = receipt.sideEffectsStarted ? 'recovery_required' : 'failed';
+      const detail =
+        receipt.failureMessage ||
+        (!receipt.readinessVerified
+          ? 'Readiness check was not verified; activation blocked fail-closed.'
+          : 'Executor reported failure.');
+      if (targetState === 'recovery_required') {
+        const coreRec: ObservedCoreRuntimeRecord | undefined =
+          plan.artifactType === 'core'
+            ? {
+                coreReleaseVersion: receipt.observedCoreReleaseVersion ?? null,
+                apiVersion: receipt.observedApiVersion ?? null,
+                apiReleaseDigest: receipt.observedApiDigest ?? null,
+                dashboardVersion: receipt.observedDashboardVersion ?? null,
+                dashboardReleaseDigest: receipt.observedDashboardDigest ?? null,
+                sdkCompatVersion: null,
+                overlayConfigVersion: receipt.overlayConfigVersion ?? null,
+                overlayDigest: receipt.overlayDigest ?? null,
+                versionState: 'intermediate_mismatch',
+                lastDeploymentId: receipt.deploymentId ?? null,
+                lastOpId: row.op_id,
+                observedAt: commitIso,
+                source: 'receipt_verified',
+              }
+            : undefined;
+        return await commitRecoveryAtomically('PARTIAL_FAILURE_RECOVERY_REQUIRED', detail, coreRec);
       }
-      return { ok: true, finalState: 'recovery_required', row: updated, detail: 'Observed app release mismatch' };
+      const failRes = await db.batch([
+        buildFinalizeJournalStmt('failed', 'FAILED_BEFORE_SIDE_EFFECTS', detail, commitIso),
+      ]);
+      if (Number(failRes[0]?.meta?.changes ?? 0) !== 1) {
+        return { ok: false, status: 409, code: 'OPERATION_RECEIPT_REPLAY_OR_INVALID_STATE', error: 'Finalization CAS failed' };
+      }
+      const updated = (await db
+        .prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
+        .bind(row.op_id)
+        .first()) as OperationJournalRow;
+      return { ok: true, finalState: 'failed', row: updated, detail };
     }
 
     const descCheck = await verifySignedReleaseDescriptor({
       descriptorJwt: plan.descriptorJwt,
       resolvePublisherKey: params.resolvePublisherKey,
     });
-    if (!descCheck.ok || descCheck.descriptor.slug !== plan.targetSlug || descCheck.descriptor.bundleSha256 !== plan.targetDigest) {
-      await markInstallationRecoveryRequired(db, plan.targetSlug, nowIso);
-      const updated = await finalizeJournal(
-        'recovery_required',
+    if (!descCheck.ok) {
+      return await commitRecoveryAtomically(
         'DESCRIPTOR_REVERIFICATION_FAILED',
         'Signed release descriptor re-verification failed prior to activation.'
       );
-      if (!updated) {
-        return { ok: false, status: 409, code: 'OPERATION_RECEIPT_REPLAY_OR_INVALID_STATE', error: 'Concurrent receipt commit detected' };
-      }
-      return { ok: true, finalState: 'recovery_required', row: updated, detail: 'Descriptor re-verification failed' };
+    }
+    const { kid: descriptorKid, descriptor } = descCheck as { ok: true; kid: string; descriptor: ReleaseDescriptorPayload };
+    if (
+      descriptor.artifactType !== plan.artifactType ||
+      descriptor.slug !== plan.targetSlug ||
+      descriptor.version !== plan.targetVersion ||
+      descriptor.bundleSha256 !== plan.targetDigest
+    ) {
+      return await commitRecoveryAtomically(
+        'DESCRIPTOR_REVERIFICATION_FAILED',
+        'Signed release descriptor no longer matches plan identity.'
+      );
     }
 
-    try {
-      const staged = await createOrStageLocalInstallation(db, {
-        slug: plan.targetSlug,
-        releaseId: plan.targetReleaseId,
-        version: plan.targetVersion,
-        digest: plan.targetDigest,
-        manifestJson: plan.manifestJson || '{}',
-        routesAllowlistJson: plan.routesAllowlistJson || '{"public":[],"admin":[]}',
-        dependenciesJson: plan.dependenciesJson || '{"required":[],"optional":[]}',
-        assetIntegrityJson: plan.assetIntegrityJson || '{}',
-        nowIso,
-      });
+    if (plan.artifactType === 'app') {
+      if (receipt.observedAppVersion !== plan.targetVersion || receipt.observedAppDigest !== plan.targetDigest) {
+        return await commitRecoveryAtomically(
+          'OBSERVED_RELEASE_MISMATCH',
+          'Observed app version/digest does not match approved plan; marked recovery_required.'
+        );
+      }
 
+      const liveApp = (await db
+        .prepare(`SELECT * FROM wb_local_installations WHERE slug = ?1 LIMIT 1`)
+        .bind(plan.targetSlug)
+        .first()) as LocalInstallationRecord | null;
+      if (liveApp?.status === 'recovery_required') {
+        return await commitRecoveryAtomically(
+          'APP_ALREADY_IN_RECOVERY',
+          `Installation "${plan.targetSlug}" is in recovery_required and cannot activate.`
+        );
+      }
+
+      const targetEpoch = liveApp
+        ? liveApp.status === 'uninstalled'
+          ? liveApp.revocation_epoch + 1
+          : liveApp.revocation_epoch
+        : 1;
+
+      const existingHost = (await db
+        .prepare(`SELECT * FROM wb_provisioned_hosts WHERE slug = ?1 LIMIT 1`)
+        .bind(plan.targetSlug)
+        .first()) as ProvisionedHostRecord | null;
+
+      let verifiedAdapterPlan: OperatorAdapterPlanPayload | null = null;
       if (receipt.signedAdapterPlanJwt) {
-        const hostReg = await registerTrustedProvisionedHost(db, {
-          signedDescriptorJwt: plan.descriptorJwt,
-          signedAdapterPlanJwt: receipt.signedAdapterPlanJwt,
-          expectedInstanceId: params.expectedInstanceId,
-          allowedZoneSuffix: params.allowedZoneSuffix,
-          resolvePublisherKey: params.resolvePublisherKey,
+        const adapterRes = await verifyOperatorAdapterPlan({
+          adapterPlanJwt: receipt.signedAdapterPlanJwt,
           resolveAdapterKey: params.resolveAdapterKey,
-          nowIso,
+          allowedZoneSuffix: params.allowedZoneSuffix,
         });
-        if (!hostReg.ok) {
-          const hostErr = (hostReg as { ok: false; error: string }).error;
-          await markInstallationRecoveryRequired(db, plan.targetSlug, nowIso);
-          const updated = await finalizeJournal('recovery_required', 'HOST_REGISTRATION_FAILED', hostErr);
-          if (!updated) {
-            return { ok: false, status: 409, code: 'OPERATION_RECEIPT_REPLAY_OR_INVALID_STATE', error: 'Concurrent receipt commit detected' };
+        if (!adapterRes.ok) {
+          const err = adapterRes as { ok: false; error: string };
+          return await commitRecoveryAtomically('HOST_REGISTRATION_FAILED', err.error);
+        }
+        const aPlan = (adapterRes as { ok: true; plan: OperatorAdapterPlanPayload }).plan;
+        if (
+          aPlan.instanceId !== params.expectedInstanceId ||
+          aPlan.slug !== descriptor.slug ||
+          aPlan.releaseDigest !== descriptor.bundleSha256
+        ) {
+          return await commitRecoveryAtomically(
+            'HOST_REGISTRATION_FAILED',
+            'Adapter plan binding does not match instanceId, slug, or signed release digest.'
+          );
+        }
+        if (plan.targetOriginHost && aPlan.originHost !== plan.targetOriginHost) {
+          return await commitRecoveryAtomically(
+            'HOST_REGISTRATION_FAILED',
+            `Adapter plan originHost "${aPlan.originHost}" does not match planned "${plan.targetOriginHost}".`
+          );
+        }
+        if (aPlan.installationEpoch !== targetEpoch) {
+          return await commitRecoveryAtomically(
+            'HOST_REGISTRATION_FAILED',
+            `Adapter plan installationEpoch (${aPlan.installationEpoch}) does not match live epoch (${targetEpoch}).`
+          );
+        }
+        const hostOwner = (await db
+          .prepare(`SELECT slug FROM wb_provisioned_hosts WHERE origin_host = ?1 LIMIT 1`)
+          .bind(aPlan.originHost)
+          .first()) as { slug: string } | null;
+        if (hostOwner && hostOwner.slug !== aPlan.slug) {
+          return await commitRecoveryAtomically('HOST_REGISTRATION_FAILED', 'Target originHost is bound to another app.');
+        }
+        if (existingHost) {
+          if (existingHost.instance_id !== aPlan.instanceId) {
+            return await commitRecoveryAtomically('HOST_REGISTRATION_FAILED', 'Existing host belongs to another instance.');
           }
-          return { ok: true, finalState: 'recovery_required', row: updated, detail: hostErr };
+          if (existingHost.status === 'revoked') {
+            const revokedMs = existingHost.revoked_at ? Date.parse(existingHost.revoked_at) : Number.NaN;
+            if (
+              existingHost.adapter_plan_id === aPlan.planId ||
+              !existingHost.revoked_at ||
+              !Number.isFinite(revokedMs) ||
+              aPlan.approvedAt * 1000 <= revokedMs
+            ) {
+              return await commitRecoveryAtomically(
+                'HOST_REGISTRATION_FAILED',
+                'Refusing to revive revoked host mapping with stale or previously revoked adapter plan.'
+              );
+            }
+          }
+        }
+        verifiedAdapterPlan = aPlan;
+      } else {
+        if (
+          !existingHost ||
+          existingHost.status !== 'provisioned' ||
+          existingHost.instance_id !== params.expectedInstanceId ||
+          existingHost.release_digest !== plan.targetDigest ||
+          (plan.targetOriginHost && existingHost.origin_host !== plan.targetOriginHost)
+        ) {
+          return await commitRecoveryAtomically(
+            'HOST_REGISTRATION_FAILED',
+            'Activation requires a signed adapter plan or an active matching provisioned host.'
+          );
         }
       }
 
-      const actRes = await activateLocalInstallation(db, {
-        slug: plan.targetSlug,
-        expectedInstanceId: params.expectedInstanceId,
-        observedVersion: receipt.observedAppVersion,
-        observedDigest: receipt.observedAppDigest,
-        expectedRevocationEpoch: staged.revocation_epoch,
-        nowIso,
-      });
-      if (!actRes.ok) {
-        const actErr = (actRes as { ok: false; error: string }).error;
-        await markInstallationRecoveryRequired(db, plan.targetSlug, nowIso);
-        const updated = await finalizeJournal('recovery_required', 'ACTIVATION_FAILED', actErr);
-        if (!updated) {
-          return { ok: false, status: 409, code: 'OPERATION_RECEIPT_REPLAY_OR_INVALID_STATE', error: 'Concurrent receipt commit detected' };
+      const stmts: D1PreparedStatement[] = [];
+      if (!liveApp) {
+        stmts.push(
+          db
+            .prepare(
+              `INSERT INTO wb_local_installations (
+                 slug, release_id, desired_version, observed_version, desired_digest, observed_digest,
+                 status, revocation_epoch, manifest_json, routes_allowlist_json, dependencies_json,
+                 asset_integrity_json, created_at, updated_at
+               )
+               SELECT ?, ?, ?, NULL, ?, NULL, 'installed_inactive', 1, ?, ?, ?, ?, ?, ?
+               WHERE NOT EXISTS (SELECT 1 FROM wb_local_installations WHERE slug = ?)
+                 AND ${winnerGuardSql}`
+            )
+            .bind(
+              plan.targetSlug,
+              plan.targetReleaseId,
+              plan.targetVersion,
+              plan.targetDigest,
+              plan.manifestJson || '{}',
+              plan.routesAllowlistJson || '{"public":[],"admin":[]}',
+              plan.dependenciesJson || '{"required":[],"optional":[]}',
+              plan.assetIntegrityJson || '{}',
+              commitIso,
+              commitIso,
+              plan.targetSlug,
+              ...winnerGuardArgs
+            )
+        );
+      } else if (liveApp.status === 'uninstalled') {
+        stmts.push(
+          db
+            .prepare(
+              `UPDATE wb_local_installations
+               SET release_id = ?,
+                   desired_version = ?,
+                   observed_version = NULL,
+                   desired_digest = ?,
+                   observed_digest = NULL,
+                   status = 'installed_inactive',
+                   revocation_epoch = revocation_epoch + 1,
+                   manifest_json = ?,
+                   routes_allowlist_json = ?,
+                   dependencies_json = ?,
+                   asset_integrity_json = ?,
+                   updated_at = ?
+               WHERE slug = ? AND status = 'uninstalled' AND revocation_epoch = ? AND ${winnerGuardSql}`
+            )
+            .bind(
+              plan.targetReleaseId,
+              plan.targetVersion,
+              plan.targetDigest,
+              plan.manifestJson || '{}',
+              plan.routesAllowlistJson || '{"public":[],"admin":[]}',
+              plan.dependenciesJson || '{"required":[],"optional":[]}',
+              plan.assetIntegrityJson || '{}',
+              commitIso,
+              plan.targetSlug,
+              liveApp.revocation_epoch,
+              ...winnerGuardArgs
+            )
+        );
+      } else {
+        stmts.push(
+          db
+            .prepare(
+              `UPDATE wb_local_installations
+               SET release_id = ?,
+                   desired_version = ?,
+                   desired_digest = ?,
+                   status = 'installed_inactive',
+                   manifest_json = ?,
+                   routes_allowlist_json = ?,
+                   dependencies_json = ?,
+                   asset_integrity_json = ?,
+                   updated_at = ?
+               WHERE slug = ? AND status = ? AND revocation_epoch = ? AND ${winnerGuardSql}`
+            )
+            .bind(
+              plan.targetReleaseId,
+              plan.targetVersion,
+              plan.targetDigest,
+              plan.manifestJson || '{}',
+              plan.routesAllowlistJson || '{"public":[],"admin":[]}',
+              plan.dependenciesJson || '{"required":[],"optional":[]}',
+              plan.assetIntegrityJson || '{}',
+              commitIso,
+              plan.targetSlug,
+              liveApp.status,
+              liveApp.revocation_epoch,
+              ...winnerGuardArgs
+            )
+        );
+      }
+
+      if (verifiedAdapterPlan) {
+        if (!existingHost) {
+          stmts.push(
+            db
+              .prepare(
+                `INSERT INTO wb_provisioned_hosts (
+                   origin_host, slug, instance_id, worker_script_id, release_digest,
+                   descriptor_kid, adapter_plan_id, status, provisioned_at, revoked_at
+                 )
+                 SELECT ?, ?, ?, ?, ?, ?, ?, 'provisioned', ?, NULL
+                 WHERE NOT EXISTS (SELECT 1 FROM wb_provisioned_hosts WHERE slug = ? OR origin_host = ?)
+                   AND ${winnerGuardSql}`
+              )
+              .bind(
+                verifiedAdapterPlan.originHost,
+                verifiedAdapterPlan.slug,
+                verifiedAdapterPlan.instanceId,
+                verifiedAdapterPlan.workerScriptId,
+                verifiedAdapterPlan.releaseDigest,
+                descriptorKid,
+                verifiedAdapterPlan.planId,
+                commitIso,
+                verifiedAdapterPlan.slug,
+                verifiedAdapterPlan.originHost,
+                ...winnerGuardArgs
+              )
+          );
+        } else {
+          stmts.push(
+            db
+              .prepare(
+                `UPDATE wb_provisioned_hosts
+                 SET origin_host = ?,
+                     worker_script_id = ?,
+                     release_digest = ?,
+                     descriptor_kid = ?,
+                     adapter_plan_id = ?,
+                     status = 'provisioned',
+                     provisioned_at = ?,
+                     revoked_at = NULL
+                 WHERE slug = ?
+                   AND instance_id = ?
+                   AND adapter_plan_id = ?
+                   AND status = ?
+                   AND NOT EXISTS (SELECT 1 FROM wb_provisioned_hosts h2 WHERE h2.origin_host = ? AND h2.slug != ?)
+                   AND ${winnerGuardSql}`
+              )
+              .bind(
+                verifiedAdapterPlan.originHost,
+                verifiedAdapterPlan.workerScriptId,
+                verifiedAdapterPlan.releaseDigest,
+                descriptorKid,
+                verifiedAdapterPlan.planId,
+                commitIso,
+                verifiedAdapterPlan.slug,
+                verifiedAdapterPlan.instanceId,
+                existingHost.adapter_plan_id,
+                existingHost.status,
+                verifiedAdapterPlan.originHost,
+                verifiedAdapterPlan.slug,
+                ...winnerGuardArgs
+              )
+          );
         }
-        return { ok: true, finalState: 'recovery_required', row: updated, detail: actErr };
       }
 
       for (const resRef of plan.resourceRefs) {
-        await upsertLocalResource(db, {
-          id: `${plan.targetSlug}:${resRef.resourceType}:${resRef.logicalName}`,
-          slug: plan.targetSlug,
-          logicalName: resRef.logicalName,
-          resourceType: resRef.resourceType,
-          physicalRef: resRef.physicalRef,
-          nowIso,
-        });
+        stmts.push(
+          db
+            .prepare(
+              `INSERT INTO wb_local_resources (id, slug, logical_name, resource_type, physical_ref, retention_policy, status, created_at, updated_at)
+               SELECT ?, ?, ?, ?, ?, 'retain', 'active', ?, ?
+               WHERE ${winnerGuardSql}
+               ON CONFLICT(slug, logical_name, resource_type) DO UPDATE
+               SET physical_ref = excluded.physical_ref,
+                   status = 'active',
+                   updated_at = excluded.updated_at
+               WHERE wb_local_resources.status != 'purged' AND ${winnerGuardSql}`
+            )
+            .bind(
+              `${plan.targetSlug}:${resRef.resourceType}:${resRef.logicalName}`,
+              plan.targetSlug,
+              resRef.logicalName,
+              resRef.resourceType,
+              resRef.physicalRef,
+              commitIso,
+              commitIso,
+              ...winnerGuardArgs,
+              ...winnerGuardArgs
+            )
+        );
       }
-      // Reactivate any previously retained resources on reinstall
-      await db
-        .prepare(
-          `UPDATE wb_local_resources SET status = 'active', updated_at = ?1 WHERE slug = ?2 AND status = 'retained'`
+      stmts.push(
+        db
+          .prepare(
+            `UPDATE wb_local_resources SET status = 'active', updated_at = ?
+             WHERE slug = ? AND status = 'retained' AND ${winnerGuardSql}`
+          )
+          .bind(commitIso, plan.targetSlug, ...winnerGuardArgs)
+      );
+
+      stmts.push(
+        db
+          .prepare(
+            `UPDATE wb_local_installations
+             SET status = 'active',
+                 observed_version = ?,
+                 observed_digest = ?,
+                 last_readiness_at = ?,
+                 updated_at = ?
+             WHERE slug = ?
+               AND status = 'installed_inactive'
+               AND desired_version = ?
+               AND desired_digest = ?
+               AND revocation_epoch = ?
+               AND EXISTS (
+                 SELECT 1 FROM wb_provisioned_hosts h
+                 WHERE h.slug = wb_local_installations.slug
+                   AND h.instance_id = ?
+                   AND h.release_digest = ?
+                   AND h.status = 'provisioned'
+                   AND h.revoked_at IS NULL
+               )
+               AND ${winnerGuardSql}`
+          )
+          .bind(
+            receipt.observedAppVersion,
+            receipt.observedAppDigest,
+            commitIso,
+            commitIso,
+            plan.targetSlug,
+            plan.targetVersion,
+            plan.targetDigest,
+            targetEpoch,
+            params.expectedInstanceId,
+            plan.targetDigest,
+            ...winnerGuardArgs
+          )
+      );
+
+      stmts.push(
+        buildFinalizeJournalStmt(
+          'succeeded',
+          'APP_ACTIVATED_VERIFIED',
+          'App observed release verified and activated atomically.',
+          commitIso,
+          `AND EXISTS (
+             SELECT 1 FROM wb_local_installations i
+             WHERE i.slug = ? AND i.status = 'active' AND i.observed_version = ? AND i.observed_digest = ? AND i.revocation_epoch = ?
+           )
+           AND EXISTS (
+             SELECT 1 FROM wb_provisioned_hosts h
+             WHERE h.slug = ? AND h.instance_id = ? AND h.release_digest = ? AND h.status = 'provisioned'
+           )`,
+          [
+            plan.targetSlug,
+            plan.targetVersion,
+            plan.targetDigest,
+            targetEpoch,
+            plan.targetSlug,
+            params.expectedInstanceId,
+            plan.targetDigest,
+          ]
         )
-        .bind(nowIso, plan.targetSlug)
-        .run();
+      );
 
-      const updated = await finalizeJournal('succeeded', 'APP_ACTIVATED_VERIFIED', 'App observed release verified and activated.');
-      if (!updated) {
-        return { ok: false, status: 409, code: 'OPERATION_RECEIPT_REPLAY_OR_INVALID_STATE', error: 'Concurrent receipt commit detected' };
+      const batchRes = await db.batch(stmts);
+      const finalizeChanges = Number(batchRes[batchRes.length - 1]?.meta?.changes ?? 0);
+      if (finalizeChanges !== 1) {
+        return await commitRecoveryAtomically(
+          'ACTIVATION_CAS_FAILED',
+          'Atomic app activation batch did not satisfy post-conditions; transitioned fail-closed to recovery_required.'
+        );
       }
+      const updated = (await db
+        .prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
+        .bind(row.op_id)
+        .first()) as OperationJournalRow;
       return { ok: true, finalState: 'succeeded', row: updated };
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Activation error';
-      await markInstallationRecoveryRequired(db, plan.targetSlug, nowIso);
-      const updated = await finalizeJournal('recovery_required', 'ACTIVATION_EXCEPTION', msg);
-      if (!updated) {
-        return { ok: false, status: 409, code: 'OPERATION_RECEIPT_REPLAY_OR_INVALID_STATE', error: 'Concurrent receipt commit detected' };
-      }
-      return { ok: true, finalState: 'recovery_required', row: updated, detail: msg };
     }
-  }
 
-  // Core update receipt: verify API release identity, Dashboard release identity, and optional overlay binding separately (R2-IR-01)
-  const apiVerMismatch = Boolean(plan.coreApiVersion && receipt.observedApiVersion !== plan.coreApiVersion);
-  const apiDigMismatch = Boolean(plan.coreApiReleaseDigest && receipt.observedApiDigest !== plan.coreApiReleaseDigest);
-  const dashVerMismatch = Boolean(plan.coreDashboardVersion && receipt.observedDashboardVersion !== plan.coreDashboardVersion);
-  const dashDigMismatch = Boolean(plan.coreDashboardReleaseDigest && receipt.observedDashboardDigest !== plan.coreDashboardReleaseDigest);
-  const coreVerMismatch = receipt.observedCoreReleaseVersion !== plan.targetVersion;
-  const overlayVerMismatch = Boolean(
-    plan.expectedOverlayConfigVersion !== null &&
+    // Core update receipt — unconditional verification against publisher-signed descriptor & preserved instance config (LC-F03)
+    const mismatchReasons: string[] = [];
+    const compRes = extractSignedCoreComponentDigests(descriptor);
+    if (!compRes.ok) {
+      mismatchReasons.push('signed_component_contract_absent');
+    } else {
+      const { apiDigest, dashboardDigest } = compRes as { ok: true; apiDigest: string; dashboardDigest: string };
+      if (!plan.coreApiVersion || plan.coreApiVersion !== descriptor.version) mismatchReasons.push('plan_api_version_unbound');
+      if (!plan.coreDashboardVersion || plan.coreDashboardVersion !== descriptor.version) mismatchReasons.push('plan_dashboard_version_unbound');
+      if (!plan.coreApiReleaseDigest || plan.coreApiReleaseDigest !== apiDigest) mismatchReasons.push('plan_api_digest_unbound');
+      if (!plan.coreDashboardReleaseDigest || plan.coreDashboardReleaseDigest !== dashboardDigest) mismatchReasons.push('plan_dashboard_digest_unbound');
+    }
+    if (!plan.expectedInstanceBinding || !isSameInstanceBinding(plan.expectedInstanceBinding, params.expectedInstanceBinding)) {
+      mismatchReasons.push('live_instance_binding_drift');
+    }
+    if (
+      typeof plan.expectedOverlayConfigVersion !== 'number' ||
+      !Number.isInteger(plan.expectedOverlayConfigVersion) ||
+      plan.expectedOverlayConfigVersion < 1
+    ) {
+      mismatchReasons.push('plan_overlay_version_missing');
+    }
+    if (!receipt.observedCoreReleaseVersion || receipt.observedCoreReleaseVersion !== plan.targetVersion) {
+      mismatchReasons.push('observed_core_version_missing_or_mismatch');
+    }
+    if (!receipt.observedApiVersion || !plan.coreApiVersion || receipt.observedApiVersion !== plan.coreApiVersion) {
+      mismatchReasons.push('observed_api_version_missing_or_mismatch');
+    }
+    if (
+      typeof receipt.observedApiDigest !== 'string' ||
+      !SHA256_HEX_RE.test(receipt.observedApiDigest) ||
+      !plan.coreApiReleaseDigest ||
+      receipt.observedApiDigest !== plan.coreApiReleaseDigest
+    ) {
+      mismatchReasons.push('observed_api_digest_missing_or_mismatch');
+    }
+    if (!receipt.observedDashboardVersion || !plan.coreDashboardVersion || receipt.observedDashboardVersion !== plan.coreDashboardVersion) {
+      mismatchReasons.push('observed_dashboard_version_missing_or_mismatch');
+    }
+    if (
+      typeof receipt.observedDashboardDigest !== 'string' ||
+      !SHA256_HEX_RE.test(receipt.observedDashboardDigest) ||
+      !plan.coreDashboardReleaseDigest ||
+      receipt.observedDashboardDigest !== plan.coreDashboardReleaseDigest
+    ) {
+      mismatchReasons.push('observed_dashboard_digest_missing_or_mismatch');
+    }
+    if (
+      typeof receipt.overlayConfigVersion !== 'number' ||
+      !Number.isInteger(receipt.overlayConfigVersion) ||
+      plan.expectedOverlayConfigVersion === null ||
       receipt.overlayConfigVersion !== plan.expectedOverlayConfigVersion
-  );
-  const overlayDigestInvalid = Boolean(receipt.overlayDigest && !SHA256_HEX_RE.test(receipt.overlayDigest));
+    ) {
+      mismatchReasons.push('observed_overlay_version_missing_or_mismatch');
+    }
+    if (typeof receipt.overlayDigest !== 'string' || !SHA256_HEX_RE.test(receipt.overlayDigest)) {
+      mismatchReasons.push('observed_overlay_digest_missing_or_invalid');
+    } else if (
+      plan.expectedPrevCoreDashboardDigest &&
+      plan.coreDashboardReleaseDigest &&
+      plan.coreDashboardReleaseDigest !== plan.expectedPrevCoreDashboardDigest &&
+      plan.expectedPrevOverlayDigest &&
+      receipt.overlayDigest === plan.expectedPrevOverlayDigest
+    ) {
+      mismatchReasons.push('observed_overlay_digest_stale_unchanged');
+    }
+    if (plan.expectedInstanceBinding) {
+      const b = plan.expectedInstanceBinding;
+      if (
+        receipt.observedInstanceId !== b.instanceId ||
+        receipt.observedDomainMode !== b.domainMode ||
+        receipt.observedAdminOrigin !== b.adminOrigin ||
+        receipt.observedApiOrigin !== b.apiOrigin ||
+        receipt.observedApiBaseUrl !== b.apiBaseUrl
+      ) {
+        mismatchReasons.push('observed_instance_config_drift_or_omitted');
+      }
+    }
 
-  const hasMismatch =
-    coreVerMismatch || apiVerMismatch || apiDigMismatch || dashVerMismatch || dashDigMismatch || overlayVerMismatch || overlayDigestInvalid;
-
-  await persistObservedCoreState(
-    db,
-    {
+    const hasMismatch = mismatchReasons.length > 0;
+    const coreRecord: ObservedCoreRuntimeRecord = {
       coreReleaseVersion: receipt.observedCoreReleaseVersion ?? null,
       apiVersion: receipt.observedApiVersion ?? null,
       apiReleaseDigest: receipt.observedApiDigest ?? null,
@@ -3082,27 +4276,40 @@ export async function commitOperationReceipt(
       versionState: hasMismatch ? 'intermediate_mismatch' : 'aligned',
       lastDeploymentId: receipt.deploymentId ?? null,
       lastOpId: row.op_id,
-      observedAt: nowIso,
+      observedAt: commitIso,
       source: 'receipt_verified',
-    },
-    nowIso
-  );
+    };
 
-  if (hasMismatch) {
-    const mismatchNote =
-      'Intermediate version or overlay mismatch between Core API, Dashboard, and approved plan (two-service deployment is not atomic); marked recovery_required.';
-    const updated = await finalizeJournal('recovery_required', 'CORE_INTERMEDIATE_MISMATCH', mismatchNote);
-    if (!updated) {
-      return { ok: false, status: 409, code: 'OPERATION_RECEIPT_REPLAY_OR_INVALID_STATE', error: 'Concurrent receipt commit detected' };
+    if (hasMismatch) {
+      const mismatchNote = `Core update verification failed fail-closed (${mismatchReasons.join(', ')}); marked recovery_required.`;
+      return await commitRecoveryAtomically('CORE_INTERMEDIATE_MISMATCH', mismatchNote, coreRecord);
     }
-    return { ok: true, finalState: 'recovery_required', row: updated, detail: mismatchNote };
-  }
 
-  const updated = await finalizeJournal('succeeded', 'CORE_UPDATE_VERIFIED', 'Core API, Dashboard, and overlay observed state verified.');
-  if (!updated) {
-    return { ok: false, status: 409, code: 'OPERATION_RECEIPT_REPLAY_OR_INVALID_STATE', error: 'Concurrent receipt commit detected' };
+    const coreBatch = await db.batch([
+      buildPersistCoreStmt(coreRecord, commitIso),
+      buildFinalizeJournalStmt(
+        'succeeded',
+        'CORE_UPDATE_VERIFIED',
+        'Core API, Dashboard, overlay, and preserved instance binding verified atomically.',
+        commitIso
+      ),
+    ]);
+    if (Number(coreBatch[1]?.meta?.changes ?? 0) !== 1) {
+      return await commitRecoveryAtomically(
+        'CORE_FINALIZE_CAS_FAILED',
+        'Atomic Core update commit failed final journal CAS; marked recovery_required.',
+        { ...coreRecord, versionState: 'intermediate_mismatch' }
+      );
+    }
+    const updated = (await db
+      .prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
+      .bind(row.op_id)
+      .first()) as OperationJournalRow;
+    return { ok: true, finalState: 'succeeded', row: updated };
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : 'Receipt commit error';
+    return await commitRecoveryAtomically('COMMIT_EXCEPTION_RECOVERY_REQUIRED', msg);
   }
-  return { ok: true, finalState: 'succeeded', row: updated };
 }
 
 /**

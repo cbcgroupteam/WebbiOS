@@ -15,8 +15,10 @@ import {
 import {
   LocalInstallationRecord,
   OperationJournalRow,
+  RetainedResourceSnapshotEntry,
   approveOperationPlan,
   canonicalJsonSerialize,
+  captureDependencySnapshot,
   checkRequiredDependencies,
   createOperationPlan,
   disableLocalInstallationGuarded,
@@ -540,6 +542,7 @@ app.post(
     }
 
     let retainedResources: unknown[] = [];
+    let expectedRetainedResourcesSnapshot: RetainedResourceSnapshotEntry[] | undefined;
     if (operationType === 'reinstall') {
       if (!existing || existing.status !== 'uninstalled') {
         return c.json(
@@ -564,6 +567,12 @@ app.post(
         const err = retainCheck as { ok: false; code: string; error: string };
         return c.json({ success: false, error_code: err.code, error: err.error }, 409, SECURITY_HEADERS);
       }
+      expectedRetainedResourcesSnapshot = retainCheck.retained.map((r) => ({
+        logicalName: r.logical_name,
+        resourceType: r.resource_type,
+        physicalRef: r.physical_ref,
+        status: r.status,
+      }));
       retainedResources = retainCheck.retained.map((r) => ({
         logicalName: r.logical_name,
         resourceType: r.resource_type,
@@ -571,6 +580,7 @@ app.post(
       }));
     }
 
+    const expectedDependencySnapshot = await captureDependencySnapshot(c.env.DB, manifest.dependencies.required);
     const nowMs = Date.now();
     const ttlRaw = typeof rec.expiresInSeconds === 'number' ? rec.expiresInSeconds : 900;
     const ttlSec = Math.max(60, Math.min(3600, Math.floor(ttlRaw)));
@@ -604,8 +614,12 @@ app.post(
       expectedOverlayConfigVersion: observedCore.overlayConfigVersion,
       expectedStatus: existing?.status ?? 'not_installed',
       expectedRevocationEpoch: existing?.revocation_epoch ?? null,
+      expectedDesiredVersion: existing?.desired_version ?? null,
       expectedObservedVersion: existing?.observed_version ?? null,
       expectedObservedDigest: existing?.observed_digest ?? null,
+      expectedCoreReleaseVersion: activeCoreVersion,
+      expectedDependencySnapshot,
+      ...(expectedRetainedResourcesSnapshot !== undefined ? { expectedRetainedResourcesSnapshot } : {}),
       quiesceOnDeploy: Boolean(rec.quiesceOnDeploy === true),
       createdBySub: actor.sub,
       createdBySid: actor.sid,
@@ -639,7 +653,7 @@ app.post(
     maxBytes: 4096,
     mode: 'json',
     maxJsonDepth: 3,
-    requireNonEmptyJson: false,
+    requireNonEmptyJson: true,
   }),
   async (c) => {
     const actor = getHumanPrincipal(c);
@@ -655,28 +669,32 @@ app.post(
       return c.json({ success: false, error_code: 'INSTANCE_UNCONFIGURED', error: 'CORE_INSTANCE_ID must be configured.' }, 503, SECURITY_HEADERS);
     }
 
-    let expectedPlanHash: string | undefined;
+    let expectedPlanHash = '';
     let approvalTtlSeconds: number | undefined;
-    const raw = await c.req.text();
-    if (raw.trim()) {
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(raw);
-      } catch {
-        return c.json({ success: false, error_code: 'INVALID_JSON_BODY', error: 'Malformed JSON body' }, 400, SECURITY_HEADERS);
-      }
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        return c.json({ success: false, error_code: 'INVALID_BODY', error: 'Body must be a JSON object' }, 400, SECURITY_HEADERS);
-      }
-      for (const k of Object.keys(parsed as Record<string, unknown>)) {
-        if (!ALLOWED_APPROVE_FIELDS.has(k)) {
-          return c.json({ success: false, error_code: 'UNKNOWN_FIELDS', error: `Unsupported field: ${k}` }, 400, SECURITY_HEADERS);
-        }
-      }
-      const p = parsed as Record<string, unknown>;
-      if (typeof p.expectedPlanHash === 'string') expectedPlanHash = p.expectedPlanHash.trim();
-      if (typeof p.approvalTtlSeconds === 'number') approvalTtlSeconds = p.approvalTtlSeconds;
+    let parsed: unknown;
+    try {
+      parsed = await c.req.json();
+    } catch {
+      return c.json({ success: false, error_code: 'INVALID_JSON_BODY', error: 'Malformed JSON body' }, 400, SECURITY_HEADERS);
     }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return c.json({ success: false, error_code: 'INVALID_BODY', error: 'Body must be a JSON object' }, 400, SECURITY_HEADERS);
+    }
+    for (const k of Object.keys(parsed as Record<string, unknown>)) {
+      if (!ALLOWED_APPROVE_FIELDS.has(k)) {
+        return c.json({ success: false, error_code: 'UNKNOWN_FIELDS', error: `Unsupported field: ${k}` }, 400, SECURITY_HEADERS);
+      }
+    }
+    const p = parsed as Record<string, unknown>;
+    if (typeof p.expectedPlanHash !== 'string' || !p.expectedPlanHash.trim()) {
+      return c.json(
+        { success: false, error_code: 'MISSING_EXPECTED_PLAN_HASH', error: 'Explicit expectedPlanHash is required to approve a plan.' },
+        400,
+        SECURITY_HEADERS
+      );
+    }
+    expectedPlanHash = p.expectedPlanHash.trim();
+    if (typeof p.approvalTtlSeconds === 'number') approvalTtlSeconds = p.approvalTtlSeconds;
 
     const opId = c.req.param('opId');
     const appRes = await approveOperationPlan(c.env.DB, {
