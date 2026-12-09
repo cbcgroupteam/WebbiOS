@@ -400,7 +400,7 @@ test('Uninstall app: requires auth+apps:manage, retains D1 data (zero DROP TABLE
     )
     assert.equal(resLegacyUpdate.status, 503)
 
-    // Unbound legacy static CRM proxy returns 404 (not bound in clean Core deployments)
+    // Legacy static CRM proxy is permanently disabled fail-closed (503 regardless of CRM_API binding, zero outbound fetch)
     const resLegacyCrm = await workerDefault.fetch(
       new Request('https://api.webbios.dev/v1/admin/crm/leads', {
         method: 'GET',
@@ -409,7 +409,32 @@ test('Uninstall app: requires auth+apps:manage, retains D1 data (zero DROP TABLE
       { DB: db, JWT_SECRET: TEST_SECRET, STORAGE: {} as any },
       {} as any
     )
-    assert.equal(resLegacyCrm.status, 404)
+    assert.equal(resLegacyCrm.status, 503)
+    assert.equal(((await resLegacyCrm.json()) as any).error_code, 'LEGACY_CRM_PROXY_DISABLED')
+
+    let legacyCrmBindingCalled = false
+    const resLegacyCrmBound = await workerDefault.fetch(
+      new Request('https://api.webbios.dev/v1/admin/crm/leads', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ lead: 'blocked' }),
+      }),
+      {
+        DB: db,
+        JWT_SECRET: TEST_SECRET,
+        STORAGE: {} as any,
+        CRM_API: {
+          fetch: async () => {
+            legacyCrmBindingCalled = true
+            return new Response('should-not-run', { status: 200 })
+          },
+        } as any,
+      },
+      {} as any
+    )
+    assert.equal(resLegacyCrmBound.status, 503)
+    assert.equal(((await resLegacyCrmBound.json()) as any).error_code, 'LEGACY_CRM_PROXY_DISABLED')
+    assert.equal(legacyCrmBindingCalled, false)
   } finally {
     globalThis.fetch = origFetch
   }

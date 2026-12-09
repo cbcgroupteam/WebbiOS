@@ -182,33 +182,22 @@ app.route('/v1/admin/ai', aiApp)
 app.route('/v1/admin/chatbot', chatbotApp)
 app.route('/v1/admin/themes', themesApp)
 
-// Legacy Containment: auth + RBAC-gated optional CRM Service Binding proxy (returns 404 when unbound;
-// new deployments bind zero static app service bindings and route through Generic App Gateway /v1/apps/:slug/*).
-app.all('/v1/admin/crm/*', authMiddleware, checkPermission('apps:view'), async (c) => {
-  const url = new URL(c.req.url)
-  const crmPath = url.pathname.replace('/v1/admin/crm', '') || '/'
-  const crmApi = c.env.CRM_API
-
-  if (crmApi) {
-    try {
-      const targetUrl = new URL(crmPath + url.search, 'https://wb-api-crm.internal')
-      const res = await crmApi.fetch(targetUrl.toString(), {
-        method: c.req.method,
-        headers: c.req.raw.headers,
-        body: c.req.method !== 'GET' && c.req.method !== 'HEAD' ? c.req.raw.body : undefined,
-      })
-
-      return new Response(res.body, {
-        status: res.status,
-        headers: res.headers,
-      })
-    } catch (err: unknown) {
-      console.warn('CRM Service binding error:', err)
-      return c.json({ success: false, error: 'CRM App Service Binding unavailable' }, 503)
+// Legacy static CRM Service Binding proxy is permanently disabled fail-closed (returns 503 for
+// authorized callers regardless of CRM_API binding, with zero outbound calls or raw auth forwarding).
+// All app traffic must route through Generic App Gateway (/v1/apps/:slug/*) with signed delegation.
+app.all('/v1/admin/crm/*', authMiddleware, checkPermission('apps:view'), (c) => {
+  return c.json(
+    {
+      success: false,
+      error_code: 'LEGACY_CRM_PROXY_DISABLED',
+      error: 'Legacy static CRM proxy is disabled. Route app traffic through Generic App Gateway (/v1/apps/crm/*).',
+    },
+    503,
+    {
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
     }
-  }
-
-  return c.json({ success: false, error: 'CRM App Service Binding not bound' }, 404)
+  )
 })
 
 import { ragSyncHandler } from './cron/rag-sync';
