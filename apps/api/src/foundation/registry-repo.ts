@@ -4161,6 +4161,224 @@ export async function getObservedCoreState(
   };
 }
 
+export interface CoreCandidateObservationResult {
+  readonly opId: string;
+  readonly planHash: string;
+  readonly claimId: string;
+  readonly candidateReady: boolean;
+  readonly mismatchReasons: readonly string[];
+  readonly publicAlignedBeforeCommit: boolean;
+  readonly runningCandidate: {
+    readonly instanceId: string;
+    readonly domainMode: string | null;
+    readonly adminOrigin: string | null;
+    readonly apiOrigin: string | null;
+    readonly apiBaseUrl: string | null;
+    readonly coreReleaseVersion: string | null;
+    readonly apiVersion: string | null;
+    readonly apiReleaseDigest: string | null;
+    readonly dashboardVersion: string | null;
+    readonly dashboardReleaseDigest: string | null;
+    readonly overlayConfigVersion: number | null;
+    readonly overlayDigest: string | null;
+  };
+  readonly persistedBeforeCommit: {
+    readonly versionState: ObservedCoreRuntimeRecord['versionState'];
+    readonly coreReleaseVersion: string | null;
+    readonly apiReleaseDigest: string | null;
+    readonly dashboardReleaseDigest: string | null;
+    readonly overlayConfigVersion: number | null;
+    readonly overlayDigest: string | null;
+  };
+  readonly leaseExpiresAt: string;
+  readonly observedAt: string;
+}
+
+/**
+ * Operation-bound, read-only pre-commit Core candidate observation (`LC2-R7-02`).
+ *
+ * Allows an authenticated Executor holding an active, unexpired `core_update` claim
+ * to observe the LIVE running Worker candidate `B` env identities and D1 health
+ * BEFORE committing receipt `B`, while keeping public `/v1/public/instance-metadata`
+ * strictly fail-closed (`503 CORE_INTERMEDIATE_MISMATCH`) until verified receipt commit.
+ */
+export async function observeCoreUpdateCandidate(
+  db: D1Database,
+  params: {
+    opId: string;
+    expectedInstanceId: string;
+    claimId: string;
+    planHash: string;
+    coreEnv: Parameters<typeof getObservedCoreState>[1] & Parameters<typeof resolveInstanceBindingSnapshot>[0];
+    nowIso?: string;
+  }
+): Promise<
+  | { ok: true; observation: CoreCandidateObservationResult }
+  | { ok: false; status: 400 | 404 | 409 | 503; code: string; error: string }
+> {
+  if (
+    !SAFE_ID_RE.test(params.opId) ||
+    !SAFE_ID_RE.test(params.claimId) ||
+    !SHA256_HEX_RE.test(params.planHash)
+  ) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'INVALID_CANDIDATE_QUERY',
+      error: 'Valid opId, claimId, and 64-hex planHash are required.',
+    };
+  }
+
+  const row = (await db
+    .prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
+    .bind(params.opId)
+    .first()) as OperationJournalRow | null;
+  if (!row) {
+    return { ok: false, status: 404, code: 'OPERATION_NOT_FOUND', error: 'Operation not found' };
+  }
+  const envelope = parseOperationEnvelope(row.steps_json);
+  if (!envelope) {
+    return { ok: false, status: 503, code: 'CORRUPT_OPERATION_STATE', error: 'Operation journal payload is corrupt' };
+  }
+  if (row.operation_type !== 'core_update' || envelope.plan.artifactType !== 'core') {
+    return {
+      ok: false,
+      status: 409,
+      code: 'NOT_CORE_UPDATE_OPERATION',
+      error: 'Candidate observation is only valid for core_update operations.',
+    };
+  }
+  if (
+    (row.state !== 'locked_executing' && row.state !== 'verifying') ||
+    row.plan_hash !== params.planHash ||
+    envelope.plan.instanceId !== params.expectedInstanceId ||
+    envelope.claim?.claimId !== params.claimId
+  ) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'INVALID_CANDIDATE_CLAIM_STATE',
+      error: 'Operation is not actively claimed by the supplied claimId and planHash.',
+    };
+  }
+
+  const nowIso = params.nowIso ?? new Date().toISOString();
+  const nowMs = Date.parse(nowIso);
+  const leaseExpiresAt = envelope.claim.leaseExpiresAt ?? '';
+  const leaseExpMs = Date.parse(leaseExpiresAt);
+  if (!leaseExpiresAt || !Number.isFinite(leaseExpMs) || leaseExpMs <= nowMs) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'CLAIM_LEASE_EXPIRED',
+      error: 'Active claim lease is missing or expired.',
+    };
+  }
+
+  const observed = await getObservedCoreState(db, params.coreEnv);
+  if (observed.versionState === 'db_error' || observed.versionState === 'corrupt_state') {
+    return {
+      ok: false,
+      status: 503,
+      code: observed.errorCode || 'OBSERVED_CORE_UNAVAILABLE',
+      error: 'Core D1 runtime state is unreadable or corrupt; candidate observation failed closed.',
+    };
+  }
+
+  const liveBinding = resolveInstanceBindingSnapshot(params.coreEnv);
+  const envCoreVer = params.coreEnv.CORE_RELEASE_VERSION?.trim() || null;
+  const envApiVer = params.coreEnv.CORE_API_VERSION?.trim() || null;
+  const envApiDig = params.coreEnv.CORE_API_RELEASE_DIGEST?.trim() || null;
+  const envDashVer = params.coreEnv.CORE_DASHBOARD_VERSION?.trim() || null;
+  const envDashDig = params.coreEnv.CORE_DASHBOARD_RELEASE_DIGEST?.trim() || null;
+  const envOverlayVerRaw = params.coreEnv.CORE_OVERLAY_CONFIG_VERSION
+    ? Number.parseInt(params.coreEnv.CORE_OVERLAY_CONFIG_VERSION, 10)
+    : NaN;
+  const envOverlayVer = Number.isInteger(envOverlayVerRaw) && envOverlayVerRaw >= 1 ? envOverlayVerRaw : null;
+  const envOverlayDig = params.coreEnv.CORE_OVERLAY_DIGEST?.trim() || null;
+
+  const plan = envelope.plan;
+  const mismatchReasons: string[] = [];
+
+  if (!envCoreVer || envCoreVer !== plan.targetVersion) {
+    mismatchReasons.push('running_core_version_mismatch');
+  }
+  if (!envApiVer || !plan.coreApiVersion || envApiVer !== plan.coreApiVersion) {
+    mismatchReasons.push('running_api_version_mismatch');
+  }
+  if (!envApiDig || !SHA256_HEX_RE.test(envApiDig) || !plan.coreApiReleaseDigest || envApiDig !== plan.coreApiReleaseDigest) {
+    mismatchReasons.push('running_api_digest_mismatch');
+  }
+  if (!envDashVer || !plan.coreDashboardVersion || envDashVer !== plan.coreDashboardVersion) {
+    mismatchReasons.push('running_dashboard_version_mismatch');
+  }
+  if (
+    !envDashDig ||
+    !SHA256_HEX_RE.test(envDashDig) ||
+    !plan.coreDashboardReleaseDigest ||
+    envDashDig !== plan.coreDashboardReleaseDigest
+  ) {
+    mismatchReasons.push('running_dashboard_digest_mismatch');
+  }
+  if (
+    envOverlayVer === null ||
+    plan.expectedOverlayConfigVersion === null ||
+    envOverlayVer !== plan.expectedOverlayConfigVersion
+  ) {
+    mismatchReasons.push('running_overlay_version_mismatch');
+  }
+  if (!envOverlayDig || !SHA256_HEX_RE.test(envOverlayDig)) {
+    mismatchReasons.push('running_overlay_digest_missing_or_invalid');
+  } else if (
+    plan.expectedPrevCoreDashboardDigest &&
+    plan.coreDashboardReleaseDigest &&
+    plan.coreDashboardReleaseDigest !== plan.expectedPrevCoreDashboardDigest &&
+    plan.expectedPrevOverlayDigest &&
+    envOverlayDig === plan.expectedPrevOverlayDigest
+  ) {
+    mismatchReasons.push('running_overlay_digest_stale_unchanged');
+  }
+  if (!plan.expectedInstanceBinding || !isSameInstanceBinding(plan.expectedInstanceBinding, liveBinding)) {
+    mismatchReasons.push('running_instance_binding_mismatch');
+  }
+
+  return {
+    ok: true,
+    observation: {
+      opId: row.op_id,
+      planHash: row.plan_hash,
+      claimId: params.claimId,
+      candidateReady: mismatchReasons.length === 0,
+      mismatchReasons,
+      publicAlignedBeforeCommit: observed.versionState === 'aligned',
+      runningCandidate: {
+        instanceId: liveBinding.instanceId ?? '',
+        domainMode: liveBinding.domainMode,
+        adminOrigin: liveBinding.adminOrigin,
+        apiOrigin: liveBinding.apiOrigin,
+        apiBaseUrl: liveBinding.apiBaseUrl,
+        coreReleaseVersion: envCoreVer,
+        apiVersion: envApiVer,
+        apiReleaseDigest: envApiDig,
+        dashboardVersion: envDashVer,
+        dashboardReleaseDigest: envDashDig,
+        overlayConfigVersion: envOverlayVer,
+        overlayDigest: envOverlayDig,
+      },
+      persistedBeforeCommit: {
+        versionState: observed.versionState,
+        coreReleaseVersion: observed.coreReleaseVersion,
+        apiReleaseDigest: observed.apiReleaseDigest,
+        dashboardReleaseDigest: observed.dashboardReleaseDigest,
+        overlayConfigVersion: observed.overlayConfigVersion,
+        overlayDigest: observed.overlayDigest,
+      },
+      leaseExpiresAt,
+      observedAt: nowIso,
+    },
+  };
+}
+
 /**
  * Commit a cryptographically verified one-time operation receipt (D-LC-01, D-LC-02, D-LC-04, R2-IR-01).
  * Never flips `active` unless readiness is verified and observed digest/version strictly match the plan.

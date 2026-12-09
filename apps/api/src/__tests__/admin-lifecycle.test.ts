@@ -3275,3 +3275,249 @@ test('WP-LC-02 Stage 1 (LC-R3-01 & LC-AUD-01..10): fail-closed observed_core err
   assert.equal(settingsStaffJson.data.canViewDomains, true);
   assert.equal(settingsStaffJson.data.canManageDomains, false);
 });
+
+test('LC2-R7-02 (Real Core A->B precommit candidate observation): A persisted -> B live keeps public 503 mismatch -> authorized candidate-observation verifies B -> receipt commits -> public 200 aligned; partial failure stays 503', async () => {
+  const { db, raw, env, ownerJwt, adapterKp, signDesc } = await setupFixture();
+  const nowSec = Math.floor(Date.now() / 1000);
+  const OVERLAY_V1 = '9'.repeat(64);
+  const OVERLAY_V2 = '8'.repeat(64);
+
+  // Persist aligned Core A (2.1.0-rc.1) into wb_settings['instance.runtime.observed_core']
+  raw
+    .prepare(
+      `INSERT OR REPLACE INTO wb_settings (key, value, group_name) VALUES ('instance.runtime.observed_core', ?, 'system')`
+    )
+    .run(
+      JSON.stringify({
+        coreReleaseVersion: '2.1.0-rc.1',
+        apiVersion: '2.1.0-rc.1',
+        apiReleaseDigest: DIGEST_API_V1,
+        dashboardVersion: '2.1.0-rc.1',
+        dashboardReleaseDigest: DIGEST_DASH_V1,
+        sdkCompatVersion: '2.0.0-rc.1',
+        overlayConfigVersion: 1,
+        overlayDigest: OVERLAY_V1,
+        versionState: 'aligned',
+        lastDeploymentId: 'dep_core_a',
+        lastOpId: 'op_init_a',
+        observedAt: new Date(nowSec * 1000).toISOString(),
+        source: 'receipt_verified',
+      })
+    );
+
+  const execKp = { ...(await generateEs256KeyPair()), kid: 'exec-ab-k1' };
+  const envA: Env = {
+    ...env,
+    EXECUTOR_AUTH_JWKS_JSON: JSON.stringify({ keys: [{ ...execKp.publicJwk, kid: execKp.kid }] }),
+  };
+  const envB: Env = {
+    ...envA,
+    CORE_RELEASE_VERSION: '2.1.0-rc.2',
+    CORE_API_VERSION: '2.1.0-rc.2',
+    CORE_API_RELEASE_DIGEST: DIGEST_API_V2,
+    CORE_DASHBOARD_VERSION: '2.1.0-rc.2',
+    CORE_DASHBOARD_RELEASE_DIGEST: DIGEST_DASH_V2,
+    CORE_OVERLAY_CONFIG_VERSION: '2',
+    CORE_OVERLAY_DIGEST: OVERLAY_V2,
+  };
+
+  const signExecAssertion = async (method: string, pathname: string) =>
+    signEs256CompactJwt(
+      { alg: 'ES256', typ: EXECUTOR_ASSERTION_TYP, kid: execKp.kid },
+      {
+        iss: EXECUTOR_ISSUER,
+        aud: INSTANCE_ID,
+        sub: 'native-executor-ab',
+        jti: `ea_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`,
+        htm: method,
+        htu: pathname,
+        iat: nowSec,
+        exp: nowSec + 45,
+      },
+      execKp.privateKey
+    );
+
+  // Baseline A: public metadata is 200 aligned
+  const metaA = await publicApp.fetch(new Request('https://api.example.org/instance-metadata'), envA);
+  assert.equal(metaA.status, 200);
+  assert.equal(((await metaA.json()) as any).versionState, 'aligned');
+
+  // Plan -> Approve -> Claim Core B (2.1.0-rc.2)
+  const coreDescB = await signDesc({
+    artifactType: 'core',
+    slug: 'webbios-core',
+    version: '2.1.0-rc.2',
+    bundleSha256: DIGEST_CORE_V2,
+    apiDigest: DIGEST_API_V2,
+    dashboardDigest: DIGEST_DASH_V2,
+  });
+  const planRes = await updatesApp.fetch(
+    new Request('https://api.example.org/plans', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ signedDescriptorJwt: coreDescB }),
+    }),
+    envA
+  );
+  assert.equal(planRes.status, 201);
+  const planJson: any = await planRes.json();
+  const opId = planJson.data.opId;
+  const planHash = planJson.data.planHash;
+
+  const approveRes = await updatesApp.fetch(
+    new Request(`https://api.example.org/plans/${opId}/approve`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expectedPlanHash: planHash }),
+    }),
+    envA
+  );
+  assert.equal(approveRes.status, 200);
+
+  const claimPath = `/operations/${opId}/claim`;
+  const claimRes = await executorApp.fetch(
+    new Request(`https://api.example.org${claimPath}`, {
+      method: 'POST',
+      headers: { 'X-WebbiOS-Executor-Assertion': await signExecAssertion('POST', claimPath), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expectedPlanHash: planHash, claimId: 'cl_core_ab_1', claimNonce: 'cn_core_ab_1' }),
+    }),
+    envA
+  );
+  assert.equal(claimRes.status, 200);
+  const claimBody: any = await claimRes.json();
+  assert.equal(claimBody.plan.targetDigest, DIGEST_CORE_V2);
+  assert.equal(claimBody.approval.approvedBySub, 'u_owner');
+
+  // 1. Before Worker B deploys (Worker still running envA), candidate-observation reports candidateReady: false
+  const candPath = `/operations/${opId}/candidate-observation`;
+  const candStillA = await executorApp.fetch(
+    new Request(`https://api.example.org${candPath}?claimId=cl_core_ab_1&planHash=${planHash}`, {
+      headers: { 'X-WebbiOS-Executor-Assertion': await signExecAssertion('GET', candPath) },
+    }),
+    envA
+  );
+  assert.equal(candStillA.status, 200);
+  const candStillAJson: any = await candStillA.json();
+  assert.equal(candStillAJson.data.candidateReady, false);
+  assert.ok(candStillAJson.data.mismatchReasons.includes('running_core_version_mismatch'));
+
+  // 2. Worker B is now deployed (envB live), persisted D1 is STILL A!
+  //    Public /v1/public/instance-metadata MUST remain fail-closed 503 CORE_INTERMEDIATE_MISMATCH!
+  const metaMid = await publicApp.fetch(new Request('https://api.example.org/instance-metadata'), envB);
+  assert.equal(metaMid.status, 503);
+  assert.equal(((await metaMid.json()) as any).error_code, 'CORE_INTERMEDIATE_MISMATCH');
+
+  //    Wrong claimId rejected 409; unauthorized rejected 401
+  const candUnauth = await executorApp.fetch(
+    new Request(`https://api.example.org${candPath}?claimId=cl_core_ab_1&planHash=${planHash}`),
+    envB
+  );
+  assert.equal(candUnauth.status, 401);
+  const candWrongClaim = await executorApp.fetch(
+    new Request(`https://api.example.org${candPath}?claimId=cl_wrong&planHash=${planHash}`, {
+      headers: { 'X-WebbiOS-Executor-Assertion': await signExecAssertion('GET', candPath) },
+    }),
+    envB
+  );
+  assert.equal(candWrongClaim.status, 409);
+
+  //    Authorized candidate-observation on Worker B reports candidateReady: true & publicAlignedBeforeCommit: false!
+  const candLiveB = await executorApp.fetch(
+    new Request(`https://api.example.org${candPath}?claimId=cl_core_ab_1&planHash=${planHash}`, {
+      headers: { 'X-WebbiOS-Executor-Assertion': await signExecAssertion('GET', candPath) },
+    }),
+    envB
+  );
+  assert.equal(candLiveB.status, 200);
+  const candLiveBJson: any = await candLiveB.json();
+  assert.equal(candLiveBJson.data.candidateReady, true);
+  assert.equal(candLiveBJson.data.publicAlignedBeforeCommit, false);
+  assert.equal(candLiveBJson.data.runningCandidate.coreReleaseVersion, '2.1.0-rc.2');
+  assert.equal(candLiveBJson.data.runningCandidate.apiReleaseDigest, DIGEST_API_V2);
+  assert.equal(candLiveBJson.data.runningCandidate.dashboardReleaseDigest, DIGEST_DASH_V2);
+  assert.equal(candLiveBJson.data.runningCandidate.overlayConfigVersion, 2);
+  assert.equal(candLiveBJson.data.runningCandidate.overlayDigest, OVERLAY_V2);
+
+  //    Public /instance-metadata STILL 503 before receipt commit (zero side effects from observation!)
+  const metaStillMid = await publicApp.fetch(new Request('https://api.example.org/instance-metadata'), envB);
+  assert.equal(metaStillMid.status, 503);
+
+  // 3. Commit signed receipt B with complete Core fields -> atomic flip to aligned B!
+  const verifyPath = `/operations/${opId}/verifying`;
+  assert.equal(
+    (
+      await executorApp.fetch(
+        new Request(`https://api.example.org${verifyPath}`, {
+          method: 'POST',
+          headers: { 'X-WebbiOS-Executor-Assertion': await signExecAssertion('POST', verifyPath), 'Content-Type': 'application/json' },
+          body: JSON.stringify({ claimId: 'cl_core_ab_1', planHash }),
+        }),
+        envB
+      )
+    ).status,
+    200
+  );
+
+  const receiptB = await signOperationReceipt(
+    {
+      schemaVersion: '1.0.0',
+      iss: EXECUTOR_ISSUER,
+      aud: INSTANCE_ID,
+      opId,
+      planHash,
+      claimId: 'cl_core_ab_1',
+      receiptNonce: 'rc_core_ab_2',
+      outcome: 'succeeded',
+      sideEffectsStarted: true,
+      readinessVerified: true,
+      readinessCheckedAt: new Date(nowSec * 1000).toISOString(),
+      deploymentId: 'dep_core_b',
+      observedCoreReleaseVersion: '2.1.0-rc.2',
+      observedApiVersion: '2.1.0-rc.2',
+      observedApiDigest: DIGEST_API_V2,
+      observedDashboardVersion: '2.1.0-rc.2',
+      observedDashboardDigest: DIGEST_DASH_V2,
+      overlayConfigVersion: 2,
+      overlayDigest: OVERLAY_V2,
+      observedInstanceId: INSTANCE_ID,
+      observedDomainMode: 'custom_domain',
+      observedAdminOrigin: 'https://admin.example.org',
+      observedApiOrigin: 'https://api.example.org',
+      observedApiBaseUrl: 'https://api.example.org/v1/admin',
+      iat: nowSec,
+      exp: nowSec + 600,
+    },
+    adapterKp.kid,
+    adapterKp.privateKey
+  );
+  const rcPath = `/operations/${opId}/receipt`;
+  const rcRes = await executorApp.fetch(
+    new Request(`https://api.example.org${rcPath}`, {
+      method: 'POST',
+      headers: { 'X-WebbiOS-Executor-Assertion': await signExecAssertion('POST', rcPath), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ receiptJwt: receiptB }),
+    }),
+    envB
+  );
+  assert.equal(rcRes.status, 200);
+  const rcJson: any = await rcRes.json();
+  assert.equal(rcJson.finalState, 'succeeded');
+
+  // 4. Post-commit: public /v1/public/instance-metadata NOW returns 200 aligned with exact B identities!
+  const metaB = await publicApp.fetch(new Request('https://api.example.org/instance-metadata'), envB);
+  assert.equal(metaB.status, 200);
+  const metaBJson: any = await metaB.json();
+  assert.equal(metaBJson.versionState, 'aligned');
+  assert.equal(metaBJson.coreReleaseVersion, '2.1.0-rc.2');
+  assert.equal(metaBJson.apiReleaseDigest, DIGEST_API_V2);
+  assert.equal(metaBJson.dashboardReleaseDigest, DIGEST_DASH_V2);
+  assert.equal(metaBJson.overlayConfigVersion, 2);
+  assert.equal(metaBJson.overlayDigest, OVERLAY_V2);
+
+  // 5. Partial failure case (B -> C fails before commit): stays 503 intermediate_mismatch!
+  const envC: Env = { ...envB, CORE_RELEASE_VERSION: '2.1.0-rc.3', CORE_API_VERSION: '2.1.0-rc.3', CORE_API_RELEASE_DIGEST: '6'.repeat(64) };
+  const metaPartialC = await publicApp.fetch(new Request('https://api.example.org/instance-metadata'), envC);
+  assert.equal(metaPartialC.status, 503);
+  assert.equal(((await metaPartialC.json()) as any).error_code, 'CORE_INTERMEDIATE_MISMATCH');
+  void db;
+});

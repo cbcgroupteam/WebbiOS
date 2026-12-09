@@ -21,6 +21,7 @@ import {
   commitOperationReceipt,
   listApprovedOperationsForExecutor,
   markOperationVerifying,
+  observeCoreUpdateCandidate,
   parseTrustedJwksJson,
   renewOperationLease,
   resolveInstanceBindingSnapshot,
@@ -292,6 +293,40 @@ executorApp.post(
     return jsonResponse(200, { success: true, data: sanitizeOperationForAdmin(res.row) });
   }
 );
+
+// Operation-bound, read-only pre-commit Core candidate observation (LC2-R7-02)
+executorApp.get('/operations/:opId/candidate-observation', async (c) => {
+  const reqUrl = new URL(c.req.url);
+  const auth = await authenticateExecutorRequest({
+    env: c.env,
+    authHeader: c.req.header('authorization'),
+    assertionHeader: c.req.header('x-webbios-executor-assertion'),
+    method: 'GET',
+    pathname: reqUrl.pathname,
+  });
+  if (!auth.ok) {
+    const err = auth as { ok: false; status: 401 | 503; code: string; error: string };
+    return jsonResponse(err.status, { success: false, error_code: err.code, error: err.error });
+  }
+  const instanceId = (c.env.CORE_INSTANCE_ID || '').trim();
+  if (!instanceId) {
+    return jsonResponse(503, { success: false, error_code: 'INSTANCE_UNCONFIGURED', error: 'CORE_INSTANCE_ID must be configured.' });
+  }
+  const claimId = (c.req.query('claimId') || '').trim();
+  const planHash = (c.req.query('planHash') || '').trim();
+  const res = await observeCoreUpdateCandidate(c.env.DB, {
+    opId: c.req.param('opId'),
+    expectedInstanceId: instanceId,
+    claimId,
+    planHash,
+    coreEnv: c.env,
+  });
+  if (!res.ok) {
+    const err = res as { ok: false; status: 400 | 404 | 409 | 503; code: string; error: string };
+    return jsonResponse(err.status, { success: false, error_code: err.code, error: err.error });
+  }
+  return jsonResponse(200, { success: true, data: res.observation });
+});
 
 // Commit cryptographically signed ES256 receipt
 executorApp.post(
