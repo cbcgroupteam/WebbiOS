@@ -237,6 +237,12 @@ function makeAppManifestV2(opts: {
   coreRange?: string;
   requiredDeps?: Array<{ slug: string; contractId: string; versionRange: string }>;
   exports?: Array<{ contractId: string; version: string }>;
+  resources?: {
+    d1?: { logicalName: string; required: boolean } | null;
+    r2?: Array<{ logicalName: string; access?: 'public' | 'private' }>;
+    kv?: Array<{ logicalName: string }>;
+    queues?: Array<{ logicalName: string }>;
+  };
 }) {
   return {
     schemaVersion: '2.0.0',
@@ -276,7 +282,7 @@ function makeAppManifestV2(opts: {
         icon: 'Box',
       },
     ],
-    resources: { d1: [{ logicalName: 'primary_db', required: true }] },
+    resources: opts.resources ?? { d1: { logicalName: 'primary_db', required: true }, r2: [], kv: [], queues: [] },
     migrations: { engine: 'd1-sqlite', ordered: [] },
     lifecycle: {
       disablePolicy: 'block-traffic',
@@ -4674,4 +4680,672 @@ test('LC2-R11-OBS-03: Exact unique signed migration ID/digest set attestation (r
     assert.equal(badZero.ok, true);
     assert.equal((badZero as any).finalState, 'recovery_required');
   }
+});
+
+test('App resource ownership isolation: rejects stateless D1 refs, undeclared/duplicate refs, active & retained cross-owner D1 conflicts at plan, claim & receipt while allowing valid same-owner reinstall', async () => {
+  const { db, raw, env, publisherKp, adapterKp, ownerJwt } = await setupFixture();
+  const appsApp = (await import('../routes/admin/apps')).default;
+
+  const signAppBundle = async (manifestObj: Record<string, unknown>, releaseId: string, bundleDigest: string) => {
+    const manifestSource = JSON.stringify(manifestObj, null, 2);
+    const manifestSha = await sha256Hex(manifestSource);
+    const slug = (manifestObj.identity as { slug: string }).slug;
+    const version = (manifestObj.identity as { version: string }).version;
+    const descriptorJwt = await signReleaseDescriptor(
+      {
+        schemaVersion: '1.0.0',
+        releaseId,
+        artifactType: 'app',
+        slug,
+        version,
+        bundleSha256: bundleDigest,
+        migrationsDigests: [],
+        assetIntegrityManifest: {
+          'api/dist/index.js': bundleDigest,
+          'app.manifest.json': manifestSha,
+        },
+        issuedAt: Math.floor(Date.now() / 1000),
+        publisher: 'first-party',
+      },
+      publisherKp.kid,
+      publisherKp.privateKey
+    );
+    return { manifestSource, descriptorJwt };
+  };
+
+  // 1. Stateless app (resources.d1 = null, r2 = [], kv = []) MUST reject ANY resourceRef at plan creation
+  const statelessManifest = makeAppManifestV2({
+    slug: 'stateless-app',
+    name: 'Stateless App',
+    version: '1.0.0',
+    resources: { d1: null, r2: [], kv: [], queues: [] },
+  });
+  const statelessBundle = await signAppBundle(statelessManifest, 'rel_stateless_1', 'a'.repeat(64));
+
+  const statelessPlanBad = await appsApp.fetch(
+    new Request('https://api.example.org/plans', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        operationType: 'install',
+        signedDescriptorJwt: statelessBundle.descriptorJwt,
+        manifest: statelessBundle.manifestSource,
+        targetOriginHost: 'stateless.example.org',
+        resourceRefs: [{ logicalName: 'primary_db', resourceType: 'd1', physicalRef: 'd1-rogue-stateless' }],
+      }),
+    }),
+    env
+  );
+  assert.equal(statelessPlanBad.status, 400);
+  assert.equal(((await statelessPlanBad.json()) as any).error_code, 'STATELESS_APP_RESOURCE_FORBIDDEN');
+
+  // 2. Stateless app with valid empty resourceRefs MUST still reject provisionedResources at receipt commit!
+  const statelessPlanOk: any = await (
+    await appsApp.fetch(
+      new Request('https://api.example.org/plans', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          operationType: 'install',
+          signedDescriptorJwt: statelessBundle.descriptorJwt,
+          manifest: statelessBundle.manifestSource,
+          targetOriginHost: 'stateless.example.org',
+          resourceRefs: [],
+        }),
+      }),
+      env
+    )
+  ).json();
+  assert.equal(statelessPlanOk.success, true);
+  await appsApp.fetch(
+    new Request(`https://api.example.org/plans/${statelessPlanOk.data.opId}/approve`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expectedPlanHash: statelessPlanOk.data.planHash }),
+    }),
+    env
+  );
+  const stClaim = await claimOperationPlan(db, {
+    opId: statelessPlanOk.data.opId,
+    expectedInstanceId: INSTANCE_ID,
+    expectedPlanHash: statelessPlanOk.data.planHash,
+    claimId: 'cl_stateless_1',
+    claimedBy: 'executor-1',
+    claimNonce: 'cn_stateless_1',
+    customDomainReady: true,
+    coreEnv: env,
+    resolvePublisherKey: async (kid) => (kid === publisherKp.kid ? publisherKp.publicJwk : null),
+  });
+  assert.equal(stClaim.ok, true);
+
+  const stAdapterJwt = await signOperatorAdapterPlan(
+    {
+      schemaVersion: '1.0.0',
+      planId: 'ap_stateless_1',
+      slug: 'stateless-app',
+      instanceId: INSTANCE_ID,
+      originHost: 'stateless.example.org',
+      workerScriptId: 'wb-stateless-1',
+      releaseDigest: 'a'.repeat(64),
+      installationEpoch: 1,
+      workersDevDisabled: true,
+      previewUrlsDisabled: true,
+      approvedBy: 'u_owner',
+      approvedAt: Math.floor(Date.now() / 1000),
+    },
+    adapterKp.kid,
+    adapterKp.privateKey
+  );
+  const stBadReceiptJwt = await signOperationReceipt(
+    {
+      schemaVersion: '1.0.0',
+      iss: EXECUTOR_ISSUER,
+      aud: INSTANCE_ID,
+      opId: statelessPlanOk.data.opId,
+      planHash: statelessPlanOk.data.planHash,
+      claimId: 'cl_stateless_1',
+      receiptNonce: 'rc_stateless_1',
+      outcome: 'succeeded',
+      sideEffectsStarted: true,
+      readinessVerified: true,
+      readinessCheckedAt: new Date().toISOString(),
+      deploymentId: 'dep_stateless_1',
+      observedAppVersion: '1.0.0',
+      observedAppDigest: 'a'.repeat(64),
+      signedAdapterPlanJwt: stAdapterJwt,
+      provisionedResources: [{ logicalName: 'primary_db', resourceType: 'd1', physicalRef: 'd1-injected-stateless' }],
+      iat: Math.floor(Date.now() / 1000),
+      exp: Math.floor(Date.now() / 1000) + 300,
+    },
+    adapterKp.kid,
+    adapterKp.privateKey
+  );
+  const stCommit = await commitOperationReceipt(db, {
+    opId: statelessPlanOk.data.opId,
+    expectedIssuer: EXECUTOR_ISSUER,
+    expectedInstanceId: INSTANCE_ID,
+    receiptJwt: stBadReceiptJwt,
+    allowedZoneSuffix: 'example.org',
+    resolvePublisherKey: async (kid) => (kid === publisherKp.kid ? publisherKp.publicJwk : null),
+    resolveAdapterKey: async (kid) => (kid === adapterKp.kid ? adapterKp.publicJwk : null),
+  });
+  assert.equal(stCommit.ok, true);
+  assert.equal((stCommit as any).finalState, 'recovery_required');
+  assert.equal(raw.prepare(`SELECT COUNT(*) AS cnt FROM wb_local_resources WHERE slug = 'stateless-app'`).get()?.cnt, 0);
+
+  // Clear recovery_required lock for subsequent owner isolation tests (fresh fixture)
+  const fx2 = await setupFixture();
+  const alphaManifest = makeAppManifestV2({
+    slug: 'alpha-app',
+    name: 'Alpha App',
+    version: '1.0.0',
+    resources: {
+      d1: { logicalName: 'primary_db', required: true },
+      r2: [{ logicalName: 'uploads', access: 'private' }],
+      kv: [{ logicalName: 'cache_a' }, { logicalName: 'cache_b' }],
+      queues: [],
+    },
+  });
+  const alphaBundle = await (async () => {
+    const manifestSource = JSON.stringify(alphaManifest, null, 2);
+    const manifestSha = await sha256Hex(manifestSource);
+    const descriptorJwt = await signReleaseDescriptor(
+      {
+        schemaVersion: '1.0.0',
+        releaseId: 'rel_alpha_1',
+        artifactType: 'app',
+        slug: 'alpha-app',
+        version: '1.0.0',
+        bundleSha256: 'b'.repeat(64),
+        migrationsDigests: [],
+        assetIntegrityManifest: { 'api/dist/index.js': 'b'.repeat(64), 'app.manifest.json': manifestSha },
+        issuedAt: Math.floor(Date.now() / 1000),
+        publisher: 'first-party',
+      },
+      fx2.publisherKp.kid,
+      fx2.publisherKp.privateKey
+    );
+    return { manifestSource, descriptorJwt };
+  })();
+
+  // 3. Undeclared resourceRef, duplicate logicalName, and duplicate physicalRef MUST be rejected at plan creation
+  for (const tc of [
+    {
+      refs: [{ logicalName: 'rogue_db', resourceType: 'd1', physicalRef: 'd1-alpha-01' }],
+      code: 'UNDECLARED_RESOURCE_REF',
+    },
+    {
+      refs: [
+        { logicalName: 'primary_db', resourceType: 'd1', physicalRef: 'd1-alpha-01' },
+        { logicalName: 'primary_db', resourceType: 'd1', physicalRef: 'd1-alpha-02' },
+      ],
+      code: 'DUPLICATE_RESOURCE_LOGICAL_REF',
+    },
+    {
+      refs: [
+        { logicalName: 'cache_a', resourceType: 'kv', physicalRef: 'kv-shared-01' },
+        { logicalName: 'cache_b', resourceType: 'kv', physicalRef: 'kv-shared-01' },
+      ],
+      code: 'DUPLICATE_RESOURCE_PHYSICAL_REF',
+    },
+  ]) {
+    const badRes = await appsApp.fetch(
+      new Request('https://api.example.org/plans', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${fx2.ownerJwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          operationType: 'install',
+          signedDescriptorJwt: alphaBundle.descriptorJwt,
+          manifest: alphaBundle.manifestSource,
+          targetOriginHost: 'alpha.example.org',
+          resourceRefs: tc.refs,
+        }),
+      }),
+      fx2.env
+    );
+    assert.equal(badRes.status, 400);
+    assert.equal(((await badRes.json()) as any).error_code, tc.code);
+  }
+
+  // 4. Install alpha-app cleanly owning `d1-alpha-01`
+  const alphaPlan: any = await (
+    await appsApp.fetch(
+      new Request('https://api.example.org/plans', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${fx2.ownerJwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          operationType: 'install',
+          signedDescriptorJwt: alphaBundle.descriptorJwt,
+          manifest: alphaBundle.manifestSource,
+          targetOriginHost: 'alpha.example.org',
+          resourceRefs: [{ logicalName: 'primary_db', resourceType: 'd1', physicalRef: 'd1-alpha-01' }],
+        }),
+      }),
+      fx2.env
+    )
+  ).json();
+  assert.equal(alphaPlan.success, true);
+  await appsApp.fetch(
+    new Request(`https://api.example.org/plans/${alphaPlan.data.opId}/approve`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${fx2.ownerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expectedPlanHash: alphaPlan.data.planHash }),
+    }),
+    fx2.env
+  );
+  const alphaClaim = await claimOperationPlan(fx2.db, {
+    opId: alphaPlan.data.opId,
+    expectedInstanceId: INSTANCE_ID,
+    expectedPlanHash: alphaPlan.data.planHash,
+    claimId: 'cl_alpha_1',
+    claimedBy: 'executor-1',
+    claimNonce: 'cn_alpha_1',
+    customDomainReady: true,
+    coreEnv: fx2.env,
+    resolvePublisherKey: async (kid) => (kid === fx2.publisherKp.kid ? fx2.publisherKp.publicJwk : null),
+  });
+  assert.equal(alphaClaim.ok, true);
+  const alphaAdp = await signOperatorAdapterPlan(
+    {
+      schemaVersion: '1.0.0',
+      planId: 'ap_alpha_1',
+      slug: 'alpha-app',
+      instanceId: INSTANCE_ID,
+      originHost: 'alpha.example.org',
+      workerScriptId: 'wb-alpha-1',
+      releaseDigest: 'b'.repeat(64),
+      installationEpoch: 1,
+      workersDevDisabled: true,
+      previewUrlsDisabled: true,
+      approvedBy: 'u_owner',
+      approvedAt: Math.floor(Date.now() / 1000),
+    },
+    fx2.adapterKp.kid,
+    fx2.adapterKp.privateKey
+  );
+  const alphaRcpt = await signOperationReceipt(
+    {
+      schemaVersion: '1.0.0',
+      iss: EXECUTOR_ISSUER,
+      aud: INSTANCE_ID,
+      opId: alphaPlan.data.opId,
+      planHash: alphaPlan.data.planHash,
+      claimId: 'cl_alpha_1',
+      receiptNonce: 'rc_alpha_1',
+      outcome: 'succeeded',
+      sideEffectsStarted: true,
+      readinessVerified: true,
+      readinessCheckedAt: new Date().toISOString(),
+      deploymentId: 'dep_alpha_1',
+      observedAppVersion: '1.0.0',
+      observedAppDigest: 'b'.repeat(64),
+      signedAdapterPlanJwt: alphaAdp,
+      provisionedResources: [{ logicalName: 'primary_db', resourceType: 'd1', physicalRef: 'd1-alpha-01' }],
+      iat: Math.floor(Date.now() / 1000),
+      exp: Math.floor(Date.now() / 1000) + 300,
+    },
+    fx2.adapterKp.kid,
+    fx2.adapterKp.privateKey
+  );
+  const alphaCommit = await commitOperationReceipt(fx2.db, {
+    opId: alphaPlan.data.opId,
+    expectedIssuer: EXECUTOR_ISSUER,
+    expectedInstanceId: INSTANCE_ID,
+    receiptJwt: alphaRcpt,
+    allowedZoneSuffix: 'example.org',
+    resolvePublisherKey: async (kid) => (kid === fx2.publisherKp.kid ? fx2.publisherKp.publicJwk : null),
+    resolveAdapterKey: async (kid) => (kid === fx2.adapterKp.kid ? fx2.adapterKp.publicJwk : null),
+  });
+  assert.equal(alphaCommit.ok, true);
+  assert.equal((alphaCommit as any).finalState, 'succeeded');
+
+  // 5. Cross-owner conflict against ACTIVE owner (`alpha-app`) -> beta-app MUST be rejected at plan creation AND at receipt commit!
+  const betaManifest = makeAppManifestV2({
+    slug: 'beta-app',
+    name: 'Beta App',
+    version: '1.0.0',
+    resources: { d1: { logicalName: 'primary_db', required: true }, r2: [], kv: [], queues: [] },
+  });
+  const betaSource = JSON.stringify(betaManifest, null, 2);
+  const betaDescJwt = await signReleaseDescriptor(
+    {
+      schemaVersion: '1.0.0',
+      releaseId: 'rel_beta_1',
+      artifactType: 'app',
+      slug: 'beta-app',
+      version: '1.0.0',
+      bundleSha256: 'c'.repeat(64),
+      migrationsDigests: [],
+      assetIntegrityManifest: { 'api/dist/index.js': 'c'.repeat(64), 'app.manifest.json': await sha256Hex(betaSource) },
+      issuedAt: Math.floor(Date.now() / 1000),
+      publisher: 'first-party',
+    },
+    fx2.publisherKp.kid,
+    fx2.publisherKp.privateKey
+  );
+
+  const betaConflictActive = await appsApp.fetch(
+    new Request('https://api.example.org/plans', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${fx2.ownerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        operationType: 'install',
+        signedDescriptorJwt: betaDescJwt,
+        manifest: betaSource,
+        targetOriginHost: 'beta.example.org',
+        resourceRefs: [{ logicalName: 'primary_db', resourceType: 'd1', physicalRef: 'd1-alpha-01' }],
+      }),
+    }),
+    fx2.env
+  );
+  assert.equal(betaConflictActive.status, 409);
+  assert.equal(((await betaConflictActive.json()) as any).error_code, 'CROSS_OWNER_RESOURCE_CONFLICT');
+
+  // 6. Uninstall alpha-app (retains `d1-alpha-01` as status='retained').
+  //    beta-app MUST STILL be rejected against RETAINED cross-owner ownership at plan creation, claim, AND receipt commit!
+  const uninst = await appsApp.fetch(
+    new Request('https://api.example.org/alpha-app', {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${fx2.ownerJwt}` },
+    }),
+    fx2.env
+  );
+  assert.equal(uninst.status, 200);
+  assert.equal(
+    (fx2.raw.prepare(`SELECT status FROM wb_local_resources WHERE slug = 'alpha-app' AND logical_name = 'primary_db'`).get() as any)?.status,
+    'retained'
+  );
+
+  // 6a. Plan creation with retained cross-owner D1 -> 409 CROSS_OWNER_RESOURCE_CONFLICT
+  const betaConflictRetained = await appsApp.fetch(
+    new Request('https://api.example.org/plans', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${fx2.ownerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        operationType: 'install',
+        signedDescriptorJwt: betaDescJwt,
+        manifest: betaSource,
+        targetOriginHost: 'beta.example.org',
+        resourceRefs: [{ logicalName: 'primary_db', resourceType: 'd1', physicalRef: 'd1-alpha-01' }],
+      }),
+    }),
+    fx2.env
+  );
+  assert.equal(betaConflictRetained.status, 409);
+  assert.equal(((await betaConflictRetained.json()) as any).error_code, 'CROSS_OWNER_RESOURCE_CONFLICT');
+
+  // 6b. Claim-time race: plan approved for beta-app with `d1-race-shared` BEFORE gamma-app claims/retains it -> claim MUST fail closed 409!
+  const betaRacePlan: any = await (
+    await appsApp.fetch(
+      new Request('https://api.example.org/plans', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${fx2.ownerJwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          operationType: 'install',
+          signedDescriptorJwt: betaDescJwt,
+          manifest: betaSource,
+          targetOriginHost: 'beta.example.org',
+          resourceRefs: [{ logicalName: 'primary_db', resourceType: 'd1', physicalRef: 'd1-race-shared' }],
+        }),
+      }),
+      fx2.env
+    )
+  ).json();
+  assert.equal(betaRacePlan.success, true);
+  await appsApp.fetch(
+    new Request(`https://api.example.org/plans/${betaRacePlan.data.opId}/approve`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${fx2.ownerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expectedPlanHash: betaRacePlan.data.planHash }),
+    }),
+    fx2.env
+  );
+  // Concurrent other owner registers `d1-race-shared` (retained) before claim
+  fx2.raw
+    .prepare(
+      `INSERT INTO wb_local_resources (id, slug, logical_name, resource_type, physical_ref, retention_policy, status, created_at, updated_at)
+       VALUES ('gamma-app:d1:primary_db', 'gamma-app', 'primary_db', 'd1', 'd1-race-shared', 'retain', 'retained', datetime('now'), datetime('now'))`
+    )
+    .run();
+  const betaRaceClaim = await claimOperationPlan(fx2.db, {
+    opId: betaRacePlan.data.opId,
+    expectedInstanceId: INSTANCE_ID,
+    expectedPlanHash: betaRacePlan.data.planHash,
+    claimId: 'cl_beta_race',
+    claimedBy: 'executor-1',
+    claimNonce: 'cn_beta_race',
+    customDomainReady: true,
+    coreEnv: fx2.env,
+    resolvePublisherKey: async (kid) => (kid === fx2.publisherKp.kid ? fx2.publisherKp.publicJwk : null),
+  });
+  assert.equal(betaRaceClaim.ok, false);
+  assert.equal((betaRaceClaim as any).code, 'CROSS_OWNER_RESOURCE_CONFLICT');
+
+  // 6c. Receipt-time cross-owner hijack attempt (plan had empty resourceRefs, receipt tries to claim alpha-app's retained `d1-alpha-01`) -> recovery_required!
+  const betaEmptyPlan: any = await (
+    await appsApp.fetch(
+      new Request('https://api.example.org/plans', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${fx2.ownerJwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          operationType: 'install',
+          signedDescriptorJwt: betaDescJwt,
+          manifest: betaSource,
+          targetOriginHost: 'beta.example.org',
+          resourceRefs: [],
+        }),
+      }),
+      fx2.env
+    )
+  ).json();
+  assert.equal(betaEmptyPlan.success, true);
+  await appsApp.fetch(
+    new Request(`https://api.example.org/plans/${betaEmptyPlan.data.opId}/approve`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${fx2.ownerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expectedPlanHash: betaEmptyPlan.data.planHash }),
+    }),
+    fx2.env
+  );
+  const betaEmptyClaim = await claimOperationPlan(fx2.db, {
+    opId: betaEmptyPlan.data.opId,
+    expectedInstanceId: INSTANCE_ID,
+    expectedPlanHash: betaEmptyPlan.data.planHash,
+    claimId: 'cl_beta_hijack',
+    claimedBy: 'executor-1',
+    claimNonce: 'cn_beta_hijack',
+    customDomainReady: true,
+    coreEnv: fx2.env,
+    resolvePublisherKey: async (kid) => (kid === fx2.publisherKp.kid ? fx2.publisherKp.publicJwk : null),
+  });
+  assert.equal(betaEmptyClaim.ok, true);
+  const betaAdp = await signOperatorAdapterPlan(
+    {
+      schemaVersion: '1.0.0',
+      planId: 'ap_beta_hijack',
+      slug: 'beta-app',
+      instanceId: INSTANCE_ID,
+      originHost: 'beta.example.org',
+      workerScriptId: 'wb-beta-1',
+      releaseDigest: 'c'.repeat(64),
+      installationEpoch: 1,
+      workersDevDisabled: true,
+      previewUrlsDisabled: true,
+      approvedBy: 'u_owner',
+      approvedAt: Math.floor(Date.now() / 1000),
+    },
+    fx2.adapterKp.kid,
+    fx2.adapterKp.privateKey
+  );
+  const betaHijackRcpt = await signOperationReceipt(
+    {
+      schemaVersion: '1.0.0',
+      iss: EXECUTOR_ISSUER,
+      aud: INSTANCE_ID,
+      opId: betaEmptyPlan.data.opId,
+      planHash: betaEmptyPlan.data.planHash,
+      claimId: 'cl_beta_hijack',
+      receiptNonce: 'rc_beta_hijack',
+      outcome: 'succeeded',
+      sideEffectsStarted: true,
+      readinessVerified: true,
+      readinessCheckedAt: new Date().toISOString(),
+      deploymentId: 'dep_beta_1',
+      observedAppVersion: '1.0.0',
+      observedAppDigest: 'c'.repeat(64),
+      signedAdapterPlanJwt: betaAdp,
+      provisionedResources: [{ logicalName: 'primary_db', resourceType: 'd1', physicalRef: 'd1-alpha-01' }],
+      iat: Math.floor(Date.now() / 1000),
+      exp: Math.floor(Date.now() / 1000) + 300,
+    },
+    fx2.adapterKp.kid,
+    fx2.adapterKp.privateKey
+  );
+  const betaHijackCommit = await commitOperationReceipt(fx2.db, {
+    opId: betaEmptyPlan.data.opId,
+    expectedIssuer: EXECUTOR_ISSUER,
+    expectedInstanceId: INSTANCE_ID,
+    receiptJwt: betaHijackRcpt,
+    allowedZoneSuffix: 'example.org',
+    resolvePublisherKey: async (kid) => (kid === fx2.publisherKp.kid ? fx2.publisherKp.publicJwk : null),
+    resolveAdapterKey: async (kid) => (kid === fx2.adapterKp.kid ? fx2.adapterKp.publicJwk : null),
+  });
+  assert.equal(betaHijackCommit.ok, true);
+  assert.equal((betaHijackCommit as any).finalState, 'recovery_required');
+  // alpha-app's retained resource MUST remain untouched and owned exclusively by alpha-app!
+  const alphaRetainedRow = fx2.raw
+    .prepare(`SELECT slug, status FROM wb_local_resources WHERE physical_ref = 'd1-alpha-01'`)
+    .all() as any[];
+  assert.deepEqual(
+    alphaRetainedRow.map((r) => ({ slug: r.slug, status: r.status })),
+    [{ slug: 'alpha-app', status: 'retained' }]
+  );
+
+  // 7. Valid same-owner reinstall of alpha-app reusing its OWN retained `d1-alpha-01` succeeds cleanly on a clean lock
+  const fx3 = await setupFixture();
+  fx3.raw
+    .prepare(
+      `INSERT INTO wb_local_installations (slug, release_id, desired_version, observed_version, desired_digest, observed_digest, status, revocation_epoch, manifest_json, routes_allowlist_json, dependencies_json, asset_integrity_json, created_at, updated_at)
+       VALUES ('alpha-app', 'rel_alpha_1', '1.0.0', '1.0.0', ?, ?, 'uninstalled', 2, '{}', '{}', '{}', '{}', datetime('now'), datetime('now'))`
+    )
+    .run('b'.repeat(64), 'b'.repeat(64));
+  fx3.raw
+    .prepare(
+      `INSERT INTO wb_local_resources (id, slug, logical_name, resource_type, physical_ref, retention_policy, status, created_at, updated_at)
+       VALUES ('alpha-app:d1:primary_db', 'alpha-app', 'primary_db', 'd1', 'd1-alpha-01', 'retain', 'retained', datetime('now'), datetime('now'))`
+    )
+    .run();
+  const alpha3Source = JSON.stringify(alphaManifest, null, 2);
+  const alpha3Desc = await signReleaseDescriptor(
+    {
+      schemaVersion: '1.0.0',
+      releaseId: 'rel_alpha_1',
+      artifactType: 'app',
+      slug: 'alpha-app',
+      version: '1.0.0',
+      bundleSha256: 'b'.repeat(64),
+      migrationsDigests: [],
+      assetIntegrityManifest: { 'api/dist/index.js': 'b'.repeat(64), 'app.manifest.json': await sha256Hex(alpha3Source) },
+      issuedAt: Math.floor(Date.now() / 1000),
+      publisher: 'first-party',
+    },
+    fx3.publisherKp.kid,
+    fx3.publisherKp.privateKey
+  );
+  const alphaReinstallPlan: any = await (
+    await appsApp.fetch(
+      new Request('https://api.example.org/plans', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${fx3.ownerJwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          operationType: 'reinstall',
+          signedDescriptorJwt: alpha3Desc,
+          manifest: alpha3Source,
+          targetOriginHost: 'alpha.example.org',
+          resourceRefs: [{ logicalName: 'primary_db', resourceType: 'd1', physicalRef: 'd1-alpha-01' }],
+        }),
+      }),
+      fx3.env
+    )
+  ).json();
+  assert.equal(alphaReinstallPlan.success, true);
+  assert.equal(alphaReinstallPlan.retainedResources.length, 1);
+  await appsApp.fetch(
+    new Request(`https://api.example.org/plans/${alphaReinstallPlan.data.opId}/approve`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${fx3.ownerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expectedPlanHash: alphaReinstallPlan.data.planHash }),
+    }),
+    fx3.env
+  );
+  const alphaReinstallClaim = await claimOperationPlan(fx3.db, {
+    opId: alphaReinstallPlan.data.opId,
+    expectedInstanceId: INSTANCE_ID,
+    expectedPlanHash: alphaReinstallPlan.data.planHash,
+    claimId: 'cl_alpha_reinstall',
+    claimedBy: 'executor-1',
+    claimNonce: 'cn_alpha_reinstall',
+    customDomainReady: true,
+    coreEnv: fx3.env,
+    resolvePublisherKey: async (kid) => (kid === fx3.publisherKp.kid ? fx3.publisherKp.publicJwk : null),
+  });
+  assert.equal(alphaReinstallClaim.ok, true);
+  assert.equal((alphaReinstallClaim as any).effectiveInstallationEpoch, 3);
+  const alphaReAdp = await signOperatorAdapterPlan(
+    {
+      schemaVersion: '1.0.0',
+      planId: 'ap_alpha_reinstall',
+      slug: 'alpha-app',
+      instanceId: INSTANCE_ID,
+      originHost: 'alpha.example.org',
+      workerScriptId: 'wb-alpha-1',
+      releaseDigest: 'b'.repeat(64),
+      installationEpoch: 3,
+      workersDevDisabled: true,
+      previewUrlsDisabled: true,
+      approvedBy: 'u_owner',
+      approvedAt: Math.floor(Date.now() / 1000),
+    },
+    fx3.adapterKp.kid,
+    fx3.adapterKp.privateKey
+  );
+  const alphaReRcpt = await signOperationReceipt(
+    {
+      schemaVersion: '1.0.0',
+      iss: EXECUTOR_ISSUER,
+      aud: INSTANCE_ID,
+      opId: alphaReinstallPlan.data.opId,
+      planHash: alphaReinstallPlan.data.planHash,
+      claimId: 'cl_alpha_reinstall',
+      receiptNonce: 'rc_alpha_reinstall',
+      outcome: 'succeeded',
+      sideEffectsStarted: true,
+      readinessVerified: true,
+      readinessCheckedAt: new Date().toISOString(),
+      deploymentId: 'dep_alpha_reinstall',
+      observedAppVersion: '1.0.0',
+      observedAppDigest: 'b'.repeat(64),
+      signedAdapterPlanJwt: alphaReAdp,
+      provisionedResources: [{ logicalName: 'primary_db', resourceType: 'd1', physicalRef: 'd1-alpha-01' }],
+      iat: Math.floor(Date.now() / 1000),
+      exp: Math.floor(Date.now() / 1000) + 300,
+    },
+    fx3.adapterKp.kid,
+    fx3.adapterKp.privateKey
+  );
+  const alphaReCommit = await commitOperationReceipt(fx3.db, {
+    opId: alphaReinstallPlan.data.opId,
+    expectedIssuer: EXECUTOR_ISSUER,
+    expectedInstanceId: INSTANCE_ID,
+    receiptJwt: alphaReRcpt,
+    allowedZoneSuffix: 'example.org',
+    resolvePublisherKey: async (kid) => (kid === fx3.publisherKp.kid ? fx3.publisherKp.publicJwk : null),
+    resolveAdapterKey: async (kid) => (kid === fx3.adapterKp.kid ? fx3.adapterKp.publicJwk : null),
+  });
+  assert.equal(alphaReCommit.ok, true);
+  assert.equal((alphaReCommit as any).finalState, 'succeeded');
+  assert.equal(
+    (fx3.raw.prepare(`SELECT status, physical_ref FROM wb_local_resources WHERE slug = 'alpha-app' AND logical_name = 'primary_db'`).get() as any)?.status,
+    'active'
+  );
 });

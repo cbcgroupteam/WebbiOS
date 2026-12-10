@@ -79,6 +79,379 @@ function sha256Hex(content: string | Buffer): string {
   return crypto.createHash('sha256').update(content).digest('hex');
 }
 
+function normalizePathForCompare(p: string, platform: NodeJS.Platform = process.platform): string {
+  const resolved = path.resolve(p);
+  const parsed = path.parse(resolved);
+  const trimmed =
+    resolved.length > parsed.root.length ? resolved.replace(/[\\/]+$/, '') : resolved;
+  return platform === 'win32' ? trimmed.toLowerCase() : trimmed;
+}
+
+function isErrnoCode(err: unknown, code: string): boolean {
+  return Boolean(err && typeof err === 'object' && 'code' in err && (err as { code?: unknown }).code === code);
+}
+
+/**
+ * Walk every existing path component from filesystem root to `targetPath` using `lstatSync`
+ * (never `existsSync`, so dangling symlinks and Windows junctions/reparse points are caught).
+ */
+export function assertNoSymlinkOrReparseInChain(
+  rawPath: string,
+  options: { mustBeDirIfExists?: boolean; platform?: NodeJS.Platform } = {}
+): string {
+  const platform = options.platform ?? process.platform;
+  if (!rawPath || rawPath.includes('\0')) {
+    throw new Error('BOOTSTRAP_UNSAFE_PATH: Path is empty or contains NUL byte');
+  }
+  if (/^\\\\[?.]\\|^\\\\[^\\]/.test(rawPath)) {
+    throw new Error('BOOTSTRAP_UNSAFE_PATH: Device, extended-length, and UNC paths are forbidden');
+  }
+  const resolved = path.resolve(rawPath);
+  const parsed = path.parse(resolved);
+  if (!parsed.root || resolved === parsed.root) {
+    throw new Error('BOOTSTRAP_UNSAFE_PATH: Refusing to target filesystem root directory');
+  }
+
+  const relFromRoot = resolved.slice(parsed.root.length);
+  const segments = relFromRoot.split(/[\\/]+/).filter(Boolean);
+  let current = parsed.root;
+
+  for (let i = 0; i < segments.length; i++) {
+    current = path.join(current, segments[i]);
+    const isFinal = i === segments.length - 1;
+    let st: fs.Stats;
+    try {
+      st = fs.lstatSync(current);
+    } catch (err) {
+      if (isErrnoCode(err, 'ENOENT')) {
+        break;
+      }
+      throw new Error(`BOOTSTRAP_PATH_STAT_FAILED: Unable to inspect path component "${current}"`);
+    }
+
+    if (st.isSymbolicLink()) {
+      throw new Error(`BOOTSTRAP_SYMLINK_FORBIDDEN: Refusing symlink or reparse point in path "${current}"`);
+    }
+
+    let realCurrent: string;
+    try {
+      realCurrent = fs.realpathSync.native(current);
+    } catch {
+      throw new Error(`BOOTSTRAP_UNSAFE_PATH: Unable to resolve canonical realpath for "${current}"`);
+    }
+    if (normalizePathForCompare(realCurrent, platform) !== normalizePathForCompare(current, platform)) {
+      throw new Error(`BOOTSTRAP_REPARSE_FORBIDDEN: Canonical path mismatch detected at "${current}"`);
+    }
+
+    if ((!isFinal || options.mustBeDirIfExists) && !st.isDirectory()) {
+      throw new Error(`BOOTSTRAP_UNSAFE_PATH_TYPE: Expected regular directory at "${current}"`);
+    }
+  }
+
+  return resolved;
+}
+
+function assertContainedInsideRoot(
+  canonicalRootDir: string,
+  candidatePath: string,
+  platform: NodeJS.Platform = process.platform
+): void {
+  const normRoot = normalizePathForCompare(canonicalRootDir, platform);
+  const normCandidate = normalizePathForCompare(candidatePath, platform);
+  const sep = platform === 'win32' ? '\\' : path.sep;
+  const prefix = normRoot.endsWith(sep) ? normRoot : `${normRoot}${sep}`;
+  if (normCandidate !== normRoot && !normCandidate.startsWith(prefix)) {
+    throw new Error(`BOOTSTRAP_CONTAINMENT_VIOLATION: Target path escapes canonical output directory`);
+  }
+}
+
+/**
+ * Enforce and verify restrictive permissions on an open private-key file descriptor.
+ * - On POSIX: executes `fchmodSync(fd, expectedMode)` (never ignoring errors) and verifies via
+ *   `fstatSync(fd)` that the handle is a regular file with `nlink === 1` and exact mode bits (`0o600`).
+ * - On Windows (`win32`): fails closed (`BOOTSTRAP_WINDOWS_ACL_UNVERIFIABLE`) because Node.js `fs`
+ *   cannot enforce or verify NTFS ACLs without spawning OS subprocesses.
+ */
+export function verifyRestrictiveFilePermissions(params: {
+  fd: number;
+  filePath: string;
+  expectedMode: number;
+  platform?: NodeJS.Platform;
+  fchmodSyncImpl?: (fd: number, mode: number) => void;
+  fstatSyncImpl?: (fd: number) => Pick<fs.Stats, 'isFile' | 'mode' | 'nlink'>;
+}): void {
+  const platform = params.platform ?? process.platform;
+  if (platform === 'win32') {
+    throw new Error(
+      'BOOTSTRAP_WINDOWS_ACL_UNVERIFIABLE: Pure Node.js fs cannot enforce or verify restrictive NTFS ACLs for private keys on Windows; use --plan-only on Windows or generate private key files on a POSIX host with verified 0600 permissions.'
+    );
+  }
+  const fchmod = params.fchmodSyncImpl ?? fs.fchmodSync;
+  const fstat = params.fstatSyncImpl ?? fs.fstatSync;
+  try {
+    fchmod(params.fd, params.expectedMode);
+  } catch (err) {
+    throw new Error(
+      `BOOTSTRAP_KEY_PERMISSION_UNVERIFIED: Failed to apply restrictive mode 0${params.expectedMode.toString(8)} on "${path.basename(params.filePath)}": ${err instanceof Error ? err.message : 'chmod error'}`
+    );
+  }
+  const st = fstat(params.fd);
+  if (!st.isFile()) {
+    throw new Error(`BOOTSTRAP_UNSAFE_PATH_TYPE: Target "${path.basename(params.filePath)}" is not a regular file`);
+  }
+  if (st.nlink !== 1) {
+    throw new Error(`BOOTSTRAP_HARDLINK_FORBIDDEN: Private key file "${path.basename(params.filePath)}" must not have multiple hardlinks`);
+  }
+  const actualMode = st.mode & 0o777;
+  if (actualMode !== params.expectedMode || (actualMode & 0o077) !== 0) {
+    throw new Error(
+      `BOOTSTRAP_KEY_PERMISSION_UNVERIFIED: Verified mode 0${actualMode.toString(8)} does not match required 0${params.expectedMode.toString(8)} on "${path.basename(params.filePath)}"`
+    );
+  }
+}
+
+function preflightBootstrapOutputTree(
+  resolvedOutDir: string,
+  relPaths: readonly string[],
+  overwrite: boolean,
+  platform: NodeJS.Platform = process.platform
+): void {
+  assertNoSymlinkOrReparseInChain(resolvedOutDir, { mustBeDirIfExists: true, platform });
+
+  for (const rel of relPaths) {
+    if (path.isAbsolute(rel) || rel.split(/[\\/]+/).some((seg) => seg === '..' || seg === '.' || seg === '')) {
+      throw new Error(`BOOTSTRAP_UNSAFE_PATH: Invalid relative output path "${rel}"`);
+    }
+    const targetPath = path.resolve(resolvedOutDir, rel);
+    assertContainedInsideRoot(resolvedOutDir, targetPath, platform);
+
+    const relSegments = rel.split(/[\\/]+/);
+    let cur = resolvedOutDir;
+    for (let i = 0; i < relSegments.length; i++) {
+      cur = path.join(cur, relSegments[i]);
+      const isFileLeaf = i === relSegments.length - 1;
+      let st: fs.Stats;
+      try {
+        st = fs.lstatSync(cur);
+      } catch (err) {
+        if (isErrnoCode(err, 'ENOENT')) {
+          break;
+        }
+        throw new Error(`BOOTSTRAP_PATH_STAT_FAILED: Unable to inspect "${cur}"`);
+      }
+      if (st.isSymbolicLink()) {
+        throw new Error(`BOOTSTRAP_SYMLINK_FORBIDDEN: Refusing to traverse or write through symlink "${cur}"`);
+      }
+      if (!isFileLeaf) {
+        if (!st.isDirectory()) {
+          throw new Error(`BOOTSTRAP_UNSAFE_PATH_TYPE: Expected directory at "${cur}"`);
+        }
+        const realCur = fs.realpathSync.native(cur);
+        assertContainedInsideRoot(resolvedOutDir, realCur, platform);
+      } else {
+        if (!st.isFile()) {
+          throw new Error(`BOOTSTRAP_UNSAFE_PATH_TYPE: Target "${cur}" exists and is not a regular file`);
+        }
+        if (st.nlink > 1) {
+          throw new Error(`BOOTSTRAP_HARDLINK_FORBIDDEN: Refusing to write to hardlinked file "${cur}"`);
+        }
+        if (!overwrite) {
+          throw new Error(`BOOTSTRAP_FILE_EXISTS: Refusing to overwrite existing file without --overwrite: ${cur}`);
+        }
+      }
+    }
+  }
+}
+
+function ensureSafeDirectoryChain(
+  resolvedOutDir: string,
+  canonicalOutDir: string,
+  relDir: string,
+  isSecretDir: boolean,
+  platform: NodeJS.Platform = process.platform
+): string {
+  const segments = relDir ? relDir.split(/[\\/]+/).filter(Boolean) : [];
+  let cur = resolvedOutDir;
+  for (const seg of segments) {
+    cur = path.join(cur, seg);
+    const dirMode = isSecretDir ? 0o700 : 0o755;
+    let st: fs.Stats | null = null;
+    try {
+      st = fs.lstatSync(cur);
+    } catch (err) {
+      if (!isErrnoCode(err, 'ENOENT')) {
+        throw new Error(`BOOTSTRAP_PATH_STAT_FAILED: Unable to inspect directory "${cur}"`);
+      }
+    }
+    if (!st) {
+      fs.mkdirSync(cur, { mode: dirMode });
+      st = fs.lstatSync(cur);
+    }
+    if (st.isSymbolicLink()) {
+      throw new Error(`BOOTSTRAP_SYMLINK_FORBIDDEN: Refusing symlink directory "${cur}"`);
+    }
+    if (!st.isDirectory()) {
+      throw new Error(`BOOTSTRAP_UNSAFE_PATH_TYPE: Expected regular directory at "${cur}"`);
+    }
+    const realCur = fs.realpathSync.native(cur);
+    assertContainedInsideRoot(canonicalOutDir, realCur, platform);
+    if (isSecretDir && platform !== 'win32') {
+      try {
+        fs.chmodSync(cur, 0o700);
+      } catch (err) {
+        throw new Error(
+          `BOOTSTRAP_KEY_PERMISSION_UNVERIFIED: Failed to lock down secrets directory mode 0700: ${err instanceof Error ? err.message : 'chmod error'}`
+        );
+      }
+      const checked = fs.lstatSync(cur);
+      if ((checked.mode & 0o777) !== 0o700) {
+        throw new Error(
+          `BOOTSTRAP_KEY_PERMISSION_UNVERIFIED: Secrets directory mode 0${(checked.mode & 0o777).toString(8)} is not 0700`
+        );
+      }
+    }
+  }
+  return cur;
+}
+
+/**
+ * Race-safe exclusive file write with realpath containment, symlink/dangling/hardlink rejection,
+ * and fail-closed verified restrictive permissions on private key files.
+ */
+export function writeFileExclusivelyVerified(params: {
+  rootDir: string;
+  canonicalRootDir: string;
+  relPath: string;
+  content: string;
+  mode: number;
+  isPrivateKey: boolean;
+  overwrite: boolean;
+  platform?: NodeJS.Platform;
+}): string {
+  const platform = params.platform ?? process.platform;
+  if (params.isPrivateKey && platform === 'win32') {
+    throw new Error(
+      'BOOTSTRAP_WINDOWS_ACL_UNVERIFIABLE: Pure Node.js fs cannot enforce or verify restrictive NTFS ACLs for private keys on Windows; use --plan-only on Windows or generate private key files on a POSIX host with verified 0600 permissions.'
+    );
+  }
+
+  const relDir = path.dirname(params.relPath);
+  const parentDir = ensureSafeDirectoryChain(
+    params.rootDir,
+    params.canonicalRootDir,
+    relDir === '.' ? '' : relDir,
+    params.isPrivateKey,
+    platform
+  );
+  const fileName = path.basename(params.relPath);
+  const targetPath = path.join(parentDir, fileName);
+  assertContainedInsideRoot(params.canonicalRootDir, fs.realpathSync.native(parentDir), platform);
+
+  const noFollowFlag = typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0;
+  const exclusiveFlags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | noFollowFlag;
+
+  const inspectExistingTarget = (): fs.Stats | null => {
+    try {
+      return fs.lstatSync(targetPath);
+    } catch (err) {
+      if (isErrnoCode(err, 'ENOENT')) return null;
+      throw new Error(`BOOTSTRAP_PATH_STAT_FAILED: Unable to inspect target "${fileName}"`);
+    }
+  };
+
+  const existing = inspectExistingTarget();
+  if (existing) {
+    if (existing.isSymbolicLink()) {
+      throw new Error(`BOOTSTRAP_SYMLINK_FORBIDDEN: Refusing to write through symlink "${targetPath}"`);
+    }
+    if (!existing.isFile()) {
+      throw new Error(`BOOTSTRAP_UNSAFE_PATH_TYPE: Existing target "${targetPath}" is not a regular file`);
+    }
+    if (existing.nlink > 1) {
+      throw new Error(`BOOTSTRAP_HARDLINK_FORBIDDEN: Refusing to write to hardlinked file "${targetPath}"`);
+    }
+    if (!params.overwrite) {
+      throw new Error(`BOOTSTRAP_FILE_EXISTS: Refusing to overwrite existing file without --overwrite: ${targetPath}`);
+    }
+  }
+
+  const writePath = params.overwrite
+    ? path.join(parentDir, `.${fileName}.tmp-${crypto.randomBytes(8).toString('hex')}`)
+    : targetPath;
+
+  let fd: number | null = null;
+  let createdWritePath = false;
+  try {
+    try {
+      fd = fs.openSync(writePath, exclusiveFlags, params.mode);
+      createdWritePath = true;
+    } catch (err) {
+      if (isErrnoCode(err, 'EEXIST')) {
+        throw new Error(`BOOTSTRAP_FILE_EXISTS: Atomic exclusive create refused existing path "${targetPath}"`);
+      }
+      if (isErrnoCode(err, 'ELOOP')) {
+        throw new Error(`BOOTSTRAP_SYMLINK_FORBIDDEN: OS refused symlink traversal at "${targetPath}"`);
+      }
+      throw err;
+    }
+
+    fs.writeSync(fd, params.content, undefined, 'utf8');
+    if (params.isPrivateKey) {
+      verifyRestrictiveFilePermissions({
+        fd,
+        filePath: targetPath,
+        expectedMode: params.mode,
+        platform,
+      });
+    } else if (platform !== 'win32') {
+      fs.fchmodSync(fd, params.mode);
+    }
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
+
+    if (params.overwrite) {
+      const recheck = inspectExistingTarget();
+      if (recheck) {
+        if (recheck.isSymbolicLink()) {
+          throw new Error(`BOOTSTRAP_SYMLINK_FORBIDDEN: Symlink appeared before replace at "${targetPath}"`);
+        }
+        if (!recheck.isFile()) {
+          throw new Error(`BOOTSTRAP_UNSAFE_PATH_TYPE: Non-file appeared before replace at "${targetPath}"`);
+        }
+        if (recheck.nlink > 1) {
+          throw new Error(`BOOTSTRAP_HARDLINK_FORBIDDEN: Hardlinked file appeared before replace at "${targetPath}"`);
+        }
+      }
+      fs.renameSync(writePath, targetPath);
+      createdWritePath = false;
+    }
+
+    const finalStat = fs.lstatSync(targetPath);
+    if (finalStat.isSymbolicLink() || !finalStat.isFile()) {
+      throw new Error(`BOOTSTRAP_UNSAFE_PATH_TYPE: Final written path is not a regular non-symlink file`);
+    }
+    assertContainedInsideRoot(params.canonicalRootDir, fs.realpathSync.native(targetPath), platform);
+    return targetPath;
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close error during cleanup
+      }
+    }
+    if (createdWritePath) {
+      try {
+        fs.unlinkSync(writePath);
+      } catch {
+        // best-effort cleanup of incomplete/unverified created file
+      }
+    }
+    throw err;
+  }
+}
+
 function parseHttpsOrigin(raw: string, label: string): URL {
   const trimmed = raw.trim();
   if (!trimmed || /[\u0000-\u001f\u007f\\]/.test(trimmed)) {
@@ -242,25 +615,6 @@ function generateEs256KeyPair(prefix: string): {
   return { kid, publicJwk, privateJwk };
 }
 
-function writeFileChecked(filePath: string, content: string, mode: number, overwrite: boolean): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  if (fs.existsSync(filePath)) {
-    const stat = fs.lstatSync(filePath);
-    if (stat.isSymbolicLink()) {
-      throw new Error(`Refusing to write through symlink: ${filePath}`);
-    }
-    if (!overwrite) {
-      throw new Error(`Refusing to overwrite existing file without --overwrite: ${filePath}`);
-    }
-  }
-  fs.writeFileSync(filePath, content, { encoding: 'utf8', mode });
-  try {
-    fs.chmodSync(filePath, mode);
-  } catch {
-    // Best-effort POSIX permission bit enforcement on platforms with limited chmod support
-  }
-}
-
 /**
  * Offline operator bootstrap generator for a single WebbiOS Core instance.
  *
@@ -391,45 +745,50 @@ export const bootstrapCommand = async (options: BootstrapOptions = {}): Promise<
     );
   }
 
-  const resolvedOutDir = path.resolve(baseCwd, options.outDir);
-  if (fs.existsSync(resolvedOutDir) && fs.lstatSync(resolvedOutDir).isSymbolicLink()) {
-    throw new Error('Refusing to write bootstrap output into a symlink directory');
-  }
+  const resolvedOutDir = assertNoSymlinkOrReparseInChain(path.resolve(baseCwd, options.outDir), {
+    mustBeDirIfExists: true,
+  });
   const overwrite = options.overwrite === true;
 
   const issuerKeys = generateEs256KeyPair('issuer');
   const receiptKeys = generateEs256KeyPair('receipt');
 
-  const files: Array<{ rel: string; content: string; mode: number }> = [
+  const files: Array<{ rel: string; content: string; mode: number; isPrivateKey: boolean }> = [
     {
       rel: path.join('overlay', 'webbios-config.json'),
       content: `${JSON.stringify(overlayConfig, null, 2)}\n`,
       mode: 0o644,
+      isPrivateKey: false,
     },
     {
       rel: path.join('overlay', '_headers'),
       content: pagesHeaders,
       mode: 0o644,
+      isPrivateKey: false,
     },
     {
       rel: path.join('public', 'delegation-issuer.jwks.json'),
       content: `${JSON.stringify({ keys: [issuerKeys.publicJwk] }, null, 2)}\n`,
       mode: 0o644,
+      isPrivateKey: false,
     },
     {
       rel: path.join('public', 'receipt-signer.jwks.json'),
       content: `${JSON.stringify({ keys: [receiptKeys.publicJwk] }, null, 2)}\n`,
       mode: 0o644,
+      isPrivateKey: false,
     },
     {
       rel: path.join('secrets', 'delegation-issuer.private.jwk.json'),
       content: `${JSON.stringify(issuerKeys.privateJwk, null, 2)}\n`,
       mode: 0o600,
+      isPrivateKey: true,
     },
     {
       rel: path.join('secrets', 'receipt-signer.private.jwk.json'),
       content: `${JSON.stringify(receiptKeys.privateJwk, null, 2)}\n`,
       mode: 0o600,
+      isPrivateKey: true,
     },
     {
       rel: 'bootstrap-manifest.json',
@@ -460,31 +819,84 @@ export const bootstrapCommand = async (options: BootstrapOptions = {}): Promise<
         2
       )}\n`,
       mode: 0o644,
+      isPrivateKey: false,
     },
   ];
 
-  // Validate non-overwrite preconditions upfront before creating any file
-  if (!overwrite) {
-    for (const file of files) {
-      const target = path.join(resolvedOutDir, file.rel);
-      if (fs.existsSync(target)) {
-        throw new Error(`Refusing to overwrite existing file without --overwrite: ${target}`);
+  // Validate full ancestor/child/dangling symlink containment, hardlink, and non-overwrite preconditions upfront
+  preflightBootstrapOutputTree(
+    resolvedOutDir,
+    files.map((f) => f.rel),
+    overwrite
+  );
+
+  // Fail closed BEFORE writing any file if private key permissions/ACLs cannot be verified on this platform
+  if (process.platform === 'win32') {
+    throw new Error(
+      'BOOTSTRAP_WINDOWS_ACL_UNVERIFIABLE: Pure Node.js fs cannot enforce or verify restrictive NTFS ACLs for private keys on Windows; use --plan-only on Windows or generate private key files on a POSIX host with verified 0600 permissions.'
+    );
+  }
+
+  // Safely create output directory component-by-component and pin canonical root realpath
+  const parsedOut = path.parse(resolvedOutDir);
+  let curOut = parsedOut.root;
+  for (const seg of resolvedOutDir.slice(parsedOut.root.length).split(/[\\/]+/).filter(Boolean)) {
+    curOut = path.join(curOut, seg);
+    let st: fs.Stats | null = null;
+    try {
+      st = fs.lstatSync(curOut);
+    } catch (err) {
+      if (!isErrnoCode(err, 'ENOENT')) {
+        throw new Error(`BOOTSTRAP_PATH_STAT_FAILED: Unable to inspect "${curOut}"`);
       }
     }
+    if (!st) {
+      fs.mkdirSync(curOut, { mode: 0o755 });
+      st = fs.lstatSync(curOut);
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(`BOOTSTRAP_SYMLINK_FORBIDDEN: Unsafe output directory component "${curOut}"`);
+    }
+  }
+  const canonicalOutDir = fs.realpathSync.native(resolvedOutDir);
+  if (normalizePathForCompare(canonicalOutDir) !== normalizePathForCompare(resolvedOutDir)) {
+    throw new Error('BOOTSTRAP_REPARSE_FORBIDDEN: Output directory canonical realpath mismatch');
   }
 
   const filesWritten: string[] = [];
-  for (const file of files) {
-    const target = path.join(resolvedOutDir, file.rel);
-    writeFileChecked(target, file.content, file.mode, overwrite);
-    filesWritten.push(file.rel.replace(/\\/g, '/'));
+  const createdFullPaths: string[] = [];
+  try {
+    for (const file of files) {
+      const writtenFull = writeFileExclusivelyVerified({
+        rootDir: resolvedOutDir,
+        canonicalRootDir: canonicalOutDir,
+        relPath: file.rel,
+        content: file.content,
+        mode: file.mode,
+        isPrivateKey: file.isPrivateKey,
+        overwrite,
+      });
+      createdFullPaths.push(writtenFull);
+      filesWritten.push(file.rel.replace(/\\/g, '/'));
+    }
+  } catch (err) {
+    if (!overwrite) {
+      for (const createdPath of createdFullPaths) {
+        try {
+          fs.unlinkSync(createdPath);
+        } catch {
+          // best-effort rollback of newly created files on partial write error
+        }
+      }
+    }
+    throw err;
   }
 
   console.log(chalk.cyan('=== WebbiOS Offline Bootstrap Artifacts Generated ==='));
   console.log(chalk.green(`Instance: ${instanceId} | domainMode=${domainMode} | files=${filesWritten.length}`));
   console.log(chalk.gray(`Overlay SHA-256: ${overlayDigest}`));
   console.log(chalk.gray(`Public key IDs: issuer=${issuerKeys.kid}, receipt=${receiptKeys.kid}`));
-  console.log(chalk.yellow('Private JWKs were saved with mode 0600 under secrets/ and were NOT printed to stdout.'));
+  console.log(chalk.yellow('Private JWKs were saved with verified mode 0600 under secrets/ (mode 0700) and were NOT printed to stdout.'));
 
   return {
     ok: true,

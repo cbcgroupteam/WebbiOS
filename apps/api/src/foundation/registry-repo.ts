@@ -1958,6 +1958,319 @@ export function verifyExactSignedMigrationsAttestation(
   return { ok: true, verifiedMigrations };
 }
 
+export interface DeclaredAppResource {
+  logicalName: string;
+  resourceType: 'd1' | 'r2' | 'kv';
+  required: boolean;
+}
+
+/**
+ * Extract the exact declared resource set from a publisher-verified AppManifestV2.
+ * - Supports stateless apps (`resources.d1 == null`, `r2: []`, `kv: []`) returning an empty map.
+ * - Rejects malformed resource declarations, duplicate logical names, or migrations without a declared D1.
+ */
+export function extractDeclaredAppResources(
+  manifest: ValidatedAppManifestV2
+):
+  | { ok: true; declared: Map<string, DeclaredAppResource> }
+  | { ok: false; code: string; error: string } {
+  const resources = manifest.resources as Record<string, unknown> | undefined;
+  if (!resources || typeof resources !== 'object' || Array.isArray(resources)) {
+    return {
+      ok: false,
+      code: 'INVALID_MANIFEST_RESOURCES',
+      error: 'Verified manifest is missing a valid resources declaration object.',
+    };
+  }
+
+  const declared = new Map<string, DeclaredAppResource>();
+  const addDeclared = (
+    resourceType: 'd1' | 'r2' | 'kv',
+    rawLogicalName: unknown,
+    required: boolean
+  ): { ok: true } | { ok: false; code: string; error: string } => {
+    const logicalName = typeof rawLogicalName === 'string' ? rawLogicalName.trim() : '';
+    if (!SAFE_ID_RE.test(logicalName)) {
+      return {
+        ok: false,
+        code: 'INVALID_MANIFEST_RESOURCES',
+        error: `Verified manifest declares an invalid ${resourceType} logicalName.`,
+      };
+    }
+    const key = `${resourceType}:${logicalName}`;
+    if (declared.has(key)) {
+      return {
+        ok: false,
+        code: 'DUPLICATE_MANIFEST_RESOURCE',
+        error: `Verified manifest declares duplicate resource "${key}".`,
+      };
+    }
+    declared.set(key, { logicalName, resourceType, required });
+    return { ok: true };
+  };
+
+  if (resources.d1 !== undefined && resources.d1 !== null) {
+    if (typeof resources.d1 !== 'object' || Array.isArray(resources.d1)) {
+      return {
+        ok: false,
+        code: 'INVALID_MANIFEST_RESOURCES',
+        error: 'Verified manifest resources.d1 must be null or a single { logicalName, required } object.',
+      };
+    }
+    const d1Rec = resources.d1 as Record<string, unknown>;
+    const added = addDeclared('d1', d1Rec.logicalName, Boolean(d1Rec.required === true));
+    if (!added.ok) {
+      const err = added as { ok: false; code: string; error: string };
+      return { ok: false, code: err.code, error: err.error };
+    }
+  }
+
+  if (resources.r2 !== undefined) {
+    if (!Array.isArray(resources.r2) || resources.r2.length > 16) {
+      return {
+        ok: false,
+        code: 'INVALID_MANIFEST_RESOURCES',
+        error: 'Verified manifest resources.r2 must be a bounded array.',
+      };
+    }
+    for (const entry of resources.r2) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        return { ok: false, code: 'INVALID_MANIFEST_RESOURCES', error: 'Malformed resources.r2 entry in manifest.' };
+      }
+      const added = addDeclared('r2', (entry as Record<string, unknown>).logicalName, false);
+      if (!added.ok) {
+        const err = added as { ok: false; code: string; error: string };
+        return { ok: false, code: err.code, error: err.error };
+      }
+    }
+  }
+
+  if (resources.kv !== undefined) {
+    if (!Array.isArray(resources.kv) || resources.kv.length > 16) {
+      return {
+        ok: false,
+        code: 'INVALID_MANIFEST_RESOURCES',
+        error: 'Verified manifest resources.kv must be a bounded array.',
+      };
+    }
+    for (const entry of resources.kv) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        return { ok: false, code: 'INVALID_MANIFEST_RESOURCES', error: 'Malformed resources.kv entry in manifest.' };
+      }
+      const added = addDeclared('kv', (entry as Record<string, unknown>).logicalName, false);
+      if (!added.ok) {
+        const err = added as { ok: false; code: string; error: string };
+        return { ok: false, code: err.code, error: err.error };
+      }
+    }
+  }
+
+  const orderedMigrations = Array.isArray(manifest.migrations?.ordered) ? manifest.migrations.ordered : [];
+  const hasDeclaredD1 = Array.from(declared.values()).some((r) => r.resourceType === 'd1');
+  if (orderedMigrations.length > 0 && !hasDeclaredD1) {
+    return {
+      ok: false,
+      code: 'MIGRATIONS_REQUIRE_DECLARED_D1',
+      error: 'Manifest declares ordered D1 migrations without declaring resources.d1.',
+    };
+  }
+
+  return { ok: true, declared };
+}
+
+/**
+ * Validate a resourceRef / provisionedResources list strictly against the publisher-verified
+ * manifest declared resource set — INCLUDING when the declared set is EMPTY (stateless app).
+ * Rejects malformed entries, undeclared resources, duplicate logical keys, and duplicate physicalRefs.
+ */
+export function validateAppResourceRefsAgainstManifest(params: {
+  manifest: ValidatedAppManifestV2;
+  resourceRefs: ReadonlyArray<{ logicalName: string; resourceType: 'd1' | 'r2' | 'kv'; physicalRef: string }>;
+  sourceLabel: 'plan' | 'receipt';
+}):
+  | {
+      ok: true;
+      declared: Map<string, DeclaredAppResource>;
+      normalized: Array<{ logicalName: string; resourceType: 'd1' | 'r2' | 'kv'; physicalRef: string }>;
+    }
+  | { ok: false; code: string; error: string } {
+  const declRes = extractDeclaredAppResources(params.manifest);
+  if (!declRes.ok) {
+    const err = declRes as { ok: false; code: string; error: string };
+    return { ok: false, code: err.code, error: err.error };
+  }
+  const { declared } = declRes;
+
+  if (!Array.isArray(params.resourceRefs) || params.resourceRefs.length > 16) {
+    return {
+      ok: false,
+      code: params.sourceLabel === 'receipt' ? 'INVALID_RECEIPT_RESOURCES' : 'INVALID_RESOURCE_REFS',
+      error: `${params.sourceLabel} resources must be an array of at most 16 items.`,
+    };
+  }
+
+  const seenLogical = new Set<string>();
+  const seenPhysical = new Set<string>();
+  const normalized: Array<{ logicalName: string; resourceType: 'd1' | 'r2' | 'kv'; physicalRef: string }> = [];
+
+  for (const item of params.resourceRefs) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      return {
+        ok: false,
+        code: params.sourceLabel === 'receipt' ? 'INVALID_RECEIPT_RESOURCES' : 'INVALID_RESOURCE_REFS',
+        error: `${params.sourceLabel} contains malformed resource entry.`,
+      };
+    }
+    const logicalName = typeof item.logicalName === 'string' ? item.logicalName.trim() : '';
+    const physicalRef = typeof item.physicalRef === 'string' ? item.physicalRef.trim() : '';
+    const resourceType = item.resourceType;
+    if (
+      !SAFE_ID_RE.test(logicalName) ||
+      !SAFE_ID_RE.test(physicalRef) ||
+      (resourceType !== 'd1' && resourceType !== 'r2' && resourceType !== 'kv')
+    ) {
+      return {
+        ok: false,
+        code: params.sourceLabel === 'receipt' ? 'INVALID_RECEIPT_RESOURCES' : 'INVALID_RESOURCE_REFS',
+        error: `${params.sourceLabel} resource entry requires valid logicalName, resourceType (d1|r2|kv), and physicalRef.`,
+      };
+    }
+
+    const logicalKey = `${resourceType}:${logicalName}`;
+    if (!declared.has(logicalKey)) {
+      return {
+        ok: false,
+        code:
+          declared.size === 0
+            ? params.sourceLabel === 'receipt'
+              ? 'STATELESS_RECEIPT_RESOURCE_FORBIDDEN'
+              : 'STATELESS_APP_RESOURCE_FORBIDDEN'
+            : params.sourceLabel === 'receipt'
+              ? 'UNDECLARED_RECEIPT_RESOURCE'
+              : 'UNDECLARED_RESOURCE_REF',
+        error:
+          declared.size === 0
+            ? `Stateless app manifest declares no resources; ${params.sourceLabel} resource "${logicalKey}" is forbidden.`
+            : `${params.sourceLabel} resource "${logicalKey}" is not declared in publisher-verified app manifest.`,
+      };
+    }
+    if (seenLogical.has(logicalKey)) {
+      return {
+        ok: false,
+        code: 'DUPLICATE_RESOURCE_LOGICAL_REF',
+        error: `Duplicate ${params.sourceLabel} resource entry for "${logicalKey}".`,
+      };
+    }
+    const physicalKey = `${resourceType}:${physicalRef}`;
+    if (seenPhysical.has(physicalKey)) {
+      return {
+        ok: false,
+        code: 'DUPLICATE_RESOURCE_PHYSICAL_REF',
+        error: `Duplicate ${params.sourceLabel} physicalRef "${physicalRef}" for resourceType "${resourceType}".`,
+      };
+    }
+
+    seenLogical.add(logicalKey);
+    seenPhysical.add(physicalKey);
+    normalized.push({ logicalName, resourceType, physicalRef });
+  }
+
+  return { ok: true, declared, normalized };
+}
+
+/**
+ * Check `wb_local_resources` for cross-owner physical resource conflicts (including retained ownership),
+ * same-owner physicalRef remapping conflicts, purged resources, and same-owner duplicate physicalRefs
+ * without requiring schema migrations.
+ */
+export async function checkLocalResourceOwnershipConflicts(
+  db: D1Database,
+  params: {
+    targetSlug: string;
+    resourceRefs: ReadonlyArray<{ logicalName: string; resourceType: 'd1' | 'r2' | 'kv'; physicalRef: string }>;
+  }
+): Promise<{ ok: true } | { ok: false; code: string; error: string }> {
+  if (params.resourceRefs.length === 0) {
+    return { ok: true };
+  }
+
+  for (const ref of params.resourceRefs) {
+    const crossOwner = (await db
+      .prepare(
+        `SELECT slug, logical_name, status
+         FROM wb_local_resources
+         WHERE resource_type = ?1
+           AND physical_ref = ?2
+           AND slug != ?3
+           AND status != 'purged'
+         LIMIT 1`
+      )
+      .bind(ref.resourceType, ref.physicalRef, params.targetSlug)
+      .first()) as { slug: string; logical_name: string; status: string } | null;
+
+    if (crossOwner) {
+      return {
+        ok: false,
+        code: 'CROSS_OWNER_RESOURCE_CONFLICT',
+        error: `Physical ${ref.resourceType} resource "${ref.physicalRef}" is already owned (${crossOwner.status}) by app "${crossOwner.slug}".`,
+      };
+    }
+
+    const sameLogical = (await db
+      .prepare(
+        `SELECT physical_ref, status
+         FROM wb_local_resources
+         WHERE slug = ?1
+           AND logical_name = ?2
+           AND resource_type = ?3
+         LIMIT 1`
+      )
+      .bind(params.targetSlug, ref.logicalName, ref.resourceType)
+      .first()) as { physical_ref: string; status: string } | null;
+
+    if (sameLogical) {
+      if (sameLogical.status === 'purged') {
+        return {
+          ok: false,
+          code: 'RETAINED_RESOURCE_PURGED',
+          error: `Resource "${ref.resourceType}:${ref.logicalName}" for "${params.targetSlug}" was previously purged.`,
+        };
+      }
+      if (sameLogical.physical_ref !== ref.physicalRef) {
+        return {
+          ok: false,
+          code: 'OWNED_RESOURCE_PHYSICAL_MISMATCH',
+          error: `Resource "${ref.resourceType}:${ref.logicalName}" for "${params.targetSlug}" is bound to physicalRef "${sameLogical.physical_ref}" (${sameLogical.status}); refusing remapping to "${ref.physicalRef}".`,
+        };
+      }
+    }
+
+    const sameOwnerDupPhysical = (await db
+      .prepare(
+        `SELECT logical_name, status
+         FROM wb_local_resources
+         WHERE slug = ?1
+           AND resource_type = ?2
+           AND physical_ref = ?3
+           AND logical_name != ?4
+           AND status != 'purged'
+         LIMIT 1`
+      )
+      .bind(params.targetSlug, ref.resourceType, ref.physicalRef, ref.logicalName)
+      .first()) as { logical_name: string; status: string } | null;
+
+    if (sameOwnerDupPhysical) {
+      return {
+        ok: false,
+        code: 'DUPLICATE_OWNER_PHYSICAL_RESOURCE',
+        error: `Physical ${ref.resourceType} resource "${ref.physicalRef}" is already bound to logical resource "${sameOwnerDupPhysical.logical_name}" of "${params.targetSlug}".`,
+      };
+    }
+  }
+
+  return { ok: true };
+}
+
 /**
  * Deterministic canonical JSON serialization with lexicographically sorted object keys.
  * Fails closed on circular references, BigInt, functions, or non-finite numbers.
@@ -2788,18 +3101,39 @@ export async function upsertLocalResource(
     return { ok: false, error: 'Invalid resourceType' };
   }
   const nowIso = params.nowIso ?? new Date().toISOString();
-  await db
+  const res = await db
     .prepare(
       `INSERT INTO wb_local_resources (id, slug, logical_name, resource_type, physical_ref, retention_policy, status, created_at, updated_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, 'retain', 'active', ?6, ?6)
+       SELECT ?1, ?2, ?3, ?4, ?5, 'retain', 'active', ?6, ?6
+       WHERE NOT EXISTS (
+         SELECT 1 FROM wb_local_resources r_other
+         WHERE r_other.resource_type = ?4
+           AND r_other.physical_ref = ?5
+           AND r_other.slug != ?2
+           AND r_other.status != 'purged'
+       )
+       AND NOT EXISTS (
+         SELECT 1 FROM wb_local_resources r_dup
+         WHERE r_dup.slug = ?2
+           AND r_dup.resource_type = ?4
+           AND r_dup.physical_ref = ?5
+           AND r_dup.logical_name != ?3
+           AND r_dup.status != 'purged'
+       )
        ON CONFLICT(slug, logical_name, resource_type) DO UPDATE
-       SET physical_ref = excluded.physical_ref,
-           status = 'active',
+       SET status = 'active',
            updated_at = excluded.updated_at
-       WHERE wb_local_resources.status != 'purged'`
+       WHERE wb_local_resources.status != 'purged'
+         AND wb_local_resources.physical_ref = excluded.physical_ref`
     )
     .bind(params.id, params.slug, params.logicalName, params.resourceType, params.physicalRef, nowIso)
     .run();
+  if (Number(res.meta?.changes ?? 0) !== 1) {
+    return {
+      ok: false,
+      error: 'Resource ownership conflict, purged resource, or physicalRef mismatch blocked upsert',
+    };
+  }
   return { ok: true };
 }
 
@@ -3410,6 +3744,48 @@ export async function claimOperationPlan(
         code: 'INCOMPATIBLE_CORE_VERSION',
         error: `App requires Core "${manifest.compatibility.core}", live observed Core is "${liveCoreVersion}".`,
       };
+    }
+
+    // Validate plan.resourceRefs against publisher-verified manifest (incl. empty stateless set)
+    // and enforce cross-owner/same-owner physical resource ownership + atomic SQL CAS under active operation lock
+    const planResValidation = validateAppResourceRefsAgainstManifest({
+      manifest,
+      resourceRefs: plan.resourceRefs ?? [],
+      sourceLabel: 'plan',
+    });
+    if (!planResValidation.ok) {
+      const err = planResValidation as { ok: false; code: string; error: string };
+      return { ok: false, status: 409, code: err.code, error: err.error };
+    }
+    const planOwnershipCheck = await checkLocalResourceOwnershipConflicts(db, {
+      targetSlug: plan.targetSlug,
+      resourceRefs: planResValidation.normalized,
+    });
+    if (!planOwnershipCheck.ok) {
+      const err = planOwnershipCheck as { ok: false; code: string; error: string };
+      return { ok: false, status: 409, code: err.code, error: err.error };
+    }
+    for (const ref of planResValidation.normalized) {
+      const rtOther = nextBind(ref.resourceType);
+      const prOther = nextBind(ref.physicalRef);
+      const slOther = nextBind(plan.targetSlug);
+      extraClauses.push(
+        `AND NOT EXISTS (SELECT 1 FROM wb_local_resources ro WHERE ro.resource_type = ${rtOther} AND ro.physical_ref = ${prOther} AND ro.slug != ${slOther} AND ro.status != 'purged')`
+      );
+      const slSame = nextBind(plan.targetSlug);
+      const lnSame = nextBind(ref.logicalName);
+      const rtSame = nextBind(ref.resourceType);
+      const prSame = nextBind(ref.physicalRef);
+      extraClauses.push(
+        `AND NOT EXISTS (SELECT 1 FROM wb_local_resources rs WHERE rs.slug = ${slSame} AND rs.logical_name = ${lnSame} AND rs.resource_type = ${rtSame} AND (rs.status = 'purged' OR rs.physical_ref != ${prSame}))`
+      );
+      const slDup = nextBind(plan.targetSlug);
+      const rtDup = nextBind(ref.resourceType);
+      const prDup = nextBind(ref.physicalRef);
+      const lnDup = nextBind(ref.logicalName);
+      extraClauses.push(
+        `AND NOT EXISTS (SELECT 1 FROM wb_local_resources rd WHERE rd.slug = ${slDup} AND rd.resource_type = ${rtDup} AND rd.physical_ref = ${prDup} AND rd.logical_name != ${lnDup} AND rd.status != 'purged')`
+      );
     }
 
     const liveApp = (await db
@@ -5692,53 +6068,71 @@ export async function commitOperationReceipt(
         }
       }
 
-      // LC-AUD-04: Validate & merge signed provisionedResources + appliedMigrations + appClientPublicKey + manifest permissions/menus
+      // Validate plan.resourceRefs + receipt.provisionedResources strictly against publisher-verified
+      // manifest.resources (including when declaredResources is empty for stateless apps),
+      // rejecting duplicates, conflicts, and cross-owner/retained ownership collisions before & inside the atomic batch.
       const parsedManifestForSync = verifiedManifestForSync;
-
-      // Build allowed declared resource set from manifest (prevent executor injecting undeclared resources)
-      const declaredResources = new Set<string>();
-      if (parsedManifestForSync?.resources) {
-        if (parsedManifestForSync.resources.d1?.logicalName) {
-          declaredResources.add(`d1:${parsedManifestForSync.resources.d1.logicalName}`);
-        }
-        for (const r of parsedManifestForSync.resources.r2 || []) declaredResources.add(`r2:${r.logicalName}`);
-        for (const k of parsedManifestForSync.resources.kv || []) declaredResources.add(`kv:${k.logicalName}`);
+      const planResourcesCheck = validateAppResourceRefsAgainstManifest({
+        manifest: parsedManifestForSync,
+        resourceRefs: plan.resourceRefs ?? [],
+        sourceLabel: 'plan',
+      });
+      if (!planResourcesCheck.ok) {
+        const err = planResourcesCheck as { ok: false; code: string; error: string };
+        return await commitRecoveryAtomically(err.code, err.error);
       }
 
       const mergedResources = new Map<string, { logicalName: string; resourceType: 'd1' | 'r2' | 'kv'; physicalRef: string }>();
-      for (const resRef of plan.resourceRefs) {
-        mergedResources.set(`${resRef.resourceType}:${resRef.logicalName}`, resRef);
+      const mergedPhysicalKeys = new Map<string, string>();
+      for (const resRef of planResourcesCheck.normalized) {
+        const logicalKey = `${resRef.resourceType}:${resRef.logicalName}`;
+        mergedResources.set(logicalKey, resRef);
+        mergedPhysicalKeys.set(`${resRef.resourceType}:${resRef.physicalRef}`, logicalKey);
       }
+
       if (receipt.provisionedResources !== undefined && receipt.provisionedResources !== null) {
-        if (!Array.isArray(receipt.provisionedResources) || receipt.provisionedResources.length > 16) {
-          return await commitRecoveryAtomically('INVALID_RECEIPT_RESOURCES', 'Receipt provisionedResources exceeds bounds or is invalid.');
+        const receiptResourcesCheck = validateAppResourceRefsAgainstManifest({
+          manifest: parsedManifestForSync,
+          resourceRefs: receipt.provisionedResources,
+          sourceLabel: 'receipt',
+        });
+        if (!receiptResourcesCheck.ok) {
+          const err = receiptResourcesCheck as { ok: false; code: string; error: string };
+          return await commitRecoveryAtomically(err.code, err.error);
         }
-        for (const pr of receipt.provisionedResources) {
-          if (
-            !pr ||
-            typeof pr !== 'object' ||
-            typeof pr.logicalName !== 'string' ||
-            typeof pr.physicalRef !== 'string' ||
-            !SAFE_ID_RE.test(pr.logicalName.trim()) ||
-            !SAFE_ID_RE.test(pr.physicalRef.trim()) ||
-            (pr.resourceType !== 'd1' && pr.resourceType !== 'r2' && pr.resourceType !== 'kv')
-          ) {
-            return await commitRecoveryAtomically('INVALID_RECEIPT_RESOURCES', 'Receipt provisionedResources contains malformed entry.');
-          }
-          const key = `${pr.resourceType}:${pr.logicalName.trim()}`;
-          if (declaredResources.size > 0 && !declaredResources.has(key)) {
-            return await commitRecoveryAtomically('UNDECLARED_RECEIPT_RESOURCE', `Receipt resource "${key}" is not declared in approved manifest.`);
-          }
+        if (planResourcesCheck.normalized.length > 0 && receiptResourcesCheck.normalized.length === 0) {
+          return await commitRecoveryAtomically(
+            'RESOURCE_REF_CONFLICT',
+            'Receipt explicitly provided an empty provisionedResources array conflicting with planned resourceRefs.'
+          );
+        }
+        for (const pr of receiptResourcesCheck.normalized) {
+          const key = `${pr.resourceType}:${pr.logicalName}`;
           const prev = mergedResources.get(key);
-          if (prev && prev.physicalRef !== pr.physicalRef.trim()) {
+          if (prev && prev.physicalRef !== pr.physicalRef) {
             return await commitRecoveryAtomically('RESOURCE_REF_CONFLICT', `Receipt physicalRef for "${key}" conflicts with planned resourceRef.`);
           }
-          mergedResources.set(key, {
-            logicalName: pr.logicalName.trim(),
-            resourceType: pr.resourceType,
-            physicalRef: pr.physicalRef.trim(),
-          });
+          const physKey = `${pr.resourceType}:${pr.physicalRef}`;
+          const existingOwnerKey = mergedPhysicalKeys.get(physKey);
+          if (existingOwnerKey && existingOwnerKey !== key) {
+            return await commitRecoveryAtomically(
+              'DUPLICATE_RESOURCE_PHYSICAL_REF',
+              `Receipt physicalRef "${pr.physicalRef}" conflicts with another logical resource "${existingOwnerKey}".`
+            );
+          }
+          mergedResources.set(key, pr);
+          mergedPhysicalKeys.set(physKey, key);
         }
+      }
+
+      const mergedResourcesList = Array.from(mergedResources.values());
+      const receiptOwnershipCheck = await checkLocalResourceOwnershipConflicts(db, {
+        targetSlug: plan.targetSlug,
+        resourceRefs: mergedResourcesList,
+      });
+      if (!receiptOwnershipCheck.ok) {
+        const err = receiptOwnershipCheck as { ok: false; code: string; error: string };
+        return await commitRecoveryAtomically(err.code, err.error);
       }
 
       // Validate exact unique signed migration ID/digest set against Layer 2A descriptor.migrationsDigests
@@ -5768,18 +6162,34 @@ export async function commitOperationReceipt(
         verifiedClientKey = { kid: ck.kid.trim(), publicJwk: ck.publicJwk };
       }
 
-      for (const resRef of mergedResources.values()) {
+      for (const resRef of mergedResourcesList) {
         stmts.push(
           db
             .prepare(
               `INSERT INTO wb_local_resources (id, slug, logical_name, resource_type, physical_ref, retention_policy, status, created_at, updated_at)
                SELECT ?, ?, ?, ?, ?, 'retain', 'active', ?, ?
                WHERE ${winnerGuardSql}
+                 AND NOT EXISTS (
+                   SELECT 1 FROM wb_local_resources r_other
+                   WHERE r_other.resource_type = ?
+                     AND r_other.physical_ref = ?
+                     AND r_other.slug != ?
+                     AND r_other.status != 'purged'
+                 )
+                 AND NOT EXISTS (
+                   SELECT 1 FROM wb_local_resources r_dup
+                   WHERE r_dup.slug = ?
+                     AND r_dup.resource_type = ?
+                     AND r_dup.physical_ref = ?
+                     AND r_dup.logical_name != ?
+                     AND r_dup.status != 'purged'
+                 )
                ON CONFLICT(slug, logical_name, resource_type) DO UPDATE
-               SET physical_ref = excluded.physical_ref,
-                   status = 'active',
+               SET status = 'active',
                    updated_at = excluded.updated_at
-               WHERE wb_local_resources.status != 'purged' AND ${winnerGuardSql}`
+               WHERE wb_local_resources.status != 'purged'
+                 AND wb_local_resources.physical_ref = excluded.physical_ref
+                 AND ${winnerGuardSql}`
             )
             .bind(
               `${plan.targetSlug}:${resRef.resourceType}:${resRef.logicalName}`,
@@ -5790,6 +6200,13 @@ export async function commitOperationReceipt(
               commitIso,
               commitIso,
               ...winnerGuardArgs,
+              resRef.resourceType,
+              resRef.physicalRef,
+              plan.targetSlug,
+              plan.targetSlug,
+              resRef.resourceType,
+              resRef.physicalRef,
+              resRef.logicalName,
               ...winnerGuardArgs
             )
         );
@@ -5905,6 +6322,31 @@ export async function commitOperationReceipt(
         }
       }
 
+      const resourceCasClauses: string[] = [];
+      const resourceCasArgs: unknown[] = [];
+      for (const resRef of mergedResourcesList) {
+        resourceCasClauses.push(
+          `AND EXISTS (
+             SELECT 1 FROM wb_local_resources r
+             WHERE r.slug = ? AND r.logical_name = ? AND r.resource_type = ? AND r.physical_ref = ? AND r.status = 'active'
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM wb_local_resources ro
+             WHERE ro.resource_type = ? AND ro.physical_ref = ? AND ro.slug != ? AND ro.status != 'purged'
+           )`
+        );
+        resourceCasArgs.push(
+          plan.targetSlug,
+          resRef.logicalName,
+          resRef.resourceType,
+          resRef.physicalRef,
+          resRef.resourceType,
+          resRef.physicalRef,
+          plan.targetSlug
+        );
+      }
+      const resourceCasSql = resourceCasClauses.length > 0 ? `\n               ${resourceCasClauses.join('\n               ')}` : '';
+
       stmts.push(
         db
           .prepare(
@@ -5926,7 +6368,7 @@ export async function commitOperationReceipt(
                    AND h.release_digest = ?
                    AND h.status = 'provisioned'
                    AND h.revoked_at IS NULL
-               )
+               )${resourceCasSql}
                AND ${winnerGuardSql}`
           )
           .bind(
@@ -5940,6 +6382,7 @@ export async function commitOperationReceipt(
             targetEpoch,
             params.expectedInstanceId,
             plan.targetDigest,
+            ...resourceCasArgs,
             ...winnerGuardArgs
           )
       );
@@ -5957,7 +6400,7 @@ export async function commitOperationReceipt(
            AND EXISTS (
              SELECT 1 FROM wb_provisioned_hosts h
              WHERE h.slug = ? AND h.instance_id = ? AND h.release_digest = ? AND h.status = 'provisioned'
-           )`,
+           )${resourceCasSql}`,
           [
             plan.targetSlug,
             plan.targetVersion,
@@ -5966,6 +6409,7 @@ export async function commitOperationReceipt(
             plan.targetSlug,
             params.expectedInstanceId,
             plan.targetDigest,
+            ...resourceCasArgs,
           ]
         )
       );

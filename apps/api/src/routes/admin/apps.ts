@@ -19,6 +19,7 @@ import {
   approveOperationPlan,
   canonicalJsonSerialize,
   captureDependencySnapshot,
+  checkLocalResourceOwnershipConflicts,
   checkRequiredDependencies,
   createOperationPlan,
   disableLocalInstallationGuarded,
@@ -33,6 +34,7 @@ import {
   resolveNormalizedHttpsBaseUrl,
   sanitizeOperationForAdmin,
   uninstallLocalInstallationGuarded,
+  validateAppResourceRefsAgainstManifest,
   validateRetainedResourcesForReinstall,
   verifySignedAppManifestSource,
 } from '../../foundation/registry-repo';
@@ -615,6 +617,17 @@ app.post(
       }
     }
 
+    // Validate resourceRefs against publisher-verified manifest declarations (incl. empty stateless set & duplicates)
+    const resourceDeclCheck = validateAppResourceRefsAgainstManifest({
+      manifest,
+      resourceRefs,
+      sourceLabel: 'plan',
+    });
+    if (!resourceDeclCheck.ok) {
+      const err = resourceDeclCheck as { ok: false; code: string; error: string };
+      return c.json({ success: false, error_code: err.code, error: err.error }, 400, SECURITY_HEADERS);
+    }
+
     let retainedResources: unknown[] = [];
     let expectedRetainedResourcesSnapshot: RetainedResourceSnapshotEntry[] | undefined;
     if (operationType === 'reinstall') {
@@ -636,7 +649,7 @@ app.post(
           SECURITY_HEADERS
         );
       }
-      const retainCheck = await validateRetainedResourcesForReinstall(c.env.DB, descriptor.slug, resourceRefs);
+      const retainCheck = await validateRetainedResourcesForReinstall(c.env.DB, descriptor.slug, resourceDeclCheck.normalized);
       if (!retainCheck.ok) {
         const err = retainCheck as { ok: false; code: string; error: string };
         return c.json({ success: false, error_code: err.code, error: err.error }, 409, SECURITY_HEADERS);
@@ -652,6 +665,16 @@ app.post(
         resourceType: r.resource_type,
         status: r.status,
       }));
+    }
+
+    // Enforce cross-owner (active + retained) & same-owner physical resource ownership exclusivity
+    const ownershipCheck = await checkLocalResourceOwnershipConflicts(c.env.DB, {
+      targetSlug: descriptor.slug,
+      resourceRefs: resourceDeclCheck.normalized,
+    });
+    if (!ownershipCheck.ok) {
+      const err = ownershipCheck as { ok: false; code: string; error: string };
+      return c.json({ success: false, error_code: err.code, error: err.error }, 409, SECURITY_HEADERS);
     }
 
     const expectedDependencySnapshot = await captureDependencySnapshot(c.env.DB, manifest.dependencies.required);
@@ -678,7 +701,7 @@ app.post(
       assetIntegrityJson: canonicalJsonSerialize(descriptor.assetIntegrityManifest),
       descriptorJwt: signedDescriptorJwt,
       targetOriginHost: normalizedOriginHost,
-      resourceRefs,
+      resourceRefs: resourceDeclCheck.normalized,
       coreApiVersion: observedCore.apiVersion,
       coreApiReleaseDigest: observedCore.apiReleaseDigest,
       coreDashboardVersion: observedCore.dashboardVersion,
