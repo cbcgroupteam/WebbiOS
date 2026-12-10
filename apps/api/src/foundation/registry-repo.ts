@@ -3690,6 +3690,8 @@ export async function authenticateExecutorRequest(params: {
   method?: string;
   pathname?: string;
   nowSec?: number;
+  requireEs256Assertion?: boolean;
+  requireExactMethodAndPath?: boolean;
 }): Promise<
   | { ok: true; authMode: 'es256_assertion' | 'bearer_hash'; principal: string; kid?: string }
   | { ok: false; status: 401 | 503; code: string; error: string }
@@ -3705,7 +3707,16 @@ export async function authenticateExecutorRequest(params: {
     }
   }
 
-  if (!jwks && hashSet.size === 0) {
+  if (params.requireEs256Assertion) {
+    if (!jwks) {
+      return {
+        ok: false,
+        status: 503,
+        code: 'EXECUTOR_JWKS_UNCONFIGURED',
+        error: 'ES256 executor assertions (EXECUTOR_AUTH_JWKS_JSON) are required for this endpoint.',
+      };
+    }
+  } else if (!jwks && hashSet.size === 0) {
     return {
       ok: false,
       status: 503,
@@ -3715,6 +3726,14 @@ export async function authenticateExecutorRequest(params: {
   }
 
   const assertionJwt = (params.assertionHeader || '').trim();
+  if (params.requireEs256Assertion && !assertionJwt) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'EXECUTOR_ASSERTION_REQUIRED',
+      error: 'X-WebbiOS-Executor-Assertion ES256 JWT is required (bearer/admin credentials are forbidden).',
+    };
+  }
   if (assertionJwt) {
     if (!jwks) {
       return { ok: false, status: 401, code: 'EXECUTOR_JWKS_NOT_ENABLED', error: 'ES256 executor assertions are not configured.' };
@@ -3763,11 +3782,40 @@ export async function authenticateExecutorRequest(params: {
     ) {
       return { ok: false, status: 401, code: 'INVALID_EXECUTOR_CLAIMS', error: 'Executor assertion claims or lifetime invalid' };
     }
-    if (params.method && typeof payload.htm === 'string' && payload.htm.toUpperCase() !== params.method.toUpperCase()) {
-      return { ok: false, status: 401, code: 'EXECUTOR_METHOD_MISMATCH', error: 'Executor assertion HTTP method mismatch' };
-    }
-    if (params.pathname && typeof payload.htu === 'string' && payload.htu !== params.pathname) {
-      return { ok: false, status: 401, code: 'EXECUTOR_PATH_MISMATCH', error: 'Executor assertion HTTP path mismatch' };
+    if (params.requireExactMethodAndPath) {
+      if (
+        !params.method ||
+        typeof payload.htm !== 'string' ||
+        payload.htm.trim().length === 0 ||
+        payload.htm.toUpperCase() !== params.method.toUpperCase()
+      ) {
+        return {
+          ok: false,
+          status: 401,
+          code: 'EXECUTOR_METHOD_MISMATCH',
+          error: 'Executor assertion requires exact matching htm HTTP method claim',
+        };
+      }
+      if (
+        !params.pathname ||
+        typeof payload.htu !== 'string' ||
+        payload.htu.trim().length === 0 ||
+        payload.htu !== params.pathname
+      ) {
+        return {
+          ok: false,
+          status: 401,
+          code: 'EXECUTOR_PATH_MISMATCH',
+          error: 'Executor assertion requires exact matching htu HTTP pathname claim',
+        };
+      }
+    } else {
+      if (params.method && typeof payload.htm === 'string' && payload.htm.toUpperCase() !== params.method.toUpperCase()) {
+        return { ok: false, status: 401, code: 'EXECUTOR_METHOD_MISMATCH', error: 'Executor assertion HTTP method mismatch' };
+      }
+      if (params.pathname && typeof payload.htu === 'string' && payload.htu !== params.pathname) {
+        return { ok: false, status: 401, code: 'EXECUTOR_PATH_MISMATCH', error: 'Executor assertion HTTP path mismatch' };
+      }
     }
     return { ok: true, authMode: 'es256_assertion', principal: payload.sub, kid: header.kid };
   }
@@ -4374,6 +4422,321 @@ export async function observeCoreUpdateCandidate(
         overlayDigest: observed.overlayDigest,
       },
       leaseExpiresAt,
+      observedAt: nowIso,
+    },
+  };
+}
+
+export type ExecutorOperationReceiptStatus =
+  | 'uncommitted'
+  | 'reserved_pending_finalize'
+  | 'committed_succeeded'
+  | 'committed_failed'
+  | 'committed_recovery_required'
+  | 'fenced_recovery_required'
+  | 'fenced_compensated'
+  | 'corrupt_receipt_state';
+
+export interface ExecutorOperationObservationResult {
+  readonly opId: string;
+  readonly instanceId: string;
+  readonly operationType: JournalOperationType;
+  readonly artifactType: 'core' | 'app';
+  readonly targetSlug: string;
+  readonly targetVersion: string;
+  readonly targetDigest: string;
+  readonly planHash: string;
+  readonly state: JournalOperationState;
+  readonly receiptStatus: ExecutorOperationReceiptStatus;
+  readonly claim: {
+    readonly claimId: string;
+    readonly claimedAt: string;
+    readonly leaseExpiresAt: string | null;
+    readonly leaseExpired: boolean;
+    readonly effectiveInstallationEpoch: number | null;
+  };
+  readonly fenced: boolean;
+  readonly interruptionFence: {
+    readonly fencedAt: string;
+    readonly hadReceiptReservation: boolean;
+  } | null;
+  readonly receiptReservation: {
+    readonly kid: string;
+    readonly receiptNonce: string;
+    readonly receiptSha256: string;
+    readonly reservedAt: string;
+  } | null;
+  readonly receipt: {
+    readonly kid: string;
+    readonly receiptNonce: string;
+    readonly outcome: OperationReceiptPayload['outcome'];
+    readonly sideEffectsStarted: boolean;
+    readonly readinessVerified: boolean;
+    readonly deploymentId: string | null;
+    readonly receivedAt: string;
+    readonly failureCode: string | null;
+  } | null;
+  readonly observedCore: {
+    readonly versionState: ObservedCoreRuntimeRecord['versionState'];
+    readonly coreReleaseVersion: string | null;
+    readonly apiVersion: string | null;
+    readonly apiReleaseDigest: string | null;
+    readonly dashboardVersion: string | null;
+    readonly dashboardReleaseDigest: string | null;
+    readonly overlayConfigVersion: number | null;
+    readonly overlayDigest: string | null;
+  } | null;
+  readonly observedApp: {
+    readonly slug: string;
+    readonly status: InstallationStatus;
+    readonly desiredVersion: string;
+    readonly desiredDigest: string;
+    readonly observedVersion: string | null;
+    readonly observedDigest: string | null;
+    readonly revocationEpoch: number;
+    readonly provisionedHostStatus: 'provisioned' | 'revoked' | null;
+    readonly provisionedOriginHost: string | null;
+    readonly provisionedReleaseDigest: string | null;
+  } | null;
+  readonly observedAt: string;
+}
+
+/**
+ * Strictly read-only, operation-bound journal & receipt status observation (`LC2-R9-02`).
+ *
+ * Security & Read-Only Invariants:
+ * - Performs ZERO D1 mutations and ZERO lease renewals.
+ * - Allows observing active, expired-lease, reserved-pending-finalize, fenced, and terminal
+ *   operations for BOTH `core_update` and App lifecycle (`install`/`update`/`reinstall`) ops
+ *   bound strictly to `(expectedInstanceId, opId, claimId, planHash)`.
+ * - Distinguishes absent (`404`), corrupt (`503`), identity mismatch (`409`), uncommitted,
+ *   reserved-pending-finalize, fenced, and committed terminal receipt outcomes.
+ * - Never exposes raw signed JWTs, credentials, admin user IDs, private account IDs, or raw SQL errors.
+ */
+export async function observeExecutorOperationStatus(
+  db: D1Database,
+  params: {
+    opId: string;
+    expectedInstanceId: string;
+    claimId: string;
+    planHash: string;
+    coreEnv: Parameters<typeof getObservedCoreState>[1];
+    nowIso?: string;
+  }
+): Promise<
+  | { ok: true; observation: ExecutorOperationObservationResult }
+  | { ok: false; status: 400 | 404 | 409 | 503; code: string; error: string }
+> {
+  if (
+    !SAFE_ID_RE.test(params.opId) ||
+    !SAFE_ID_RE.test(params.claimId) ||
+    !SHA256_HEX_RE.test(params.planHash)
+  ) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'INVALID_OPERATION_OBSERVATION_QUERY',
+      error: 'Valid opId, claimId, and 64-hex planHash are required.',
+    };
+  }
+
+  let row: OperationJournalRow | null;
+  try {
+    row = (await db
+      .prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
+      .bind(params.opId)
+      .first()) as OperationJournalRow | null;
+  } catch {
+    return {
+      ok: false,
+      status: 503,
+      code: 'OPERATION_JOURNAL_READ_FAILED',
+      error: 'Unable to read operation journal state fail-closed.',
+    };
+  }
+
+  if (!row) {
+    return { ok: false, status: 404, code: 'OPERATION_NOT_FOUND', error: 'Operation not found' };
+  }
+
+  const envelope = parseOperationEnvelope(row.steps_json);
+  if (!envelope) {
+    return {
+      ok: false,
+      status: 503,
+      code: 'CORRUPT_OPERATION_STATE',
+      error: 'Operation journal payload is corrupt.',
+    };
+  }
+
+  if (envelope.plan.instanceId !== params.expectedInstanceId) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'OPERATION_INSTANCE_MISMATCH',
+      error: 'Operation belongs to a different instanceId.',
+    };
+  }
+  if (row.plan_hash !== params.planHash || envelope.plan.opId !== params.opId) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'OPERATION_PLAN_MISMATCH',
+      error: 'Operation planHash does not match the requested planHash.',
+    };
+  }
+
+  const boundClaimId = envelope.claim?.claimId ?? envelope.interruptionFence?.claimId ?? null;
+  if (!envelope.claim || !boundClaimId || boundClaimId !== params.claimId) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'OPERATION_CLAIM_MISMATCH',
+      error: 'Operation was not claimed by the supplied claimId.',
+    };
+  }
+
+  const nowIso = params.nowIso ?? new Date().toISOString();
+  const nowMs = Date.parse(nowIso);
+  const leaseExpiresAt = envelope.claim.leaseExpiresAt ?? null;
+  const leaseExpMs = leaseExpiresAt ? Date.parse(leaseExpiresAt) : Number.NaN;
+  const leaseExpired = !leaseExpiresAt || !Number.isFinite(leaseExpMs) || leaseExpMs <= nowMs;
+
+  const hasReservation = Boolean(envelope.receiptReservation);
+  const hasReceipt = Boolean(envelope.receipt);
+  const fenced = Boolean(envelope.interruptionFence) || row.state === 'compensated';
+
+  let receiptStatus: ExecutorOperationReceiptStatus;
+  if (row.state === 'compensated') {
+    receiptStatus = 'fenced_compensated';
+  } else if (row.state === 'succeeded' && hasReceipt && envelope.receipt!.outcome === 'succeeded') {
+    receiptStatus = 'committed_succeeded';
+  } else if (row.state === 'failed' && hasReceipt) {
+    receiptStatus = 'committed_failed';
+  } else if (row.state === 'recovery_required') {
+    receiptStatus = hasReceipt ? 'committed_recovery_required' : 'fenced_recovery_required';
+  } else if ((row.state === 'locked_executing' || row.state === 'verifying') && hasReservation && !hasReceipt) {
+    receiptStatus = 'reserved_pending_finalize';
+  } else if ((row.state === 'locked_executing' || row.state === 'verifying') && !hasReservation && !hasReceipt) {
+    receiptStatus = 'uncommitted';
+  } else {
+    receiptStatus = 'corrupt_receipt_state';
+  }
+
+  let observedCore: ExecutorOperationObservationResult['observedCore'] = null;
+  let observedApp: ExecutorOperationObservationResult['observedApp'] = null;
+
+  if (envelope.plan.artifactType === 'core') {
+    const coreState = await getObservedCoreState(db, params.coreEnv);
+    observedCore = {
+      versionState: coreState.versionState,
+      coreReleaseVersion: coreState.coreReleaseVersion,
+      apiVersion: coreState.apiVersion,
+      apiReleaseDigest: coreState.apiReleaseDigest,
+      dashboardVersion: coreState.dashboardVersion,
+      dashboardReleaseDigest: coreState.dashboardReleaseDigest,
+      overlayConfigVersion: coreState.overlayConfigVersion,
+      overlayDigest: coreState.overlayDigest,
+    };
+  } else {
+    try {
+      const inst = (await db
+        .prepare(
+          `SELECT slug, status, desired_version, desired_digest, observed_version, observed_digest, revocation_epoch
+           FROM wb_local_installations
+           WHERE slug = ?1
+           LIMIT 1`
+        )
+        .bind(envelope.plan.targetSlug)
+        .first()) as Pick<
+        LocalInstallationRecord,
+        'slug' | 'status' | 'desired_version' | 'desired_digest' | 'observed_version' | 'observed_digest' | 'revocation_epoch'
+      > | null;
+      if (inst) {
+        const host = (await db
+          .prepare(
+            `SELECT status, origin_host, release_digest
+             FROM wb_provisioned_hosts
+             WHERE slug = ?1 AND instance_id = ?2
+             LIMIT 1`
+          )
+          .bind(envelope.plan.targetSlug, params.expectedInstanceId)
+          .first()) as Pick<ProvisionedHostRecord, 'status' | 'origin_host' | 'release_digest'> | null;
+        observedApp = {
+          slug: inst.slug,
+          status: inst.status,
+          desiredVersion: inst.desired_version,
+          desiredDigest: inst.desired_digest,
+          observedVersion: inst.observed_version ?? null,
+          observedDigest: inst.observed_digest ?? null,
+          revocationEpoch: Number(inst.revocation_epoch),
+          provisionedHostStatus: host ? host.status : null,
+          provisionedOriginHost: host ? host.origin_host : null,
+          provisionedReleaseDigest: host ? host.release_digest : null,
+        };
+      }
+    } catch {
+      return {
+        ok: false,
+        status: 503,
+        code: 'OBSERVED_APP_READ_FAILED',
+        error: 'Unable to read observed app installation state fail-closed.',
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    observation: {
+      opId: row.op_id,
+      instanceId: envelope.plan.instanceId,
+      operationType: row.operation_type,
+      artifactType: envelope.plan.artifactType,
+      targetSlug: envelope.plan.targetSlug,
+      targetVersion: envelope.plan.targetVersion,
+      targetDigest: envelope.plan.targetDigest,
+      planHash: row.plan_hash,
+      state: row.state,
+      receiptStatus,
+      claim: {
+        claimId: envelope.claim.claimId,
+        claimedAt: envelope.claim.claimedAt,
+        leaseExpiresAt,
+        leaseExpired,
+        effectiveInstallationEpoch:
+          typeof envelope.claim.effectiveInstallationEpoch === 'number'
+            ? envelope.claim.effectiveInstallationEpoch
+            : null,
+      },
+      fenced,
+      interruptionFence: envelope.interruptionFence
+        ? {
+            fencedAt: envelope.interruptionFence.fencedAt,
+            hadReceiptReservation: Boolean(envelope.interruptionFence.hadReceiptReservation),
+          }
+        : null,
+      receiptReservation: envelope.receiptReservation
+        ? {
+            kid: envelope.receiptReservation.kid,
+            receiptNonce: envelope.receiptReservation.receiptNonce,
+            receiptSha256: envelope.receiptReservation.receiptSha256,
+            reservedAt: envelope.receiptReservation.reservedAt,
+          }
+        : null,
+      receipt: envelope.receipt
+        ? {
+            kid: envelope.receipt.kid,
+            receiptNonce: envelope.receipt.receiptNonce,
+            outcome: envelope.receipt.outcome,
+            sideEffectsStarted: Boolean(envelope.receipt.sideEffectsStarted),
+            readinessVerified: Boolean(envelope.receipt.readinessVerified),
+            deploymentId: envelope.receipt.deploymentId ?? null,
+            receivedAt: envelope.receipt.receivedAt,
+            failureCode: envelope.receipt.failureCode ?? null,
+          }
+        : null,
+      observedCore,
+      observedApp,
       observedAt: nowIso,
     },
   };

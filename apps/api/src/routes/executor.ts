@@ -22,6 +22,7 @@ import {
   listApprovedOperationsForExecutor,
   markOperationVerifying,
   observeCoreUpdateCandidate,
+  observeExecutorOperationStatus,
   parseTrustedJwksJson,
   renewOperationLease,
   resolveInstanceBindingSnapshot,
@@ -293,6 +294,53 @@ executorApp.post(
     return jsonResponse(200, { success: true, data: sanitizeOperationForAdmin(res.row) });
   }
 );
+
+const ALLOWED_OBSERVATION_QUERY_KEYS = new Set(['claimId', 'planHash']);
+
+// Strictly read-only, ES256-only operation journal & receipt observation (`LC2-R9-02`)
+executorApp.get('/operations/:opId', async (c) => {
+  const reqUrl = new URL(c.req.url);
+  const auth = await authenticateExecutorRequest({
+    env: c.env,
+    authHeader: c.req.header('authorization'),
+    assertionHeader: c.req.header('x-webbios-executor-assertion'),
+    method: 'GET',
+    pathname: reqUrl.pathname,
+    requireEs256Assertion: true,
+    requireExactMethodAndPath: true,
+  });
+  if (!auth.ok) {
+    const err = auth as { ok: false; status: 401 | 503; code: string; error: string };
+    return jsonResponse(err.status, { success: false, error_code: err.code, error: err.error });
+  }
+  const instanceId = (c.env.CORE_INSTANCE_ID || '').trim();
+  if (!instanceId) {
+    return jsonResponse(503, { success: false, error_code: 'INSTANCE_UNCONFIGURED', error: 'CORE_INSTANCE_ID must be configured.' });
+  }
+  for (const key of reqUrl.searchParams.keys()) {
+    if (!ALLOWED_OBSERVATION_QUERY_KEYS.has(key)) {
+      return jsonResponse(400, {
+        success: false,
+        error_code: 'UNSUPPORTED_QUERY_PARAMETER',
+        error: `Unsupported query parameter "${key}" on operation observation endpoint.`,
+      });
+    }
+  }
+  const claimId = (c.req.query('claimId') || '').trim();
+  const planHash = (c.req.query('planHash') || '').trim();
+  const res = await observeExecutorOperationStatus(c.env.DB, {
+    opId: c.req.param('opId'),
+    expectedInstanceId: instanceId,
+    claimId,
+    planHash,
+    coreEnv: c.env,
+  });
+  if (!res.ok) {
+    const err = res as { ok: false; status: 400 | 404 | 409 | 503; code: string; error: string };
+    return jsonResponse(err.status, { success: false, error_code: err.code, error: err.error });
+  }
+  return jsonResponse(200, { success: true, data: res.observation });
+});
 
 // Operation-bound, read-only pre-commit Core candidate observation (LC2-R7-02)
 executorApp.get('/operations/:opId/candidate-observation', async (c) => {

@@ -3521,3 +3521,544 @@ test('LC2-R7-02 (Real Core A->B precommit candidate observation): A persisted ->
   assert.equal(((await metaPartialC.json()) as any).error_code, 'CORE_INTERMEDIATE_MISMATCH');
   void db;
 });
+
+test('LC2-R9-02 (Read-only GET /v1/executor/operations/:opId): strict ES256+htm+htu auth (no bearer fallback), zero D1 mutations, observes active/expired/reserved/fenced/terminal Core & App states', async () => {
+  const { raw, executedSql, env, ownerJwt, adapterKp, signDesc } = await setupFixture();
+  const nowSec = Math.floor(Date.now() / 1000);
+  const execKp = { ...(await generateEs256KeyPair()), kid: 'exec-obs-k1' };
+  const evilKp = { ...(await generateEs256KeyPair()), kid: 'exec-obs-k1' };
+  const OVERLAY_V1 = '9'.repeat(64);
+  const OVERLAY_V2 = '8'.repeat(64);
+
+  raw
+    .prepare(
+      `INSERT OR REPLACE INTO wb_settings (key, value, group_name) VALUES ('instance.runtime.observed_core', ?, 'system')`
+    )
+    .run(
+      JSON.stringify({
+        coreReleaseVersion: '2.1.0-rc.1',
+        apiVersion: '2.1.0-rc.1',
+        apiReleaseDigest: DIGEST_API_V1,
+        dashboardVersion: '2.1.0-rc.1',
+        dashboardReleaseDigest: DIGEST_DASH_V1,
+        sdkCompatVersion: '2.0.0-rc.1',
+        overlayConfigVersion: 1,
+        overlayDigest: OVERLAY_V1,
+        versionState: 'aligned',
+        lastDeploymentId: 'dep_core_a',
+        lastOpId: 'op_init_a',
+        observedAt: new Date(nowSec * 1000).toISOString(),
+        source: 'receipt_verified',
+      })
+    );
+
+  // Env explicitly configures BOTH ES256 JWKS AND legacy bearer hash to prove bearer fallback is STRICTLY DENIED on GET /operations/:opId
+  const execEnv: Env = {
+    ...env,
+    EXECUTOR_AUTH_JWKS_JSON: JSON.stringify({ keys: [{ ...execKp.publicJwk, kid: execKp.kid }] }),
+    EXECUTOR_CLAIM_TOKEN_HASH: await sha256Hex(EXECUTOR_TOKEN),
+  };
+
+  const signCustomAssertion = async (
+    claims: Record<string, unknown>,
+    keyPair: { kid: string; privateKey: CryptoKey } = execKp
+  ) =>
+    signEs256CompactJwt(
+      { alg: 'ES256', typ: EXECUTOR_ASSERTION_TYP, kid: keyPair.kid },
+      claims,
+      keyPair.privateKey
+    );
+
+  const signValidAssertion = (method: string, pathname: string) =>
+    signCustomAssertion({
+      iss: EXECUTOR_ISSUER,
+      aud: INSTANCE_ID,
+      sub: 'native-executor-obs',
+      jti: `ea_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`,
+      htm: method,
+      htu: pathname,
+      iat: nowSec,
+      exp: nowSec + 45,
+    });
+
+  const assertZeroMutations = async <T>(fn: () => Promise<T>): Promise<T> => {
+    const before = executedSql.length;
+    const out = await fn();
+    const ran = executedSql.slice(before);
+    const mutations = ran.filter((sql) => /^\s*(INSERT|UPDATE|DELETE|REPLACE|ALTER|DROP|CREATE)\b/i.test(sql));
+    assert.equal(mutations.length, 0, `Expected 0 D1 mutations during read-only observation, saw: ${mutations.join(' | ')}`);
+    return out;
+  };
+
+  // --- A. App install lifecycle observation (crm) ---
+  const crmManV1 = makeAppManifestV2({ slug: 'crm', name: 'CRM', version: '3.0.0-rc.1' });
+  const crmDesc = await signDesc({
+    artifactType: 'app',
+    slug: 'crm',
+    version: '3.0.0-rc.1',
+    bundleSha256: DIGEST_CRM_V1,
+  });
+  const appPlanRes = await appsApp.fetch(
+    new Request('https://api.example.org/plans', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        operationType: 'install',
+        signedDescriptorJwt: crmDesc,
+        manifest: crmManV1,
+        targetOriginHost: 'crm.example.org',
+      }),
+    }),
+    execEnv
+  );
+  assert.equal(appPlanRes.status, 201);
+  const appPlan = ((await appPlanRes.json()) as any).data;
+  const appOpId = appPlan.opId as string;
+  const appPlanHash = appPlan.planHash as string;
+
+  assert.equal(
+    (
+      await appsApp.fetch(
+        new Request(`https://api.example.org/plans/${appOpId}/approve`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ expectedPlanHash: appPlanHash }),
+        }),
+        execEnv
+      )
+    ).status,
+    200
+  );
+
+  const appClaimPath = `/operations/${appOpId}/claim`;
+  const appClaimRes = await executorApp.fetch(
+    new Request(`https://api.example.org${appClaimPath}`, {
+      method: 'POST',
+      headers: {
+        'X-WebbiOS-Executor-Assertion': await signValidAssertion('POST', appClaimPath),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ expectedPlanHash: appPlanHash, claimId: 'cl_app_obs_1', claimNonce: 'cn_app_obs_1' }),
+    }),
+    execEnv
+  );
+  assert.equal(appClaimRes.status, 200);
+  const appClaimBody: any = await appClaimRes.json();
+  const appObsPath = `/operations/${appOpId}`;
+  const appObsUrl = `https://api.example.org${appObsPath}?claimId=cl_app_obs_1&planHash=${appPlanHash}`;
+
+  // 1. Strict ES256+htm+htu negative auth matrix (0 bearer fallback, 0 admin fallback, 0 D1 writes)
+  await assertZeroMutations(async () => {
+    // Missing auth
+    const rMissing = await executorApp.fetch(new Request(appObsUrl), execEnv);
+    assert.equal(rMissing.status, 401);
+    assert.equal(((await rMissing.json()) as any).error_code, 'EXECUTOR_ASSERTION_REQUIRED');
+    assert.equal(rMissing.headers.get('cache-control'), 'private, no-store');
+
+    // Valid legacy bearer token MUST BE DENIED on GET /operations/:opId!
+    const rBearer = await executorApp.fetch(
+      new Request(appObsUrl, { headers: { Authorization: `Bearer ${EXECUTOR_TOKEN}` } }),
+      execEnv
+    );
+    assert.equal(rBearer.status, 401);
+    assert.equal(((await rBearer.json()) as any).error_code, 'EXECUTOR_ASSERTION_REQUIRED');
+
+    // Admin JWT & wb_sk_* MUST BE DENIED!
+    const rAdmin = await executorApp.fetch(
+      new Request(appObsUrl, { headers: { Authorization: `Bearer ${ownerJwt}` } }),
+      execEnv
+    );
+    assert.equal(rAdmin.status, 401);
+    const rApiKey = await executorApp.fetch(
+      new Request(appObsUrl, { headers: { Authorization: `Bearer ${API_KEY_RAW}` } }),
+      execEnv
+    );
+    assert.equal(rApiKey.status, 401);
+
+    // Forged signature
+    const rForged = await executorApp.fetch(
+      new Request(appObsUrl, {
+        headers: {
+          'X-WebbiOS-Executor-Assertion': await signCustomAssertion(
+            {
+              iss: EXECUTOR_ISSUER,
+              aud: INSTANCE_ID,
+              sub: 'native-executor-obs',
+              jti: 'ea_forged_1',
+              htm: 'GET',
+              htu: appObsPath,
+              iat: nowSec,
+              exp: nowSec + 45,
+            },
+            evilKp
+          ),
+        },
+      }),
+      execEnv
+    );
+    assert.equal(rForged.status, 401);
+
+    // Expired assertion
+    const rExpired = await executorApp.fetch(
+      new Request(appObsUrl, {
+        headers: {
+          'X-WebbiOS-Executor-Assertion': await signCustomAssertion({
+            iss: EXECUTOR_ISSUER,
+            aud: INSTANCE_ID,
+            sub: 'native-executor-obs',
+            jti: 'ea_exp_1',
+            htm: 'GET',
+            htu: appObsPath,
+            iat: nowSec - 120,
+            exp: nowSec - 80,
+          }),
+        },
+      }),
+      execEnv
+    );
+    assert.equal(rExpired.status, 401);
+
+    // Wrong audience (wrong instance)
+    const rWrongAud = await executorApp.fetch(
+      new Request(appObsUrl, {
+        headers: {
+          'X-WebbiOS-Executor-Assertion': await signCustomAssertion({
+            iss: EXECUTOR_ISSUER,
+            aud: 'other-instance-id',
+            sub: 'native-executor-obs',
+            jti: 'ea_aud_1',
+            htm: 'GET',
+            htu: appObsPath,
+            iat: nowSec,
+            exp: nowSec + 45,
+          }),
+        },
+      }),
+      execEnv
+    );
+    assert.equal(rWrongAud.status, 401);
+
+    // Missing htm claim MUST BE DENIED (mandatory exact method!)
+    const rNoHtm = await executorApp.fetch(
+      new Request(appObsUrl, {
+        headers: {
+          'X-WebbiOS-Executor-Assertion': await signCustomAssertion({
+            iss: EXECUTOR_ISSUER,
+            aud: INSTANCE_ID,
+            sub: 'native-executor-obs',
+            jti: 'ea_nohtm_1',
+            htu: appObsPath,
+            iat: nowSec,
+            exp: nowSec + 45,
+          }),
+        },
+      }),
+      execEnv
+    );
+    assert.equal(rNoHtm.status, 401);
+    assert.equal(((await rNoHtm.json()) as any).error_code, 'EXECUTOR_METHOD_MISMATCH');
+
+    // Wrong htm claim (POST instead of GET)
+    const rWrongHtm = await executorApp.fetch(
+      new Request(appObsUrl, {
+        headers: { 'X-WebbiOS-Executor-Assertion': await signValidAssertion('POST', appObsPath) },
+      }),
+      execEnv
+    );
+    assert.equal(rWrongHtm.status, 401);
+    assert.equal(((await rWrongHtm.json()) as any).error_code, 'EXECUTOR_METHOD_MISMATCH');
+
+    // Missing htu claim MUST BE DENIED (mandatory exact path!)
+    const rNoHtu = await executorApp.fetch(
+      new Request(appObsUrl, {
+        headers: {
+          'X-WebbiOS-Executor-Assertion': await signCustomAssertion({
+            iss: EXECUTOR_ISSUER,
+            aud: INSTANCE_ID,
+            sub: 'native-executor-obs',
+            jti: 'ea_nohtu_1',
+            htm: 'GET',
+            iat: nowSec,
+            exp: nowSec + 45,
+          }),
+        },
+      }),
+      execEnv
+    );
+    assert.equal(rNoHtu.status, 401);
+    assert.equal(((await rNoHtu.json()) as any).error_code, 'EXECUTOR_PATH_MISMATCH');
+
+    // Wrong htu claim
+    const rWrongHtu = await executorApp.fetch(
+      new Request(appObsUrl, {
+        headers: { 'X-WebbiOS-Executor-Assertion': await signValidAssertion('GET', '/operations/op_other') },
+      }),
+      execEnv
+    );
+    assert.equal(rWrongHtu.status, 401);
+    assert.equal(((await rWrongHtu.json()) as any).error_code, 'EXECUTOR_PATH_MISMATCH');
+
+    // Unexpected query param (no secret in URL!)
+    const rExtraParam = await executorApp.fetch(
+      new Request(`${appObsUrl}&token=leak`, {
+        headers: { 'X-WebbiOS-Executor-Assertion': await signValidAssertion('GET', appObsPath) },
+      }),
+      execEnv
+    );
+    assert.equal(rExtraParam.status, 400);
+    assert.equal(((await rExtraParam.json()) as any).error_code, 'UNSUPPORTED_QUERY_PARAMETER');
+
+    // Wrong claimId / wrong planHash / absent opId
+    const rWrongClaim = await executorApp.fetch(
+      new Request(`https://api.example.org${appObsPath}?claimId=cl_wrong&planHash=${appPlanHash}`, {
+        headers: { 'X-WebbiOS-Executor-Assertion': await signValidAssertion('GET', appObsPath) },
+      }),
+      execEnv
+    );
+    assert.equal(rWrongClaim.status, 409);
+    assert.equal(((await rWrongClaim.json()) as any).error_code, 'OPERATION_CLAIM_MISMATCH');
+
+    const rWrongPlan = await executorApp.fetch(
+      new Request(`https://api.example.org${appObsPath}?claimId=cl_app_obs_1&planHash=${'0'.repeat(64)}`, {
+        headers: { 'X-WebbiOS-Executor-Assertion': await signValidAssertion('GET', appObsPath) },
+      }),
+      execEnv
+    );
+    assert.equal(rWrongPlan.status, 409);
+    assert.equal(((await rWrongPlan.json()) as any).error_code, 'OPERATION_PLAN_MISMATCH');
+
+    const rAbsent = await executorApp.fetch(
+      new Request(`https://api.example.org/operations/op_nonexistent_1?claimId=cl_app_obs_1&planHash=${appPlanHash}`, {
+        headers: { 'X-WebbiOS-Executor-Assertion': await signValidAssertion('GET', '/operations/op_nonexistent_1') },
+      }),
+      execEnv
+    );
+    assert.equal(rAbsent.status, 404);
+    assert.equal(((await rAbsent.json()) as any).error_code, 'OPERATION_NOT_FOUND');
+  });
+
+  // 2. Observe active uncommitted App op (0 D1 mutations, no raw JWTs)
+  const obsUncommitted = await assertZeroMutations(async () => {
+    const r = await executorApp.fetch(
+      new Request(appObsUrl, { headers: { 'X-WebbiOS-Executor-Assertion': await signValidAssertion('GET', appObsPath) } }),
+      execEnv
+    );
+    assert.equal(r.status, 200);
+    return (await r.json()) as any;
+  });
+  assert.equal(obsUncommitted.data.state, 'locked_executing');
+  assert.equal(obsUncommitted.data.receiptStatus, 'uncommitted');
+  assert.equal(obsUncommitted.data.receipt, null);
+  assert.equal(obsUncommitted.data.receiptReservation, null);
+  assert.equal(obsUncommitted.data.claim.leaseExpired, false);
+  assert.equal(obsUncommitted.data.artifactType, 'app');
+  assert.equal('descriptorJwt' in obsUncommitted.data, false);
+
+  // 3. Simulate expired lease + reserved_pending_finalize (crash between Phase 1 reserve and Phase 2 finalize)
+  const savedRow = raw.prepare(`SELECT steps_json FROM wb_operation_journal WHERE op_id = ?`).get(appOpId) as { steps_json: string };
+  const parsedEnv = JSON.parse(savedRow.steps_json);
+  const expiredLeaseIso = new Date((nowSec - 600) * 1000).toISOString();
+  const crashedReserveEnv = {
+    ...parsedEnv,
+    claim: { ...parsedEnv.claim, leaseExpiresAt: expiredLeaseIso },
+    receiptReservation: {
+      kid: adapterKp.kid,
+      receiptNonce: 'rc_reserved_crash_1',
+      receiptSha256: '7'.repeat(64),
+      reservedAt: new Date((nowSec - 10) * 1000).toISOString(),
+    },
+  };
+  raw.prepare(`UPDATE wb_operation_journal SET state = 'verifying', steps_json = ? WHERE op_id = ?`).run(
+    JSON.stringify(crashedReserveEnv),
+    appOpId
+  );
+
+  const obsReserved = await assertZeroMutations(async () => {
+    const r = await executorApp.fetch(
+      new Request(appObsUrl, { headers: { 'X-WebbiOS-Executor-Assertion': await signValidAssertion('GET', appObsPath) } }),
+      execEnv
+    );
+    assert.equal(r.status, 200);
+    return (await r.json()) as any;
+  });
+  assert.equal(obsReserved.data.state, 'verifying');
+  assert.equal(obsReserved.data.receiptStatus, 'reserved_pending_finalize');
+  assert.equal(obsReserved.data.claim.leaseExpired, true);
+  assert.equal(obsReserved.data.receiptReservation.receiptNonce, 'rc_reserved_crash_1');
+  assert.equal(obsReserved.data.receiptReservation.receiptSha256, '7'.repeat(64));
+  assert.equal(obsReserved.data.receipt, null);
+
+  // 4. Restore unreserved state, commit real App succeeded receipt, and observe terminal committed state with exact receiptSha256 + observedApp!
+  raw.prepare(`UPDATE wb_operation_journal SET state = 'verifying', steps_json = ? WHERE op_id = ?`).run(
+    savedRow.steps_json,
+    appOpId
+  );
+  const signedAdapterPlanJwt = await signOperatorAdapterPlan(
+    {
+      schemaVersion: '1.0.0',
+      planId: `ap_${appOpId}`,
+      slug: 'crm',
+      instanceId: INSTANCE_ID,
+      originHost: 'crm.example.org',
+      workerScriptId: 'wb-dev-crm',
+      releaseDigest: DIGEST_CRM_V1,
+      installationEpoch: appClaimBody.effectiveInstallationEpoch,
+      approvedBy: 'u_owner',
+      approvedAt: nowSec,
+      workersDevDisabled: true,
+      previewUrlsDisabled: true,
+    },
+    adapterKp.kid,
+    adapterKp.privateKey
+  );
+  const appReceiptJwt = await signOperationReceipt(
+    {
+      schemaVersion: '1.0.0',
+      iss: EXECUTOR_ISSUER,
+      aud: INSTANCE_ID,
+      opId: appOpId,
+      planHash: appPlanHash,
+      claimId: 'cl_app_obs_1',
+      receiptNonce: 'rc_app_obs_ok',
+      outcome: 'succeeded',
+      sideEffectsStarted: true,
+      readinessVerified: true,
+      readinessCheckedAt: new Date(nowSec * 1000).toISOString(),
+      deploymentId: 'dep_crm_obs_1',
+      observedAppVersion: '3.0.0-rc.1',
+      observedAppDigest: DIGEST_CRM_V1,
+      signedAdapterPlanJwt,
+      iat: nowSec,
+      exp: nowSec + 600,
+    },
+    adapterKp.kid,
+    adapterKp.privateKey
+  );
+  const expectedAppReceiptSha = await sha256Hex(appReceiptJwt);
+  const appRcPath = `/operations/${appOpId}/receipt`;
+  const appRcRes = await executorApp.fetch(
+    new Request(`https://api.example.org${appRcPath}`, {
+      method: 'POST',
+      headers: {
+        'X-WebbiOS-Executor-Assertion': await signValidAssertion('POST', appRcPath),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ receiptJwt: appReceiptJwt }),
+    }),
+    execEnv
+  );
+  assert.equal(appRcRes.status, 200);
+  assert.equal(((await appRcRes.json()) as any).finalState, 'succeeded');
+
+  const obsCommittedApp = await assertZeroMutations(async () => {
+    const r = await executorApp.fetch(
+      new Request(appObsUrl, { headers: { 'X-WebbiOS-Executor-Assertion': await signValidAssertion('GET', appObsPath) } }),
+      execEnv
+    );
+    assert.equal(r.status, 200);
+    return (await r.json()) as any;
+  });
+  assert.equal(obsCommittedApp.data.state, 'succeeded');
+  assert.equal(obsCommittedApp.data.receiptStatus, 'committed_succeeded');
+  assert.equal(obsCommittedApp.data.receiptReservation.receiptSha256, expectedAppReceiptSha);
+  assert.equal(obsCommittedApp.data.receipt.receiptNonce, 'rc_app_obs_ok');
+  assert.equal(obsCommittedApp.data.receipt.outcome, 'succeeded');
+  assert.equal(obsCommittedApp.data.observedApp.status, 'active');
+  assert.equal(obsCommittedApp.data.observedApp.observedVersion, '3.0.0-rc.1');
+  assert.equal(obsCommittedApp.data.observedApp.observedDigest, DIGEST_CRM_V1);
+  assert.equal(obsCommittedApp.data.observedApp.provisionedHostStatus, 'provisioned');
+  assert.equal(obsCommittedApp.data.observedApp.provisionedReleaseDigest, DIGEST_CRM_V1);
+
+  // --- B. Core update observation: fenced + terminal + corrupt journal state ---
+  const coreDescB = await signDesc({
+    artifactType: 'core',
+    slug: 'webbios-core',
+    version: '2.1.0-rc.2',
+    bundleSha256: DIGEST_CORE_V2,
+    apiDigest: DIGEST_API_V2,
+    dashboardDigest: DIGEST_DASH_V2,
+  });
+  const corePlanRes = await updatesApp.fetch(
+    new Request('https://api.example.org/plans', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ signedDescriptorJwt: coreDescB }),
+    }),
+    execEnv
+  );
+  assert.equal(corePlanRes.status, 201);
+  const corePlan = ((await corePlanRes.json()) as any).data;
+  const coreOpId = corePlan.opId as string;
+  const corePlanHash = corePlan.planHash as string;
+  assert.equal(
+    (
+      await updatesApp.fetch(
+        new Request(`https://api.example.org/plans/${coreOpId}/approve`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ expectedPlanHash: corePlanHash }),
+        }),
+        execEnv
+      )
+    ).status,
+    200
+  );
+  const coreClaimPath = `/operations/${coreOpId}/claim`;
+  assert.equal(
+    (
+      await executorApp.fetch(
+        new Request(`https://api.example.org${coreClaimPath}`, {
+          method: 'POST',
+          headers: {
+            'X-WebbiOS-Executor-Assertion': await signValidAssertion('POST', coreClaimPath),
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ expectedPlanHash: corePlanHash, claimId: 'cl_core_obs_1', claimNonce: 'cn_core_obs_1' }),
+        }),
+        execEnv
+      )
+    ).status,
+    200
+  );
+
+  // Fence Core op and verify observation reports fenced_recovery_required with 0 admin sub/sid leak
+  const fenceRes = await fenceInterruptedOperationToRecovery(execEnv.DB, {
+    opId: coreOpId,
+    expectedInstanceId: INSTANCE_ID,
+    expectedPlanHash: corePlanHash,
+    expectedClaimId: 'cl_core_obs_1',
+    actorSub: 'u_owner',
+    actorSid: 'sid_owner',
+    resolutionNote: 'Simulated interrupted executor during test',
+    confirmPhysicalAmbiguity: true,
+  });
+  assert.equal(fenceRes.ok, true);
+
+  const coreObsPath = `/operations/${coreOpId}`;
+  const coreObsUrl = `https://api.example.org${coreObsPath}?claimId=cl_core_obs_1&planHash=${corePlanHash}`;
+  const obsFenced = await assertZeroMutations(async () => {
+    const r = await executorApp.fetch(
+      new Request(coreObsUrl, { headers: { 'X-WebbiOS-Executor-Assertion': await signValidAssertion('GET', coreObsPath) } }),
+      execEnv
+    );
+    assert.equal(r.status, 200);
+    return (await r.json()) as any;
+  });
+  assert.equal(obsFenced.data.state, 'recovery_required');
+  assert.equal(obsFenced.data.receiptStatus, 'fenced_recovery_required');
+  assert.equal(obsFenced.data.fenced, true);
+  assert.equal('fencedBySub' in (obsFenced.data.interruptionFence ?? {}), false);
+  assert.equal(obsFenced.data.observedCore.versionState, 'intermediate_mismatch');
+
+  // Corrupt steps_json MUST return 503 CORRUPT_OPERATION_STATE
+  raw.prepare(`UPDATE wb_operation_journal SET steps_json = '{not-json' WHERE op_id = ?`).run(coreOpId);
+  const rCorrupt = await assertZeroMutations(async () =>
+    executorApp.fetch(
+      new Request(coreObsUrl, { headers: { 'X-WebbiOS-Executor-Assertion': await signValidAssertion('GET', coreObsPath) } }),
+      execEnv
+    )
+  );
+  assert.equal(rCorrupt.status, 503);
+  assert.equal(((await rCorrupt.json()) as any).error_code, 'CORRUPT_OPERATION_STATE');
+  void OVERLAY_V2;
+});
