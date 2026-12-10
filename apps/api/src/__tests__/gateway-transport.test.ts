@@ -1189,7 +1189,7 @@ test('WP-P2-02A Ambiguity, spoofed headers, redirect blocking, stream byte limit
   assert.equal(headerSignalAborted, true);
 });
 
-test('WP-P2-02A Route precedence & legacy continuity via workerDefault.fetch(): JWKS/Gateway mounted before public catch-all; Wiki, CRM & /seed preserved', async () => {
+test('WP-P2-02A Route precedence & legacy containment via workerDefault.fetch(): JWKS/Gateway mounted before public catch-all; Wiki & /seed preserved; legacy CRM proxy disabled fail-closed', async () => {
   const fx = await setupGatewayFixture();
   fx.raw.prepare(`INSERT INTO wb_settings (key, value) VALUES ('site.name', '"WebbiOS"')`).run();
 
@@ -1246,20 +1246,71 @@ test('WP-P2-02A Route precedence & legacy continuity via workerDefault.fetch(): 
   );
   assert.equal(wikiResolveRes.status, 400); // publicApp's own "Missing host parameter" validation
 
-  // 4. Legacy /v1/admin/crm/* still routes to CRM_API and is NOT subject to Gateway 256 KiB cap
+  // 4. Legacy /v1/admin/crm/* is permanently disabled fail-closed: preserves 401/403 auth/RBAC,
+  // returns 503 for authorized callers regardless of CRM_API binding, and never calls CRM_API.fetch (even on large body)
+  const crmUnauth = await workerDefault.fetch(
+    new Request('https://api.webbios.dev/v1/admin/crm/leads', { method: 'GET' }),
+    legacyEnv,
+    {} as any
+  );
+  assert.equal(crmUnauth.status, 401);
+  assert.equal(crmBindingCalled, false);
+
+  const crmForbidden = await workerDefault.fetch(
+    new Request('https://api.webbios.dev/v1/admin/crm/leads', {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${fx.tokens.readerJwt}` },
+    }),
+    legacyEnv,
+    {} as any
+  );
+  assert.equal(crmForbidden.status, 403);
+  assert.equal(crmBindingCalled, false);
+
   const largeLegacyBody = 'x'.repeat(300 * 1024);
-  const crmRes = await workerDefault.fetch(
+  const crmBoundRes = await workerDefault.fetch(
     new Request('https://api.webbios.dev/v1/admin/crm/leads', {
       method: 'POST',
-      headers: { Authorization: `Bearer ${fx.tokens.ownerJwt}`, 'Content-Type': 'text/plain' },
+      headers: {
+        Authorization: `Bearer ${fx.tokens.ownerJwt}`,
+        Cookie: 'session=do-not-forward',
+        'Content-Type': 'text/plain',
+      },
       body: largeLegacyBody,
     }),
     legacyEnv,
     {} as any
   );
-  assert.equal(crmRes.status, 200);
-  assert.equal(crmBindingCalled, true);
-  assert.equal(crmForwardedBytes, 300 * 1024);
+  assert.equal(crmBoundRes.status, 503);
+  assert.equal((await crmBoundRes.json() as any).error_code, 'LEGACY_CRM_PROXY_DISABLED');
+  assert.equal(crmBoundRes.headers.get('cache-control'), 'no-store');
+  assert.equal(crmBoundRes.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(crmBindingCalled, false);
+  assert.equal(crmForwardedBytes, 0);
+
+  const crmRootBoundRes = await workerDefault.fetch(
+    new Request('https://api.webbios.dev/v1/admin/crm', {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${fx.tokens.ownerJwt}` },
+    }),
+    legacyEnv,
+    {} as any
+  );
+  assert.equal(crmRootBoundRes.status, 503);
+  assert.equal((await crmRootBoundRes.json() as any).error_code, 'LEGACY_CRM_PROXY_DISABLED');
+  assert.equal(crmBindingCalled, false);
+
+  const crmUnboundRes = await workerDefault.fetch(
+    new Request('https://api.webbios.dev/v1/admin/crm/leads', {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${fx.tokens.ownerJwt}` },
+    }),
+    fx.baseEnv as any,
+    {} as any
+  );
+  assert.equal(crmUnboundRes.status, 503);
+  assert.equal((await crmUnboundRes.json() as any).error_code, 'LEGACY_CRM_PROXY_DISABLED');
+  assert.equal(crmBindingCalled, false);
 
   // 5. Runtime bootstrap /seed remains locked 403
   const seedRes = await workerDefault.fetch(

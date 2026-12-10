@@ -35,7 +35,7 @@ function createMockD1(handlers: {
         },
         async all() {
           executedSql.push(sql)
-          return { results: handlers.onQuery(sql, bound), success: true, meta: {} }
+          return { results: handlers.onQuery(sql, bound), success: true, meta: { changes: 1 } }
         },
         async raw() {
           executedSql.push(sql)
@@ -50,7 +50,7 @@ function createMockD1(handlers: {
         async run() {
           executedSql.push(sql)
           handlers.onQuery(sql, bound)
-          return { success: true, meta: {} }
+          return { success: true, meta: { changes: 1 } }
         },
       }
       return stmt
@@ -107,9 +107,10 @@ test('Bootstrap endpoints: /seed and /setup-owner are locked (403/404) at runtim
   assert.equal(resNonApiSeed.status, 404)
 })
 
-test('CORS: allows configured/default trusted origins and blocks untrusted origins', () => {
-  assert.equal(resolveAllowedOrigin('https://admin.webbios.dev'), 'https://admin.webbios.dev')
-  assert.equal(resolveAllowedOrigin('http://localhost:5173'), 'http://localhost:5173')
+test('CORS: fail-closed with zero default developer origins, explicit localhost opt-in, and scoped public origins (R2-IR-01)', () => {
+  // No implicit hardcoded default origin and no implicit localhost when unconfigured
+  assert.equal(resolveAllowedOrigin('https://admin.webbios.dev'), '')
+  assert.equal(resolveAllowedOrigin('http://localhost:5173'), '')
   assert.equal(resolveAllowedOrigin('https://evil.example.com'), '')
   assert.equal(
     resolveAllowedOrigin('https://custom.example.org', 'https://custom.example.org'),
@@ -117,6 +118,35 @@ test('CORS: allows configured/default trusted origins and blocks untrusted origi
   )
   assert.equal(
     resolveAllowedOrigin('https://admin.webbios.dev', 'https://custom.example.org'),
+    ''
+  )
+  // Explicit CORE_ADMIN_ORIGIN and ALLOWED_LOCAL_DEV_ORIGINS
+  assert.equal(
+    resolveAllowedOrigin('https://admin.example.org', undefined, { adminOrigin: 'https://admin.example.org' }),
+    'https://admin.example.org'
+  )
+  assert.equal(
+    resolveAllowedOrigin('http://localhost:5173', undefined, { allowedLocalDevOrigins: 'http://localhost:5173' }),
+    'http://localhost:5173'
+  )
+  // Non-localhost entry inside allowedLocalDevOrigins is ignored fail-closed
+  assert.equal(
+    resolveAllowedOrigin('https://evil.example.com', undefined, { allowedLocalDevOrigins: 'https://evil.example.com' }),
+    ''
+  )
+  // PUBLIC_ALLOWED_ORIGINS applies strictly to /v1/public/* routes, never /v1/admin/*
+  assert.equal(
+    resolveAllowedOrigin('https://store.example.org', undefined, {
+      pathname: '/v1/public/instance-metadata',
+      publicAllowedOrigins: 'https://store.example.org',
+    }),
+    'https://store.example.org'
+  )
+  assert.equal(
+    resolveAllowedOrigin('https://store.example.org', undefined, {
+      pathname: '/v1/admin/apps',
+      publicAllowedOrigins: 'https://store.example.org',
+    }),
     ''
   )
 })
@@ -297,28 +327,29 @@ test('Uninstall app: requires auth+apps:manage, retains D1 data (zero DROP TABLE
       onQuery(sql) {
         if (sql.includes('wb_users')) return [{ id: 'u_owner', status: 'active', roleSlug: 'owner' }]
         if (sql.includes('wb_sessions')) return [{ id: 'sess_owner' }]
-        if (sql.includes('wb_installed_apps') && sql.toLowerCase().startsWith('select')) {
+        if (sql.includes('wb_local_installations') && sql.toLowerCase().includes('select')) {
+          if (sql.includes('status = ?')) return []
           return [{
             id: 'app_1',
             slug: 'crm',
             name: 'CRM',
-            version: '1.0.0',
-            type: 'app',
-            author: 'WebbiOS',
-            description: null,
-            iconUrl: null,
-            workerName: 'wb-api-crm',
-            workerUrl: 'https://wb-app-crm.pages.dev',
-            config: null,
-            permissionsRegistered: null,
-            hooks: null,
-            menuConfig: null,
-            tablesCreated: null,
+            channel: 'preview',
+            desired_version: '1.0.0',
+            observed_version: '1.0.0',
             status: 'active',
-            installedAt: '2026-01-01T00:00:00Z',
-            updatedAt: '2026-01-01T00:00:00Z',
+            manifest_json: '{}',
+            manifest_hash: 'a'.repeat(64),
+            descriptor_hash: 'b'.repeat(64),
+            bundle_sha256: 'c'.repeat(64),
+            required_deps_json: '[]',
+            optional_deps_json: '[]',
+            revocation_epoch: 1,
+            installed_at: '2026-01-01T00:00:00Z',
+            updated_at: '2026-01-01T00:00:00Z',
           }]
         }
+        if (sql.includes('wb_operation_journal') && sql.toLowerCase().includes('select')) return []
+        if (sql.includes('wb_local_resources') && sql.toLowerCase().includes('select')) return []
         return []
       },
     })
@@ -332,11 +363,11 @@ test('Uninstall app: requires auth+apps:manage, retains D1 data (zero DROP TABLE
 
     // Authorized owner -> 200, zero DROP TABLE, zero fetch leaking JWT_SECRET
     const resOk = await appsApp.fetch(
-      new Request('https://api.webbios.dev/app_1', {
+      new Request('https://api.webbios.dev/crm', {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${ownerToken}` },
       }),
-      { DB: db, JWT_SECRET: TEST_SECRET }
+      { DB: db, JWT_SECRET: TEST_SECRET, CORE_INSTANCE_ID: 'inst-sec-test' }
     )
     assert.equal(resOk.status, 200)
     const body: any = await resOk.json()
@@ -347,6 +378,63 @@ test('Uninstall app: requires auth+apps:manage, retains D1 data (zero DROP TABLE
       false,
       'Uninstall must never execute DROP TABLE'
     )
+
+    // Legacy direct install/update endpoints & static CRM proxy remain fail-closed 503 (RPL-03)
+    const resLegacyInstall = await appsApp.fetch(
+      new Request('https://api.webbios.dev/install', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ slug: 'crm' }),
+      }),
+      { DB: db, JWT_SECRET: TEST_SECRET }
+    )
+    assert.equal(resLegacyInstall.status, 503)
+
+    const resLegacyUpdate = await appsApp.fetch(
+      new Request('https://api.webbios.dev/update', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ slug: 'crm' }),
+      }),
+      { DB: db, JWT_SECRET: TEST_SECRET }
+    )
+    assert.equal(resLegacyUpdate.status, 503)
+
+    // Legacy static CRM proxy is permanently disabled fail-closed (503 regardless of CRM_API binding, zero outbound fetch)
+    const resLegacyCrm = await workerDefault.fetch(
+      new Request('https://api.webbios.dev/v1/admin/crm/leads', {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${ownerToken}` },
+      }),
+      { DB: db, JWT_SECRET: TEST_SECRET, STORAGE: {} as any },
+      {} as any
+    )
+    assert.equal(resLegacyCrm.status, 503)
+    assert.equal(((await resLegacyCrm.json()) as any).error_code, 'LEGACY_CRM_PROXY_DISABLED')
+
+    let legacyCrmBindingCalled = false
+    const resLegacyCrmBound = await workerDefault.fetch(
+      new Request('https://api.webbios.dev/v1/admin/crm/leads', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ lead: 'blocked' }),
+      }),
+      {
+        DB: db,
+        JWT_SECRET: TEST_SECRET,
+        STORAGE: {} as any,
+        CRM_API: {
+          fetch: async () => {
+            legacyCrmBindingCalled = true
+            return new Response('should-not-run', { status: 200 })
+          },
+        } as any,
+      },
+      {} as any
+    )
+    assert.equal(resLegacyCrmBound.status, 503)
+    assert.equal(((await resLegacyCrmBound.json()) as any).error_code, 'LEGACY_CRM_PROXY_DISABLED')
+    assert.equal(legacyCrmBindingCalled, false)
   } finally {
     globalThis.fetch = origFetch
   }
@@ -590,4 +678,33 @@ test('R2-B / R16 Core Update safety & anti-recreation: updates.ts removes CRM DD
   assert.equal(releaseYml.includes('PLATFORM_ADMIN_SECRET'), false)
   assert.equal(releaseYml.includes('PLATFORM_REGISTER_URL'), false)
   assert.equal(/\bcurl\b/.test(releaseYml), false)
+})
+
+test('WP-LC-02 Stage 1 static security guard: public Core API exposes zero private identifiers, mounts /v1/executor fail-closed, and blocks cross-type approvals', async () => {
+  const { readFileSync } = await import('node:fs')
+  const { resolve } = await import('node:path')
+
+  const execSrc = readFileSync(resolve('apps/api/src/routes/executor.ts'), 'utf8')
+  const indexSrc = readFileSync(resolve('apps/api/src/index.ts'), 'utf8')
+  const regSrc = readFileSync(resolve('apps/api/src/foundation/registry-repo.ts'), 'utf8')
+
+  assert.ok(indexSrc.includes("app.route('/v1/executor', executorApp)"))
+  assert.ok(execSrc.includes('authenticateExecutorRequest'))
+  assert.ok(execSrc.includes('validatePublicEs256Jwk'))
+  assert.ok(regSrc.includes('CROSS_OPERATION_TYPE_FORBIDDEN'))
+  assert.ok(regSrc.includes('OBSERVED_CORE_DB_READ_FAILED'))
+  assert.ok(regSrc.includes('OBSERVED_CORE_STATE_CORRUPT'))
+  assert.ok(regSrc.includes('STOPPED_EXECUTOR_EVIDENCE_REQUIRED'))
+  const genericHex32InfraId = /\b[0-9a-f]{32}\b/i
+  const genericUuidInfraId = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i
+  const genericInfraAssignment = /\b(?:account_id|zone_id|database_id|namespace_id)\s*[:=]\s*['"][0-9a-f-]{16,}['"]/i
+  const syntheticHex32Fixture = 'a1b2c3d4'.repeat(4)
+  const syntheticUuidFixture = ['00000000', '0000', '4000', '8000', '000000000001'].join('-')
+  assert.equal(genericHex32InfraId.test(syntheticHex32Fixture), true)
+  assert.equal(genericUuidInfraId.test(syntheticUuidFixture), true)
+  assert.equal(genericInfraAssignment.test(`account_id = "${syntheticHex32Fixture}"`), true)
+  const runtimePublicSources = `${execSrc}\n${indexSrc}\n${regSrc}`
+  assert.equal(genericHex32InfraId.test(runtimePublicSources), false)
+  assert.equal(genericUuidInfraId.test(runtimePublicSources), false)
+  assert.equal(genericInfraAssignment.test(runtimePublicSources), false)
 })

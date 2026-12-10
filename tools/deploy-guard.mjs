@@ -847,9 +847,10 @@ export function resolveDashboardBuildInvocations({
   return { ok: true, steps: [tsc, vite] };
 }
 
-// Minimal explicit public build inputs actually consumed by apps/dashboard/src (DG-06)
+// Minimal explicit public build inputs actually consumed by apps/dashboard/src (DG-06).
+// VITE_API_URL is intentionally excluded and rejected in production builds to enforce
+// build-once deploy-anywhere instance runtime configuration (`/webbios-config.json`).
 const ALLOWED_PUBLIC_BUILD_ENV_KEYS = new Set([
-  'VITE_API_URL',
   'VITE_ALLOWED_MFE_ORIGINS',
   'VITE_SUPPORT_ALLOWED_ORIGINS',
   'VITE_APP_VERSION',

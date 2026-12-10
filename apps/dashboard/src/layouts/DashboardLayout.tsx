@@ -12,6 +12,7 @@ import { useUpdateChecker } from '../hooks/useUpdateChecker';
 import { CommandPalette } from '../components/CommandPalette';
 import { InternalChatWidget } from '../components/InternalChatWidget';
 import { SupportDrawer } from '../components/SupportDrawer';
+import { DomainModeBanner } from '../components/DomainModeBanner';
 import { buildSafeSupportUrl, resolveSafeMediaUrl } from '../utils/security';
 
 interface LayoutProps {
@@ -630,10 +631,10 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
                     <div className="py-1 border-t border-cf-border dark:border-slate-800">
                       <button
                         className="w-full text-left px-4 py-2 text-sm text-red-600 hover:bg-red-50 flex items-center space-x-2 transition-colors font-medium rounded-b-lg dark:hover:bg-red-900/20"
-                        onClick={() => {
+                        onClick={async () => {
                           setIsUserMenuOpen(false);
-                          logout();
-                          navigate('/login');
+                          await logout();
+                          navigate('/login', { replace: true });
                         }}
                       >
                         <LogOut size={16} />
@@ -650,6 +651,7 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
         <div className="flex-1 flex overflow-hidden">
           <div className="flex-1 overflow-auto p-6 md:p-8 transition-all duration-300">
             <div className="mx-auto">
+              <DomainModeBanner />
               {children}
             </div>
           </div>

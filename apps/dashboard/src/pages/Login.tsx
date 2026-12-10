@@ -28,9 +28,18 @@ export default function Login() {
 
     try {
       const data = await webbios.auth.login(email, password);
-      // login(newToken, newRefreshToken, rememberMe)
-      login(data.accessToken, data.refreshToken, rememberMe);
-      
+      // Wait for verified /auth/me user + permission hydration BEFORE navigating (fixes F-FIN-01 race)
+      const hydrated = await login(data.accessToken, data.refreshToken, rememberMe);
+      if (!hydrated) {
+        setError(
+          t(
+            'login.sessionLoadFailed',
+            'Signed in, but failed to load verified user session details. Please try again.'
+          )
+        );
+        return;
+      }
+
       const rawFrom = location.state?.from?.pathname
         ? `${location.state.from.pathname}${location.state.from.search || ''}`
         : '/';

@@ -34,6 +34,55 @@ export interface LegacyUpdateDeferredState {
  * Legacy external Platform polling is disabled unconditionally (even if VITE_PLATFORM_API_URL is set)
  * until a trusted signed release contract is separately approved.
  */
+export function clearLegacyUpdateCaches(storage?: Pick<Storage, 'removeItem'> | null): void {
+  if (!storage) return;
+  for (const key of LEGACY_UPDATE_CACHE_KEYS) {
+    try {
+      storage.removeItem(key);
+    } catch {
+      // ignore storage restrictions
+    }
+  }
+}
+
+export interface DomainCapabilityEntry {
+  id: string;
+  status: string;
+  label: string;
+}
+
+export interface DomainStatusSnapshot {
+  instanceId: string | null;
+  domainMode: 'free_domain' | 'custom_domain';
+  readinessStatus: 'verified' | 'pending' | 'failed';
+  transportProfile: 'custom_domain' | 'basic_t2';
+  adminOrigin: string | null;
+  apiOrigin: string | null;
+  planNotice: string;
+  capabilities: DomainCapabilityEntry[];
+  capabilitiesFingerprint: string;
+  canViewDomains: boolean;
+  canManageDomains: boolean;
+  dismissed: boolean;
+  dismissedAt: string | null;
+  shouldShowBanner: boolean;
+  dismissible: boolean;
+}
+
+/**
+ * Determine whether the post-login domain guidance banner should render (R2-IR-03).
+ * - Hidden in verified `custom_domain` mode.
+ * - Shown in `free_domain` mode until dismissed for the current `capabilitiesFingerprint`.
+ * - Shown with honest non-dismissible status in `custom_domain` mode while `pending` or `failed`.
+ */
+export function shouldDisplayDomainModeBanner(status: DomainStatusSnapshot | null | undefined): boolean {
+  if (!status) return false;
+  if (status.domainMode === 'custom_domain') {
+    return status.readinessStatus !== 'verified';
+  }
+  return status.shouldShowBanner === true && status.dismissed !== true;
+}
+
 export function clearLegacyUpdateCachesAndDefer(
   storage?: Pick<Storage, 'removeItem'> | null
 ): LegacyUpdateDeferredState {

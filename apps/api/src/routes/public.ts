@@ -2,6 +2,8 @@ import { Hono } from 'hono'
 import { getDb } from '../db'
 import { wbMedia, wbSettings } from '@webbios/db/src/schema'
 import { and, eq, inArray, ne } from 'drizzle-orm'
+import { Env } from '../bindings'
+import { getObservedCoreState } from '../foundation/registry-repo'
 
 const RESERVED_PUBLIC_FOLDERS = new Set([
   'webbios-apps',
@@ -84,12 +86,155 @@ export function isValidPublicMediaKey(folder: string, file: string): boolean {
   return true
 }
 
-type Bindings = {
-  DB: D1Database
-  STORAGE: R2Bucket
+function normalizeConfiguredOrigin(raw: string | undefined): string | null {
+  if (!raw || typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return null
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.username || parsed.password || parsed.search || parsed.hash) return null
+    if (parsed.pathname !== '/' && parsed.pathname !== '') return null
+    const isLocal = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1'
+    if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLocal)) return null
+    return parsed.origin
+  } catch {
+    return null
+  }
 }
 
-const publicApp = new Hono<{ Bindings: Bindings }>()
+const publicApp = new Hono<{ Bindings: Env }>()
+
+/**
+ * Non-secret informational instance metadata for Dashboard pre-auth cross-binding check (R2-IR-01).
+ * NOTE: Same-origin Pages deployment boundary is the trust anchor; this unauthenticated endpoint
+ * serves strictly as a defense-in-depth mismatch detector and never exposes secrets or tokens.
+ */
+publicApp.get('/instance-metadata', async (c) => {
+  const securityHeaders = {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    Pragma: 'no-cache',
+    'X-Content-Type-Options': 'nosniff',
+    'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'",
+  } as const
+
+  const instanceId = (c.env?.CORE_INSTANCE_ID || '').trim()
+  const adminOrigin = normalizeConfiguredOrigin(c.env?.CORE_ADMIN_ORIGIN)
+  const apiOrigin = normalizeConfiguredOrigin(c.env?.CORE_API_ORIGIN)
+  if (!instanceId || !adminOrigin || !apiOrigin) {
+    return new Response(
+      JSON.stringify({
+        configured: false,
+        error_code: 'INSTANCE_METADATA_UNCONFIGURED',
+        error: 'Instance runtime metadata is not configured on Core API.',
+      }),
+      { status: 503, headers: securityHeaders }
+    )
+  }
+
+  const rawMode = (c.env?.CORE_DOMAIN_MODE || 'free_domain').trim()
+  const domainMode: 'free_domain' | 'custom_domain' = rawMode === 'custom_domain' ? 'custom_domain' : 'free_domain'
+  const rawReadiness = (c.env?.CORE_DOMAIN_READINESS || (domainMode === 'free_domain' ? 'verified' : 'pending')).trim()
+  const domainReadiness: 'verified' | 'pending' | 'failed' =
+    rawReadiness === 'verified' || rawReadiness === 'pending' || rawReadiness === 'failed'
+      ? rawReadiness
+      : 'pending'
+  const transportProfile: 'custom_domain' | 'basic_t2' =
+    domainMode === 'custom_domain' && domainReadiness === 'verified' ? 'custom_domain' : 'basic_t2'
+
+  if (!c.env?.DB) {
+    return new Response(
+      JSON.stringify({
+        configured: false,
+        error_code: 'INSTANCE_METADATA_DB_UNAVAILABLE',
+        recoveryRequired: true,
+        versionState: 'db_error',
+        error: 'Core API D1 binding is required to verify observed instance runtime state.',
+      }),
+      { status: 503, headers: securityHeaders }
+    )
+  }
+
+  const observed = await getObservedCoreState(c.env.DB, c.env)
+
+  const sha256HexRe = /^[a-f0-9]{64}$/
+  if (observed.versionState === 'db_error' || observed.versionState === 'corrupt_state') {
+    return new Response(
+      JSON.stringify({
+        configured: false,
+        error_code: observed.errorCode || (observed.versionState === 'db_error' ? 'OBSERVED_CORE_DB_READ_FAILED' : 'OBSERVED_CORE_STATE_CORRUPT'),
+        recoveryRequired: true,
+        versionState: observed.versionState,
+        error: 'Core API failed to verify persisted runtime state fail-closed.',
+      }),
+      { status: 503, headers: securityHeaders }
+    )
+  }
+  if (observed.versionState === 'intermediate_mismatch') {
+    return new Response(
+      JSON.stringify({
+        configured: false,
+        error_code: 'CORE_INTERMEDIATE_MISMATCH',
+        recoveryRequired: true,
+        versionState: 'intermediate_mismatch',
+        error: 'Core API reports an intermediate version mismatch between API and Dashboard components.',
+      }),
+      { status: 503, headers: securityHeaders }
+    )
+  }
+
+  const hasCompleteAlignedMetadata = Boolean(
+    observed.versionState === 'aligned' &&
+      observed.coreReleaseVersion &&
+      observed.apiVersion &&
+      observed.dashboardVersion &&
+      typeof observed.apiReleaseDigest === 'string' &&
+      sha256HexRe.test(observed.apiReleaseDigest) &&
+      typeof observed.dashboardReleaseDigest === 'string' &&
+      sha256HexRe.test(observed.dashboardReleaseDigest) &&
+      typeof observed.overlayConfigVersion === 'number' &&
+      Number.isInteger(observed.overlayConfigVersion) &&
+      observed.overlayConfigVersion >= 1 &&
+      typeof observed.overlayDigest === 'string' &&
+      sha256HexRe.test(observed.overlayDigest)
+  )
+
+  if (!hasCompleteAlignedMetadata) {
+    return new Response(
+      JSON.stringify({
+        configured: false,
+        error_code: 'INSTANCE_METADATA_INCOMPLETE',
+        versionState: observed.versionState,
+        error: 'Core API instance release and overlay metadata are incomplete or unverified.',
+      }),
+      { status: 503, headers: securityHeaders }
+    )
+  }
+
+  return new Response(
+    JSON.stringify({
+      configured: true,
+      schemaVersion: '1.0.0',
+      instanceId,
+      domainMode,
+      domainReadiness,
+      transportProfile,
+      adminOrigin,
+      apiOrigin,
+      apiBaseUrl: `${apiOrigin}/v1/admin`,
+      coreReleaseVersion: observed.coreReleaseVersion,
+      apiVersion: observed.apiVersion,
+      apiReleaseDigest: observed.apiReleaseDigest,
+      dashboardVersion: observed.dashboardVersion,
+      dashboardReleaseDigest: observed.dashboardReleaseDigest,
+      overlayConfigVersion: observed.overlayConfigVersion,
+      overlayDigest: observed.overlayDigest,
+      versionState: 'aligned',
+      trustBoundaryNote: 'informational-cross-binding-only',
+    }),
+    { status: 200, headers: securityHeaders }
+  )
+})
 
 // Get public settings list (used for Login page, global Storefront)
 publicApp.get('/settings', async (c) => {
@@ -109,9 +254,9 @@ publicApp.get('/settings', async (c) => {
       result[s.key] = s.value
     }
     
-    return c.json({ success: true, data: result })
-  } catch (err: any) {
-    return c.json({ success: false, error: err.message }, 500)
+    return c.json({ success: true, data: result }, 200, { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' })
+  } catch {
+    return c.json({ success: false, error: 'Failed to load public settings' }, 500, { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' })
   }
 })
 
@@ -140,8 +285,8 @@ publicApp.get('/wiki-resolve', async (c) => {
     }
 
     return c.json({ success: true, data: result });
-  } catch (err: any) {
-    return c.json({ success: false, error: err.message }, 500);
+  } catch {
+    return c.json({ success: false, error: 'Failed to resolve public document' }, 500, { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
   }
 });
 
@@ -232,8 +377,8 @@ publicApp.get('/wiki-data', async (c) => {
         documentTranslations: documentTranslations
       }
     });
-  } catch (err: any) {
-    return c.json({ success: false, error: err.message }, 500);
+  } catch {
+    return c.json({ success: false, error: 'Failed to load public document data' }, 500, { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
   }
 });
 

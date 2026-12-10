@@ -46,4 +46,12 @@ export class AuthModule {
   async refreshToken(refreshToken: string) {
     return this.client.post('/auth/refresh-token', { refreshToken });
   }
+
+  /**
+   * Revokes the current session-bound JWT server-side (`POST /v1/admin/auth/logout`),
+   * fencing any in-flight token refresh and revoking the rotated session when rotation won the race.
+   */
+  async logout(options?: { skipServerRevoke?: boolean }) {
+    return this.client.logoutSession(options);
+  }
 }

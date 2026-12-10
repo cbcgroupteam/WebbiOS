@@ -1,4 +1,4 @@
-import { useState, useEffect, createContext, useContext } from 'react';
+import { useState, useEffect, useRef, createContext, useContext } from 'react';
 import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import Login from './pages/Login';
 import ForgotPassword from './pages/ForgotPassword';
@@ -16,8 +16,8 @@ interface AuthContextType {
   token: string | null;
   user: any | null;
   permissions: string[];
-  login: (token: string, refreshToken: string, rememberMe: boolean) => void;
-  logout: () => void;
+  login: (token: string, refreshToken: string, rememberMe: boolean) => Promise<boolean>;
+  logout: (options?: { skipServerRevoke?: boolean }) => Promise<void>;
   refreshUser: () => Promise<void>;
 }
 
@@ -26,8 +26,8 @@ const AuthContext = createContext<AuthContextType>({
   token: null,
   user: null,
   permissions: [],
-  login: () => {},
-  logout: () => {},
+  login: async () => false,
+  logout: async () => {},
   refreshUser: async () => {}
 });
 
@@ -175,18 +175,35 @@ function App() {
   const [permissions, setPermissions] = useState<string[]>([]);
   const [isInitializing, setIsInitializing] = useState(true);
   const [publicSettings, setPublicSettings] = useState<any>({});
+  const logoutInFlightRef = useRef(false);
+  const authGenerationRef = useRef(0);
+  const activeSessionRef = useRef(!!getToken('webbios_token'));
+  const rememberSessionRef = useRef(!!localStorage.getItem('webbios_token'));
 
-  // Initialize SDK with tokens and setup auto-refresh listener
+  // Initialize SDK with tokens and setup generation-fenced auto-refresh listener
   useEffect(() => {
     const savedToken = getToken('webbios_token');
     const savedRefresh = getToken('webbios_refresh_token');
-    
-    if (savedToken) webbios.setToken(savedToken);
-    if (savedRefresh) webbios.setRefreshToken(savedRefresh);
-    
+
+    if (savedToken && savedRefresh) {
+      webbios.client.setSessionTokens(savedToken, savedRefresh);
+      activeSessionRef.current = true;
+    } else if (savedToken) {
+      webbios.setToken(savedToken);
+      activeSessionRef.current = true;
+    } else {
+      webbios.client.clearAuth();
+      activeSessionRef.current = false;
+    }
+
     webbios.onTokensRefreshed((newAccess, newRefresh) => {
-      // Keep in the same storage type that it was originally stored in
-      const remember = !!localStorage.getItem('webbios_token');
+      // Fence persistence strictly against concurrent logout or account switch
+      if (!activeSessionRef.current || logoutInFlightRef.current) {
+        return;
+      }
+      const remember = rememberSessionRef.current;
+      removeToken('webbios_token');
+      removeToken('webbios_refresh_token');
       setToken('webbios_token', newAccess, remember);
       setToken('webbios_refresh_token', newRefresh, remember);
       setTokenState(newAccess);
@@ -197,7 +214,7 @@ function App() {
   const fetchPublicSettings = async () => {
     try {
       const publicEndpoint = resolveApiUrl().replace('/v1/admin', '/v1/public/settings');
-      const res = await fetch(publicEndpoint);
+      const res = await fetch(publicEndpoint, { credentials: 'omit', redirect: 'manual', cache: 'no-store' });
       if (res.ok) {
         const json = await res.json();
         if (json.data) {
@@ -240,7 +257,7 @@ function App() {
       await fetchPublicSettings();
 
       if (token) {
-        await fetchUserInfo(token);
+        await fetchUserInfo(token, authGenerationRef.current);
       } else {
         setIsInitializing(false);
       }
@@ -253,7 +270,9 @@ function App() {
   }, []);
 
   useEffect(() => {
-    const handleForceLogout = () => logout();
+    const handleForceLogout = () => {
+      void logout({ skipServerRevoke: true });
+    };
     window.addEventListener('auth:logout', handleForceLogout);
     
     // Configure WebbiSDK to trigger this event on 401
@@ -264,37 +283,9 @@ function App() {
     };
   }, []);
 
-  const fetchUserInfo = async (t: string) => {
-    try {
-      webbios.setToken(t);
-      const res = await webbios.auth.me();
-      
-      setUser(res.user);
-      setPermissions(res.permissions || []);
-    } catch (err) {
-      console.error('Failed to fetch user info', err);
-      logout();
-    } finally {
-      setIsInitializing(false);
-    }
-  };
-
-  const refreshUser = async () => {
-    if (token) await fetchUserInfo(token);
-  };
-
-  const login = (newToken: string, newRefreshToken: string, rememberMe: boolean) => {
-    setToken('webbios_token', newToken, rememberMe);
-    setToken('webbios_refresh_token', newRefreshToken, rememberMe);
-    setTokenState(newToken);
-    setRefreshTokenState(newRefreshToken);
-    setIsAuthenticated(true);
-    webbios.setToken(newToken);
-    webbios.setRefreshToken(newRefreshToken);
-    fetchUserInfo(newToken);
-  };
-
-  const logout = () => {
+  const clearLocalAuthState = (options: { preserveSdkInFlightRefresh?: boolean } = {}) => {
+    authGenerationRef.current += 1;
+    activeSessionRef.current = false;
     removeToken('webbios_token');
     removeToken('webbios_refresh_token');
     setTokenState(null);
@@ -302,6 +293,84 @@ function App() {
     setUser(null);
     setPermissions([]);
     setIsAuthenticated(false);
+    if (!options.preserveSdkInFlightRefresh) {
+      webbios.client.clearAuth();
+    }
+  };
+
+  const fetchUserInfo = async (t: string, expectedGeneration = authGenerationRef.current): Promise<boolean> => {
+    try {
+      if (authGenerationRef.current !== expectedGeneration) {
+        return false;
+      }
+      if (!webbios.client.getAuthGeneration() && t) {
+        webbios.setToken(t);
+      }
+      const res = await webbios.auth.me();
+      if (authGenerationRef.current !== expectedGeneration || !activeSessionRef.current) {
+        return false;
+      }
+      if (!res || !res.user) {
+        clearLocalAuthState();
+        return false;
+      }
+      setUser(res.user);
+      setPermissions(res.permissions || []);
+      return true;
+    } catch (err) {
+      console.error('Failed to fetch user info', err);
+      if (authGenerationRef.current === expectedGeneration) {
+        clearLocalAuthState();
+      }
+      return false;
+    } finally {
+      setIsInitializing(false);
+    }
+  };
+
+  const refreshUser = async () => {
+    if (token && activeSessionRef.current) {
+      await fetchUserInfo(token, authGenerationRef.current);
+    }
+  };
+
+  const login = async (newToken: string, newRefreshToken: string, rememberMe: boolean): Promise<boolean> => {
+    authGenerationRef.current += 1;
+    const loginGen = authGenerationRef.current;
+    rememberSessionRef.current = rememberMe;
+    activeSessionRef.current = true;
+    removeToken('webbios_token');
+    removeToken('webbios_refresh_token');
+    setToken('webbios_token', newToken, rememberMe);
+    setToken('webbios_refresh_token', newRefreshToken, rememberMe);
+    setTokenState(newToken);
+    setRefreshTokenState(newRefreshToken);
+    webbios.client.setSessionTokens(newToken, newRefreshToken);
+    const hydrated = await fetchUserInfo(newToken, loginGen);
+    if (hydrated && authGenerationRef.current === loginGen && activeSessionRef.current) {
+      setIsAuthenticated(true);
+      return true;
+    }
+    return false;
+  };
+
+  const logout = async (options: { skipServerRevoke?: boolean } = {}): Promise<void> => {
+    if (logoutInFlightRef.current) return;
+    logoutInFlightRef.current = true;
+    // Immediately clear browser storage & UI state and advance authGeneration BEFORE server revoke
+    // so any concurrent refresh callback cannot resurrect credentials while logout is in flight.
+    clearLocalAuthState({ preserveSdkInFlightRefresh: !options.skipServerRevoke });
+    const logoutGen = authGenerationRef.current;
+    try {
+      await webbios.auth.logout({ skipServerRevoke: options.skipServerRevoke }).catch(() => {
+        // Local auth state is already cleared and fenced; proceed safely if server returned 401/409
+      });
+    } finally {
+      if (authGenerationRef.current === logoutGen) {
+        clearLocalAuthState();
+      }
+      logoutInFlightRef.current = false;
+    }
   };
 
   if (isInitializing) {
