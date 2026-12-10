@@ -16,15 +16,19 @@ import { hashPassword, sha256Hex } from '../utils/crypto';
 import { generateEs256KeyPair, signEs256CompactJwt } from '../foundation/delegation-jwt';
 import { satisfiesSemVerRange, signReleaseDescriptor } from '../foundation/manifest-validator';
 import {
+  APP_MANIFEST_ASSET_KEY,
   CORE_API_ARTIFACT_KEY,
   CORE_DASHBOARD_ARTIFACT_KEY,
   EXECUTOR_ASSERTION_TYP,
   approveOperationPlan,
+  canonicalJsonSerialize,
   claimOperationPlan,
   commitOperationReceipt,
+  createOperationPlan,
   dispatchApprovedOperation,
   fenceInterruptedOperationToRecovery,
   getObservedCoreState,
+  parseOperationEnvelope,
   reconcileOperationRecovery,
   resolveInstanceBindingSnapshot,
   signOperationReceipt,
@@ -350,6 +354,8 @@ async function setupFixture() {
     releaseId?: string;
     apiDigest?: string;
     dashboardDigest?: string;
+    manifestSource?: string;
+    migrationsDigests?: Array<{ id: string; sha256: string }>;
     assetIntegrityManifest?: Record<string, string>;
   }) => {
     const nowSec = Math.floor(Date.now() / 1000);
@@ -359,7 +365,12 @@ async function setupFixture() {
             [CORE_API_ARTIFACT_KEY]: params.apiDigest ?? DIGEST_API_V2,
             [CORE_DASHBOARD_ARTIFACT_KEY]: params.dashboardDigest ?? DIGEST_DASH_V2,
           }
-        : { 'api/dist/index.js': params.bundleSha256 };
+        : {
+            'api/dist/index.js': params.bundleSha256,
+            ...(params.manifestSource !== undefined
+              ? { [APP_MANIFEST_ASSET_KEY]: await sha256Hex(params.manifestSource) }
+              : {}),
+          };
     return signReleaseDescriptor(
       {
         schemaVersion: '1.0.0',
@@ -368,7 +379,7 @@ async function setupFixture() {
         slug: params.slug,
         version: params.version,
         bundleSha256: params.bundleSha256,
-        migrationsDigests: [],
+        migrationsDigests: params.migrationsDigests ?? [],
         assetIntegrityManifest: params.assetIntegrityManifest ?? defaultManifest,
         issuedAt: nowSec,
         publisher: 'first-party',
@@ -634,13 +645,17 @@ test('R2-IR-03 settings isolation, atomic PUT rollback, reserved prefix filterin
 
 test('D-LC-01/02/04, DP-04 & LC-06: full app plan -> approve -> claim -> receipt lifecycle, quiesce, recovery_required, reconcile, reverse deps & retained resources', async () => {
   const { db, raw, executedSql, env, ownerJwt, adapterKp, untrustedKp, signDesc } = await setupFixture();
-  const crmDescV1 = await signDesc({ artifactType: 'app', slug: 'crm', version: '1.0.0', bundleSha256: DIGEST_CRM_V1 });
-  const crmManifestV1 = makeAppManifestV2({
-    slug: 'crm',
-    name: 'CRM',
-    version: '1.0.0',
-    exports: [{ contractId: 'crm.contacts', version: '1.0.0' }],
-  });
+  const crmManifestV1 = JSON.stringify(
+    makeAppManifestV2({
+      slug: 'crm',
+      name: 'CRM',
+      version: '1.0.0',
+      exports: [{ contractId: 'crm.contacts', version: '1.0.0' }],
+    }),
+    null,
+    2
+  );
+  const crmDescV1 = await signDesc({ artifactType: 'app', slug: 'crm', version: '1.0.0', bundleSha256: DIGEST_CRM_V1, manifestSource: crmManifestV1 });
 
   // 1. T2 Basic Mode (free_domain) blocks creating app install plan (409 CUSTOM_DOMAIN_REQUIRED)
   const freePlanRes = await appsApp.fetch(
@@ -879,8 +894,8 @@ test('D-LC-01/02/04, DP-04 & LC-06: full app plan -> approve -> claim -> receipt
   assert.equal(replayRcptRes.status, 409);
 
   // 9. Update with quiesceOnDeploy (D-LC-02) + pre-side-effect failure -> 'failed' (not recovery_required)
-  const crmDescV11 = await signDesc({ artifactType: 'app', slug: 'crm', version: '1.1.0', bundleSha256: DIGEST_CRM_V11 });
-  const crmManifestV11 = makeAppManifestV2({ slug: 'crm', name: 'CRM', version: '1.1.0' });
+  const crmManifestV11 = JSON.stringify(makeAppManifestV2({ slug: 'crm', name: 'CRM', version: '1.1.0' }), null, 2);
+  const crmDescV11 = await signDesc({ artifactType: 'app', slug: 'crm', version: '1.1.0', bundleSha256: DIGEST_CRM_V11, manifestSource: crmManifestV11 });
   const p11: any = await (
     await appsApp.fetch(
       new Request('https://api.example.org/plans', {
@@ -953,8 +968,8 @@ test('D-LC-01/02/04, DP-04 & LC-06: full app plan -> approve -> claim -> receipt
   assert.equal(fail11Res.finalState, 'failed');
 
   // 10. Failure AFTER sideEffectsStarted -> 'recovery_required', blocks new plans, human reconcile -> 'compensated' + 'disabled' (never 'active')
-  const crmDescV12 = await signDesc({ artifactType: 'app', slug: 'crm', version: '1.2.0', bundleSha256: DIGEST_CRM_V12 });
-  const crmManifestV12 = makeAppManifestV2({ slug: 'crm', name: 'CRM', version: '1.2.0' });
+  const crmManifestV12 = JSON.stringify(makeAppManifestV2({ slug: 'crm', name: 'CRM', version: '1.2.0' }), null, 2);
+  const crmDescV12 = await signDesc({ artifactType: 'app', slug: 'crm', version: '1.2.0', bundleSha256: DIGEST_CRM_V12, manifestSource: crmManifestV12 });
   const p12: any = await (
     await appsApp.fetch(
       new Request('https://api.example.org/plans', {
@@ -1068,13 +1083,17 @@ test('D-LC-01/02/04, DP-04 & LC-06: full app plan -> approve -> claim -> receipt
   assert.equal(Number(auditAfter.cnt), Number(auditBefore.cnt) + 1);
 
   // 11. DP-04 reverse-dependency guard: active repair-service depends on crm -> cannot disable/uninstall crm
-  const repairManifest = makeAppManifestV2({
-    slug: 'repair-service',
-    name: 'Repair Service',
-    version: '1.0.0',
-    requiredDeps: [{ slug: 'crm', contractId: 'crm.contacts', versionRange: '^1.0.0' }],
-  });
-  const repairDesc = await signDesc({ artifactType: 'app', slug: 'repair-service', version: '1.0.0', bundleSha256: DIGEST_REPAIR_V1 });
+  const repairManifest = JSON.stringify(
+    makeAppManifestV2({
+      slug: 'repair-service',
+      name: 'Repair Service',
+      version: '1.0.0',
+      requiredDeps: [{ slug: 'crm', contractId: 'crm.contacts', versionRange: '^1.0.0' }],
+    }),
+    null,
+    2
+  );
+  const repairDesc = await signDesc({ artifactType: 'app', slug: 'repair-service', version: '1.0.0', bundleSha256: DIGEST_REPAIR_V1, manifestSource: repairManifest });
   const pRep: any = await (
     await appsApp.fetch(
       new Request('https://api.example.org/plans', {
@@ -1471,13 +1490,17 @@ test('LC-F01: mandatory expectedPlanHash on approval, stale dual-approved instal
   };
 
   // 1. Two install plans approved before either claims; blind approval without expectedPlanHash rejected 400
-  const crmV1Desc = await signDesc({ artifactType: 'app', slug: 'crm', version: '1.0.0', bundleSha256: DIGEST_CRM_V1 });
-  const crmV1Man = makeAppManifestV2({
-    slug: 'crm',
-    name: 'CRM',
-    version: '1.0.0',
-    exports: [{ contractId: 'crm.contacts', version: '1.0.0' }],
-  });
+  const crmV1Man = JSON.stringify(
+    makeAppManifestV2({
+      slug: 'crm',
+      name: 'CRM',
+      version: '1.0.0',
+      exports: [{ contractId: 'crm.contacts', version: '1.0.0' }],
+    }),
+    null,
+    2
+  );
+  const crmV1Desc = await signDesc({ artifactType: 'app', slug: 'crm', version: '1.0.0', bundleSha256: DIGEST_CRM_V1, manifestSource: crmV1Man });
   const instA = await createAppPlan({
     operationType: 'install',
     signedDescriptorJwt: crmV1Desc,
@@ -1550,10 +1573,10 @@ test('LC-F01: mandatory expectedPlanHash on approval, stale dual-approved instal
   assert.equal(opBState.state, 'approved');
 
   // 2. Two update plans (1.1.0 & 1.2.0) approved concurrently -> 1.2.0 wins; stale 1.1.0 rejected 409 (no downgrade/drift)
-  const crmV11Desc = await signDesc({ artifactType: 'app', slug: 'crm', version: '1.1.0', bundleSha256: DIGEST_CRM_V11 });
-  const crmV11Man = makeAppManifestV2({ slug: 'crm', name: 'CRM', version: '1.1.0', exports: [{ contractId: 'crm.contacts', version: '1.1.0' }] });
-  const crmV12Desc = await signDesc({ artifactType: 'app', slug: 'crm', version: '1.2.0', bundleSha256: DIGEST_CRM_V12 });
-  const crmV12Man = makeAppManifestV2({ slug: 'crm', name: 'CRM', version: '1.2.0', exports: [{ contractId: 'crm.contacts', version: '1.2.0' }] });
+  const crmV11Man = JSON.stringify(makeAppManifestV2({ slug: 'crm', name: 'CRM', version: '1.1.0', exports: [{ contractId: 'crm.contacts', version: '1.1.0' }] }), null, 2);
+  const crmV11Desc = await signDesc({ artifactType: 'app', slug: 'crm', version: '1.1.0', bundleSha256: DIGEST_CRM_V11, manifestSource: crmV11Man });
+  const crmV12Man = JSON.stringify(makeAppManifestV2({ slug: 'crm', name: 'CRM', version: '1.2.0', exports: [{ contractId: 'crm.contacts', version: '1.2.0' }] }), null, 2);
+  const crmV12Desc = await signDesc({ artifactType: 'app', slug: 'crm', version: '1.2.0', bundleSha256: DIGEST_CRM_V12, manifestSource: crmV12Man });
   const upd11 = await createAppPlan({ operationType: 'update', signedDescriptorJwt: crmV11Desc, manifest: crmV11Man, targetOriginHost: 'crm.example.org' });
   const upd12 = await createAppPlan({ operationType: 'update', signedDescriptorJwt: crmV12Desc, manifest: crmV12Man, targetOriginHost: 'crm.example.org' });
   assert.equal((await approveApp(upd11.body.data.opId, { expectedPlanHash: upd11.body.data.planHash })).status, 200);
@@ -1566,8 +1589,8 @@ test('LC-F01: mandatory expectedPlanHash on approval, stale dual-approved instal
   assert.equal(staleUpd11.body.error_code, 'STALE_PLAN_STATE_DRIFT');
 
   // 3. Epoch bump between approval and claim blocks stale update AND skips quiesceOnDeploy (zero side effects)
-  const crmV13Desc = await signDesc({ artifactType: 'app', slug: 'crm', version: '1.3.0', bundleSha256: '4'.repeat(64) });
-  const crmV13Man = makeAppManifestV2({ slug: 'crm', name: 'CRM', version: '1.3.0', exports: [{ contractId: 'crm.contacts', version: '1.3.0' }] });
+  const crmV13Man = JSON.stringify(makeAppManifestV2({ slug: 'crm', name: 'CRM', version: '1.3.0', exports: [{ contractId: 'crm.contacts', version: '1.3.0' }] }), null, 2);
+  const crmV13Desc = await signDesc({ artifactType: 'app', slug: 'crm', version: '1.3.0', bundleSha256: '4'.repeat(64), manifestSource: crmV13Man });
   const upd13 = await createAppPlan({ operationType: 'update', signedDescriptorJwt: crmV13Desc, manifest: crmV13Man, targetOriginHost: 'crm.example.org', quiesceOnDeploy: true });
   assert.equal((await approveApp(upd13.body.data.opId, { expectedPlanHash: upd13.body.data.planHash })).status, 200);
   await appsApp.fetch(new Request('https://api.example.org/crm/disable', { method: 'POST', headers: { Authorization: `Bearer ${ownerJwt}` } }), env);
@@ -1583,13 +1606,17 @@ test('LC-F01: mandatory expectedPlanHash on approval, stale dual-approved instal
   const upd13Fresh = await createAppPlan({ operationType: 'update', signedDescriptorJwt: crmV13Desc, manifest: crmV13Man, targetOriginHost: 'crm.example.org', quiesceOnDeploy: true });
   assert.equal((await approveApp(upd13Fresh.body.data.opId, { expectedPlanHash: upd13Fresh.body.data.planHash })).status, 200);
 
-  const repDesc = await signDesc({ artifactType: 'app', slug: 'repair-service', version: '1.0.0', bundleSha256: DIGEST_REPAIR_V1 });
-  const repMan = makeAppManifestV2({
-    slug: 'repair-service',
-    name: 'Repair',
-    version: '1.0.0',
-    requiredDeps: [{ slug: 'crm', contractId: 'crm.contacts', versionRange: '^1.0.0' }],
-  });
+  const repMan = JSON.stringify(
+    makeAppManifestV2({
+      slug: 'repair-service',
+      name: 'Repair',
+      version: '1.0.0',
+      requiredDeps: [{ slug: 'crm', contractId: 'crm.contacts', versionRange: '^1.0.0' }],
+    }),
+    null,
+    2
+  );
+  const repDesc = await signDesc({ artifactType: 'app', slug: 'repair-service', version: '1.0.0', bundleSha256: DIGEST_REPAIR_V1, manifestSource: repMan });
   const repPlan = await createAppPlan({ operationType: 'install', signedDescriptorJwt: repDesc, manifest: repMan, targetOriginHost: 'repair.example.org' });
   const repPlanStale = await createAppPlan({ operationType: 'install', signedDescriptorJwt: repDesc, manifest: repMan, targetOriginHost: 'repair.example.org' });
   assert.equal((await approveApp(repPlan.body.data.opId, { expectedPlanHash: repPlan.body.data.planHash })).status, 200);
@@ -1741,8 +1768,8 @@ test('LC-F02: durable single-winner receipt reservation stops concurrent conflic
 
   const stageClaimedApp = async () => {
     const fx = await setupFixture();
-    const desc = await fx.signDesc({ artifactType: 'app', slug: 'crm', version: '1.0.0', bundleSha256: DIGEST_CRM_V1 });
-    const man = makeAppManifestV2({ slug: 'crm', name: 'CRM', version: '1.0.0' });
+    const man = JSON.stringify(makeAppManifestV2({ slug: 'crm', name: 'CRM', version: '1.0.0' }), null, 2);
+    const desc = await fx.signDesc({ artifactType: 'app', slug: 'crm', version: '1.0.0', bundleSha256: DIGEST_CRM_V1, manifestSource: man });
     const p: any = await (await appsApp.fetch(new Request('https://api.example.org/plans', { method: 'POST', headers: { Authorization: `Bearer ${fx.ownerJwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ operationType: 'install', signedDescriptorJwt: desc, manifest: man, targetOriginHost: 'crm.example.org', resourceRefs: [{ logicalName: 'primary_db', resourceType: 'd1', physicalRef: 'd1-ref-1' }] }) }), fx.env)).json();
     await appsApp.fetch(new Request(`https://api.example.org/plans/${p.data.opId}/approve`, { method: 'POST', headers: { Authorization: `Bearer ${fx.ownerJwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ expectedPlanHash: p.data.planHash }) }), fx.env);
     await updatesApp.fetch(new Request(`https://api.example.org/operations/${p.data.opId}/claim`, { method: 'POST', headers: { Authorization: `Bearer ${EXECUTOR_TOKEN}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ expectedPlanHash: p.data.planHash, claimId: 'cl_race', claimNonce: 'n_race' }) }), fx.env);
@@ -2375,8 +2402,8 @@ test('Interrupted claim & receipt reservation fenced recovery: fences stale exec
   // 1. Abandoned locked_executing app claim -> human-authenticated fence -> recovery_required (mutex still held, stale executor fenced) -> reconcile requires confirmExternalExecutorStopped
   {
     const { db, raw, env, ownerJwt, adapterKp, signDesc } = await setupFixture();
-    const crmDesc = await signDesc({ artifactType: 'app', slug: 'crm', version: '1.0.0', bundleSha256: DIGEST_CRM_V1 });
-    const crmMan = makeAppManifestV2({ slug: 'crm', name: 'CRM', version: '1.0.0' });
+    const crmMan = JSON.stringify(makeAppManifestV2({ slug: 'crm', name: 'CRM', version: '1.0.0' }), null, 2);
+    const crmDesc = await signDesc({ artifactType: 'app', slug: 'crm', version: '1.0.0', bundleSha256: DIGEST_CRM_V1, manifestSource: crmMan });
     const p: any = await (await appsApp.fetch(new Request('https://api.example.org/plans', { method: 'POST', headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ operationType: 'install', signedDescriptorJwt: crmDesc, manifest: crmMan, targetOriginHost: 'crm.example.org' }) }), env)).json();
     assert.equal((await appsApp.fetch(new Request(`https://api.example.org/plans/${p.data.opId}/approve`, { method: 'POST', headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ expectedPlanHash: p.data.planHash }) }), env)).status, 200);
     assert.equal((await updatesApp.fetch(new Request(`https://api.example.org/operations/${p.data.opId}/claim`, { method: 'POST', headers: { Authorization: `Bearer ${EXECUTOR_TOKEN}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ expectedPlanHash: p.data.planHash, claimId: 'cl_stuck_1', claimNonce: 'n_stuck_1' }) }), env)).status, 200);
@@ -2448,8 +2475,8 @@ test('Interrupted claim & receipt reservation fenced recovery: fences stale exec
   //    Human fence runs while Phase 2 is stalled -> Phase 2 wakes up -> fails CAS cleanly (409) with ZERO domain writes!
   {
     const { db, raw, env, ownerJwt, publisherKp, adapterKp, signDesc } = await setupFixture();
-    const crmDesc = await signDesc({ artifactType: 'app', slug: 'crm', version: '1.0.0', bundleSha256: DIGEST_CRM_V1 });
-    const crmMan = makeAppManifestV2({ slug: 'crm', name: 'CRM', version: '1.0.0' });
+    const crmMan = JSON.stringify(makeAppManifestV2({ slug: 'crm', name: 'CRM', version: '1.0.0' }), null, 2);
+    const crmDesc = await signDesc({ artifactType: 'app', slug: 'crm', version: '1.0.0', bundleSha256: DIGEST_CRM_V1, manifestSource: crmMan });
     const p: any = await (await appsApp.fetch(new Request('https://api.example.org/plans', { method: 'POST', headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ operationType: 'install', signedDescriptorJwt: crmDesc, manifest: crmMan, targetOriginHost: 'crm.example.org' }) }), env)).json();
     await appsApp.fetch(new Request(`https://api.example.org/plans/${p.data.opId}/approve`, { method: 'POST', headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ expectedPlanHash: p.data.planHash }) }), env);
     await updatesApp.fetch(new Request(`https://api.example.org/operations/${p.data.opId}/claim`, { method: 'POST', headers: { Authorization: `Bearer ${EXECUTOR_TOKEN}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ expectedPlanHash: p.data.planHash, claimId: 'cl_p1_stall', claimNonce: 'n_p1_stall' }) }), env);
@@ -2538,8 +2565,8 @@ test('Interrupted claim & receipt reservation fenced recovery: fences stale exec
   // 3. Concurrent race: commitOperationReceipt vs fenceInterruptedOperationToRecovery with read barrier -> strictly one winner
   {
     const { db, raw, env, ownerJwt, publisherKp, adapterKp, signDesc } = await setupFixture();
-    const crmDesc = await signDesc({ artifactType: 'app', slug: 'crm', version: '1.0.0', bundleSha256: DIGEST_CRM_V1 });
-    const crmMan = makeAppManifestV2({ slug: 'crm', name: 'CRM', version: '1.0.0' });
+    const crmMan = JSON.stringify(makeAppManifestV2({ slug: 'crm', name: 'CRM', version: '1.0.0' }), null, 2);
+    const crmDesc = await signDesc({ artifactType: 'app', slug: 'crm', version: '1.0.0', bundleSha256: DIGEST_CRM_V1, manifestSource: crmMan });
     const p: any = await (await appsApp.fetch(new Request('https://api.example.org/plans', { method: 'POST', headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ operationType: 'install', signedDescriptorJwt: crmDesc, manifest: crmMan, targetOriginHost: 'crm.example.org' }) }), env)).json();
     await appsApp.fetch(new Request(`https://api.example.org/plans/${p.data.opId}/approve`, { method: 'POST', headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ expectedPlanHash: p.data.planHash }) }), env);
     await updatesApp.fetch(new Request(`https://api.example.org/operations/${p.data.opId}/claim`, { method: 'POST', headers: { Authorization: `Bearer ${EXECUTOR_TOKEN}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ expectedPlanHash: p.data.planHash, claimId: 'cl_race_f', claimNonce: 'n_race_f' }) }), env);
@@ -2976,8 +3003,10 @@ test('WP-LC-02 Stage 1 (LC-R3-01 & LC-AUD-01..10): fail-closed observed_core err
   assert.equal(metaRestored.status, 200);
 
   // 4. LC-AUD-03 + LC-AUD-04 + LC-AUD-05: Mandatory targetOriginHost/zoneSuffix, signed provisionedResources/migrations/clientKey/perms/menus, and quiesceOnDeploy effectiveInstallationEpoch!
-  const crmManV1 = makeAppManifestV2({ slug: 'crm', name: 'CRM', version: '1.0.0' });
-  crmManV1.menus = [{ id: 'crm-home', labelKey: 'CRM', route: '/apps/crm', icon: 'users', permissionSlug: 'crm.items.read' } as any];
+  const crmManV1Obj = makeAppManifestV2({ slug: 'crm', name: 'CRM', version: '1.0.0' });
+  crmManV1Obj.menus = [{ id: 'crm-home', labelKey: 'CRM', route: '/apps/crm', icon: 'users', permissionSlug: 'crm.items.read' } as any];
+  const crmManV1 = JSON.stringify(crmManV1Obj, null, 2);
+  const crmManV1Sha = await sha256Hex(crmManV1);
   const crmMigSha = '7'.repeat(64);
   const crmDescV1 = await signReleaseDescriptor(
     {
@@ -2988,7 +3017,7 @@ test('WP-LC-02 Stage 1 (LC-R3-01 & LC-AUD-01..10): fail-closed observed_core err
       version: '1.0.0',
       bundleSha256: DIGEST_CRM_V1,
       migrationsDigests: [{ id: '0001_init', sha256: crmMigSha }],
-      assetIntegrityManifest: { 'dist/index.js': DIGEST_CRM_V1 },
+      assetIntegrityManifest: { 'dist/index.js': DIGEST_CRM_V1, [APP_MANIFEST_ASSET_KEY]: crmManV1Sha },
       issuedAt: nowSec,
       publisher: 'first-party',
     },
@@ -3114,8 +3143,8 @@ test('WP-LC-02 Stage 1 (LC-R3-01 & LC-AUD-01..10): fail-closed observed_core err
   assert.equal((raw.prepare(`SELECT app_slug, is_visible FROM wb_menus WHERE id='crm:crm-home'`).get() as any)?.is_visible, 1);
 
   // LC-AUD-03: Update with quiesceOnDeploy: true -> claim returns effectiveInstallationEpoch = 2 -> receipt activates cleanly!
-  const crmManV2 = makeAppManifestV2({ slug: 'crm', name: 'CRM', version: '1.1.0' });
-  const crmDescV2 = await signDesc({ artifactType: 'app', slug: 'crm', version: '1.1.0', bundleSha256: DIGEST_CRM_V11 });
+  const crmManV2 = JSON.stringify(makeAppManifestV2({ slug: 'crm', name: 'CRM', version: '1.1.0' }), null, 2);
+  const crmDescV2 = await signDesc({ artifactType: 'app', slug: 'crm', version: '1.1.0', bundleSha256: DIGEST_CRM_V11, manifestSource: crmManV2 });
   const pCrm2: any = await (
     await appsApp.fetch(
       new Request('https://api.example.org/plans', {
@@ -3591,12 +3620,13 @@ test('LC2-R9-02 (Read-only GET /v1/executor/operations/:opId): strict ES256+htm+
   };
 
   // --- A. App install lifecycle observation (crm) ---
-  const crmManV1 = makeAppManifestV2({ slug: 'crm', name: 'CRM', version: '3.0.0-rc.1' });
+  const crmManV1 = JSON.stringify(makeAppManifestV2({ slug: 'crm', name: 'CRM', version: '3.0.0-rc.1' }), null, 2);
   const crmDesc = await signDesc({
     artifactType: 'app',
     slug: 'crm',
     version: '3.0.0-rc.1',
     bundleSha256: DIGEST_CRM_V1,
+    manifestSource: crmManV1,
   });
   const appPlanRes = await appsApp.fetch(
     new Request('https://api.example.org/plans', {
@@ -4061,4 +4091,587 @@ test('LC2-R9-02 (Read-only GET /v1/executor/operations/:opId): strict ES256+htm+
   assert.equal(rCorrupt.status, 503);
   assert.equal(((await rCorrupt.json()) as any).error_code, 'CORRUPT_OPERATION_STATE');
   void OVERLAY_V2;
+});
+
+test('LC2-R11-OBS-02: Publisher-bound UTF-8 app.manifest.json source verification at plan, claim & receipt (rejects object-only, missing digest, altered scopes/routes, whitespace drift & legacy unbound plans)', async () => {
+  const { db, raw, env, ownerJwt, publisherKp, adapterKp, signDesc } = await setupFixture();
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  const genuineObj = makeAppManifestV2({
+    slug: 'crm',
+    name: 'CRM',
+    version: '1.0.0',
+    exports: [{ contractId: 'crm.contacts', version: '1.0.0' }],
+  });
+  genuineObj.menus = [{ id: 'crm-home', labelKey: 'CRM', route: '/apps/crm', icon: 'users', permissionSlug: 'crm.items.read' } as any];
+  // Genuine publisher source bytes (pretty-printed with trailing newline, exactly as packaged from app.manifest.json)
+  const genuineSource = `${JSON.stringify(genuineObj, null, 2)}\n`;
+  const genuineSha = await sha256Hex(genuineSource);
+  const signedDesc = await signDesc({
+    artifactType: 'app',
+    slug: 'crm',
+    version: '1.0.0',
+    bundleSha256: DIGEST_CRM_V1,
+    manifestSource: genuineSource,
+  });
+
+  // 1. Object-only manifest input MUST be rejected fail-closed (400 APP_MANIFEST_SOURCE_STRING_REQUIRED)
+  const objOnlyRes = await appsApp.fetch(
+    new Request('https://api.example.org/plans', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        operationType: 'install',
+        signedDescriptorJwt: signedDesc,
+        manifest: genuineObj,
+        targetOriginHost: 'crm.example.org',
+      }),
+    }),
+    env
+  );
+  assert.equal(objOnlyRes.status, 400);
+  assert.equal(((await objOnlyRes.json()) as any).error_code, 'APP_MANIFEST_SOURCE_STRING_REQUIRED');
+
+  // 2. Descriptor missing assetIntegrityManifest['app.manifest.json'] MUST fail closed (400 SIGNED_MANIFEST_DIGEST_MISSING)
+  const descMissingManifestDigest = await signReleaseDescriptor(
+    {
+      schemaVersion: '1.0.0',
+      artifactType: 'app',
+      releaseId: 'rel_crm_no_man_digest',
+      slug: 'crm',
+      version: '1.0.0',
+      bundleSha256: DIGEST_CRM_V1,
+      migrationsDigests: [],
+      assetIntegrityManifest: { 'dist/index.js': DIGEST_CRM_V1 },
+      issuedAt: nowSec,
+      publisher: 'first-party',
+    },
+    publisherKp.kid,
+    publisherKp.privateKey
+  );
+  const missingDigestRes = await appsApp.fetch(
+    new Request('https://api.example.org/plans', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        operationType: 'install',
+        signedDescriptorJwt: descMissingManifestDigest,
+        manifest: genuineSource,
+        targetOriginHost: 'crm.example.org',
+      }),
+    }),
+    env
+  );
+  assert.equal(missingDigestRes.status, 400);
+  assert.equal(((await missingDigestRes.json()) as any).error_code, 'SIGNED_MANIFEST_DIGEST_MISSING');
+
+  // 3. Altered same-slug/same-version manifest (expanded routes & extra privileged permission) -> 400 SIGNED_MANIFEST_DIGEST_MISMATCH
+  const alteredObj = structuredClone(genuineObj);
+  alteredObj.permissions.push({ slug: 'crm.admin.escalated', description: 'Unauthorized extra scope' });
+  alteredObj.backend.routes.public.push({ path: '/public/leak', methods: ['GET'] } as any);
+  const alteredSource = `${JSON.stringify(alteredObj, null, 2)}\n`;
+  const alteredRes = await appsApp.fetch(
+    new Request('https://api.example.org/plans', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        operationType: 'install',
+        signedDescriptorJwt: signedDesc,
+        manifest: alteredSource,
+        targetOriginHost: 'crm.example.org',
+      }),
+    }),
+    env
+  );
+  assert.equal(alteredRes.status, 400);
+  const alteredBody: any = await alteredRes.json();
+  assert.equal(alteredBody.error_code, 'SIGNED_MANIFEST_DIGEST_MISMATCH');
+  assert.equal(JSON.stringify(alteredBody).includes('crm.admin.escalated'), false, 'Error must not leak raw manifest content');
+
+  // 4. Exact same logical JSON but different whitespace/newline serialization -> 400 SIGNED_MANIFEST_DIGEST_MISMATCH
+  const compactSameObj = JSON.stringify(genuineObj);
+  assert.notEqual(compactSameObj, genuineSource);
+  const wsMismatchRes = await appsApp.fetch(
+    new Request('https://api.example.org/plans', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        operationType: 'install',
+        signedDescriptorJwt: signedDesc,
+        manifest: compactSameObj,
+        targetOriginHost: 'crm.example.org',
+      }),
+    }),
+    env
+  );
+  assert.equal(wsMismatchRes.status, 400);
+  assert.equal(((await wsMismatchRes.json()) as any).error_code, 'SIGNED_MANIFEST_DIGEST_MISMATCH');
+
+  // 5. Malformed JSON bytes even with matching publisher signature -> 400 MALFORMED_APP_MANIFEST_JSON
+  const badJsonSource = '{ "broken": true ';
+  const badJsonDesc = await signDesc({
+    artifactType: 'app',
+    slug: 'crm',
+    version: '1.0.0',
+    bundleSha256: DIGEST_CRM_V1,
+    manifestSource: badJsonSource,
+  });
+  const badJsonRes = await appsApp.fetch(
+    new Request('https://api.example.org/plans', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        operationType: 'install',
+        signedDescriptorJwt: badJsonDesc,
+        manifest: badJsonSource,
+        targetOriginHost: 'crm.example.org',
+      }),
+    }),
+    env
+  );
+  assert.equal(badJsonRes.status, 400);
+  assert.equal(((await badJsonRes.json()) as any).error_code, 'MALFORMED_APP_MANIFEST_JSON');
+
+  // 6. Genuine publisher-signed UTF-8 bytes succeed: exact source stored in plan.manifestJson, exact SHA-256 in plan.manifestSha256, canonical outer planHash preserved
+  const okPlanRes = await appsApp.fetch(
+    new Request('https://api.example.org/plans', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        operationType: 'install',
+        signedDescriptorJwt: signedDesc,
+        manifest: genuineSource,
+        targetOriginHost: 'crm.example.org',
+      }),
+    }),
+    env
+  );
+  assert.equal(okPlanRes.status, 201);
+  const okPlanBody: any = await okPlanRes.json();
+  const persistedRow: any = raw.prepare(`SELECT plan_hash, steps_json FROM wb_operation_journal WHERE op_id = ?`).get(okPlanBody.data.opId);
+  const persistedEnv = parseOperationEnvelope(persistedRow.steps_json)!;
+  assert.equal(persistedEnv.plan.manifestJson, genuineSource, 'Exact UTF-8 publisher source must be persisted verbatim');
+  assert.equal(persistedEnv.plan.manifestSha256, genuineSha, 'Exact UTF-8 SHA-256 must be persisted in plan.manifestSha256');
+  assert.equal(
+    await sha256Hex(canonicalJsonSerialize(persistedEnv.plan)),
+    persistedRow.plan_hash,
+    'Canonical outer planHash contract must be preserved'
+  );
+
+  // 7. Legacy / unbound persisted approved plan (missing app.manifest.json digest) MUST fail closed at claim (zero rewrite/rollback!)
+  const legacyOpId = 'op_legacy_unbound_claim';
+  const legacyCanonical = canonicalJsonSerialize(genuineObj);
+  const legacyCreated = await createOperationPlan(db, {
+    schemaVersion: '1.0.0',
+    opId: legacyOpId,
+    instanceId: INSTANCE_ID,
+    instanceLockKey: `instance:${INSTANCE_ID}`,
+    operationType: 'install',
+    artifactType: 'app',
+    targetSlug: 'crm',
+    targetReleaseId: 'rel_crm_no_man_digest',
+    targetVersion: '1.0.0',
+    targetDigest: DIGEST_CRM_V1,
+    manifestSha256: await sha256Hex(legacyCanonical),
+    manifestJson: legacyCanonical,
+    routesAllowlistJson: canonicalJsonSerialize(genuineObj.backend.routes),
+    dependenciesJson: canonicalJsonSerialize(genuineObj.dependencies),
+    assetIntegrityJson: canonicalJsonSerialize({ 'dist/index.js': DIGEST_CRM_V1 }),
+    descriptorJwt: descMissingManifestDigest,
+    targetOriginHost: 'crm.example.org',
+    resourceRefs: [],
+    coreApiVersion: '2.1.0-rc.1',
+    coreApiReleaseDigest: DIGEST_API_V1,
+    coreDashboardVersion: '2.1.0-rc.1',
+    coreDashboardReleaseDigest: DIGEST_DASH_V1,
+    expectedOverlayConfigVersion: 1,
+    expectedStatus: 'not_installed',
+    expectedRevocationEpoch: null,
+    expectedDesiredVersion: null,
+    expectedObservedVersion: null,
+    expectedObservedDigest: null,
+    expectedCoreReleaseVersion: '2.1.0-rc.1',
+    expectedDependencySnapshot: [],
+    quiesceOnDeploy: false,
+    createdBySub: 'u_owner',
+    createdBySid: 'sid_owner',
+    nonce: 'nonce_legacy_claim',
+    createdAt: new Date(nowSec * 1000).toISOString(),
+    expiresAt: new Date((nowSec + 900) * 1000).toISOString(),
+  });
+  assert.equal(legacyCreated.ok, true);
+  const legacyApproved = await approveOperationPlan(db, {
+    opId: legacyOpId,
+    expectedInstanceId: INSTANCE_ID,
+    expectedPlanHash: (legacyCreated as any).planHash,
+    expectedArtifactType: 'app',
+    approvedBySub: 'u_owner',
+    approvedBySid: 'sid_owner',
+    approvalNonce: 'an_legacy_1',
+  });
+  assert.equal(legacyApproved.ok, true);
+  const legacyClaim = await claimOperationPlan(db, {
+    opId: legacyOpId,
+    expectedInstanceId: INSTANCE_ID,
+    expectedPlanHash: (legacyCreated as any).planHash,
+    claimId: 'cl_legacy_1',
+    claimedBy: 'exec',
+    claimNonce: 'cn_legacy_1',
+    resolvePublisherKey: async () => publisherKp.publicJwk,
+    coreEnv: env,
+    customDomainReady: true,
+  });
+  assert.equal(legacyClaim.ok, false);
+  assert.equal((legacyClaim as { ok: false; code: string }).code, 'SIGNED_MANIFEST_DIGEST_MISSING');
+  assert.equal((raw.prepare(`SELECT state FROM wb_operation_journal WHERE op_id = ?`).get(legacyOpId) as any).state, 'approved');
+
+  // 8. Stale / unbound persisted claimed plan reaching receipt commit MUST fail closed to recovery_required BEFORE any activation!
+  const staleReceiptOpId = 'op_legacy_unbound_receipt';
+  const staleCreated = await createOperationPlan(db, {
+    schemaVersion: '1.0.0',
+    opId: staleReceiptOpId,
+    instanceId: INSTANCE_ID,
+    instanceLockKey: `instance:${INSTANCE_ID}`,
+    operationType: 'install',
+    artifactType: 'app',
+    targetSlug: 'crm',
+    targetReleaseId: 'rel_crm_1.0.0',
+    targetVersion: '1.0.0',
+    targetDigest: DIGEST_CRM_V1,
+    manifestSha256: await sha256Hex(alteredSource),
+    manifestJson: alteredSource,
+    routesAllowlistJson: canonicalJsonSerialize(alteredObj.backend.routes),
+    dependenciesJson: canonicalJsonSerialize(alteredObj.dependencies),
+    assetIntegrityJson: canonicalJsonSerialize({ 'api/dist/index.js': DIGEST_CRM_V1, [APP_MANIFEST_ASSET_KEY]: genuineSha }),
+    descriptorJwt: signedDesc,
+    targetOriginHost: 'crm.example.org',
+    resourceRefs: [],
+    coreApiVersion: '2.1.0-rc.1',
+    coreApiReleaseDigest: DIGEST_API_V1,
+    coreDashboardVersion: '2.1.0-rc.1',
+    coreDashboardReleaseDigest: DIGEST_DASH_V1,
+    expectedOverlayConfigVersion: 1,
+    expectedStatus: 'not_installed',
+    expectedRevocationEpoch: null,
+    expectedDesiredVersion: null,
+    expectedObservedVersion: null,
+    expectedObservedDigest: null,
+    expectedCoreReleaseVersion: '2.1.0-rc.1',
+    expectedDependencySnapshot: [],
+    quiesceOnDeploy: false,
+    createdBySub: 'u_owner',
+    createdBySid: 'sid_owner',
+    nonce: 'nonce_stale_rcpt',
+    createdAt: new Date(nowSec * 1000).toISOString(),
+    expiresAt: new Date((nowSec + 900) * 1000).toISOString(),
+  });
+  assert.equal(staleCreated.ok, true);
+  const staleApproved = await approveOperationPlan(db, {
+    opId: staleReceiptOpId,
+    expectedInstanceId: INSTANCE_ID,
+    expectedPlanHash: (staleCreated as any).planHash,
+    expectedArtifactType: 'app',
+    approvedBySub: 'u_owner',
+    approvedBySid: 'sid_owner',
+    approvalNonce: 'an_stale_rcpt',
+  });
+  assert.equal(staleApproved.ok, true);
+  // Simulate pre-existing locked_executing row from prior code before R11 claim guard existed
+  const staleRowBefore: any = raw.prepare(`SELECT steps_json FROM wb_operation_journal WHERE op_id = ?`).get(staleReceiptOpId);
+  const staleEnv = parseOperationEnvelope(staleRowBefore.steps_json)!;
+  staleEnv.claim = {
+    claimId: 'cl_stale_rcpt',
+    claimedBy: 'exec',
+    claimedAt: new Date(nowSec * 1000).toISOString(),
+    claimNonce: 'cn_stale_rcpt',
+    leaseExpiresAt: new Date((nowSec + 600) * 1000).toISOString(),
+    effectiveInstallationEpoch: 1,
+  };
+  raw.prepare(`UPDATE wb_operation_journal SET state = 'verifying', steps_json = ? WHERE op_id = ?`).run(
+    JSON.stringify(staleEnv),
+    staleReceiptOpId
+  );
+
+  const apStaleJwt = await signOperatorAdapterPlan(
+    {
+      schemaVersion: '1.0.0',
+      planId: 'ap_stale_manifest',
+      slug: 'crm',
+      instanceId: INSTANCE_ID,
+      originHost: 'crm.example.org',
+      workerScriptId: 'wb-app-crm',
+      releaseDigest: DIGEST_CRM_V1,
+      installationEpoch: 1,
+      workersDevDisabled: true,
+      previewUrlsDisabled: true,
+      approvedBy: 'u_owner',
+      approvedAt: nowSec,
+    },
+    adapterKp.kid,
+    adapterKp.privateKey
+  );
+  const rcptStaleJwt = await signOperationReceipt(
+    {
+      schemaVersion: '1.0.0',
+      iss: EXECUTOR_ISSUER,
+      aud: INSTANCE_ID,
+      opId: staleReceiptOpId,
+      planHash: (staleCreated as any).planHash,
+      claimId: 'cl_stale_rcpt',
+      receiptNonce: 'rc_stale_manifest',
+      outcome: 'succeeded',
+      sideEffectsStarted: true,
+      readinessVerified: true,
+      readinessCheckedAt: new Date(nowSec * 1000).toISOString(),
+      deploymentId: 'dep_stale_man',
+      observedAppVersion: '1.0.0',
+      observedAppDigest: DIGEST_CRM_V1,
+      signedAdapterPlanJwt: apStaleJwt,
+      iat: nowSec,
+      exp: nowSec + 600,
+    },
+    adapterKp.kid,
+    adapterKp.privateKey
+  );
+  const staleCommit = await commitOperationReceipt(db, {
+    opId: staleReceiptOpId,
+    receiptJwt: rcptStaleJwt,
+    expectedIssuer: EXECUTOR_ISSUER,
+    expectedInstanceId: INSTANCE_ID,
+    allowedZoneSuffix: '.example.org',
+    resolvePublisherKey: async () => publisherKp.publicJwk,
+    resolveAdapterKey: async () => adapterKp.publicJwk,
+  });
+  assert.equal(staleCommit.ok, true);
+  assert.equal((staleCommit as any).finalState, 'recovery_required');
+  assert.equal(raw.prepare(`SELECT status FROM wb_local_installations WHERE slug = 'crm'`).get(), undefined, 'Tampered manifest must never activate installation');
+  assert.equal(raw.prepare(`SELECT slug FROM wb_permissions WHERE slug = 'crm.admin.escalated'`).get(), undefined, 'Tampered scope must never be written to wb_permissions');
+});
+
+test('LC2-R11-OBS-03: Exact unique signed migration ID/digest set attestation (rejects missing list without provisionedResources, duplicate receipt/descriptor IDs, omissions & wrong digest; preserves zero-migration)', async () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const MIG_1_SHA = '1'.repeat(64);
+  const MIG_2_SHA = '2'.repeat(64);
+  const MIG_BAD_SHA = 'f'.repeat(64);
+
+  const stageClaimedWithMigrations = async (migrationsDigests: Array<{ id: string; sha256: string }>) => {
+    const fx = await setupFixture();
+    const manSource = `${JSON.stringify(makeAppManifestV2({ slug: 'crm', name: 'CRM', version: '1.0.0' }), null, 2)}\n`;
+    const desc = await fx.signDesc({
+      artifactType: 'app',
+      slug: 'crm',
+      version: '1.0.0',
+      bundleSha256: DIGEST_CRM_V1,
+      manifestSource: manSource,
+      migrationsDigests,
+    });
+    const pRes = await appsApp.fetch(
+      new Request('https://api.example.org/plans', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${fx.ownerJwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          operationType: 'install',
+          signedDescriptorJwt: desc,
+          manifest: manSource,
+          targetOriginHost: 'crm.example.org',
+        }),
+      }),
+      fx.env
+    );
+    assert.equal(pRes.status, 201);
+    const p: any = await pRes.json();
+    assert.equal(
+      (
+        await appsApp.fetch(
+          new Request(`https://api.example.org/plans/${p.data.opId}/approve`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${fx.ownerJwt}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ expectedPlanHash: p.data.planHash }),
+          }),
+          fx.env
+        )
+      ).status,
+      200
+    );
+    assert.equal(
+      (
+        await updatesApp.fetch(
+          new Request(`https://api.example.org/operations/${p.data.opId}/claim`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${EXECUTOR_TOKEN}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ expectedPlanHash: p.data.planHash, claimId: 'cl_mig', claimNonce: 'cn_mig' }),
+          }),
+          fx.env
+        )
+      ).status,
+      200
+    );
+    const submitReceipt = async (opts: {
+      appliedMigrations?: Array<{ id: string; sha256: string }> | null;
+      includeProvisionedResources?: boolean;
+    }) => {
+      const apJwt = await signOperatorAdapterPlan(
+        {
+          schemaVersion: '1.0.0',
+          planId: `ap_${p.data.opId}`,
+          slug: 'crm',
+          instanceId: INSTANCE_ID,
+          originHost: 'crm.example.org',
+          workerScriptId: 'wb-app-crm',
+          releaseDigest: DIGEST_CRM_V1,
+          installationEpoch: 1,
+          workersDevDisabled: true,
+          previewUrlsDisabled: true,
+          approvedBy: 'u_owner',
+          approvedAt: nowSec,
+        },
+        fx.adapterKp.kid,
+        fx.adapterKp.privateKey
+      );
+      const rcptJwt = await signOperationReceipt(
+        {
+          schemaVersion: '1.0.0',
+          iss: EXECUTOR_ISSUER,
+          aud: INSTANCE_ID,
+          opId: p.data.opId,
+          planHash: p.data.planHash,
+          claimId: 'cl_mig',
+          receiptNonce: 'rc_mig_1',
+          outcome: 'succeeded',
+          sideEffectsStarted: true,
+          readinessVerified: true,
+          readinessCheckedAt: new Date(nowSec * 1000).toISOString(),
+          deploymentId: 'dep_mig_1',
+          observedAppVersion: '1.0.0',
+          observedAppDigest: DIGEST_CRM_V1,
+          signedAdapterPlanJwt: apJwt,
+          ...(opts.includeProvisionedResources
+            ? { provisionedResources: [{ logicalName: 'primary_db', resourceType: 'd1' as const, physicalRef: 'd1-crm-ref' }] }
+            : {}),
+          ...(opts.appliedMigrations !== undefined ? { appliedMigrations: opts.appliedMigrations } : {}),
+          iat: nowSec,
+          exp: nowSec + 600,
+        },
+        fx.adapterKp.kid,
+        fx.adapterKp.privateKey
+      );
+      return commitOperationReceipt(fx.db, {
+        opId: p.data.opId,
+        receiptJwt: rcptJwt,
+        expectedIssuer: EXECUTOR_ISSUER,
+        expectedInstanceId: INSTANCE_ID,
+        allowedZoneSuffix: '.example.org',
+        resolvePublisherKey: async () => fx.publisherKp.publicJwk,
+        resolveAdapterKey: async () => fx.adapterKp.publicJwk,
+      });
+    };
+    return { ...fx, opId: p.data.opId as string, submitReceipt };
+  };
+
+  const twoSignedMigs = [
+    { id: '0001_init', sha256: MIG_1_SHA },
+    { id: '0002_indexes', sha256: MIG_2_SHA },
+  ];
+
+  // 1. Missing appliedMigrations when signed migrations exist — EVEN WITHOUT provisionedResources! -> recovery_required
+  {
+    const fx = await stageClaimedWithMigrations(twoSignedMigs);
+    const res = await fx.submitReceipt({ includeProvisionedResources: false });
+    assert.equal(res.ok, true);
+    assert.equal((res as any).finalState, 'recovery_required');
+    assert.equal(fx.raw.prepare(`SELECT status FROM wb_local_installations WHERE slug = 'crm'`).get(), undefined);
+    assert.equal(fx.executedSql.some((s) => /DROP\s+TABLE/i.test(s)), false);
+  }
+
+  // 2. Duplicate receipt IDs matching array length (['0001_init', '0001_init']) -> rejected fail-closed!
+  {
+    const fx = await stageClaimedWithMigrations(twoSignedMigs);
+    const res = await fx.submitReceipt({
+      appliedMigrations: [
+        { id: '0001_init', sha256: MIG_1_SHA },
+        { id: '0001_init', sha256: MIG_1_SHA },
+      ],
+    });
+    assert.equal(res.ok, true);
+    assert.equal((res as any).finalState, 'recovery_required');
+    assert.equal(fx.raw.prepare(`SELECT status FROM wb_local_installations WHERE slug = 'crm'`).get(), undefined);
+  }
+
+  // 3. Incomplete subset (1 of 2) -> rejected fail-closed
+  {
+    const fx = await stageClaimedWithMigrations(twoSignedMigs);
+    const res = await fx.submitReceipt({ appliedMigrations: [{ id: '0001_init', sha256: MIG_1_SHA }] });
+    assert.equal(res.ok, true);
+    assert.equal((res as any).finalState, 'recovery_required');
+  }
+
+  // 4. Wrong digest -> rejected fail-closed
+  {
+    const fx = await stageClaimedWithMigrations(twoSignedMigs);
+    const res = await fx.submitReceipt({
+      appliedMigrations: [
+        { id: '0001_init', sha256: MIG_1_SHA },
+        { id: '0002_indexes', sha256: MIG_BAD_SHA },
+      ],
+    });
+    assert.equal(res.ok, true);
+    assert.equal((res as any).finalState, 'recovery_required');
+  }
+
+  // 5. Extra undeclared migration ID -> rejected fail-closed
+  {
+    const fx = await stageClaimedWithMigrations(twoSignedMigs);
+    const res = await fx.submitReceipt({
+      appliedMigrations: [
+        { id: '0001_init', sha256: MIG_1_SHA },
+        { id: '0002_indexes', sha256: MIG_2_SHA },
+        { id: '0003_rogue', sha256: MIG_BAD_SHA },
+      ],
+    });
+    assert.equal(res.ok, true);
+    assert.equal((res as any).finalState, 'recovery_required');
+  }
+
+  // 6. Duplicate descriptor migration IDs -> rejected fail-closed even when receipt attests unique entry
+  {
+    const fx = await stageClaimedWithMigrations([
+      { id: '0001_init', sha256: MIG_1_SHA },
+      { id: '0001_init', sha256: MIG_1_SHA },
+    ]);
+    const res = await fx.submitReceipt({ appliedMigrations: [{ id: '0001_init', sha256: MIG_1_SHA }] });
+    assert.equal(res.ok, true);
+    assert.equal((res as any).finalState, 'recovery_required');
+    assert.equal(fx.raw.prepare(`SELECT status FROM wb_local_installations WHERE slug = 'crm'`).get(), undefined);
+  }
+
+  // 7. Valid exact unique set -> activates cleanly and records both rows in wb_migration_journal
+  {
+    const fx = await stageClaimedWithMigrations(twoSignedMigs);
+    const res = await fx.submitReceipt({
+      appliedMigrations: [
+        { id: '0002_indexes', sha256: MIG_2_SHA },
+        { id: '0001_init', sha256: MIG_1_SHA },
+      ],
+    });
+    assert.equal(res.ok, true);
+    assert.equal((res as any).finalState, 'succeeded');
+    const migRows = fx.raw.prepare(`SELECT migration_id, sha256 FROM wb_migration_journal WHERE owner_slug = 'crm' ORDER BY migration_id ASC`).all() as any[];
+    assert.deepEqual(
+      migRows.map((r) => ({ id: r.migration_id, sha256: r.sha256 })),
+      twoSignedMigs
+    );
+  }
+
+  // 8. Zero-migration descriptor preserves zero-migration semantics (omitted appliedMigrations succeeds; undeclared migration fails closed)
+  {
+    const fxZero = await stageClaimedWithMigrations([]);
+    const okZero = await fxZero.submitReceipt({ includeProvisionedResources: false });
+    assert.equal(okZero.ok, true);
+    assert.equal((okZero as any).finalState, 'succeeded');
+
+    const fxZeroBad = await stageClaimedWithMigrations([]);
+    const badZero = await fxZeroBad.submitReceipt({ appliedMigrations: [{ id: '0001_unexpected', sha256: MIG_1_SHA }] });
+    assert.equal(badZero.ok, true);
+    assert.equal((badZero as any).finalState, 'recovery_required');
+  }
 });

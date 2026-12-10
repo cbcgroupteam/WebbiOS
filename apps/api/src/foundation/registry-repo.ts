@@ -1692,6 +1692,272 @@ const MAX_RECEIPT_LIFETIME_SEC = 600;
 const RECEIPT_CLOCK_SKEW_SEC = 5;
 const SAFE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{1,127}$/;
 
+export const APP_MANIFEST_ASSET_KEY = 'app.manifest.json';
+const MAX_SIGNED_APP_MANIFEST_BYTES = 256 * 1024;
+
+export type ValidatedAppManifestV2 =
+  ReturnType<typeof validateAppManifestV2> extends { ok: true; manifest: infer M } | { ok: false; errors: string[] }
+    ? M
+    : never;
+
+/**
+ * Verify exact publisher-signed UTF-8 `app.manifest.json` bytes against Layer 2A
+ * `descriptor.assetIntegrityManifest['app.manifest.json']` BEFORE JSON parsing or v2 schema validation.
+ *
+ * Security invariants:
+ * - Rejects object-only, missing, empty, or oversized inputs fail-closed.
+ * - Requires a 64-hex SHA-256 digest pinned under `descriptor.assetIntegrityManifest['app.manifest.json']`.
+ * - Hashes the exact UTF-8 source bytes (preserving whitespace/newlines) prior to JSON parsing.
+ * - Never echoes raw manifest source bytes in error messages or logs.
+ */
+export async function verifySignedAppManifestSource(params: {
+  manifestSource: unknown;
+  descriptor: ReleaseDescriptorPayload;
+}): Promise<
+  | {
+      ok: true;
+      manifestSource: string;
+      manifestSha256: string;
+      manifest: ValidatedAppManifestV2;
+    }
+  | {
+      ok: false;
+      code: string;
+      error: string;
+      details?: string[];
+    }
+> {
+  if (typeof params.manifestSource !== 'string' || params.manifestSource.length === 0) {
+    return {
+      ok: false,
+      code: 'APP_MANIFEST_SOURCE_STRING_REQUIRED',
+      error: 'App plan requires the exact publisher-signed UTF-8 app.manifest.json source string in the manifest field.',
+    };
+  }
+  const sourceByteLength = new TextEncoder().encode(params.manifestSource).byteLength;
+  if (sourceByteLength > MAX_SIGNED_APP_MANIFEST_BYTES) {
+    return {
+      ok: false,
+      code: 'APP_MANIFEST_SOURCE_TOO_LARGE',
+      error: `Manifest source exceeds maximum allowed size of ${MAX_SIGNED_APP_MANIFEST_BYTES} bytes.`,
+    };
+  }
+
+  const assetMap = params.descriptor.assetIntegrityManifest;
+  const rawSignedDigest =
+    assetMap && typeof assetMap === 'object' ? assetMap[APP_MANIFEST_ASSET_KEY] : undefined;
+  const expectedSignedDigest =
+    typeof rawSignedDigest === 'string' ? rawSignedDigest.trim().toLowerCase() : '';
+  if (!expectedSignedDigest || !SHA256_HEX_RE.test(expectedSignedDigest)) {
+    return {
+      ok: false,
+      code: 'SIGNED_MANIFEST_DIGEST_MISSING',
+      error: 'Signed release descriptor must pin a 64-hex SHA-256 digest under assetIntegrityManifest["app.manifest.json"].',
+    };
+  }
+
+  const actualSha256 = await sha256HexString(params.manifestSource);
+  if (actualSha256 !== expectedSignedDigest) {
+    return {
+      ok: false,
+      code: 'SIGNED_MANIFEST_DIGEST_MISMATCH',
+      error: 'Manifest UTF-8 source bytes do not match publisher-signed assetIntegrityManifest["app.manifest.json"] digest.',
+    };
+  }
+
+  let parsedObj: unknown;
+  try {
+    parsedObj = JSON.parse(params.manifestSource);
+  } catch {
+    return {
+      ok: false,
+      code: 'MALFORMED_APP_MANIFEST_JSON',
+      error: 'Verified manifest source is not valid JSON.',
+    };
+  }
+
+  const v2Res = validateAppManifestV2(parsedObj);
+  if (!v2Res.ok) {
+    return {
+      ok: false,
+      code: 'INVALID_APP_MANIFEST',
+      error: 'Verified manifest failed v2.0.0 schema validation.',
+      details: (v2Res as { ok: false; errors: string[] }).errors,
+    };
+  }
+
+  const manifest = v2Res.manifest;
+  if (manifest.identity.slug !== params.descriptor.slug || manifest.identity.version !== params.descriptor.version) {
+    return {
+      ok: false,
+      code: 'MANIFEST_DESCRIPTOR_MISMATCH',
+      error: 'Verified manifest slug/version does not match signed release descriptor.',
+    };
+  }
+
+  return {
+    ok: true,
+    manifestSource: params.manifestSource,
+    manifestSha256: actualSha256,
+    manifest,
+  };
+}
+
+/**
+ * Validate exact unique signed migration ID/digest set attestation between Layer 2A
+ * `descriptor.migrationsDigests` and `receipt.appliedMigrations`.
+ *
+ * Security invariants:
+ * - Rejects duplicate or malformed migration IDs in signed descriptor.
+ * - Rejects missing/null `appliedMigrations` whenever signed migrations exist (independent of `provisionedResources`).
+ * - Rejects duplicate receipt migration IDs, undeclared IDs, mismatched digests, or incomplete subsets.
+ * - Preserves zero-migration releases when descriptor declares 0 migrations and receipt omits or passes `[]`.
+ */
+export function verifyExactSignedMigrationsAttestation(
+  descriptorMigrations: ReadonlyArray<{ id: string; sha256: string }> | undefined,
+  receiptMigrations: ReadonlyArray<ReceiptAppliedMigration> | null | undefined
+):
+  | { ok: true; verifiedMigrations: Array<{ id: string; sha256: string }> }
+  | { ok: false; code: string; error: string } {
+  const rawDesc = descriptorMigrations === undefined ? [] : descriptorMigrations;
+  if (!Array.isArray(rawDesc) || rawDesc.length > 64) {
+    return {
+      ok: false,
+      code: 'INVALID_DESCRIPTOR_MIGRATIONS',
+      error: 'Signed descriptor migrationsDigests is malformed or exceeds bounds.',
+    };
+  }
+
+  const expectedById = new Map<string, string>();
+  for (const dm of rawDesc) {
+    if (
+      !dm ||
+      typeof dm !== 'object' ||
+      typeof dm.id !== 'string' ||
+      typeof dm.sha256 !== 'string' ||
+      !SAFE_ID_RE.test(dm.id.trim()) ||
+      !SHA256_HEX_RE.test(dm.sha256.trim().toLowerCase())
+    ) {
+      return {
+        ok: false,
+        code: 'INVALID_DESCRIPTOR_MIGRATIONS',
+        error: 'Signed descriptor migrationsDigests contains a malformed entry.',
+      };
+    }
+    const id = dm.id.trim();
+    const sha = dm.sha256.trim().toLowerCase();
+    if (expectedById.has(id)) {
+      return {
+        ok: false,
+        code: 'DUPLICATE_DESCRIPTOR_MIGRATION_ID',
+        error: `Signed descriptor declares duplicate migration id "${id}".`,
+      };
+    }
+    expectedById.set(id, sha);
+  }
+
+  if (expectedById.size === 0) {
+    if (receiptMigrations === undefined || receiptMigrations === null) {
+      return { ok: true, verifiedMigrations: [] };
+    }
+    if (!Array.isArray(receiptMigrations)) {
+      return {
+        ok: false,
+        code: 'INVALID_RECEIPT_MIGRATIONS',
+        error: 'Receipt appliedMigrations must be an array when provided.',
+      };
+    }
+    if (receiptMigrations.length > 0) {
+      return {
+        ok: false,
+        code: 'UNDECLARED_RECEIPT_MIGRATION',
+        error: 'Receipt attested migrations for a zero-migration release descriptor.',
+      };
+    }
+    return { ok: true, verifiedMigrations: [] };
+  }
+
+  // Signed migrations exist -> receipt MUST attest the exact unique set (independent of provisionedResources)
+  if (receiptMigrations === undefined || receiptMigrations === null) {
+    return {
+      ok: false,
+      code: 'MISSING_APPLIED_MIGRATIONS',
+      error: 'Signed descriptor declares migrations that must be attested in receipt.',
+    };
+  }
+  if (!Array.isArray(receiptMigrations) || receiptMigrations.length > 64) {
+    return {
+      ok: false,
+      code: 'INVALID_RECEIPT_MIGRATIONS',
+      error: 'Receipt appliedMigrations is invalid or exceeds bounds.',
+    };
+  }
+
+  const seenReceiptIds = new Set<string>();
+  const verifiedMigrations: Array<{ id: string; sha256: string }> = [];
+  for (const am of receiptMigrations) {
+    if (
+      !am ||
+      typeof am !== 'object' ||
+      typeof am.id !== 'string' ||
+      typeof am.sha256 !== 'string' ||
+      !SAFE_ID_RE.test(am.id.trim()) ||
+      !SHA256_HEX_RE.test(am.sha256.trim().toLowerCase())
+    ) {
+      return {
+        ok: false,
+        code: 'INVALID_RECEIPT_MIGRATIONS',
+        error: 'Receipt appliedMigrations contains a malformed entry.',
+      };
+    }
+    const migId = am.id.trim();
+    const migSha = am.sha256.trim().toLowerCase();
+    if (seenReceiptIds.has(migId)) {
+      return {
+        ok: false,
+        code: 'DUPLICATE_RECEIPT_MIGRATION_ID',
+        error: `Receipt appliedMigrations contains duplicate migration id "${migId}".`,
+      };
+    }
+    const expectedSha = expectedById.get(migId);
+    if (!expectedSha) {
+      return {
+        ok: false,
+        code: 'UNDECLARED_RECEIPT_MIGRATION',
+        error: `Receipt migration "${migId}" is not declared in signed descriptor.`,
+      };
+    }
+    if (expectedSha !== migSha) {
+      return {
+        ok: false,
+        code: 'MIGRATION_DIGEST_MISMATCH',
+        error: `Migration "${migId}" digest does not match signed descriptor.`,
+      };
+    }
+    seenReceiptIds.add(migId);
+    verifiedMigrations.push({ id: migId, sha256: migSha });
+  }
+
+  if (seenReceiptIds.size !== expectedById.size) {
+    return {
+      ok: false,
+      code: 'INCOMPLETE_MIGRATIONS_REPORTED',
+      error: 'Receipt did not attest the complete unique migration set declared in signed descriptor.',
+    };
+  }
+  for (const expectedId of expectedById.keys()) {
+    if (!seenReceiptIds.has(expectedId)) {
+      return {
+        ok: false,
+        code: 'INCOMPLETE_MIGRATIONS_REPORTED',
+        error: `Receipt omitted required signed migration "${expectedId}".`,
+      };
+    }
+  }
+
+  return { ok: true, verifiedMigrations };
+}
+
 /**
  * Deterministic canonical JSON serialization with lexicographically sorted object keys.
  * Fails closed on circular references, BigInt, functions, or non-finite numbers.
@@ -3112,24 +3378,31 @@ export async function claimOperationPlan(
         error: `Observed Core version drifted from "${String(plan.expectedCoreReleaseVersion)}" to "${liveCoreVersion}".`,
       };
     }
-    if (!plan.manifestJson || !plan.manifestSha256) {
-      return { ok: false, status: 409, code: 'MISSING_PLAN_MANIFEST', error: 'App plan missing canonical manifest payload' };
+    if (!plan.manifestJson || !plan.manifestSha256 || !SHA256_HEX_RE.test(plan.manifestSha256.trim().toLowerCase())) {
+      return { ok: false, status: 409, code: 'MISSING_PLAN_MANIFEST', error: 'App plan missing verified manifest source or digest' };
     }
-    const recomputedManifestHash = await sha256HexString(plan.manifestJson);
-    if (recomputedManifestHash !== plan.manifestSha256) {
+    const signedManifestRes = await verifySignedAppManifestSource({
+      manifestSource: plan.manifestJson,
+      descriptor,
+    });
+    if (!signedManifestRes.ok) {
+      const err = signedManifestRes as { ok: false; code: string; error: string };
+      return { ok: false, status: 409, code: err.code, error: err.error };
+    }
+    if (signedManifestRes.manifestSha256 !== plan.manifestSha256.trim().toLowerCase()) {
       return { ok: false, status: 409, code: 'MANIFEST_HASH_TAMPERED', error: 'Stored plan manifest failed digest verification' };
     }
-    let parsedManifestObj: unknown;
-    try {
-      parsedManifestObj = JSON.parse(plan.manifestJson);
-    } catch {
-      return { ok: false, status: 409, code: 'MALFORMED_PLAN_MANIFEST', error: 'Stored plan manifest is malformed JSON' };
+    const manifest = signedManifestRes.manifest;
+    const expectedRoutesJson = canonicalJsonSerialize(manifest.backend?.routes ?? { public: [], admin: [] });
+    const expectedDepsJson = canonicalJsonSerialize(manifest.dependencies);
+    if (plan.routesAllowlistJson !== expectedRoutesJson || plan.dependenciesJson !== expectedDepsJson) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'PLAN_MANIFEST_PROJECTION_MISMATCH',
+        error: 'Stored plan routes or dependency projections do not match publisher-signed manifest.',
+      };
     }
-    const manifestRes = validateAppManifestV2(parsedManifestObj);
-    if (!manifestRes.ok) {
-      return { ok: false, status: 409, code: 'INVALID_APP_MANIFEST', error: 'Stored plan manifest failed v2 validation' };
-    }
-    const manifest = (manifestRes as { ok: true; manifest: any }).manifest;
     if (!satisfiesSemVerRange(liveCoreVersion, manifest.compatibility.core)) {
       return {
         ok: false,
@@ -5128,6 +5401,38 @@ export async function commitOperationReceipt(
         );
       }
 
+      // Re-verify publisher-signed app.manifest.json bytes & projections BEFORE any authority activation
+      if (!plan.manifestJson || !plan.manifestSha256 || !SHA256_HEX_RE.test(plan.manifestSha256.trim().toLowerCase())) {
+        return await commitRecoveryAtomically(
+          'MISSING_PLAN_MANIFEST',
+          'Approved app plan missing publisher-verified manifest source or SHA-256 digest.'
+        );
+      }
+      const signedManifestCheck = await verifySignedAppManifestSource({
+        manifestSource: plan.manifestJson,
+        descriptor,
+      });
+      if (!signedManifestCheck.ok) {
+        const err = signedManifestCheck as { ok: false; code: string; error: string };
+        return await commitRecoveryAtomically(err.code, err.error);
+      }
+      if (signedManifestCheck.manifestSha256 !== plan.manifestSha256.trim().toLowerCase()) {
+        return await commitRecoveryAtomically(
+          'MANIFEST_HASH_TAMPERED',
+          'Stored plan manifest SHA-256 does not match verified publisher manifest bytes.'
+        );
+      }
+      const verifiedManifestForSync = signedManifestCheck.manifest;
+      if (
+        plan.routesAllowlistJson !== canonicalJsonSerialize(verifiedManifestForSync.backend?.routes ?? { public: [], admin: [] }) ||
+        plan.dependenciesJson !== canonicalJsonSerialize(verifiedManifestForSync.dependencies)
+      ) {
+        return await commitRecoveryAtomically(
+          'PLAN_MANIFEST_PROJECTION_MISMATCH',
+          'Stored plan routes or dependency projections do not match publisher-signed manifest.'
+        );
+      }
+
       const liveApp = (await db
         .prepare(`SELECT * FROM wb_local_installations WHERE slug = ?1 LIMIT 1`)
         .bind(plan.targetSlug)
@@ -5388,20 +5693,7 @@ export async function commitOperationReceipt(
       }
 
       // LC-AUD-04: Validate & merge signed provisionedResources + appliedMigrations + appClientPublicKey + manifest permissions/menus
-      let parsedManifestForSync: ReturnType<typeof validateAppManifestV2> extends infer R ? (R extends { ok: true; manifest: infer M } ? M : never) | null : null = null;
-      if (plan.manifestJson) {
-        let rawManifestObj: unknown;
-        try {
-          rawManifestObj = JSON.parse(plan.manifestJson);
-        } catch {
-          return await commitRecoveryAtomically('CORRUPT_PLAN_MANIFEST', 'Stored plan manifest JSON is malformed.');
-        }
-        const mCheck = validateAppManifestV2(rawManifestObj);
-        if (!mCheck.ok) {
-          return await commitRecoveryAtomically('INVALID_PLAN_MANIFEST', 'Stored plan manifest failed v2 validation during commit.');
-        }
-        parsedManifestForSync = mCheck.manifest;
-      }
+      const parsedManifestForSync = verifiedManifestForSync;
 
       // Build allowed declared resource set from manifest (prevent executor injecting undeclared resources)
       const declaredResources = new Set<string>();
@@ -5449,38 +5741,17 @@ export async function commitOperationReceipt(
         }
       }
 
-      // Validate signed appliedMigrations against Layer 2A descriptor.migrationsDigests
-      const verifiedMigrations: Array<{ id: string; sha256: string }> = [];
-      if (receipt.appliedMigrations !== undefined && receipt.appliedMigrations !== null) {
-        if (!Array.isArray(receipt.appliedMigrations) || receipt.appliedMigrations.length > 64) {
-          return await commitRecoveryAtomically('INVALID_RECEIPT_MIGRATIONS', 'Receipt appliedMigrations is invalid.');
-        }
-        const expectedById = new Map((descriptor.migrationsDigests || []).map((m) => [m.id, m.sha256.toLowerCase()]));
-        for (const am of receipt.appliedMigrations) {
-          if (
-            !am ||
-            typeof am !== 'object' ||
-            typeof am.id !== 'string' ||
-            typeof am.sha256 !== 'string' ||
-            !SAFE_ID_RE.test(am.id.trim()) ||
-            !SHA256_HEX_RE.test(am.sha256.trim().toLowerCase())
-          ) {
-            return await commitRecoveryAtomically('INVALID_RECEIPT_MIGRATIONS', 'Receipt appliedMigrations contains malformed entry.');
-          }
-          const migId = am.id.trim();
-          const migSha = am.sha256.trim().toLowerCase();
-          const expectedSha = expectedById.get(migId);
-          if (!expectedSha || expectedSha !== migSha) {
-            return await commitRecoveryAtomically('MIGRATION_DIGEST_MISMATCH', `Migration "${migId}" digest does not match signed descriptor.`);
-          }
-          verifiedMigrations.push({ id: migId, sha256: migSha });
-        }
-        if (expectedById.size > 0 && verifiedMigrations.length < expectedById.size) {
-          return await commitRecoveryAtomically('INCOMPLETE_MIGRATIONS_REPORTED', 'Receipt did not attest all migrations declared in signed descriptor.');
-        }
-      } else if (Array.isArray(descriptor.migrationsDigests) && descriptor.migrationsDigests.length > 0 && receipt.provisionedResources) {
-        return await commitRecoveryAtomically('MISSING_APPLIED_MIGRATIONS', 'Signed descriptor declares migrations that must be attested in receipt.');
+      // Validate exact unique signed migration ID/digest set against Layer 2A descriptor.migrationsDigests
+      // (independent of receipt.provisionedResources; rejects duplicates, omissions, and extra entries fail-closed)
+      const migAttest = verifyExactSignedMigrationsAttestation(
+        descriptor.migrationsDigests,
+        receipt.appliedMigrations
+      );
+      if (!migAttest.ok) {
+        const err = migAttest as { ok: false; code: string; error: string };
+        return await commitRecoveryAtomically(err.code, err.error);
       }
+      const verifiedMigrations = migAttest.verifiedMigrations;
 
       // Validate optional appClientPublicKey (strictly public ES256 JWK, zero private `d`)
       let verifiedClientKey: { kid: string; publicJwk: Es256PublicJwk } | null = null;
@@ -5791,6 +6062,15 @@ export async function commitOperationReceipt(
       ) {
         mismatchReasons.push('observed_instance_config_drift_or_omitted');
       }
+    }
+
+    const coreMigAttest = verifyExactSignedMigrationsAttestation(
+      descriptor.migrationsDigests,
+      receipt.appliedMigrations
+    );
+    if (!coreMigAttest.ok) {
+      const err = coreMigAttest as { ok: false; code: string; error: string };
+      mismatchReasons.push(`migrations_${err.code.toLowerCase()}`);
     }
 
     const hasMismatch = mismatchReasons.length > 0;

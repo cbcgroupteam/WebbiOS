@@ -4,13 +4,12 @@ import { Env } from '../../bindings';
 import { authMiddleware } from '../../middlewares/auth';
 import { checkPermission } from '../../middlewares/rbac';
 import { createBodyLimitMiddleware } from '../../middlewares/body-limit';
-import { sha256HexString, validatePublicEs256Jwk } from '../../foundation/delegation-jwt';
+import { validatePublicEs256Jwk } from '../../foundation/delegation-jwt';
 import { activateAppClientKey, registerAppClientKey } from '../../foundation/key-lifecycle';
 import {
   compareSemVer,
   isValidCanonicalReleaseSlug,
   satisfiesSemVerRange,
-  validateAppManifestV2,
   verifySignedReleaseDescriptor,
 } from '../../foundation/manifest-validator';
 import {
@@ -35,6 +34,7 @@ import {
   sanitizeOperationForAdmin,
   uninstallLocalInstallationGuarded,
   validateRetainedResourcesForReinstall,
+  verifySignedAppManifestSource,
 } from '../../foundation/registry-repo';
 import { generateToken } from '../../utils/crypto';
 
@@ -436,22 +436,25 @@ app.post(
       );
     }
 
-    const manifestRes = validateAppManifestV2(rec.manifest);
+    // Verify exact publisher-signed UTF-8 app.manifest.json bytes BEFORE JSON parse or v2 validation (LC2-R11-OBS-02)
+    const manifestRes = await verifySignedAppManifestSource({
+      manifestSource: rec.manifest,
+      descriptor,
+    });
     if (!manifestRes.ok) {
+      const err = manifestRes as { ok: false; code: string; error: string; details?: string[] };
       return c.json(
-        { success: false, error_code: 'INVALID_APP_MANIFEST', error: 'Manifest failed v2.0.0 validation', details: (manifestRes as { ok: false; errors: string[] }).errors },
+        {
+          success: false,
+          error_code: err.code,
+          error: err.error,
+          ...(err.details ? { details: err.details } : {}),
+        },
         400,
         SECURITY_HEADERS
       );
     }
-    const { manifest } = manifestRes;
-    if (manifest.identity.slug !== descriptor.slug || manifest.identity.version !== descriptor.version) {
-      return c.json(
-        { success: false, error_code: 'MANIFEST_DESCRIPTOR_MISMATCH', error: 'Manifest slug/version does not match signed release descriptor' },
-        400,
-        SECURITY_HEADERS
-      );
-    }
+    const { manifest, manifestSource, manifestSha256 } = manifestRes;
 
     // Target originHost & zone suffix validation strictly preserves ADR-TRANSPORT-001 (T2 mandatory binding)
     if (typeof rec.targetOriginHost !== 'string' || !rec.targetOriginHost.trim()) {
@@ -655,8 +658,6 @@ app.post(
     const nowMs = Date.now();
     const ttlRaw = typeof rec.expiresInSeconds === 'number' ? rec.expiresInSeconds : 900;
     const ttlSec = Math.max(60, Math.min(3600, Math.floor(ttlRaw)));
-    const manifestCanonical = canonicalJsonSerialize(manifest);
-    const manifestSha256 = await sha256HexString(manifestCanonical);
     const opId = `op_${ulid()}`;
 
     const planRes = await createOperationPlan(c.env.DB, {
@@ -671,7 +672,7 @@ app.post(
       targetVersion: descriptor.version,
       targetDigest: descriptor.bundleSha256,
       manifestSha256,
-      manifestJson: manifestCanonical,
+      manifestJson: manifestSource,
       routesAllowlistJson: canonicalJsonSerialize(manifest.backend?.routes ?? { public: [], admin: [] }),
       dependenciesJson: canonicalJsonSerialize(manifest.dependencies),
       assetIntegrityJson: canonicalJsonSerialize(descriptor.assetIntegrityManifest),
