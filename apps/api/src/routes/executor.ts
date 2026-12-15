@@ -17,6 +17,7 @@ import { validatePublicEs256Jwk } from '../foundation/delegation-jwt';
 import { activateAppClientKey, registerAppClientKey } from '../foundation/key-lifecycle';
 import {
   authenticateExecutorRequest,
+  authenticateManifestSignerRequest,
   claimOperationPlan,
   commitOperationReceipt,
   listApprovedOperationsForExecutor,
@@ -24,6 +25,7 @@ import {
   observeCoreUpdateCandidate,
   observeExecutorOperationStatus,
   parseTrustedJwksJson,
+  readApprovedOperationPlanForSigner,
   renewOperationLease,
   resolveInstanceBindingSnapshot,
   sanitizeOperationForAdmin,
@@ -296,6 +298,55 @@ executorApp.post(
 );
 
 const ALLOWED_OBSERVATION_QUERY_KEYS = new Set(['claimId', 'planHash']);
+const ALLOWED_APPROVED_PLAN_QUERY_KEYS = new Set(['planHash']);
+
+// Strictly read-only, single-use ES256 manifest-signer approved-plan reader (`B2` / `#7582490998`)
+executorApp.get('/operations/:opId/approved-plan', async (c) => {
+  const reqUrl = new URL(c.req.url);
+  for (const key of reqUrl.searchParams.keys()) {
+    if (!ALLOWED_APPROVED_PLAN_QUERY_KEYS.has(key)) {
+      return jsonResponse(400, {
+        success: false,
+        error_code: 'UNKNOWN_QUERY_PARAMS',
+        error: `Unsupported query parameter: ${key}`,
+      });
+    }
+  }
+  const auth = await authenticateManifestSignerRequest({
+    env: c.env,
+    db: c.env.DB,
+    signerAssertionHeader: c.req.header('x-webbios-signer-assertion'),
+    executorAssertionHeader: c.req.header('x-webbios-executor-assertion'),
+    authHeader: c.req.header('authorization'),
+    method: 'GET',
+    pathname: reqUrl.pathname,
+  });
+  if (!auth.ok) {
+    const err = auth as { ok: false; status: 401 | 503; code: string; error: string };
+    return jsonResponse(err.status, { success: false, error_code: err.code, error: err.error });
+  }
+  const instanceId = (c.env.CORE_INSTANCE_ID || '').trim();
+  if (!instanceId) {
+    return jsonResponse(503, {
+      success: false,
+      error_code: 'INSTANCE_UNCONFIGURED',
+      error: 'CORE_INSTANCE_ID must be configured.',
+    });
+  }
+  const res = await readApprovedOperationPlanForSigner(c.env.DB, {
+    opId: c.req.param('opId'),
+    expectedInstanceId: instanceId,
+    expectedPlanHash: (c.req.query('planHash') || '').trim(),
+  });
+  if (!res.ok) {
+    const err = res as { ok: false; status: 400 | 404 | 409; code: string; error: string };
+    return jsonResponse(err.status, { success: false, error_code: err.code, error: err.error });
+  }
+  return jsonResponse(200, {
+    success: true,
+    data: res.data,
+  });
+});
 
 // Strictly read-only, ES256-only operation journal & receipt observation (`LC2-R9-02`)
 executorApp.get('/operations/:opId', async (c) => {

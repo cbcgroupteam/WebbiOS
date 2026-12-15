@@ -49,6 +49,10 @@ export interface Env {
   EXECUTOR_AUTH_JWKS_JSON?: string;
   EXECUTOR_LEASE_TTL_SECONDS?: string;
   EXECUTOR_ISSUER?: string;
+  APP_PROVISIONING_POLICY_JSON?: string;
+  MANIFEST_SIGNER_AUTH_JWKS_JSON?: string;
+  MANIFEST_SIGNER_ISSUER?: string;
+  MANIFEST_SIGNER_PRINCIPAL?: string;
   // Foundation Gateway & Transport (WP-P2-02A)
   CORE_INSTANCE_ID?: string;
   CORE_ISSUER?: string;
