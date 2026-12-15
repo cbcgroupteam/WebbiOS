@@ -5360,7 +5360,7 @@ test('App resource ownership isolation: rejects stateless D1 refs, undeclared/du
   );
 });
 
-test('R14 combined local suite (#7582490998 signer role isolation, B2 approved-plan reader, from-catalog, policy binding, CSRF Origin, redispatch, marketplace sanitization, legacy 503)', async () => {
+test('R14 combined local suite (signer role isolation, approved-plan reader, from-catalog, policy binding, CSRF Origin, redispatch, marketplace sanitization, legacy 503)', async () => {
   const fx = await setupFixture();
   const execKp = { ...(await generateEs256KeyPair()), kid: 'exec-iso-kid-1' };
   const signerKp = { ...(await generateEs256KeyPair()), kid: 'signer-iso-kid-1' };
@@ -5596,7 +5596,7 @@ test('R14 combined local suite (#7582490998 signer role isolation, B2 approved-p
     const opId: string = corePlan.data.opId;
     const planHash: string = corePlan.data.planHash;
 
-    // 6. Signer isolation (#7582490998) & Blocker B2 pre-claim approved-plan reader
+    // 6. Signer role isolation & pre-claim approved-plan reader
     const signSignerJwt = async (pathname: string, overrides: Record<string, unknown> = {}, key = signerKp, hdrOverrides: Record<string, unknown> = {}) => {
       const now = Math.floor(Date.now() / 1000);
       return signEs256CompactJwt(

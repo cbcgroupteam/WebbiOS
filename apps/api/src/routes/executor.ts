@@ -300,7 +300,7 @@ executorApp.post(
 const ALLOWED_OBSERVATION_QUERY_KEYS = new Set(['claimId', 'planHash']);
 const ALLOWED_APPROVED_PLAN_QUERY_KEYS = new Set(['planHash']);
 
-// Strictly read-only, single-use ES256 manifest-signer approved-plan reader (`B2` / `#7582490998`)
+// Strictly read-only, single-use ES256 manifest-signer approved-plan reader (pre-claim approved-plan boundary)
 executorApp.get('/operations/:opId/approved-plan', async (c) => {
   const reqUrl = new URL(c.req.url);
   for (const key of reqUrl.searchParams.keys()) {

@@ -4382,7 +4382,7 @@ function canonicalEs256PublicKeyFingerprint(jwk: Es256PublicJwk): string {
 /**
  * Fail-closed key-isolation check between Executor JWKS and Restricted Manifest Signer JWKS.
  * Returns true if raw non-empty payloads match verbatim, or if any `kid` OR canonical EC P-256
- * public coordinate tuple `(kty, crv, x, y)` overlaps (`#7582490998`).
+ * public coordinate tuple `(kty, crv, x, y)` overlaps (disjoint key-isolation requirement).
  */
 export function jwksShareAnyKeyOrKid(
   a: ReadonlyMap<string, Es256PublicJwk> | null,
@@ -4599,7 +4599,7 @@ export async function authenticateExecutorRequest(params: {
 
 /**
  * Strictly isolated fail-closed authentication for the instance-local Operator Manifest Signer
- * read-only pre-claim endpoint (`GET /v1/executor/operations/:opId/approved-plan`, `#7582490998`).
+ * read-only pre-claim endpoint (`GET /v1/executor/operations/:opId/approved-plan`).
  * - Requires dedicated `MANIFEST_SIGNER_AUTH_JWKS_JSON`, strictly disjoint from `EXECUTOR_AUTH_JWKS_JSON`.
  * - Accepts ONLY `X-WebbiOS-Signer-Assertion` (`typ: wb-manifest-signer-auth+jwt`, `alg: ES256`,
  *   `role: approved_plan_reader`, exact `iss`/`aud`/`sub`/`htm=GET`/`htu`, lifetime `<= 65s`).
