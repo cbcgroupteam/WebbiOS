@@ -403,22 +403,6 @@ function App() {
             } 
           />
           <Route 
-            path="/orders" 
-            element={
-              <ProtectedRoute>
-                <div className="p-6">Orders Page</div>
-              </ProtectedRoute>
-            } 
-          />
-          <Route 
-            path="/customers" 
-            element={
-              <ProtectedRoute>
-                <div className="p-6">Customers Page</div>
-              </ProtectedRoute>
-            } 
-          />
-          <Route 
             path="/settings/security" 
             element={
               <ProtectedRoute requiredPermission="settings:view">
@@ -509,7 +493,7 @@ function App() {
           <Route path="/media" element={<ProtectedRoute requiredPermission="media:view"><MediaPage /></ProtectedRoute>} />
           <Route path="/apps" element={<ProtectedRoute requiredPermission="apps:view"><AppsPage /></ProtectedRoute>} />
           <Route path="/apps/store" element={<ProtectedRoute requiredPermission="apps:view"><AppsStorePage /></ProtectedRoute>} />
-          <Route path="/apps/:appSlug/*" element={<ProtectedRoute requiredPermission="apps:view"><AppContainer /></ProtectedRoute>} />
+          <Route path="/apps/:appSlug/*" element={<ProtectedRoute><AppContainer /></ProtectedRoute>} />
           <Route path="/users" element={<ProtectedRoute requiredPermission="users:view"><UsersPage /></ProtectedRoute>} />
           <Route path="/users/create" element={<ProtectedRoute requiredPermission="users:manage"><UserFormPage /></ProtectedRoute>} />
           <Route path="/users/:id/edit" element={<ProtectedRoute requiredPermission="users:manage"><UserFormPage /></ProtectedRoute>} />

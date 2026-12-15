@@ -766,6 +766,159 @@ export class ApiClient {
   }
 
   /**
+   * Executes a strictly scoped authenticated request against the Core Generic App Gateway
+   * (`/v1/apps/:slug/*`) without weakening `/v1/admin` path confinement on `fetch()` or
+   * exposing raw session credentials to callers/MFE modules.
+   */
+  async requestAppGateway(
+    slug: string,
+    path: string,
+    options: RequestInit & { maxBytes?: number; timeoutMs?: number } = {},
+    _retried = false
+  ): Promise<any> {
+    if (typeof slug !== 'string' || !/^[a-z][a-z0-9-]{1,31}$/.test(slug)) {
+      throw new ApiHttpError('Invalid application slug', 400, 'INVALID_APP_SLUG');
+    }
+
+    let endpointUrl: URL;
+    try {
+      endpointUrl = new URL(this.endpoint);
+    } catch {
+      throw new ApiHttpError('Invalid Core API endpoint configuration', 500, 'INVALID_ENDPOINT');
+    }
+    const normalizedEndpointPath = endpointUrl.pathname.replace(/\/+$/, '');
+    if (!normalizedEndpointPath.endsWith('/v1/admin')) {
+      throw new ApiHttpError(
+        'App Gateway requests require a Core API endpoint ending in /v1/admin',
+        400,
+        'INVALID_GATEWAY_BASE'
+      );
+    }
+    const prefix = normalizedEndpointPath.slice(0, -'/v1/admin'.length);
+    const appGatewayEndpoint = `${endpointUrl.origin}${prefix}/v1/apps/${slug}`;
+    const targetUrl = resolveTrustedCoreRequestUrl(appGatewayEndpoint, path);
+
+    const callerSignal = options.signal ?? undefined;
+    if (callerSignal?.aborted) {
+      throw new ApiHttpError('Request aborted or timed out', 408, 'REQUEST_ABORTED');
+    }
+
+    const maxBytes = normalizePositiveByteLimit(options.maxBytes, 2 * 1024 * 1024, HARD_RAW_MAX_BYTES);
+    const timeoutMs = normalizePositiveTimeoutMs(options.timeoutMs, DEFAULT_RAW_TIMEOUT_MS);
+    const reqGeneration = this.authGeneration;
+
+    const headers = new Headers(options.headers || {});
+    // Strip any caller-supplied auth or internal gateway identity headers fail-closed
+    for (const forbidden of [
+      'authorization',
+      'x-webbios-delegation',
+      'x-webbios-broker-proof',
+      'x-webbios-broker-assertion',
+      'x-webbios-instance-id',
+    ]) {
+      headers.delete(forbidden);
+    }
+
+    const authToken = this.resolveAuthToken();
+    if (authToken) {
+      headers.set('Authorization', `Bearer ${authToken}`);
+    }
+    if (!headers.has('Content-Type') && options.body !== undefined && !(options.body instanceof FormData)) {
+      headers.set('Content-Type', 'application/json');
+    }
+
+    const controller = new AbortController();
+    const onCallerAbort = () => controller.abort();
+    if (callerSignal) {
+      callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+    }
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    unrefTimer(timer);
+
+    try {
+      const response = await fetch(targetUrl, {
+        ...options,
+        headers,
+        redirect: 'manual',
+        credentials: 'omit',
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+
+      if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+        await cancelSafely(response.body);
+        throw new ApiHttpError('Redirect blocked on App Gateway request', 502, 'API_REDIRECT_BLOCKED');
+      }
+
+      if (response.status === 401) {
+        if (this.authGeneration !== reqGeneration) {
+          await cancelSafely(response.body);
+          throw new ApiHttpError('Unauthorized', 401, 'UNAUTHORIZED');
+        }
+        if (!_retried && this.refreshToken) {
+          await cancelSafely(response.body);
+          const refreshOutcome = await this.awaitRefreshForCaller(callerSignal, reqGeneration);
+          if (refreshOutcome === 'aborted') {
+            throw new ApiHttpError('Request aborted or timed out', 408, 'REQUEST_ABORTED');
+          }
+          if (this.authGeneration !== reqGeneration) {
+            throw new ApiHttpError('Unauthorized', 401, 'UNAUTHORIZED');
+          }
+          if (refreshOutcome === 'refreshed') {
+            if (callerSignal?.aborted) {
+              throw new ApiHttpError('Request aborted or timed out', 408, 'REQUEST_ABORTED');
+            }
+            return this.requestAppGateway(slug, path, options, true);
+          }
+          if (this.authGeneration === reqGeneration) {
+            this.triggerLogout();
+          }
+          throw new ApiHttpError('Unauthorized', 401, 'UNAUTHORIZED');
+        }
+        if (this.authGeneration === reqGeneration) {
+          this.triggerLogout();
+        }
+      }
+
+      const bytes = await readBoundedResponseBody(response, maxBytes, controller.signal);
+      let data: any = {};
+      if (bytes.byteLength > 0) {
+        try {
+          data = JSON.parse(new TextDecoder().decode(bytes));
+        } catch {
+          data = {};
+        }
+      }
+
+      if (!response.ok) {
+        const errMsg =
+          typeof data?.error === 'string' && data.error
+            ? data.error
+            : typeof data?.message === 'string' && data.message
+              ? data.message
+              : `HTTP error! status: ${response.status}`;
+        const errCode = typeof data?.error_code === 'string' ? data.error_code : undefined;
+        throw new ApiHttpError(errMsg, response.status, errCode, data);
+      }
+
+      return data;
+    } catch (err) {
+      if (err instanceof ApiHttpError) {
+        throw err;
+      }
+      if (controller.signal.aborted) {
+        throw new ApiHttpError('Request aborted or timed out', 408, 'REQUEST_ABORTED');
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+      if (callerSignal) {
+        callerSignal.removeEventListener('abort', onCallerAbort);
+      }
+    }
+  }
+
+  /**
    * Internal bounded single-pass raw fetch covering headers, optional single-retry 401 refresh,
    * and full actual streamed body consumption under ONE deadline and byte cap (zero duplicate buffering).
    */

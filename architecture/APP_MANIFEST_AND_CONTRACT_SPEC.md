@@ -347,3 +347,54 @@ interface ManifestDependencyV2 {
 - **Effective Specification:** **`v2.0.0 — OFFICIAL — EFFECTIVE`** (`07/12/2026`). `Section 7` (`v2.0.0`) supersedes `v1.0.0`'s source manifest route schema (§3) for Generic App Gateway v2 and establishes the effective normative specifications for Manifest Schema `v2.0.0`, `wb-broker-user-proof+jwt`, and `POST /v1/broker/core/audit/events`. Layer 2A Signed Release Descriptor (`schemaVersion: "1.0.0"`) remains `OFFICIAL — EFFECTIVE` unchanged.
 - **Historical `v1.0.0` Retrieval:** Preserved verbatim at `main` commits `f6e87a5ff318e98adc673ee534510a2f3bb41325` (`05/12/2026`) and `c729d38e46c1383edaf7e5f6ad8ecc6dba0a8e7c`.
 - **Deferred / Not Verified Boundaries:** Ratification of `v2.0.0 — OFFICIAL — EFFECTIVE` does **not** unblock MFE runtime federation, does **not** enable `stable` channel promotion or self-approved downgrades, does **not** add `/v1/broker/core/me` or `/v1/broker/core/users/:id`, and does **not** claim live DEV verification or production readiness.
+
+---
+
+## 8. Generic First-Party Single-Bundle MFE Runtime Contract v1 (`v2.1.0 — OFFICIAL FOR LOCAL DEPENDENT ENGINEERING`)
+
+> **STATUS: `v2.1.0 — OFFICIAL — EFFECTIVE FOR LOCAL DEPENDENT ENGINEERING` (Ratified `15/12/2026` — Maintainer Contract Ratification Decision, Pass with Limitations; Live MFE Deployment Hold Retained).**
+> This section is a **backward-compatible additive specification** layered on top of `v2.0.0 — OFFICIAL — EFFECTIVE`. It does **not** modify any effective clause in `Sections 1–7`, does **not** change `schemaVersion: "2.0.0"` for existing backend-only manifests, and does **not** unlock Live MFE deployment or claim live production readiness. Independent first-party applications may rely on this ratified contract for local dependent engineering; live MFE delivery remains gated separately under an active Live MFE Hold pending target runtime validation, two-version App Independence proof, and maintainer release acceptance.
+
+### 8.1. Optional Manifest Extensions (Backward-Compatible with `schemaVersion: "2.0.0"`)
+
+1. **Menu Localization (`menus[].translations`):**
+   - Each entry in `menus[]` may declare an optional `translations` map supporting `{ vi?: string; en?: string }` (plain text, `1..120` chars, no control characters or `<`/`>`).
+   - `menus[].route` must remain confined under `/apps/<slug>` without path traversal, and `menus[].permissionSlug` must reference a permission declared in `permissions[]` of the same app (no implicit privilege grants).
+   - On install/update commit, Core persists `menus[].translations` into `wb_menus.translations` and deletes stale non-system `wb_menus` rows for `app_slug` that are no longer declared in `menus[]`. Disable (`is_visible = 0`), enable (`is_visible = 1`), and uninstall (`DELETE`) behavior remain unchanged.
+2. **Optional `frontend` Declaration (`mode: "single-bundle-sri"`):**
+   - Apps providing a first-party Dynamic MFE declare:
+     - `frontend.mode = "single-bundle-sri"`
+     - `frontend.entryAssetPath = "frontend/remoteEntry.js"`
+     - `frontend.publicEntryPath = "/_mfe/remoteEntry.js"`
+     - `frontend.contractVersion = "1.0.0"`
+   - Must simultaneously declare `GET /_mfe/remoteEntry.js` in `backend.routes.public` with `requiredScopes: ["<slug>.public.mfe"]` AND declare `<slug>.public.mfe` in `permissions[]`.
+
+### 8.2. End-to-End Artifact Provenance, Single-Bundle Closure & Double Verification
+
+1. **Non-Executing Offline Packaging & Pre-Activation Cloudflare Readiness Proof:**
+   - The deterministic offline packager requires `--mfe-entry` whenever `app.manifest.json` declares `frontend.mode === "single-bundle-sri"` (while keeping backend-only packaging without `frontend` backward compatible) and hashes `frontend/remoteEntry.js` (`1..2 MiB`) into Layer 2A `assetIntegrityManifest["frontend/remoteEntry.js"]` with **zero candidate worker execution** in the signing/packaging process.
+   - Enforces a **conservative fail-closed single-bundle JS profile** at both Packager (V8 classic-script parse check `new vm.Script()` with zero execution + conservative lexical scanner) and Core Gateway (matching conservative lexical scanner): valid UTF-8 with zero BOM/NUL bytes, zero standalone `import` or `export` keyword tokens (blocking static `import`/`export`, `export ... from`, dynamic `import(...)`, and `import.meta`), recursive template `${...}` scanning, zero `\u` Unicode code escapes, zero HTML comments, zero ASI-ambiguous leading slashes, balanced delimiters, and required `__WEBBIOS_MFE_REGISTRY__` identifier in code. Unsupported or unverifiable JS syntax is rejected fail-closed.
+   - Requires `publisher === "first-party"`, explicit `frontend` v1.0.0 contract declaration, and verifies exact byte-for-byte embedded payload identity in `worker.mjs` offline (matching declared hash text alone is insufficient).
+   - **Pre-Activation Served-Byte Gate (Executor on Target Runtime):** During the App install/update lifecycle, **before** signing or committing a `succeeded` `OperationReceipt` (before Core D1 flips `status = "active"`), the Executor's `verifyAppLiveReadiness` step probes `GET https://<originHost>/_mfe/remoteEntry.js` under durable budget & `redirect: "manual"`, enforces HTTP `200`, JavaScript MIME, bounded streaming read (`<= 2 MiB` before full buffering), and verifies WebCrypto `SHA-256(servedBytes) === assetIntegrityManifest["frontend/remoteEntry.js"]` (failing closed `APP_MFE_SERVED_DIGEST_MISMATCH` / `APP_MFE_SERVED_SIZE_INVALID` with zero `active` activation on drift). Backend-only releases without `frontend/remoteEntry.js` remain unchanged.
+2. **Core Gateway Verified Serving (`GET /v1/public/apps/:slug/_mfe/remoteEntry.js`):**
+   - Generic `/v1/apps/:slug/*` and `/v1/public/apps/:slug/*` routes retain `UNSAFE_EXECUTABLE_MIME_TYPES` blocking unchanged.
+   - Strictly on `GET /v1/public/apps/:slug/_mfe/remoteEntry.js`, Core Gateway verifies authoritative D1 `wb_local_installations` + `wb_provisioned_hosts` (`status === "active"`, `inSync`, `publisher === "first-party"`, explicit `frontend.mode === "single-bundle-sri"` declaration, valid 64-hex `asset_integrity_json["frontend/remoteEntry.js"]`), fetches bounded bytes (`<= 2 MiB`, `redirect: "manual"`), verifies `SHA-256(bodyBytes)` server-side against D1 (failing closed `502 MFE_INTEGRITY_MISMATCH`) AND enforces the conservative single-bundle JS profile (`502 MFE_SINGLE_BUNDLE_CLOSURE_VIOLATION` / `MFE_UNVERIFIABLE_BUNDLE_SYNTAX`), then emits `Content-Type: application/javascript; charset=utf-8`, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, and single-origin `Access-Control-Allow-Origin: <CORE_ADMIN_ORIGIN>` when configured.
+
+### 8.3. Least-Privilege Runtime Discovery, Registration & Trusted Host Bridge (`MfeHostBridgeV1`)
+
+1. **Runtime Descriptor (`GET /v1/admin/apps/:slug/runtime`):**
+   - Requires an authenticated human JWT session (API keys denied fail-closed) and authoritative active DB principal check.
+   - Does **not** broaden `apps:view`: caller must be active DB `owner`, hold `apps:view`, or hold at least one namespaced permission declared in the installation's verified `manifest_json.permissions[]` (checked via D1 `wb_role_permissions` / `wb_user_permissions`).
+   - Requires active `inSync` `first-party` installation, explicit `frontend.mode === "single-bundle-sri"` + public `/_mfe/remoteEntry.js` route declaration, active provisioned host matching `instanceId` and `observed_digest`, and valid 64-hex `asset_integrity_json["frontend/remoteEntry.js"]`.
+   - Returns only minimal runtime binding fields (`slug`, `name`, `publisher`, `status`, `observedVersion`, `observedDigest`, `inSync`, `revocationEpoch`, `instanceId`, `mfe.{mode, contractVersion, entryAssetPath, publicEntryPath, gatewayEntryPath, integritySha256, integritySri}`) with `Cache-Control: private, no-store`.
+2. **Deterministic Non-Circular Module Registration & Browser Loading:**
+   - Dashboard loads the verified bundle via a serialized single `<script type="module" crossorigin="anonymous" integrity="sha256-...">` element without verify-then-refetch TOCTOU, Blob URLs, `eval`, or `'unsafe-inline'`.
+   - Upon evaluation, the single-bundle MFE calls `window.__WEBBIOS_MFE_REGISTRY__.register(appSlug, { contractVersion: "1.0.0", mount(container, host), unmount?(container) })` (non-circular: the bundle does **not** embed its own SHA-256 hash).
+   - Host binds the registered module to `(appSlug, integritySha256)` in a bounded verified module cache so same-release remount/reopen, sub-route navigation, and locale switches work cleanly with browser ES module URL caching, while version upgrades (`v1 -> v2`) carry a new `integritySha256` and `?v=<sha12>` URL and load fresh SRI-verified bytes.
+3. **Host Bridge Capabilities (`MfeHostBridgeV1`) & Honest Security Boundary:**
+   - `MfeHostBridgeV1` exposes `{ contractVersion: "1.0.0", appSlug, observedVersion, observedDigest, subPath, locale, signal, user, navigate, request, formatCurrency, formatDate }`:
+     - `request()` routes strictly through `/v1/apps/:slug/*` via scoped SDK transport, chains `host.signal` for automatic abort on unmount/revocation, strips caller-supplied `Authorization`/`Cookie`/`X-WebbiOS-*` headers, never hands out raw JWT/refresh tokens, and never weakens `/v1/admin` confinement.
+     - `locale` (`"vi" | "en"`), `formatCurrency()`, and `formatDate()` provide generic VI/EN localization and business formatting primitives.
+     - `user` exposes read-only `{ id, role, permissions }` for UI visibility only (server remains the sole authorization enforcement boundary).
+   - **Honest Boundary & Bounded Lifecycle:** First-party MFE code executes in the host origin/DOM and is **trusted code, not a security sandbox**. Mount execution is bounded (`10s` mount deadline -> `MFE_MOUNT_TIMEOUT`), per-generation DOM scopes isolate delayed/late-resolving stale mounts from active mounts, async cleanup is bounded (`2s`, absorbing errors), initial/retry/heartbeat runtime checks enforce an `8s` bounded deadline (`MFE_RUNTIME_CHECK_TIMEOUT`) and never reuse a revoked/stale descriptor on remount when the runtime check is unavailable. Active-tab revocation is **bounded** (`30s` heartbeat + `visibilitychange` + `401/403/503` trap aborting `host.signal`, invoking bounded `unmount()`, and clearing DOM), **not** instant revocation and **not** an isolation guarantee against arbitrary script side effects.
+   - **Styling & CSP:** MFE UI uses documented stable host Tailwind style primitives/classes without inline `<style>` tags or broad CSP relaxation (`style-src 'self'`; live `script-src 'self' <apiOrigin>` signer policy update remains gated separately outside local contract scope).

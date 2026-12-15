@@ -49,7 +49,13 @@
       "retrying": "Đang thử lại...",
       "retriedCount": "Đã thử {{count}} lần",
       "loadingApp": "Đang nạp ứng dụng...",
-      "initializing": "Đang khởi tạo giao diện ứng dụng..."
+      "initializing": "Đang khởi tạo giao diện ứng dụng...",
+      "integrityError": "Gói ứng dụng không vượt qua bước kiểm chứng toàn vẹn.",
+      "integrityNoticeTitle": "Kiểm chứng toàn vẹn MFE (Fail-Closed)",
+      "integrityNoticeBody": "Ứng dụng first-party yêu cầu trạng thái đang hoạt động, SHA-256 xác thực từ máy chủ và khớp SRI trên trình duyệt.",
+      "containerUnavailable": "Khung hiển thị ứng dụng không khả dụng.",
+      "revokedTitle": "Phiên ứng dụng đã thay đổi",
+      "revokedMessage": "Ứng dụng đã bị tạm dừng, cập nhật phiên bản mới hoặc quyền truy cập của bạn đã thay đổi. Vui lòng thử lại."
     },
     "pagination": {
       "prev": "Trang trước",

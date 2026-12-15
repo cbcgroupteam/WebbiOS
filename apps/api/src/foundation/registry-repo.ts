@@ -1166,6 +1166,7 @@ export async function resolveActiveRouteTarget(
   manifestJson: string;
   routesAllowlistJson: string;
   dependenciesJson: string;
+  assetIntegrityJson: string;
 } | null> {
   if (!SLUG_RE.test(params.slug) || !params.expectedInstanceId?.trim()) {
     return null;
@@ -1183,7 +1184,8 @@ export async function resolveActiveRouteTarget(
          i.revocation_epoch AS revocationEpoch,
          i.manifest_json AS manifestJson,
          i.routes_allowlist_json AS routesAllowlistJson,
-         i.dependencies_json AS dependenciesJson
+         i.dependencies_json AS dependenciesJson,
+         i.asset_integrity_json AS assetIntegrityJson
        FROM wb_local_installations i
        INNER JOIN wb_provisioned_hosts h ON h.slug = i.slug
        WHERE i.slug = ?1
@@ -1210,6 +1212,7 @@ export async function resolveActiveRouteTarget(
     manifestJson: string;
     routesAllowlistJson: string;
     dependenciesJson: string;
+    assetIntegrityJson: string;
   } | null;
 
   if (!row) return null;
@@ -6888,32 +6891,67 @@ export async function commitOperationReceipt(
               )
           );
         }
+        const activeMenuIds: string[] = [];
         for (let idx = 0; idx < (parsedManifestForSync.menus || []).length; idx += 1) {
           const menu = parsedManifestForSync.menus[idx];
+          const menuId = `${plan.targetSlug}:${menu.id}`;
+          activeMenuIds.push(menuId);
+          const safeTranslations: Record<string, string> = {};
+          if (menu.translations && typeof menu.translations === 'object' && !Array.isArray(menu.translations)) {
+            for (const [lang, text] of Object.entries(menu.translations)) {
+              if ((lang === 'vi' || lang === 'en') && typeof text === 'string' && text.trim()) {
+                safeTranslations[lang] = text.trim();
+              }
+            }
+          }
+          const translationsJson = JSON.stringify(safeTranslations);
           stmts.push(
             db
               .prepare(
-                `INSERT INTO wb_menus (id, label, icon, path, parent_id, permission_slug, app_slug, is_visible)
-                 SELECT ?, ?, ?, ?, NULL, ?, ?, 1
+                `INSERT INTO wb_menus (id, label, icon, path, parent_id, permission_slug, app_slug, is_visible, translations)
+                 SELECT ?, ?, ?, ?, NULL, ?, ?, 1, ?
                  WHERE ${winnerGuardSql}
                  ON CONFLICT(id) DO UPDATE
                  SET label = excluded.label,
                      icon = excluded.icon,
                      path = excluded.path,
                      permission_slug = excluded.permission_slug,
+                     translations = excluded.translations,
                      is_visible = 1
                  WHERE wb_menus.app_slug = excluded.app_slug AND ${winnerGuardSql}`
               )
               .bind(
-                `${plan.targetSlug}:${menu.id}`,
+                menuId,
                 menu.labelKey,
                 menu.icon || 'box',
                 menu.route,
                 menu.permissionSlug,
                 plan.targetSlug,
+                translationsJson,
                 ...winnerGuardArgs,
                 ...winnerGuardArgs
               )
+          );
+        }
+        // Remove stale menu rows previously registered by this app that are no longer declared on update
+        if (activeMenuIds.length === 0) {
+          stmts.push(
+            db
+              .prepare(
+                `DELETE FROM wb_menus
+                 WHERE app_slug = ? AND is_system = 0 AND ${winnerGuardSql}`
+              )
+              .bind(plan.targetSlug, ...winnerGuardArgs)
+          );
+        } else {
+          const placeholders = activeMenuIds.map(() => '?').join(', ');
+          stmts.push(
+            db
+              .prepare(
+                `DELETE FROM wb_menus
+                 WHERE app_slug = ? AND is_system = 0 AND id NOT IN (${placeholders}) AND ${winnerGuardSql}`
+              )
+              .bind(plan.targetSlug, ...activeMenuIds, ...winnerGuardArgs)
           );
         }
       }

@@ -98,11 +98,15 @@ export interface AppManifestV1 {
     optional: Array<{ slug: string; contractId: string; versionRange: string }>;
   };
   frontend?: {
-    remoteName: string;
-    entryFile: string;
-    exposes: Record<string, string>;
-    routes: string[];
-    shared: Record<string, string>;
+    mode?: 'single-bundle-sri';
+    entryAssetPath?: string;
+    publicEntryPath?: string;
+    contractVersion?: string;
+    remoteName?: string;
+    entryFile?: string;
+    exposes?: Record<string, string>;
+    routes?: string[];
+    shared?: Record<string, string>;
   };
   backend?: {
     workerEntry: string;
@@ -121,6 +125,7 @@ export interface AppManifestV1 {
     route: string;
     icon: string;
     permissionSlug: string;
+    translations?: Record<string, string>;
   }>;
   resources: {
     d1?: { logicalName: string; required: boolean } | null;
@@ -894,6 +899,89 @@ export function validateAppManifestV2(
   }
   if (!Array.isArray(m.menus)) {
     errors.push('menus must be an array');
+  } else if (typeof slug === 'string' && SLUG_RE.test(slug)) {
+    const isSingleBundleMfe =
+      Boolean(m.frontend && typeof m.frontend === 'object' && !Array.isArray(m.frontend) && m.frontend.mode === 'single-bundle-sri');
+    const seenMenuIds = new Set<string>();
+    for (let idx = 0; idx < m.menus.length; idx += 1) {
+      const menu = m.menus[idx];
+      const label = `menus[${idx}]`;
+      if (!menu || typeof menu !== 'object' || Array.isArray(menu)) {
+        errors.push(`${label} must be an object`);
+        continue;
+      }
+      if (typeof menu.id !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(menu.id)) {
+        errors.push(`${label}.id must be a valid identifier`);
+      } else if (seenMenuIds.has(menu.id)) {
+        errors.push(`Duplicate menu id "${menu.id}"`);
+      } else {
+        seenMenuIds.add(menu.id);
+      }
+      if (typeof menu.labelKey !== 'string' || !menu.labelKey.trim() || menu.labelKey.length > 128) {
+        errors.push(`${label}.labelKey must be a non-empty string (<= 128 chars)`);
+      }
+      if (typeof menu.route !== 'string' || !menu.route.startsWith('/') || menu.route.includes('..') || menu.route.includes('\\')) {
+        errors.push(`${label}.route must start with "/" without path traversal`);
+      } else if (
+        isSingleBundleMfe &&
+        (!menu.route.startsWith(`/apps/${slug}`) ||
+          (menu.route.length > `/apps/${slug}`.length && menu.route[`/apps/${slug}`.length] !== '/'))
+      ) {
+        errors.push(`${label}.route must be scoped under "/apps/${slug}" for single-bundle-sri apps`);
+      }
+      if (isSingleBundleMfe && (typeof menu.permissionSlug !== 'string' || !declaredPermissions.has(menu.permissionSlug))) {
+        errors.push(`${label}.permissionSlug "${String(menu.permissionSlug)}" must reference a declared permission of "${slug}"`);
+      }
+      if (menu.translations !== undefined) {
+        if (!menu.translations || typeof menu.translations !== 'object' || Array.isArray(menu.translations)) {
+          errors.push(`${label}.translations must be an object map when provided`);
+        } else {
+          for (const [lang, text] of Object.entries(menu.translations)) {
+            if (!/^(?:vi|en)$/.test(lang)) {
+              errors.push(`${label}.translations contains unsupported locale "${lang}" (allowed: vi, en)`);
+            } else if (
+              typeof text !== 'string' ||
+              !text.trim() ||
+              text.trim().length > 120 ||
+              /[\u0000-\u001f\u007f<>]/.test(text)
+            ) {
+              errors.push(`${label}.translations.${lang} must be a plain non-empty string (<= 120 chars, no HTML/control chars)`);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (m.frontend !== undefined) {
+    if (!m.frontend || typeof m.frontend !== 'object' || Array.isArray(m.frontend)) {
+      errors.push('frontend must be an object when declared');
+    } else if (m.frontend.mode === 'single-bundle-sri') {
+      if (m.frontend.entryAssetPath !== 'frontend/remoteEntry.js') {
+        errors.push('frontend.entryAssetPath must equal "frontend/remoteEntry.js" for single-bundle-sri mode');
+      }
+      if (m.frontend.publicEntryPath !== '/_mfe/remoteEntry.js') {
+        errors.push('frontend.publicEntryPath must equal "/_mfe/remoteEntry.js" for single-bundle-sri mode');
+      }
+      if (m.frontend.contractVersion !== '1.0.0') {
+        errors.push('frontend.contractVersion must equal "1.0.0" for single-bundle-sri mode');
+      }
+      const pubRoutes = Array.isArray(m.backend?.routes?.public) ? m.backend.routes.public : [];
+      const hasMfePublicRoute = pubRoutes.some(
+        (r) =>
+          r &&
+          r.method === 'GET' &&
+          r.path === '/_mfe/remoteEntry.js' &&
+          Array.isArray(r.requiredScopes) &&
+          typeof slug === 'string' &&
+          r.requiredScopes.includes(`${slug}.public.mfe`)
+      );
+      if (!hasMfePublicRoute) {
+        errors.push(
+          `frontend single-bundle-sri requires backend.routes.public GET "/_mfe/remoteEntry.js" with requiredScopes ["${String(slug)}.public.mfe"]`
+        );
+      }
+    }
   }
   if (!m.resources || typeof m.resources !== 'object') {
     errors.push('resources object is required');

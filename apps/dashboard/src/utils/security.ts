@@ -893,3 +893,159 @@ export async function verifyRemoteMfeEntryFailClosed(params: {
     }
   }
 }
+
+export interface MfeRuntimeDescriptor {
+  slug: string;
+  name: string;
+  publisher: 'first-party';
+  status: 'active';
+  observedVersion: string;
+  observedDigest: string;
+  inSync: true;
+  revocationEpoch: number;
+  instanceId: string;
+  mfe: {
+    mode: 'single-bundle-sri';
+    contractVersion: '1.0.0';
+    entryAssetPath: 'frontend/remoteEntry.js';
+    publicEntryPath: '/_mfe/remoteEntry.js';
+    gatewayEntryPath: string;
+    integritySha256: string;
+    integritySri: string;
+  };
+}
+
+export function sha256HexToSri(hex: string): string | null {
+  const normalized = typeof hex === 'string' ? hex.trim().toLowerCase() : '';
+  if (!SHA256_HEX_RE.test(normalized)) return null;
+  const bytes = new Uint8Array(32);
+  for (let i = 0; i < 32; i += 1) {
+    bytes[i] = parseInt(normalized.slice(i * 2, i * 2 + 2), 16);
+  }
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return `sha256-${btoa(binary)}`;
+}
+
+/**
+ * Validates the authoritative Core `/v1/admin/apps/:slug/runtime` descriptor fail-closed
+ * before constructing a `<script type="module" crossorigin="anonymous" integrity="sha256-...">`
+ * tag for a verified first-party single-bundle MFE.
+ */
+export function validateMfeRuntimeDescriptor(
+  raw: unknown,
+  expected: { appSlug: string; apiOrigin: string; expectedInstanceId?: string }
+):
+  | { ok: true; descriptor: MfeRuntimeDescriptor; resolvedEntryUrl: string }
+  | { ok: false; code: string; error: string } {
+  if (!APP_SLUG_RE.test(expected.appSlug)) {
+    return { ok: false, code: 'MFE_INVALID_SLUG', error: 'Invalid application slug.' };
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, code: 'MFE_RUNTIME_MISSING', error: 'Application runtime metadata is missing.' };
+  }
+  const d = raw as Record<string, unknown>;
+  if (d.slug !== expected.appSlug) {
+    return { ok: false, code: 'MFE_SLUG_MISMATCH', error: 'Runtime metadata slug does not match target application.' };
+  }
+  if (d.publisher !== 'first-party') {
+    return {
+      ok: false,
+      code: 'MFE_PUBLISHER_NOT_ALLOWED',
+      error: 'Dynamic MFE loading is restricted strictly to verified first-party applications.',
+    };
+  }
+  if (d.status !== 'active' || d.inSync !== true) {
+    return {
+      ok: false,
+      code: 'MFE_APP_NOT_ACTIVE',
+      error: 'Application is not active or its observed release is out of sync.',
+    };
+  }
+  if (
+    typeof d.observedVersion !== 'string' ||
+    !d.observedVersion.trim() ||
+    typeof d.observedDigest !== 'string' ||
+    !SHA256_HEX_RE.test(d.observedDigest.trim().toLowerCase()) ||
+    typeof d.revocationEpoch !== 'number' ||
+    !Number.isInteger(d.revocationEpoch) ||
+    d.revocationEpoch < 1 ||
+    typeof d.instanceId !== 'string' ||
+    !d.instanceId.trim()
+  ) {
+    return { ok: false, code: 'MFE_INVALID_RELEASE_BINDING', error: 'Runtime release identity fields are invalid.' };
+  }
+  if (expected.expectedInstanceId && d.instanceId !== expected.expectedInstanceId) {
+    return { ok: false, code: 'MFE_INSTANCE_MISMATCH', error: 'Runtime metadata instanceId mismatch.' };
+  }
+
+  const mfe = d.mfe as Record<string, unknown> | undefined;
+  if (!mfe || typeof mfe !== 'object' || Array.isArray(mfe)) {
+    return { ok: false, code: 'MFE_DESCRIPTOR_MISSING', error: 'MFE descriptor block is missing.' };
+  }
+  if (
+    mfe.mode !== 'single-bundle-sri' ||
+    mfe.contractVersion !== '1.0.0' ||
+    mfe.entryAssetPath !== 'frontend/remoteEntry.js' ||
+    mfe.publicEntryPath !== '/_mfe/remoteEntry.js'
+  ) {
+    return { ok: false, code: 'MFE_UNSUPPORTED_CONTRACT', error: 'Unsupported MFE runtime mode or contract version.' };
+  }
+  const sha = typeof mfe.integritySha256 === 'string' ? mfe.integritySha256.trim().toLowerCase() : '';
+  const expectedSri = sha256HexToSri(sha);
+  if (!expectedSri || mfe.integritySri !== expectedSri) {
+    return { ok: false, code: 'MFE_INVALID_SRI', error: 'MFE SHA-256 / SRI digest binding is invalid.' };
+  }
+
+  const gatewayPath = typeof mfe.gatewayEntryPath === 'string' ? mfe.gatewayEntryPath.trim() : '';
+  const expectedPrefix = `/v1/public/apps/${expected.appSlug}/_mfe/remoteEntry.js`;
+  if (
+    !gatewayPath.startsWith(expectedPrefix) ||
+    gatewayPath.includes('..') ||
+    gatewayPath.includes('\\') ||
+    CONTROL_CHARS_RE.test(gatewayPath) ||
+    FORBIDDEN_TOKEN_QUERY_RE.test(gatewayPath)
+  ) {
+    return { ok: false, code: 'MFE_INVALID_GATEWAY_PATH', error: 'MFE gateway entry path failed strict validation.' };
+  }
+
+  const safeOrigin = sanitizeSafeExternalUrl(expected.apiOrigin, {
+    allowHttpLocalhost: true,
+    forbidTokenQuery: true,
+  });
+  if (!safeOrigin) {
+    return { ok: false, code: 'MFE_INVALID_API_ORIGIN', error: 'Core API origin is invalid.' };
+  }
+  const originUrl = new URL(safeOrigin);
+  const resolved = new URL(`${originUrl.origin}${gatewayPath}`);
+  if (resolved.origin !== originUrl.origin || resolved.pathname !== expectedPrefix) {
+    return { ok: false, code: 'MFE_ORIGIN_ESCAPE', error: 'Resolved MFE script URL escaped Core API origin/path.' };
+  }
+
+  return {
+    ok: true,
+    descriptor: {
+      slug: expected.appSlug,
+      name: typeof d.name === 'string' && d.name.trim() ? d.name.trim() : expected.appSlug,
+      publisher: 'first-party',
+      status: 'active',
+      observedVersion: d.observedVersion.trim(),
+      observedDigest: d.observedDigest.trim().toLowerCase(),
+      inSync: true,
+      revocationEpoch: d.revocationEpoch,
+      instanceId: d.instanceId.trim(),
+      mfe: {
+        mode: 'single-bundle-sri',
+        contractVersion: '1.0.0',
+        entryAssetPath: 'frontend/remoteEntry.js',
+        publicEntryPath: '/_mfe/remoteEntry.js',
+        gatewayEntryPath: gatewayPath,
+        integritySha256: sha,
+        integritySri: expectedSri,
+      },
+    },
+    resolvedEntryUrl: resolved.toString(),
+  };
+}
