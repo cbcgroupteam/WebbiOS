@@ -437,6 +437,77 @@ const ALLOWED_MFE_JS_MIME_TYPES = new Set([
   'text/javascript',
 ]);
 
+/**
+ * Strip JS comments and string/template literal contents so single-bundle import-closure
+ * detection checks actual module syntax without false positives on UI text.
+ */
+function stripJsStringsAndComments(source: string): string {
+  let out = '';
+  let i = 0;
+  const n = source.length;
+  while (i < n) {
+    const ch = source[i];
+    const next = i + 1 < n ? source[i + 1] : '';
+    if (ch === '/' && next === '/') {
+      i += 2;
+      while (i < n && source[i] !== '\n') i += 1;
+      out += ' ';
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i + 1 < n && !(source[i] === '*' && source[i + 1] === '/')) i += 1;
+      i += 2;
+      out += ' ';
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      const quote = ch;
+      out += quote;
+      i += 1;
+      while (i < n) {
+        if (source[i] === '\\') {
+          i += 2;
+          continue;
+        }
+        if (source[i] === quote) {
+          out += quote;
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+export function checkSingleBundleMfeClosure(bytes: Uint8Array): { ok: true } | { ok: false; code: string; message: string } {
+  let text: string;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(bytes);
+  } catch {
+    return { ok: false, code: 'MFE_INVALID_UTF8', message: 'MFE bundle is not valid UTF-8 JavaScript' };
+  }
+  const stripped = stripJsStringsAndComments(text);
+  // Reject static ES imports, re-exports from external/secondary modules, and dynamic import()
+  if (
+    /(?:^|[;{}\n])\s*import\s+(?:[\s\S]*?\s+from\s+)?["'`]/.test(stripped) ||
+    /(?:^|[;{}\n])\s*export\s+(?:\*|\{[^}]*\})\s+from\s+["'`]/.test(stripped) ||
+    /\bimport\s*\(/.test(stripped)
+  ) {
+    return {
+      ok: false,
+      code: 'MFE_SINGLE_BUNDLE_CLOSURE_VIOLATION',
+      message: 'MFE bundle violates single-bundle closure (static/dynamic external or secondary chunk imports are forbidden)',
+    };
+  }
+  return { ok: true };
+}
+
 async function sha256HexBytes(bytes: Uint8Array): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', bytes);
   return Array.from(new Uint8Array(digest))
@@ -551,6 +622,11 @@ export async function sanitizeUpstreamResponse(params: {
         'MFE_INTEGRITY_MISMATCH',
         'Upstream MFE entry bytes failed SHA-256 verification against persisted release digest'
       );
+    }
+    const closure = checkSingleBundleMfeClosure(bodyBytes);
+    if (!closure.ok) {
+      const fail = closure as { ok: false; code: string; message: string };
+      throw new GatewayTransportError(502, fail.code, fail.message);
     }
   }
 

@@ -44,7 +44,7 @@ export default function AppContainer() {
         apiOrigin,
         expectedInstanceId,
       });
-      if (!validated.ok) {
+      if (!validated.ok || !isActiveAppStatus(validated.descriptor.status)) {
         return null;
       }
       return validated.descriptor;

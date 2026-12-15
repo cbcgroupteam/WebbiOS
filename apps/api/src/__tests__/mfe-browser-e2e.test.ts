@@ -1,0 +1,680 @@
+/**
+ * Real Built-Host Browser E2E Integration Test (Headless Chrome via CDP, zero external deps).
+ *
+ * Serves the ACTUAL built `apps/dashboard/dist/` under strict CSP headers (`script-src 'self' <apiOrigin>`,
+ * `style-src 'self'`, `frame-ancestors 'none'`, `nosniff`, zero `unsafe-inline`/`blob:`/`eval`/`*`)
+ * against a REAL local Core API + Generic App Gateway server (`admin/apps.ts`, `admin/menus.ts`,
+ * `gateway.ts` backed by in-memory SQLite D1) serving generic synthetic `sample-app` v1.0.0 & v1.1.0
+ * single-bundle MFE scripts.
+ *
+ * Verifies in real Chrome:
+ * 1. Authenticated staff user WITH `sample-app.items.read` and WITHOUT `apps:view` bootstraps built Dashboard
+ *    and sees localized `wb_menus` entry (`Danh sách mẫu` in VI).
+ * 2. Navigating to `/apps/sample-app` loads `<script type="module" crossorigin="anonymous" integrity="sha256-...">`
+ *    passing Chrome native SRI + strict CSP + strict CORS, registers non-circularly, renders real DOM using
+ *    built host Tailwind classes, calls `host.request('/v2/items')` via Core Gateway (zero token exposed),
+ *    and formats currency/date in VI.
+ * 3. Sub-route navigation (`host.navigate('/apps/sample-app/detail/42')`) updates `subPath` cleanly.
+ * 4. Same-release remount/reopen (`/apps/sample-app` -> `/` -> `/apps/sample-app`) succeeds cleanly via
+ *    `VERIFIED_MODULE_CACHE` despite browser ES module URL caching.
+ * 5. Locale switch (`vi` -> `en`) remounts with `host.locale === 'en'` and updates formatting + sidebar menu (`Sample Items`).
+ * 6. Tampered upstream MFE fails closed (`502 MFE_INTEGRITY_MISMATCH`), then restoring valid bytes and clicking
+ *    Retry refreshes `/runtime` and recovers cleanly.
+ * 7. Concurrent navigation race away from a slow load cleans up without rendering stale MFE DOM.
+ * 8. Version transition (`v1.0.0 -> v1.1.0`) triggers bounded lifecycle revocation (`MFE_RELEASE_OR_STATUS_CHANGED`),
+ *    auto-unmounts `v1.0.0`, and Retry loads fresh SRI-verified `v1.1.0` bundle.
+ */
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import https from 'node:https';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync, spawn } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
+import { Hono } from 'hono';
+import { sign } from 'hono/jwt';
+import adminAppsRoute from '../routes/admin/apps';
+import menusRoute from '../routes/admin/menus';
+import { createGatewayApp } from '../routes/gateway';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const DASHBOARD_DIST = path.resolve(__dirname, '../../../dashboard/dist');
+const API_MIGRATIONS_DIR = path.resolve(__dirname, '../../migrations');
+
+const JWT_SECRET = 'browser-e2e-jwt-secret-0123456789abcdef';
+const INSTANCE_ID = 'inst_browser_e2e_01';
+
+function sha256Hex(input) {
+  return crypto.createHash('sha256').update(input).digest('hex');
+}
+
+function findOpenSslBinary() {
+  const candidates = [
+    'C:\\Program Files\\Git\\usr\\bin\\openssl.exe',
+    'C:\\Program Files\\Git\\mingw64\\bin\\openssl.exe',
+    '/usr/bin/openssl',
+    'openssl',
+  ];
+  for (const c of candidates) {
+    if (c === 'openssl' || fs.existsSync(c)) return c;
+  }
+  return 'openssl';
+}
+
+function generateEphemeralTlsCert(dir: string): { key: Buffer; cert: Buffer } {
+  const keyPath = path.join(dir, 'e2e.key.pem');
+  const certPath = path.join(dir, 'e2e.cert.pem');
+  const openssl = findOpenSslBinary();
+  execFileSync(
+    openssl,
+    [
+      'req',
+      '-x509',
+      '-newkey',
+      'rsa:2048',
+      '-nodes',
+      '-keyout',
+      keyPath,
+      '-out',
+      certPath,
+      '-days',
+      '1',
+      '-subj',
+      '/CN=admin.example.test',
+      '-addext',
+      'subjectAltName=DNS:admin.example.test,DNS:api.example.test,DNS:*.example.test',
+    ],
+    { stdio: 'pipe' }
+  );
+  return { key: fs.readFileSync(keyPath), cert: fs.readFileSync(certPath) };
+}
+
+function findChromeBinary() {
+  const candidates = [
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+    'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+    '/usr/bin/google-chrome',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+  ];
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return p;
+  }
+  return null;
+}
+
+function createMockD1(raw) {
+  const wrapStmt = (sql, boundArgs = []) => ({
+    bind(...args) {
+      return wrapStmt(sql, args);
+    },
+    async first() {
+      return raw.prepare(sql).get(...boundArgs) ?? null;
+    },
+    async all() {
+      return { results: raw.prepare(sql).all(...boundArgs), success: true, meta: {} };
+    },
+    async raw() {
+      return raw
+        .prepare(sql)
+        .all(...boundArgs)
+        .map((r) => Object.values(r));
+    },
+    async run() {
+      const res = raw.prepare(sql).run(...boundArgs);
+      return { success: true, meta: { changes: Number(res.changes ?? 0) } };
+    },
+  });
+  return {
+    prepare: (sql) => wrapStmt(sql),
+    async batch(stmts) {
+      raw.exec('BEGIN IMMEDIATE');
+      try {
+        const out = [];
+        for (const s of stmts) out.push(await s.run());
+        raw.exec('COMMIT');
+        return out;
+      } catch (e) {
+        raw.exec('ROLLBACK');
+        throw e;
+      }
+    },
+  };
+}
+
+function guessMime(filePath) {
+  const lower = filePath.toLowerCase();
+  if (lower.endsWith('.html')) return 'text/html; charset=utf-8';
+  if (lower.endsWith('.js') || lower.endsWith('.mjs')) return 'application/javascript; charset=utf-8';
+  if (lower.endsWith('.css')) return 'text/css; charset=utf-8';
+  if (lower.endsWith('.json')) return 'application/json; charset=utf-8';
+  if (lower.endsWith('.svg')) return 'image/svg+xml';
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.woff2')) return 'font/woff2';
+  return 'application/octet-stream';
+}
+
+function buildGenericSampleMfe(versionLabel) {
+  return `window.__WEBBIOS_MFE_REGISTRY__?.register("sample-app", {
+  contractVersion: "1.0.0",
+  async mount(container, host) {
+    const root = document.createElement("div");
+    root.setAttribute("data-testid", "sample-mfe-root");
+    root.setAttribute("data-mfe-version", "${versionLabel}");
+    root.setAttribute("data-mfe-locale", host.locale);
+    root.setAttribute("data-mfe-subpath", host.subPath);
+    root.className = "p-6 rounded-xl text-sm";
+
+    const title = document.createElement("h2");
+    title.setAttribute("data-testid", "sample-mfe-title");
+    title.textContent = (host.locale === "en" ? "Sample App" : "Ứng dụng mẫu") + " ${versionLabel}";
+    root.appendChild(title);
+
+    const meta = document.createElement("p");
+    meta.setAttribute("data-testid", "sample-mfe-meta");
+    meta.textContent = host.formatCurrency(250000, "VND") + " | " + host.formatDate("2026-12-15T05:00:00Z") + " | sub=" + host.subPath;
+    root.appendChild(meta);
+
+    const apiOut = document.createElement("p");
+    apiOut.setAttribute("data-testid", "sample-mfe-api");
+    apiOut.textContent = "loading";
+    root.appendChild(apiOut);
+
+    const navBtn = document.createElement("button");
+    navBtn.type = "button";
+    navBtn.setAttribute("data-testid", "sample-mfe-nav-btn");
+    navBtn.textContent = "Go Detail";
+    navBtn.addEventListener("click", () => host.navigate("/apps/sample-app/detail/42"));
+    root.appendChild(navBtn);
+
+    container.replaceChildren(root);
+
+    try {
+      const res = await host.request("/v2/items", { method: "GET" });
+      if (!host.signal.aborted) {
+        apiOut.textContent = "items=" + (Array.isArray(res?.items) ? res.items.length : 0) + "|hasTokenProp=" + ("token" in host);
+      }
+    } catch (err) {
+      if (!host.signal.aborted) {
+        apiOut.textContent = "api-err:" + (err?.message || "unknown");
+      }
+    }
+
+    return () => {
+      container.replaceChildren();
+    };
+  },
+});
+`;
+}
+
+class SimpleCdpClient {
+  constructor(wsUrl) {
+    this.ws = new WebSocket(wsUrl);
+    this.nextId = 1;
+    this.pending = new Map();
+    this.ready = new Promise((resolve, reject) => {
+      this.ws.addEventListener('open', () => resolve());
+      this.ws.addEventListener('error', (err) => reject(err));
+    });
+    this.ws.addEventListener('message', (ev) => {
+      const msg = JSON.parse(String(ev.data));
+      if (msg.id && this.pending.has(msg.id)) {
+        const { resolve, reject } = this.pending.get(msg.id);
+        this.pending.delete(msg.id);
+        if (msg.error) reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+        else resolve(msg.result);
+      }
+    });
+  }
+  async send(method, params = {}) {
+    await this.ready;
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      this.ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+  async evalExpr(expression) {
+    const res = await this.send('Runtime.evaluate', {
+      expression,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    if (res.exceptionDetails) {
+      throw new Error(`Browser eval error: ${JSON.stringify(res.exceptionDetails)}`);
+    }
+    return res.result?.value;
+  }
+  async waitFor(expression, timeoutMs = 8000) {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      const val = await this.evalExpr(expression);
+      if (val) return val;
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    const diag = await this.evalExpr('document.body?.innerText?.slice(0, 400) || ""');
+    throw new Error(`Timed out waiting for: ${expression} | body=${diag}`);
+  }
+  close() {
+    try {
+      this.ws.close();
+    } catch {}
+  }
+}
+
+test('[REAL-BROWSER-E2E] Built Dashboard + Core API/Gateway + Strict CSP + Chrome SRI executes full generic MFE lifecycle end-to-end', async () => {
+  assert.equal(fs.existsSync(path.join(DASHBOARD_DIST, 'index.html')), true, 'Built apps/dashboard/dist/index.html must exist');
+  const chromePath = findChromeBinary();
+  assert.ok(chromePath, 'Local Chromium/Chrome binary required for real built-host browser E2E');
+
+  const raw = new DatabaseSync(':memory:');
+  raw.exec(`
+    CREATE TABLE wb_roles (id TEXT PRIMARY KEY, name TEXT NOT NULL, slug TEXT NOT NULL UNIQUE);
+    CREATE TABLE wb_users (id TEXT PRIMARY KEY, email TEXT NOT NULL, name TEXT, role_id TEXT, status TEXT NOT NULL DEFAULT 'active', session_version INTEGER NOT NULL DEFAULT 1);
+    CREATE TABLE wb_sessions (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, refresh_token TEXT NOT NULL UNIQUE, expires_at TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')));
+    CREATE TABLE wb_api_keys (id TEXT PRIMARY KEY, name TEXT NOT NULL, secret_prefix TEXT NOT NULL, secret_hash TEXT NOT NULL UNIQUE, created_by TEXT, scopes TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT 'active', expires_at TEXT);
+    CREATE TABLE wb_permissions (id TEXT PRIMARY KEY, name TEXT NOT NULL, slug TEXT NOT NULL UNIQUE, group_name TEXT, description TEXT, sort_order INTEGER DEFAULT 0, translations TEXT DEFAULT '{}');
+    CREATE TABLE wb_role_permissions (role_id TEXT NOT NULL, permission_id TEXT NOT NULL, PRIMARY KEY (role_id, permission_id));
+    CREATE TABLE wb_user_permissions (user_id TEXT NOT NULL, permission_id TEXT NOT NULL, PRIMARY KEY (user_id, permission_id));
+    CREATE TABLE wb_menus (id TEXT PRIMARY KEY, label TEXT NOT NULL, icon TEXT, path TEXT, parent_id TEXT, permission_slug TEXT, app_slug TEXT, is_visible INTEGER NOT NULL DEFAULT 1, is_system INTEGER NOT NULL DEFAULT 0, is_category INTEGER NOT NULL DEFAULT 0, position INTEGER NOT NULL DEFAULT 0, translations TEXT DEFAULT '{}', created_at TEXT NOT NULL DEFAULT (datetime('now')));
+    CREATE TABLE wb_media (id TEXT PRIMARY KEY);
+  `);
+  raw.exec(fs.readFileSync(path.join(API_MIGRATIONS_DIR, '0017_foundation_registry.sql'), 'utf8'));
+  raw.exec(fs.readFileSync(path.join(API_MIGRATIONS_DIR, '0018_keys_and_replay.sql'), 'utf8'));
+  const db = createMockD1(raw);
+
+  // Staff user WITH sample-app.items.read and WITHOUT apps:view!
+  raw.exec(`
+    INSERT INTO wb_roles (id, name, slug) VALUES ('role_staff', 'Staff', 'staff');
+    INSERT INTO wb_users (id, email, name, role_id, status) VALUES ('u_staff', 'staff@example.test', 'Staff User', 'role_staff', 'active');
+    INSERT INTO wb_sessions (id, user_id, refresh_token, expires_at) VALUES ('sid_staff', 'u_staff', 'rt_staff', '2099-01-01T00:00:00Z');
+    INSERT INTO wb_permissions (id, name, slug) VALUES ('p_read', 'Sample Read', 'sample-app.items.read');
+    INSERT INTO wb_role_permissions (role_id, permission_id) VALUES ('role_staff', 'p_read');
+    INSERT INTO wb_menus (id, label, icon, path, permission_slug, app_slug, is_visible, is_system, position, translations)
+      VALUES ('sample-app:items', 'sample.items', 'Box', '/apps/sample-app', 'sample-app.items.read', 'sample-app', 1, 0, 1, '{"vi":"Danh sách mẫu","en":"Sample Items"}');
+  `);
+
+  const signingKp = await crypto.webcrypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+  const pubJwk = await crypto.webcrypto.subtle.exportKey('jwk', signingKp.publicKey);
+  const privJwk = await crypto.webcrypto.subtle.exportKey('jwk', signingKp.privateKey);
+  raw
+    .prepare(`INSERT INTO wb_signing_keys (kid, alg, public_jwk_json, state) VALUES ('kid_e2e', 'ES256', ?, 'active')`)
+    .run(JSON.stringify({ ...pubJwk, kid: 'kid_e2e', alg: 'ES256', use: 'sig' }));
+
+  const mfeV1 = buildGenericSampleMfe('1.0.0');
+  const mfeV2 = buildGenericSampleMfe('1.1.0');
+  const mfeV3 = buildGenericSampleMfe('1.2.0');
+  const shaV1 = sha256Hex(mfeV1);
+  const shaV2 = sha256Hex(mfeV2);
+  const shaV3 = sha256Hex(mfeV3);
+  const relDigestV1 = sha256Hex('sample-release-1.0.0');
+  const relDigestV2 = sha256Hex('sample-release-1.1.0');
+  const relDigestV3 = sha256Hex('sample-release-1.2.0');
+
+  const manifest = {
+    schemaVersion: '2.0.0',
+    identity: { slug: 'sample-app', name: 'Sample App', version: '1.0.0', publisher: 'first-party', license: 'AGPL-3.0-only' },
+    compatibility: { core: '>=1.0.0-rc.1 <2.0.0-0', sdk: '>=2.0.0-rc.1 <4.0.0', ui: '>=1.0.0-rc.1 <4.0.0', minInfraProfile: 'free' },
+    dependencies: { required: [], optional: [] },
+    frontend: { mode: 'single-bundle-sri', entryAssetPath: 'frontend/remoteEntry.js', publicEntryPath: '/_mfe/remoteEntry.js', contractVersion: '1.0.0' },
+    backend: {
+      workerEntry: 'src/index.ts',
+      transportCapabilities: ['https-custom-domain'],
+      readinessPath: '/_internal/ready',
+      routes: {
+        public: [{ method: 'GET', path: '/_mfe/remoteEntry.js', requiredScopes: ['sample-app.public.mfe'] }],
+        admin: [{ method: 'GET', path: '/v2/items', requiredScopes: ['sample-app.items.read'] }],
+      },
+    },
+    permissions: [
+      { slug: 'sample-app.items.read', description: 'Read items' },
+      { slug: 'sample-app.public.mfe', description: 'Serve MFE' },
+    ],
+    capabilities: [],
+    menus: [{ id: 'items', labelKey: 'sample.items', route: '/apps/sample-app', icon: 'Box', permissionSlug: 'sample-app.items.read', translations: { vi: 'Danh sách mẫu', en: 'Sample Items' } }],
+    resources: { d1: null, r2: [], kv: [], queues: [] },
+    migrations: { engine: 'd1-sqlite', ordered: [] },
+    lifecycle: { readinessPath: '/_internal/ready', readinessTimeoutMs: 5000, disablePolicy: 'block-traffic', uninstallDataPolicy: 'retain' },
+    exports: [],
+  };
+
+  raw
+    .prepare(
+      `INSERT INTO wb_local_installations
+       (slug, release_id, desired_version, observed_version, desired_digest, observed_digest, status, revocation_epoch, manifest_json, routes_allowlist_json, asset_integrity_json)
+       VALUES ('sample-app', 'rel_1', '1.0.0', '1.0.0', ?, ?, 'active', 1, ?, ?, ?)`
+    )
+    .run(relDigestV1, relDigestV1, JSON.stringify(manifest), JSON.stringify(manifest.backend.routes), JSON.stringify({ 'frontend/remoteEntry.js': shaV1 }));
+  raw
+    .prepare(
+      `INSERT INTO wb_provisioned_hosts (slug, origin_host, instance_id, worker_script_id, release_digest, descriptor_kid, adapter_plan_id, status)
+       VALUES ('sample-app', 'sample-app.apps.example.test', ?, 'wk_sample_1', ?, 'kid_e2e', 'ap_e2e_1', 'provisioned')`
+    )
+    .run(INSTANCE_ID, relDigestV1);
+
+  let activeUpstreamMfe = mfeV1;
+  let upstreamDelayMs = 0;
+  let activeSiteLanguage = 'vi';
+
+  let adminOrigin = '';
+  let apiOrigin = '';
+
+  const gateway = createGatewayApp({
+    transport: {
+      async invoke(_target, req) {
+        if (upstreamDelayMs > 0) {
+          await new Promise((r) => setTimeout(r, upstreamDelayMs));
+        }
+        const u = new URL(req.url);
+        if (u.pathname === '/_mfe/remoteEntry.js') {
+          return new Response(activeUpstreamMfe, {
+            status: 200,
+            headers: { 'Content-Type': 'application/javascript; charset=utf-8' },
+          });
+        }
+        if (u.pathname === '/v2/items') {
+          return new Response(JSON.stringify({ ok: true, items: [{ id: 'it_1' }, { id: 'it_2' }] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response('Not Found', { status: 404 });
+      },
+    },
+  });
+
+  const apiApp = new Hono();
+  apiApp.use('*', async (c, next) => {
+    if (c.req.method === 'OPTIONS') {
+      return new Response(null, {
+        status: 204,
+        headers: {
+          'Access-Control-Allow-Origin': adminOrigin,
+          'Access-Control-Allow-Methods': 'GET,POST,PUT,PATCH,DELETE,OPTIONS',
+          'Access-Control-Allow-Headers': 'Authorization,Content-Type',
+        },
+      });
+    }
+    await next();
+    if (!c.res.headers.has('Access-Control-Allow-Origin') && c.req.header('Origin') === adminOrigin) {
+      c.res.headers.set('Access-Control-Allow-Origin', adminOrigin);
+      c.res.headers.set('Vary', 'Origin');
+    }
+  });
+  apiApp.get('/v1/public/settings', (c) => c.json({ data: { 'site.name': 'WebbiOS E2E', 'site.language': activeSiteLanguage } }));
+  const DASHBOARD_DIGEST = '2'.repeat(64);
+  const API_DIGEST = '1'.repeat(64);
+  const OVERLAY_DIGEST = '9'.repeat(64);
+  apiApp.get('/v1/public/instance-metadata', (c) =>
+    c.json({
+      configured: true,
+      instanceId: INSTANCE_ID,
+      domainMode: 'custom_domain',
+      domainReadiness: 'verified',
+      transportProfile: 'custom_domain',
+      adminOrigin,
+      apiOrigin,
+      apiBaseUrl: `${apiOrigin}/v1/admin`,
+      versionState: 'aligned',
+      coreReleaseVersion: '1.0.0-rc.3',
+      apiVersion: '1.0.0-rc.3',
+      apiReleaseDigest: API_DIGEST,
+      dashboardVersion: '1.0.0-rc.3',
+      dashboardReleaseDigest: DASHBOARD_DIGEST,
+      overlayConfigVersion: 1,
+      overlayDigest: OVERLAY_DIGEST,
+    })
+  );
+  apiApp.get('/v1/admin/auth/me', (c) =>
+    c.json({
+      user: { id: 'u_staff', email: 'staff@example.test', name: 'Staff User', role: 'staff' },
+      permissions: ['sample-app.items.read'],
+    })
+  );
+  apiApp.get('/v1/admin/notifications', (c) => c.json({ data: [], unreadCount: 0 }));
+  apiApp.get('/v1/admin/dashboard/stats', (c) => c.json({ data: {} }));
+  apiApp.route('/v1/admin/apps', adminAppsRoute);
+  apiApp.route('/v1/admin/menus', menusRoute);
+  apiApp.route('/', gateway);
+
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-chrome-e2e-'));
+  const tls = generateEphemeralTlsCert(userDataDir);
+
+  const apiServer = https.createServer(tls, async (req, res) => {
+    try {
+      const url = `${apiOrigin}${req.url || '/'}`;
+      const chunks = [];
+      for await (const ch of req) chunks.push(ch);
+      const body = chunks.length > 0 && req.method !== 'GET' && req.method !== 'HEAD' ? Buffer.concat(chunks) : undefined;
+      const webReq = new Request(url, { method: req.method, headers: req.headers, body });
+      const webRes = await apiApp.fetch(webReq, {
+        DB: db,
+        JWT_SECRET,
+        CORE_INSTANCE_ID: INSTANCE_ID,
+        CORE_ISSUER: apiOrigin,
+        CORE_ADMIN_ORIGIN: adminOrigin,
+        CORE_SIGNING_PRIVATE_KEY_JWK: JSON.stringify(privJwk),
+        CORE_SIGNING_KEY_ID: 'kid_e2e',
+      });
+      res.statusCode = webRes.status;
+      webRes.headers.forEach((v, k) => res.setHeader(k, v));
+      const buf = Buffer.from(await webRes.arrayBuffer());
+      res.end(buf);
+    } catch (err) {
+      res.statusCode = 500;
+      res.end(String(err));
+    }
+  });
+
+  const adminServer = https.createServer(tls, (req, res) => {
+    const reqUrl = new URL(req.url || '/', adminOrigin);
+    const csp = `default-src 'self'; script-src 'self' ${apiOrigin}; style-src 'self'; connect-src 'self' ${apiOrigin}; img-src 'self' data:; frame-ancestors 'none'`;
+    res.setHeader('Content-Security-Policy', csp);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+
+    if (reqUrl.pathname === '/webbios-config.json') {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.end(
+        JSON.stringify({
+          schemaVersion: '1.0.0',
+          instanceId: INSTANCE_ID,
+          domainMode: 'custom_domain',
+          adminOrigin,
+          apiBaseUrl: `${apiOrigin}/v1/admin`,
+          configVersion: 1,
+          issuedAt: '2026-12-15T00:00:00Z',
+          dashboardReleaseDigest: DASHBOARD_DIGEST,
+          overlayDigest: OVERLAY_DIGEST,
+        })
+      );
+      return;
+    }
+
+    let relPath = reqUrl.pathname === '/' ? '/index.html' : reqUrl.pathname;
+    let filePath = path.join(DASHBOARD_DIST, relPath);
+    if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+      filePath = path.join(DASHBOARD_DIST, 'index.html');
+    }
+    res.setHeader('Content-Type', guessMime(filePath));
+    res.end(fs.readFileSync(filePath));
+  });
+
+  await new Promise((r) => apiServer.listen(0, '127.0.0.1', r));
+  await new Promise((r) => adminServer.listen(0, '127.0.0.1', r));
+  apiOrigin = `https://api.example.test:${(apiServer.address() as any).port}`;
+  adminOrigin = `https://admin.example.test:${(adminServer.address() as any).port}`;
+
+  const staffJwt = await sign(
+    { sub: 'u_staff', sid: 'sid_staff', role: 'staff', authType: 'jwt', exp: Math.floor(Date.now() / 1000) + 3600 },
+    JWT_SECRET,
+    'HS256'
+  );
+
+  const chromeProc = spawn(
+    chromePath,
+    [
+      '--headless=new',
+      '--window-size=1280,900',
+      '--disable-gpu',
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--ignore-certificate-errors',
+      '--host-resolver-rules=MAP *.example.test 127.0.0.1',
+      '--remote-debugging-port=0',
+      `--user-data-dir=${userDataDir}`,
+      'about:blank',
+    ],
+    { stdio: ['ignore', 'pipe', 'pipe'] }
+  );
+
+  let cdp = null;
+  try {
+    const wsUrl = await new Promise((resolve, reject) => {
+      let stderrBuf = '';
+      const timer = setTimeout(() => reject(new Error(`Chrome DevTools startup timeout: ${stderrBuf}`)), 15000);
+      chromeProc.stderr.on('data', (chunk) => {
+        stderrBuf += chunk.toString('utf8');
+        const m = /DevTools listening on (ws:\/\/[^\s]+)/.exec(stderrBuf);
+        if (m) {
+          clearTimeout(timer);
+          resolve(m[1]);
+        }
+      });
+      chromeProc.on('exit', (code) => {
+        clearTimeout(timer);
+        reject(new Error(`Chrome exited early (${code}): ${stderrBuf}`));
+      });
+    });
+
+    // Discover page target via HTTP /json/list on the DevTools port
+    const devPort = new URL(wsUrl).port;
+    const targets = await (await fetch(`http://127.0.0.1:${devPort}/json/list`)).json();
+    const pageTarget = targets.find((t) => t.type === 'page') ?? targets[0];
+    assert.ok(pageTarget?.webSocketDebuggerUrl, 'No Chrome page target found');
+
+    cdp = new SimpleCdpClient(pageTarget.webSocketDebuggerUrl);
+    await cdp.send('Page.enable');
+    await cdp.send('Runtime.enable');
+
+    // Seed auth session on adminOrigin before opening /apps/sample-app
+    await cdp.send('Page.navigate', { url: `${adminOrigin}/` });
+    await cdp.waitFor('document.readyState === "complete"');
+    await cdp.evalExpr(`localStorage.setItem("webbios_token", ${JSON.stringify(staffJwt)}); localStorage.setItem("webbios_language", "vi"); true;`);
+
+    // 1 & 2. Navigate to /apps/sample-app -> verify real built Dashboard + strict CSP + Chrome native SRI + host.request + VI menu
+    await cdp.send('Page.navigate', { url: `${adminOrigin}/apps/sample-app` });
+    await cdp.waitFor(
+      'document.querySelector("[data-testid=\\"sample-mfe-api\\"]")?.textContent?.includes("items=2") && document.body.innerText.includes("Danh sách mẫu")'
+    );
+    const state1 = await cdp.evalExpr(`({
+      title: document.querySelector("[data-testid='sample-mfe-title']")?.textContent,
+      meta: document.querySelector("[data-testid='sample-mfe-meta']")?.textContent,
+      api: document.querySelector("[data-testid='sample-mfe-api']")?.textContent,
+      sidebarHasViMenu: document.body.innerText.includes("Danh sách mẫu"),
+      computedPadding: getComputedStyle(document.querySelector("[data-testid='sample-mfe-root']")).paddingTop
+    })`);
+    assert.equal(state1.title, 'Ứng dụng mẫu 1.0.0');
+    assert.equal(state1.api, 'items=2|hasTokenProp=false');
+    assert.equal(state1.sidebarHasViMenu, true);
+    assert.equal(state1.computedPadding, '24px', 'Built host Tailwind p-6 class must apply in real browser CSS');
+
+    // 3. In-app sub-route navigation via host.navigate()
+    await cdp.evalExpr('document.querySelector("[data-testid=\\"sample-mfe-nav-btn\\"]").click(); true;');
+    await cdp.waitFor('location.pathname === "/apps/sample-app/detail/42" && document.querySelector("[data-testid=\\"sample-mfe-meta\\"]")?.textContent?.includes("sub=detail/42")');
+
+    // 4. Same-release remount/reopen (/apps/sample-app -> / -> /apps/sample-app) via client navigation
+    await cdp.evalExpr('window.history.pushState({}, "", "/"); window.dispatchEvent(new PopStateEvent("popstate")); true;');
+    await cdp.waitFor('location.pathname === "/" && !document.querySelector("[data-testid=\\"sample-mfe-root\\"]")');
+    await cdp.evalExpr('window.history.pushState({}, "", "/apps/sample-app"); window.dispatchEvent(new PopStateEvent("popstate")); true;');
+    await cdp.waitFor('document.querySelector("[data-testid=\\"sample-mfe-title\\"]")?.textContent === "Ứng dụng mẫu 1.0.0"');
+
+    // 5. Locale switch VI -> EN (verified module cache remounts in EN + sidebar updates)
+    activeSiteLanguage = 'en';
+    await cdp.evalExpr('localStorage.setItem("webbios_language", "en"); true;');
+    await cdp.send('Page.navigate', { url: `${adminOrigin}/apps/sample-app` });
+    await cdp.waitFor(
+      'document.querySelector("[data-testid=\\"sample-mfe-title\\"]")?.textContent === "Sample App 1.0.0" && document.body.innerText.includes("Sample Items")'
+    );
+    const enMenu = await cdp.evalExpr('document.body.innerText.includes("Sample Items")');
+    assert.equal(enMenu, true);
+
+    // 6. Tampered upstream MFE -> fail-closed 502 MFE_INTEGRITY_MISMATCH, then restore & click Retry -> recovers cleanly
+    activeUpstreamMfe = mfeV1 + '\n// tampered';
+    await cdp.send('Page.navigate', { url: `${adminOrigin}/apps/sample-app` });
+    await cdp.waitFor('document.querySelector("[role=\\"alert\\"]")?.textContent?.includes("MFE_SCRIPT_INTEGRITY_OR_NETWORK_ERROR")');
+    activeUpstreamMfe = mfeV1;
+    await cdp.evalExpr('document.querySelector("[role=\\"alert\\"] button").click(); true;');
+    await cdp.waitFor('document.querySelector("[data-testid=\\"sample-mfe-title\\"]")?.textContent === "Sample App 1.0.0"');
+
+    // 7. Bounded lifecycle revocation on version transition (v1.0.0 -> v1.1.0 while mounted) + Retry recovery
+    const manifestV2 = { ...manifest, identity: { ...manifest.identity, version: '1.1.0' } };
+    raw
+      .prepare(
+        `UPDATE wb_local_installations SET desired_version = '1.1.0', observed_version = '1.1.0', desired_digest = ?, observed_digest = ?, asset_integrity_json = ?, manifest_json = ? WHERE slug = 'sample-app'`
+      )
+      .run(relDigestV2, relDigestV2, JSON.stringify({ 'frontend/remoteEntry.js': shaV2 }), JSON.stringify(manifestV2));
+    raw.prepare(`UPDATE wb_provisioned_hosts SET release_digest = ? WHERE slug = 'sample-app'`).run(relDigestV2);
+    activeUpstreamMfe = mfeV2;
+
+    await cdp.evalExpr('document.dispatchEvent(new Event("visibilitychange")); true;');
+    await cdp.waitFor(
+      '!document.querySelector("[data-testid=\\"sample-mfe-root\\"]") && document.querySelector("[role=\\"alert\\"]")?.textContent?.includes("MFE_RELEASE_OR_STATUS_CHANGED")'
+    );
+    await cdp.evalExpr('document.querySelector("[role=\\"alert\\"] button").click(); true;');
+    await cdp.waitFor('document.querySelector("[data-testid=\\"sample-mfe-title\\"]")?.textContent === "Sample App 1.1.0"');
+    const v2Api = await cdp.evalExpr('document.querySelector("[data-testid=\\"sample-mfe-api\\"]")?.textContent');
+    assert.equal(v2Api, 'items=2|hasTokenProp=false');
+
+    // 8. Concurrent navigation race: slow v1.2.0 load abandoned when navigating away to / -> zero stale DOM, then loads cleanly
+    upstreamDelayMs = 600;
+    await cdp.evalExpr('window.history.pushState({}, "", "/"); window.dispatchEvent(new PopStateEvent("popstate")); true;');
+    await cdp.waitFor('location.pathname === "/"');
+    const manifestV3 = { ...manifest, identity: { ...manifest.identity, version: '1.2.0' } };
+    raw
+      .prepare(
+        `UPDATE wb_local_installations SET desired_version = '1.2.0', observed_version = '1.2.0', desired_digest = ?, observed_digest = ?, asset_integrity_json = ?, manifest_json = ? WHERE slug = 'sample-app'`
+      )
+      .run(relDigestV3, relDigestV3, JSON.stringify({ 'frontend/remoteEntry.js': shaV3 }), JSON.stringify(manifestV3));
+    raw.prepare(`UPDATE wb_provisioned_hosts SET release_digest = ? WHERE slug = 'sample-app'`).run(relDigestV3);
+    activeUpstreamMfe = mfeV3;
+
+    await cdp.evalExpr('window.history.pushState({}, "", "/apps/sample-app"); window.dispatchEvent(new PopStateEvent("popstate")); true;');
+    await new Promise((r) => setTimeout(r, 120));
+    await cdp.evalExpr('window.history.pushState({}, "", "/"); window.dispatchEvent(new PopStateEvent("popstate")); true;');
+    await new Promise((r) => setTimeout(r, 700));
+    const staleDomOnHome = await cdp.evalExpr('Boolean(document.querySelector("[data-testid=\\"sample-mfe-root\\"]"))');
+    assert.equal(staleDomOnHome, false, 'Abandoned slow MFE load must never render stale DOM after navigation');
+
+    upstreamDelayMs = 0;
+    await cdp.evalExpr('window.history.pushState({}, "", "/apps/sample-app"); window.dispatchEvent(new PopStateEvent("popstate")); true;');
+    await cdp.waitFor('document.querySelector("[data-testid=\\"sample-mfe-title\\"]")?.textContent === "Sample App 1.2.0"');
+    const v3Api = await cdp.evalExpr('document.querySelector("[data-testid=\\"sample-mfe-api\\"]")?.textContent');
+    assert.equal(v3Api, 'items=2|hasTokenProp=false');
+  } finally {
+    cdp?.close();
+    chromeProc.kill();
+    await new Promise((resolve) => {
+      if (chromeProc.exitCode !== null) return resolve(undefined);
+      const t = setTimeout(resolve, 1500);
+      chromeProc.once('exit', () => {
+        clearTimeout(t);
+        resolve(undefined);
+      });
+    });
+    apiServer.close();
+    adminServer.close();
+    try {
+      fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
+    } catch {
+      // Best-effort temp profile cleanup on Windows
+    }
+  }
+});

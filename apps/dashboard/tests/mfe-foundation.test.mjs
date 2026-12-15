@@ -19,15 +19,15 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DASHBOARD_ROOT = path.resolve(__dirname, '..');
 
-function makeValidDescriptor(shaHex) {
+function makeValidDescriptor(shaHex, version = '1.0.0', releaseTag = 'release-1') {
   const sri = sha256HexToSri(shaHex);
   return {
     slug: 'sample-app',
     name: 'Sample App',
     publisher: 'first-party',
     status: 'active',
-    observedVersion: '1.0.0',
-    observedDigest: crypto.createHash('sha256').update('release-1').digest('hex'),
+    observedVersion: version,
+    observedDigest: crypto.createHash('sha256').update(releaseTag).digest('hex'),
     inSync: true,
     revocationEpoch: 1,
     instanceId: 'inst_01',
@@ -56,7 +56,6 @@ test('validateMfeRuntimeDescriptor accepts valid first-party descriptor and reje
     `https://api.example.test/v1/public/apps/sample-app/_mfe/remoteEntry.js?v=${sha.slice(0, 12)}`
   );
 
-  // Reject non-first-party publisher
   const thirdParty = makeValidDescriptor(sha);
   thirdParty.publisher = 'third-party';
   assert.equal(
@@ -64,7 +63,6 @@ test('validateMfeRuntimeDescriptor accepts valid first-party descriptor and reje
     false
   );
 
-  // Reject mismatched SRI
   const badSri = makeValidDescriptor(sha);
   badSri.mfe.integritySri = 'sha256-AAAA';
   assert.equal(
@@ -72,7 +70,6 @@ test('validateMfeRuntimeDescriptor accepts valid first-party descriptor and reje
     false
   );
 
-  // Reject gateway path escape
   const escaped = makeValidDescriptor(sha);
   escaped.mfe.gatewayEntryPath = '/v1/public/apps/other-app/_mfe/remoteEntry.js';
   assert.equal(
@@ -81,20 +78,23 @@ test('validateMfeRuntimeDescriptor accepts valid first-party descriptor and reje
   );
 });
 
-test('createMfeHostBridge confines navigation, hides credentials, and triggers bounded revocation on 401/403/503', async () => {
+test('createMfeHostBridge confines navigation, hides credentials, formats VI/EN currency & dates, chains host.signal, and traps 401/403/503', async () => {
   const sha = crypto.createHash('sha256').update('mfe-bytes').digest('hex');
   const descriptor = makeValidDescriptor(sha);
   const navTargets = [];
   const revocations = [];
   const seenReq = [];
+  const mountCtrl = new AbortController();
 
   const bridge = createMfeHostBridge({
     descriptor,
     subPath: 'items',
     locale: 'vi',
+    signal: mountCtrl.signal,
+    user: { id: 'u_1', role: 'staff', permissions: ['sample-app.items.read'] },
     navigateImpl: (p) => navTargets.push(p),
     requestAppGatewayImpl: async (slug, relPath, init) => {
-      seenReq.push({ slug, relPath, headers: init?.headers });
+      seenReq.push({ slug, relPath, headers: init?.headers, aborted: init?.signal?.aborted });
       if (relPath === '/v2/forbidden') {
         const err = new Error('Forbidden');
         err.status = 403;
@@ -105,16 +105,17 @@ test('createMfeHostBridge confines navigation, hides credentials, and triggers b
     onLifecycleRevoked: (code) => revocations.push(code),
   });
 
-  // Frozen bridge exposes zero token properties
   assert.equal(Object.isFrozen(bridge), true);
   assert.equal('token' in bridge, false);
+  assert.equal(bridge.locale, 'vi');
+  assert.deepEqual(bridge.user.permissions, ['sample-app.items.read']);
+  assert.ok(bridge.formatCurrency(150000, 'VND').includes('150'));
+  assert.ok(bridge.formatDate('2026-12-15T05:00:00Z').length > 4);
 
-  // Navigation confined strictly under /apps/sample-app
   bridge.navigate('/apps/sample-app/detail/1');
   bridge.navigate('/settings/security');
   assert.deepEqual(navTargets, ['/apps/sample-app/detail/1', '/apps/sample-app']);
 
-  // Request strips forbidden Authorization & X-WebbiOS-* headers
   await bridge.request('/v2/items', {
     method: 'GET',
     headers: { Authorization: 'Bearer evil', 'X-WebbiOS-Delegation': 'evil', 'X-Trace': 'ok' },
@@ -124,27 +125,34 @@ test('createMfeHostBridge confines navigation, hides credentials, and triggers b
   assert.equal(seenReq[0].headers['X-WebbiOS-Delegation'], undefined);
   assert.equal(seenReq[0].headers['X-Trace'], 'ok');
 
-  // 403 triggers bounded revocation callback
   await assert.rejects(() => bridge.request('/v2/forbidden'), /Forbidden/);
   assert.deepEqual(revocations, ['MFE_GATEWAY_HTTP_403']);
+
+  // Aborting host.signal immediately blocks further requests
+  mountCtrl.abort();
+  await assert.rejects(() => bridge.request('/v2/items'), /aborted/i);
 });
 
-test('loadSingleBundleMfeScript enforces <script type="module" crossorigin="anonymous" integrity="sha256-..."> and consumes registered module', async () => {
+test('loadSingleBundleMfeScript uses non-circular register(slug, mod), caches verified same-release remounts, and loads fresh bytes on version transition', async () => {
   clearMfeGlobalRegistryForTests();
-  const sha = crypto.createHash('sha256').update('sample-mfe-code').digest('hex');
-  const descriptor = makeValidDescriptor(sha);
+  const shaV1 = crypto.createHash('sha256').update('sample-mfe-v1').digest('hex');
+  const shaV2 = crypto.createHash('sha256').update('sample-mfe-v2').digest('hex');
+  const d1 = makeValidDescriptor(shaV1, '1.0.0', 'rel-v1');
+  const d2 = makeValidDescriptor(shaV2, '1.1.0', 'rel-v2');
+
   const fakeWin = {};
   const appendedScripts = [];
   const fakeHead = {
     appendChild(node) {
       node.parentNode = fakeHead;
       appendedScripts.push(node);
-      // Simulate browser SRI check passing & module evaluating registration
       const reg = ensureMfeGlobalRegistry(fakeWin);
-      reg.register('sample-app', sha, {
+      const label = node.src.includes(shaV2.slice(0, 12)) ? 'v2' : 'v1';
+      // Non-circular registration: bundle calls register(appSlug, mod) without self-hash
+      reg.register('sample-app', {
         contractVersion: '1.0.0',
         mount(container) {
-          container.textContent = 'Mounted OK';
+          container.textContent = `Mounted ${label}`;
         },
       });
       queueMicrotask(() => node.onload?.());
@@ -160,27 +168,49 @@ test('loadSingleBundleMfeScript enforces <script type="module" crossorigin="anon
     },
   };
 
-  const mod = await loadSingleBundleMfeScript({
-    descriptor,
-    resolvedEntryUrl: `https://api.example.test/v1/public/apps/sample-app/_mfe/remoteEntry.js?v=${sha.slice(0, 12)}`,
+  // 1. Initial load of v1
+  const modV1 = await loadSingleBundleMfeScript({
+    descriptor: d1,
+    resolvedEntryUrl: `https://api.example.test${d1.mfe.gatewayEntryPath}`,
     doc: fakeDoc,
     win: fakeWin,
   });
-
   assert.equal(appendedScripts.length, 1);
   assert.equal(appendedScripts[0].type, 'module');
   assert.equal(appendedScripts[0].crossOrigin, 'anonymous');
-  assert.equal(appendedScripts[0].integrity, descriptor.mfe.integritySri);
-  assert.equal(mod.contractVersion, '1.0.0');
-  const container = { textContent: '' };
-  mod.mount(container);
-  assert.equal(container.textContent, 'Mounted OK');
+  assert.equal(appendedScripts[0].integrity, d1.mfe.integritySri);
+  const c1 = { textContent: '' };
+  modV1.mount(c1);
+  assert.equal(c1.textContent, 'Mounted v1');
+
+  // 2. Same-release remount/reopen uses VERIFIED_MODULE_CACHE without re-appending <script>
+  const modV1Again = await loadSingleBundleMfeScript({
+    descriptor: d1,
+    resolvedEntryUrl: `https://api.example.test${d1.mfe.gatewayEntryPath}`,
+    doc: fakeDoc,
+    win: fakeWin,
+  });
+  assert.equal(appendedScripts.length, 1);
+  assert.strictEqual(modV1Again, modV1);
+
+  // 3. Version transition v1 -> v2 (new integritySha256 & ?v= URL) loads fresh verified <script>
+  const modV2 = await loadSingleBundleMfeScript({
+    descriptor: d2,
+    resolvedEntryUrl: `https://api.example.test${d2.mfe.gatewayEntryPath}`,
+    doc: fakeDoc,
+    win: fakeWin,
+  });
+  assert.equal(appendedScripts.length, 2);
+  assert.equal(appendedScripts[1].integrity, d2.mfe.integritySri);
+  const c2 = { textContent: '' };
+  modV2.mount(c2);
+  assert.equal(c2.textContent, 'Mounted v2');
 });
 
-test('startMfeLifecycleMonitor triggers revocation on digest/status change via visibilitychange and heartbeat', async () => {
+test('startMfeLifecycleMonitor triggers revocation on visibilitychange digest change AND fails closed on slow/timed-out check', async () => {
   const sha1 = crypto.createHash('sha256').update('v1').digest('hex');
-  const d1 = makeValidDescriptor(sha1);
-  const d2 = { ...d1, observedDigest: crypto.createHash('sha256').update('v2').digest('hex') };
+  const d1 = makeValidDescriptor(sha1, '1.0.0', 'rel-1');
+  const d2 = makeValidDescriptor(sha1, '1.1.0', 'rel-2');
 
   let current = d1;
   const revoked = [];
@@ -204,12 +234,9 @@ test('startMfeLifecycleMonitor triggers revocation on digest/status change via v
     intervalMs: 60_000,
     doc: fakeDoc,
   });
-
   try {
     await handle.triggerCheck();
     assert.equal(revoked.length, 0);
-
-    // Simulate app upgrade changing observedDigest + tab becoming visible
     current = d2;
     fakeDoc.visibilityState = 'visible';
     listeners.get('visibilitychange')?.();
@@ -217,6 +244,28 @@ test('startMfeLifecycleMonitor triggers revocation on digest/status change via v
     assert.deepEqual(revoked, ['MFE_RELEASE_OR_STATUS_CHANGED']);
   } finally {
     handle.stop();
+  }
+
+  // Slow/hanging runtime check fails closed within bounded checkTimeoutMs
+  const timeoutRevoked = [];
+  const slowHandle = startMfeLifecycleMonitor({
+    expectedSlug: d1.slug,
+    expectedObservedDigest: d1.observedDigest,
+    expectedRevocationEpoch: d1.revocationEpoch,
+    checkTimeoutMs: 250,
+    intervalMs: 60_000,
+    checkRuntime: (signal) =>
+      new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+      }),
+    onRevoked: (code) => timeoutRevoked.push(code),
+    doc: { visibilityState: 'visible', addEventListener() {}, removeEventListener() {} },
+  });
+  try {
+    await slowHandle.triggerCheck();
+    assert.deepEqual(timeoutRevoked, ['MFE_RUNTIME_CHECK_TIMEOUT']);
+  } finally {
+    slowHandle.stop();
   }
 });
 

@@ -272,6 +272,11 @@ app.get('/:slug/runtime', async (c) => {
       identity?: { name?: string; publisher?: string };
       permissions?: Array<{ slug?: string }>;
       frontend?: { mode?: string; entryAssetPath?: string; publicEntryPath?: string; contractVersion?: string };
+      backend?: {
+        routes?: {
+          public?: Array<{ method?: string; path?: string; requiredScopes?: string[] }>;
+        };
+      };
     } | null = null;
     try {
       parsedManifest = JSON.parse(row.manifest_json);
@@ -292,20 +297,36 @@ app.get('/:slug/runtime', async (c) => {
 
     const isOwner = dbUser.role_slug === 'owner';
     let authorized = isOwner;
-    if (!authorized && dbUser.role_id) {
-      const permRows = await c.env.DB.prepare(
-        `SELECT p.slug AS slug
-         FROM wb_role_permissions rp
-         INNER JOIN wb_permissions p ON p.id = rp.permission_id
-         WHERE rp.role_id = ?1`
-      )
-        .bind(dbUser.role_id)
-        .all();
-      const callerPerms = new Set(
-        ((permRows.results ?? []) as Array<{ slug?: string }>)
-          .map((p) => (typeof p.slug === 'string' ? p.slug : ''))
-          .filter(Boolean)
-      );
+    if (!authorized) {
+      const callerPerms = new Set<string>();
+      if (dbUser.role_id) {
+        const permRows = await c.env.DB.prepare(
+          `SELECT p.slug AS slug
+           FROM wb_role_permissions rp
+           INNER JOIN wb_permissions p ON p.id = rp.permission_id
+           WHERE rp.role_id = ?1`
+        )
+          .bind(dbUser.role_id)
+          .all();
+        for (const p of (permRows.results ?? []) as Array<{ slug?: string }>) {
+          if (typeof p.slug === 'string' && p.slug) callerPerms.add(p.slug);
+        }
+      }
+      try {
+        const userPermRows = await c.env.DB.prepare(
+          `SELECT p.slug AS slug
+           FROM wb_user_permissions up
+           INNER JOIN wb_permissions p ON p.id = up.permission_id
+           WHERE up.user_id = ?1`
+        )
+          .bind(dbUser.user_id)
+          .all();
+        for (const p of (userPermRows.results ?? []) as Array<{ slug?: string }>) {
+          if (typeof p.slug === 'string' && p.slug) callerPerms.add(p.slug);
+        }
+      } catch {
+        // fail closed: ignore missing optional override grants without granting access
+      }
       if (callerPerms.has('apps:view')) {
         authorized = true;
       } else {
@@ -368,6 +389,77 @@ app.get('/:slug/runtime', async (c) => {
           error: 'Dynamic MFE loading is restricted strictly to verified first-party applications.',
         },
         403,
+        SECURITY_HEADERS
+      );
+    }
+
+    const frontendDeclared =
+      parsedManifest?.frontend?.mode === 'single-bundle-sri' &&
+      parsedManifest?.frontend?.entryAssetPath === MFE_ENTRY_ASSET_PATH &&
+      parsedManifest?.frontend?.publicEntryPath === MFE_PUBLIC_ENTRY_PATH &&
+      parsedManifest?.frontend?.contractVersion === '1.0.0';
+    if (!frontendDeclared) {
+      return c.json(
+        {
+          success: false,
+          error_code: 'MFE_NOT_DECLARED',
+          error: 'Application manifest does not declare supported single-bundle-sri frontend contract v1.0.0.',
+        },
+        404,
+        SECURITY_HEADERS
+      );
+    }
+
+    const pubRoutes = Array.isArray(parsedManifest?.backend?.routes?.public)
+      ? parsedManifest.backend.routes.public
+      : [];
+    const hasPublicMfeRoute = pubRoutes.some(
+      (r) =>
+        r &&
+        r.method === 'GET' &&
+        r.path === MFE_PUBLIC_ENTRY_PATH &&
+        Array.isArray(r.requiredScopes) &&
+        r.requiredScopes.includes(`${slug}.public.mfe`)
+    );
+    if (!hasPublicMfeRoute) {
+      return c.json(
+        {
+          success: false,
+          error_code: 'MFE_ROUTE_NOT_DECLARED',
+          error: 'Application manifest does not declare public MFE entry route.',
+        },
+        404,
+        SECURITY_HEADERS
+      );
+    }
+
+    const provisionedHost = (await c.env.DB.prepare(
+      `SELECT origin_host, status, instance_id, release_digest
+       FROM wb_provisioned_hosts
+       WHERE slug = ?1
+       LIMIT 1`
+    )
+      .bind(slug)
+      .first()) as {
+      origin_host: string;
+      status: string;
+      instance_id: string;
+      release_digest: string;
+    } | null;
+    if (
+      !provisionedHost ||
+      provisionedHost.status !== 'provisioned' ||
+      provisionedHost.instance_id !== identity.instanceId ||
+      provisionedHost.release_digest !== row.observed_digest ||
+      !isValidProvisionedOriginHost(provisionedHost.origin_host, c.env.GATEWAY_ALLOWED_ZONE_SUFFIX?.trim() || undefined).ok
+    ) {
+      return c.json(
+        {
+          success: false,
+          error_code: 'APP_HOST_NOT_PROVISIONED',
+          error: 'Application provisioned host is unavailable or does not match observed release.',
+        },
+        409,
         SECURITY_HEADERS
       );
     }

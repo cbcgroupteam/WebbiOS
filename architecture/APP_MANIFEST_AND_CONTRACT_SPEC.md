@@ -367,24 +367,32 @@ interface ManifestDependencyV2 {
      - `frontend.entryAssetPath = "frontend/remoteEntry.js"`
      - `frontend.publicEntryPath = "/_mfe/remoteEntry.js"`
      - `frontend.contractVersion = "1.0.0"`
-   - Must simultaneously declare `GET /_mfe/remoteEntry.js` in `backend.routes.public` with `requiredScopes: ["<slug>.public.mfe"]`.
+   - Must simultaneously declare `GET /_mfe/remoteEntry.js` in `backend.routes.public` with `requiredScopes: ["<slug>.public.mfe"]` AND declare `<slug>.public.mfe` in `permissions[]`.
 
-### 8.2. End-to-End Artifact Provenance & Double Verification
+### 8.2. End-to-End Artifact Provenance, Single-Bundle Closure & Double Verification
 
-1. **Packaging & Layer 2A Binding:**
-   - The deterministic offline packager hashes `frontend/remoteEntry.js` (`<= 2 MiB`, single ES module bundle with zero secondary chunks) into Layer 2A `assetIntegrityManifest["frontend/remoteEntry.js"]` and verifies exact byte identity against the embedded payload served by the app Worker.
+1. **Packaging, Single-Bundle Closure & Layer 2A Binding:**
+   - The deterministic offline packager hashes `frontend/remoteEntry.js` (`<= 2 MiB`, valid UTF-8 single ES module bundle with **zero static/dynamic external or secondary chunk imports**: no `import ... from`, no `export ... from`, no `import(...)`) into Layer 2A `assetIntegrityManifest["frontend/remoteEntry.js"]`.
+   - Requires `publisher === "first-party"`, explicit `frontend` v1.0.0 contract declaration, and independently verifies exact embedded payload byte identity and served bytes of the app Worker against `frontend/remoteEntry.js` (matching declared hash text alone is insufficient).
 2. **Core Gateway Verified Serving (`GET /v1/public/apps/:slug/_mfe/remoteEntry.js`):**
    - Generic `/v1/apps/:slug/*` and `/v1/public/apps/:slug/*` routes retain `UNSAFE_EXECUTABLE_MIME_TYPES` blocking unchanged.
-   - Strictly on `GET /v1/public/apps/:slug/_mfe/remoteEntry.js`, Core Gateway verifies authoritative D1 `wb_local_installations` (`status === "active"`, `inSync`, `publisher === "first-party"`, valid 64-hex `asset_integrity_json["frontend/remoteEntry.js"]`), fetches bounded bytes (`<= 2 MiB`, `redirect: "manual"`), computes `SHA-256(bodyBytes)` server-side against D1 (failing closed `502 MFE_INTEGRITY_MISMATCH` on mismatch), and emits `Content-Type: application/javascript; charset=utf-8`, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, and single-origin `Access-Control-Allow-Origin: <CORE_ADMIN_ORIGIN>` when configured.
+   - Strictly on `GET /v1/public/apps/:slug/_mfe/remoteEntry.js`, Core Gateway verifies authoritative D1 `wb_local_installations` + `wb_provisioned_hosts` (`status === "active"`, `inSync`, `publisher === "first-party"`, explicit `frontend.mode === "single-bundle-sri"` declaration, valid 64-hex `asset_integrity_json["frontend/remoteEntry.js"]`), fetches bounded bytes (`<= 2 MiB`, `redirect: "manual"`), verifies `SHA-256(bodyBytes)` server-side against D1 (failing closed `502 MFE_INTEGRITY_MISMATCH`) AND enforces single-bundle import closure (`502 MFE_SINGLE_BUNDLE_CLOSURE_VIOLATION`), then emits `Content-Type: application/javascript; charset=utf-8`, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, and single-origin `Access-Control-Allow-Origin: <CORE_ADMIN_ORIGIN>` when configured.
 
-### 8.3. Least-Privilege Runtime Discovery & Trusted Host Bridge (`MfeHostBridgeV1`)
+### 8.3. Least-Privilege Runtime Discovery, Registration & Trusted Host Bridge (`MfeHostBridgeV1`)
 
 1. **Runtime Descriptor (`GET /v1/admin/apps/:slug/runtime`):**
    - Requires an authenticated human JWT session (API keys denied fail-closed) and authoritative active DB principal check.
-   - Does **not** broaden `apps:view`: caller must be active DB `owner`, hold `apps:view`, or hold at least one namespaced permission declared in the installation's verified `manifest_json.permissions[]`.
+   - Does **not** broaden `apps:view`: caller must be active DB `owner`, hold `apps:view`, or hold at least one namespaced permission declared in the installation's verified `manifest_json.permissions[]` (checked via D1 `wb_role_permissions` / `wb_user_permissions`).
+   - Requires active `inSync` `first-party` installation, explicit `frontend.mode === "single-bundle-sri"` + public `/_mfe/remoteEntry.js` route declaration, active provisioned host matching `instanceId` and `observed_digest`, and valid 64-hex `asset_integrity_json["frontend/remoteEntry.js"]`.
    - Returns only minimal runtime binding fields (`slug`, `name`, `publisher`, `status`, `observedVersion`, `observedDigest`, `inSync`, `revocationEpoch`, `instanceId`, `mfe.{mode, contractVersion, entryAssetPath, publicEntryPath, gatewayEntryPath, integritySha256, integritySri}`) with `Cache-Control: private, no-store`.
-2. **Browser Loading, Host Bridge & Honest Security Boundary:**
-   - Dashboard loads the verified bundle via a single `<script type="module" crossorigin="anonymous" integrity="sha256-...">` element without verify-then-refetch TOCTOU, Blob URLs, `eval`, or `'unsafe-inline'`.
-   - `MfeHostBridgeV1` exposes `{ contractVersion: "1.0.0", appSlug, observedVersion, observedDigest, subPath, locale, navigate, request }`. `request()` routes strictly through `/v1/apps/:slug/*` via scoped SDK transport without handing out raw JWT/refresh tokens and without weakening `/v1/admin` confinement.
-   - **Honest Boundary:** First-party MFE code executes in the host origin/DOM and is **trusted code, not a security sandbox**. Lifecycle revocation is **bounded** (`30s` heartbeat + `visibilitychange` + `401/403/503` trap triggering `unmount()` and DOM clear), not instant revocation and not an isolation guarantee against arbitrary script side effects.
-   - **Styling & CSP:** MFE UI uses documented stable host style primitives/classes without inline `<style>` tags or broad CSP relaxation (`style-src 'self'`; live `script-src 'self' <apiOrigin>` policy update remains gated separately outside local contract scope).
+2. **Deterministic Non-Circular Module Registration & Browser Loading:**
+   - Dashboard loads the verified bundle via a serialized single `<script type="module" crossorigin="anonymous" integrity="sha256-...">` element without verify-then-refetch TOCTOU, Blob URLs, `eval`, or `'unsafe-inline'`.
+   - Upon evaluation, the single-bundle MFE calls `window.__WEBBIOS_MFE_REGISTRY__.register(appSlug, { contractVersion: "1.0.0", mount(container, host), unmount?(container) })` (non-circular: the bundle does **not** embed its own SHA-256 hash).
+   - Host binds the registered module to `(appSlug, integritySha256)` in a bounded verified module cache so same-release remount/reopen, sub-route navigation, and locale switches work cleanly with browser ES module URL caching, while version upgrades (`v1 -> v2`) carry a new `integritySha256` and `?v=<sha12>` URL and load fresh SRI-verified bytes.
+3. **Host Bridge Capabilities (`MfeHostBridgeV1`) & Honest Security Boundary:**
+   - `MfeHostBridgeV1` exposes `{ contractVersion: "1.0.0", appSlug, observedVersion, observedDigest, subPath, locale, signal, user, navigate, request, formatCurrency, formatDate }`:
+     - `request()` routes strictly through `/v1/apps/:slug/*` via scoped SDK transport, chains `host.signal` for automatic abort on unmount/revocation, strips caller-supplied `Authorization`/`Cookie`/`X-WebbiOS-*` headers, never hands out raw JWT/refresh tokens, and never weakens `/v1/admin` confinement.
+     - `locale` (`"vi" | "en"`), `formatCurrency()`, and `formatDate()` provide generic VI/EN localization and business formatting primitives.
+     - `user` exposes read-only `{ id, role, permissions }` for UI visibility only (server remains the sole authorization enforcement boundary).
+   - **Honest Boundary:** First-party MFE code executes in the host origin/DOM and is **trusted code, not a security sandbox**. Lifecycle revocation is **bounded** (`30s` heartbeat with `8s` per-check timeout + `visibilitychange` + `401/403/503` trap aborting `host.signal`, invoking `unmount()`, and clearing DOM), not instant revocation and not an isolation guarantee against arbitrary script side effects.
+   - **Styling & CSP:** MFE UI uses documented stable host Tailwind style primitives/classes without inline `<style>` tags or broad CSP relaxation (`style-src 'self'`; live `script-src 'self' <apiOrigin>` signer policy update remains gated separately outside local contract scope).

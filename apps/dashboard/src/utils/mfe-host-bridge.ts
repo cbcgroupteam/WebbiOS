@@ -5,17 +5,25 @@
  * - Same-origin first-party MFE code is trusted code running in the host DOM (NOT a security sandbox).
  * - The host bridge avoids handing out raw JWT/refresh credentials to MFE modules and restricts
  *   `host.request()` strictly to the mounted app's `/v1/apps/:slug/*` Gateway namespace.
- * - Bounded lifecycle revocation polls `/v1/admin/apps/:slug/runtime` every 30s, on `visibilitychange`,
- *   and traps `401`/`403`/`503` gateway responses to trigger automatic `unmount()` and DOM cleanup.
- *   This is bounded revocation (`<= 30s` heartbeat / `<= 60s` delegation TTL), NOT instant revocation
- *   and NOT a guarantee against arbitrary side effects already executed by trusted first-party scripts.
+ * - Registration uses non-circular `register(appSlug, moduleExports)` bound to a serialized
+ *   `<script type="module" crossorigin="anonymous" integrity="sha256-...">` load and cached by
+ *   `(appSlug, integritySha256)` so same-release remount/reopen works with browser ES module caching
+ *   while new releases (new SHA-256 & `?v=` URL) load fresh verified bytes.
+ * - Bounded lifecycle revocation polls `/v1/admin/apps/:slug/runtime` every 30s (with bounded 8s
+ *   per-check timeout), on `visibilitychange`, and traps `401`/`403`/`503` gateway responses to
+ *   abort `host.signal`, invoke `unmount()`, and clear the DOM container. This is bounded revocation
+ *   (`<= 30s` heartbeat / `<= 60s` delegation TTL), NOT instant revocation and NOT a sandbox.
  */
 
 import { type MfeRuntimeDescriptor, sanitizeInternalRedirectPath } from './security';
 
 export const MFE_HOST_CONTRACT_VERSION = '1.0.0' as const;
 export const MFE_DEFAULT_HEARTBEAT_MS = 30_000;
+export const MFE_DEFAULT_CHECK_TIMEOUT_MS = 8_000;
 export const MFE_SCRIPT_LOAD_TIMEOUT_MS = 10_000;
+const MAX_VERIFIED_MODULE_CACHE_ENTRIES = 16;
+
+export type MfeLocale = 'vi' | 'en';
 
 export interface MfeHostRequestOptions {
   method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
@@ -24,15 +32,25 @@ export interface MfeHostRequestOptions {
   signal?: AbortSignal;
 }
 
+export interface MfeHostUserSnapshot {
+  readonly id: string;
+  readonly role: string;
+  readonly permissions: readonly string[];
+}
+
 export interface MfeHostBridgeV1 {
   readonly contractVersion: typeof MFE_HOST_CONTRACT_VERSION;
   readonly appSlug: string;
   readonly observedVersion: string;
   readonly observedDigest: string;
   readonly subPath: string;
-  readonly locale: string;
+  readonly locale: MfeLocale;
+  readonly signal: AbortSignal;
+  readonly user: MfeHostUserSnapshot;
   navigate(to: string): void;
   request<T = unknown>(relativePath: string, options?: MfeHostRequestOptions): Promise<T>;
+  formatCurrency(amountMinor: number, currency?: string, minorUnit?: number): string;
+  formatDate(isoOrDate: string | Date, options?: Intl.DateTimeFormatOptions): string;
 }
 
 export interface MfeModuleExportsV1 {
@@ -42,8 +60,8 @@ export interface MfeModuleExportsV1 {
 }
 
 export interface MfeGlobalRegistry {
-  register(appSlug: string, integritySha256: string, mod: MfeModuleExportsV1): void;
-  consume(appSlug: string, integritySha256: string): MfeModuleExportsV1 | null;
+  register(appSlug: string, mod: MfeModuleExportsV1): void;
+  getVerified(appSlug: string, integritySha256: string): MfeModuleExportsV1 | null;
 }
 
 declare global {
@@ -52,37 +70,58 @@ declare global {
   }
 }
 
-const REGISTRY_MAP = new Map<string, MfeModuleExportsV1>();
+const VERIFIED_MODULE_CACHE = new Map<string, MfeModuleExportsV1>();
+const PENDING_REGISTRATION = new Map<string, MfeModuleExportsV1>();
+const ACTIVE_LOAD_CHAINS = new Map<string, Promise<unknown>>();
+const IN_FLIGHT_SCRIPT_LOADS = new Map<string, Promise<MfeModuleExportsV1>>();
 
-function registryKey(appSlug: string, integritySha256: string): string {
+function cacheKey(appSlug: string, integritySha256: string): string {
   return `${appSlug.trim()}@${integritySha256.trim().toLowerCase()}`;
+}
+
+export function normalizeMfeLocale(raw: string | undefined): MfeLocale {
+  return typeof raw === 'string' && raw.toLowerCase().startsWith('en') ? 'en' : 'vi';
+}
+
+function intlLocaleTag(locale: MfeLocale): string {
+  return locale === 'en' ? 'en-US' : 'vi-VN';
+}
+
+function setCachedModule(key: string, mod: MfeModuleExportsV1): void {
+  if (VERIFIED_MODULE_CACHE.has(key)) {
+    VERIFIED_MODULE_CACHE.delete(key);
+  }
+  VERIFIED_MODULE_CACHE.set(key, mod);
+  while (VERIFIED_MODULE_CACHE.size > MAX_VERIFIED_MODULE_CACHE_ENTRIES) {
+    const oldest = VERIFIED_MODULE_CACHE.keys().next().value;
+    if (oldest === undefined) break;
+    VERIFIED_MODULE_CACHE.delete(oldest);
+  }
+}
+
+function isValidMfeModuleExports(mod: unknown): mod is MfeModuleExportsV1 {
+  return Boolean(
+    mod &&
+      typeof mod === 'object' &&
+      (mod as Record<string, unknown>).contractVersion === MFE_HOST_CONTRACT_VERSION &&
+      typeof (mod as Record<string, unknown>).mount === 'function'
+  );
 }
 
 export function ensureMfeGlobalRegistry(win: Window = window): MfeGlobalRegistry {
   if (!win.__WEBBIOS_MFE_REGISTRY__) {
     win.__WEBBIOS_MFE_REGISTRY__ = {
-      register(appSlug: string, integritySha256: string, mod: MfeModuleExportsV1) {
-        if (
-          typeof appSlug !== 'string' ||
-          !/^[a-z][a-z0-9-]{1,31}$/.test(appSlug) ||
-          typeof integritySha256 !== 'string' ||
-          !/^[a-f0-9]{64}$/i.test(integritySha256.trim()) ||
-          !mod ||
-          typeof mod !== 'object' ||
-          mod.contractVersion !== MFE_HOST_CONTRACT_VERSION ||
-          typeof mod.mount !== 'function'
-        ) {
+      register(appSlug: string, mod: MfeModuleExportsV1) {
+        if (typeof appSlug !== 'string' || !/^[a-z][a-z0-9-]{1,31}$/.test(appSlug)) {
           return;
         }
-        REGISTRY_MAP.set(registryKey(appSlug, integritySha256), mod);
-      },
-      consume(appSlug: string, integritySha256: string): MfeModuleExportsV1 | null {
-        const key = registryKey(appSlug, integritySha256);
-        const mod = REGISTRY_MAP.get(key) ?? null;
-        if (mod) {
-          REGISTRY_MAP.delete(key);
+        if (!isValidMfeModuleExports(mod)) {
+          return;
         }
-        return mod;
+        PENDING_REGISTRATION.set(appSlug, mod);
+      },
+      getVerified(appSlug: string, integritySha256: string): MfeModuleExportsV1 | null {
+        return VERIFIED_MODULE_CACHE.get(cacheKey(appSlug, integritySha256)) ?? null;
       },
     };
   }
@@ -90,13 +129,39 @@ export function ensureMfeGlobalRegistry(win: Window = window): MfeGlobalRegistry
 }
 
 export function clearMfeGlobalRegistryForTests(): void {
-  REGISTRY_MAP.clear();
+  VERIFIED_MODULE_CACHE.clear();
+  PENDING_REGISTRATION.clear();
+  ACTIVE_LOAD_CHAINS.clear();
+  IN_FLIGHT_SCRIPT_LOADS.clear();
+}
+
+function combineAbortSignals(primary: AbortSignal, secondary?: AbortSignal): { signal: AbortSignal; cleanup: () => void } {
+  if (!secondary) {
+    return { signal: primary, cleanup: () => {} };
+  }
+  const combined = new AbortController();
+  const onAbort = () => combined.abort();
+  if (primary.aborted || secondary.aborted) {
+    combined.abort();
+    return { signal: combined.signal, cleanup: () => {} };
+  }
+  primary.addEventListener('abort', onAbort, { once: true });
+  secondary.addEventListener('abort', onAbort, { once: true });
+  return {
+    signal: combined.signal,
+    cleanup: () => {
+      primary.removeEventListener('abort', onAbort);
+      secondary.removeEventListener('abort', onAbort);
+    },
+  };
 }
 
 export interface CreateMfeHostBridgeParams {
   descriptor: MfeRuntimeDescriptor;
   subPath: string;
   locale: string;
+  signal: AbortSignal;
+  user?: { id?: string; role?: string; permissions?: readonly string[] } | null;
   navigateImpl: (safeInternalPath: string) => void;
   requestAppGatewayImpl: (
     slug: string,
@@ -109,11 +174,22 @@ export interface CreateMfeHostBridgeParams {
 /**
  * Creates a frozen `MfeHostBridgeV1` scoped strictly to `descriptor.slug`.
  * - Never exposes raw JWT/refresh tokens.
+ * - Chains `host.signal` with every `host.request()` so unmount/navigation/revocation aborts in-flight calls.
  * - Traps `401`, `403`, and `503` responses from the app gateway to trigger bounded revocation check.
- * - Sanitizes all `navigate()` targets strictly inside `/apps/:slug` or safe internal routes.
+ * - Sanitizes all `navigate()` targets strictly inside `/apps/:slug`.
  */
 export function createMfeHostBridge(params: CreateMfeHostBridgeParams): MfeHostBridgeV1 {
-  const { descriptor, subPath, locale, navigateImpl, requestAppGatewayImpl, onLifecycleRevoked } = params;
+  const { descriptor, subPath, signal, navigateImpl, requestAppGatewayImpl, onLifecycleRevoked } = params;
+  const normalizedLocale = normalizeMfeLocale(params.locale);
+  const frozenUser: MfeHostUserSnapshot = Object.freeze({
+    id: typeof params.user?.id === 'string' ? params.user.id : '',
+    role: typeof params.user?.role === 'string' ? params.user.role : '',
+    permissions: Object.freeze(
+      Array.isArray(params.user?.permissions)
+        ? params.user.permissions.filter((p): p is string => typeof p === 'string')
+        : []
+    ),
+  });
 
   const bridge: MfeHostBridgeV1 = {
     contractVersion: MFE_HOST_CONTRACT_VERSION,
@@ -121,13 +197,16 @@ export function createMfeHostBridge(params: CreateMfeHostBridgeParams): MfeHostB
     observedVersion: descriptor.observedVersion,
     observedDigest: descriptor.observedDigest,
     subPath,
-    locale,
+    locale: normalizedLocale,
+    signal,
+    user: frozenUser,
     navigate(to: string) {
-      const normalized = typeof to === 'string' && to.trim().startsWith('/')
-        ? to.trim()
-        : `/apps/${descriptor.slug}/${String(to || '').replace(/^\/+/, '')}`;
+      if (signal.aborted) return;
+      const normalized =
+        typeof to === 'string' && to.trim().startsWith('/')
+          ? to.trim()
+          : `/apps/${descriptor.slug}/${String(to || '').replace(/^\/+/, '')}`;
       const safe = sanitizeInternalRedirectPath(normalized, `/apps/${descriptor.slug}`);
-      // Keep app-initiated navigation confined to the app's own `/apps/:slug` subtree
       const appPrefix = `/apps/${descriptor.slug}`;
       if (safe !== appPrefix && !safe.startsWith(`${appPrefix}/`)) {
         navigateImpl(appPrefix);
@@ -136,6 +215,9 @@ export function createMfeHostBridge(params: CreateMfeHostBridgeParams): MfeHostB
       navigateImpl(safe);
     },
     async request<T = unknown>(relativePath: string, options: MfeHostRequestOptions = {}): Promise<T> {
+      if (signal.aborted) {
+        throw Object.assign(new Error('Mounted MFE session has been aborted'), { code: 'MFE_SESSION_ABORTED' });
+      }
       if (typeof relativePath !== 'string' || !relativePath.startsWith('/')) {
         throw new Error('MFE host.request path must be a relative path starting with "/"');
       }
@@ -147,11 +229,7 @@ export function createMfeHostBridge(params: CreateMfeHostBridgeParams): MfeHostB
       if (options.headers && typeof options.headers === 'object') {
         for (const [k, v] of Object.entries(options.headers)) {
           const lower = k.toLowerCase();
-          if (
-            lower === 'authorization' ||
-            lower === 'cookie' ||
-            lower.startsWith('x-webbios-')
-          ) {
+          if (lower === 'authorization' || lower === 'cookie' || lower.startsWith('x-webbios-')) {
             continue;
           }
           if (typeof v === 'string') {
@@ -159,10 +237,11 @@ export function createMfeHostBridge(params: CreateMfeHostBridgeParams): MfeHostB
           }
         }
       }
+      const merged = combineAbortSignals(signal, options.signal);
       const init: RequestInit = {
         method,
         headers,
-        signal: options.signal,
+        signal: merged.signal,
       };
       if (options.body !== undefined && method !== 'GET') {
         init.body = typeof options.body === 'string' ? options.body : JSON.stringify(options.body);
@@ -174,11 +253,39 @@ export function createMfeHostBridge(params: CreateMfeHostBridgeParams): MfeHostB
           err && typeof err === 'object' && 'status' in err
             ? Number((err as { status?: unknown }).status)
             : 0;
-        if (status === 401 || status === 403 || status === 503) {
+        if (!signal.aborted && (status === 401 || status === 403 || status === 503)) {
           onLifecycleRevoked(`MFE_GATEWAY_HTTP_${status}`);
         }
         throw err;
+      } finally {
+        merged.cleanup();
       }
+    },
+    formatCurrency(amountMinor: number, currency = 'VND', minorUnit?: number): string {
+      const safeCurrency = /^[A-Z]{3}$/.test(currency) ? currency : 'VND';
+      const resolvedMinorUnit =
+        typeof minorUnit === 'number' && Number.isInteger(minorUnit) && minorUnit >= 0 && minorUnit <= 4
+          ? minorUnit
+          : safeCurrency === 'VND' || safeCurrency === 'JPY'
+            ? 0
+            : 2;
+      const majorValue = Number.isFinite(amountMinor) ? amountMinor / Math.pow(10, resolvedMinorUnit) : 0;
+      return new Intl.NumberFormat(intlLocaleTag(normalizedLocale), {
+        style: 'currency',
+        currency: safeCurrency,
+        minimumFractionDigits: resolvedMinorUnit,
+        maximumFractionDigits: resolvedMinorUnit,
+      }).format(majorValue);
+    },
+    formatDate(isoOrDate: string | Date, options?: Intl.DateTimeFormatOptions): string {
+      const dateObj = isoOrDate instanceof Date ? isoOrDate : new Date(isoOrDate);
+      if (Number.isNaN(dateObj.getTime())) {
+        return '';
+      }
+      return new Intl.DateTimeFormat(
+        intlLocaleTag(normalizedLocale),
+        options ?? { dateStyle: 'medium', timeStyle: 'short' }
+      ).format(dateObj);
     },
   };
 
@@ -186,10 +293,37 @@ export function createMfeHostBridge(params: CreateMfeHostBridgeParams): MfeHostB
 }
 
 /**
- * Loads a verified single-bundle first-party MFE strictly via a single browser `<script type="module">`
- * tag carrying `crossOrigin = 'anonymous'` and `integrity = descriptor.mfe.integritySri`.
- * Eliminates verify-then-refetch TOCTOU, Blob URLs, eval, and unsafe CSP workarounds.
+ * Loads a verified single-bundle first-party MFE strictly via a single serialized browser
+ * `<script type="module" crossorigin="anonymous" integrity="sha256-...">` tag.
+ *
+ * - Same-release remount/reopen returns the module cached under `(appSlug, integritySha256)`
+ *   so browser ES module URL caching never breaks remounting.
+ * - New releases have a distinct `integritySha256` and `?v=<sha12>` URL, bypassing the cache
+ *   and loading fresh browser-SRI-verified bytes.
  */
+function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(Object.assign(new Error('MFE script load canceled'), { code: 'MFE_LOAD_ABORTED' }));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(Object.assign(new Error('MFE script load canceled'), { code: 'MFE_LOAD_ABORTED' }));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
 export function loadSingleBundleMfeScript(params: {
   descriptor: MfeRuntimeDescriptor;
   resolvedEntryUrl: string;
@@ -207,80 +341,114 @@ export function loadSingleBundleMfeScript(params: {
     win = window,
   } = params;
 
-  const registry = ensureMfeGlobalRegistry(win);
-  // Check if module was already registered in this page lifecycle (e.g. cached module evaluation)
-  const existing = registry.consume(descriptor.slug, descriptor.mfe.integritySha256);
-  if (existing) {
-    return Promise.resolve(existing);
+  if (signal?.aborted) {
+    return Promise.reject(Object.assign(new Error('MFE script load canceled'), { code: 'MFE_LOAD_ABORTED' }));
   }
 
-  return new Promise<MfeModuleExportsV1>((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(Object.assign(new Error('MFE script load canceled'), { code: 'MFE_LOAD_ABORTED' }));
-      return;
+  const registry = ensureMfeGlobalRegistry(win);
+  const key = cacheKey(descriptor.slug, descriptor.mfe.integritySha256);
+  const cached = registry.getVerified(descriptor.slug, descriptor.mfe.integritySha256);
+  if (cached) {
+    return Promise.resolve(cached);
+  }
+
+  // Reuse an in-flight browser ES module load for the same (slug, integritySha256) so navigating away
+  // and back mid-fetch never triggers a duplicate <script type="module"> that the browser ES module map skips.
+  const existingInFlight = IN_FLIGHT_SCRIPT_LOADS.get(key);
+  if (existingInFlight) {
+    return raceWithAbort(existingInFlight, signal);
+  }
+
+  // Serialize script loads per appSlug to prevent concurrent registration races
+  const prevChain = ACTIVE_LOAD_CHAINS.get(descriptor.slug) ?? Promise.resolve();
+  const scriptPromise = prevChain
+    .catch(() => {})
+    .then(
+      () =>
+        new Promise<MfeModuleExportsV1>((resolve, reject) => {
+          // Re-check cache in case an earlier queued load already verified this exact release
+          const rechecked = registry.getVerified(descriptor.slug, descriptor.mfe.integritySha256);
+          if (rechecked) {
+            resolve(rechecked);
+            return;
+          }
+
+          PENDING_REGISTRATION.delete(descriptor.slug);
+
+          const script = doc.createElement('script');
+          script.type = 'module';
+          script.async = true;
+          script.crossOrigin = 'anonymous';
+          script.integrity = descriptor.mfe.integritySri;
+          script.src = resolvedEntryUrl;
+          script.dataset.webbiosMfe = descriptor.slug;
+          script.dataset.webbiosMfeSha = descriptor.mfe.integritySha256.slice(0, 12);
+
+          let settled = false;
+          const cleanup = () => {
+            clearTimeout(timer);
+            script.onload = null;
+            script.onerror = null;
+            if (script.parentNode) {
+              script.parentNode.removeChild(script);
+            }
+          };
+
+          const fail = (code: string, message: string) => {
+            if (settled) return;
+            settled = true;
+            PENDING_REGISTRATION.delete(descriptor.slug);
+            cleanup();
+            reject(Object.assign(new Error(message), { code }));
+          };
+
+          const timer = setTimeout(() => {
+            fail('MFE_SCRIPT_TIMEOUT', 'Timed out loading verified MFE bundle');
+          }, timeoutMs);
+
+          script.onload = () => {
+            if (settled) return;
+            const mod = PENDING_REGISTRATION.get(descriptor.slug) ?? null;
+            PENDING_REGISTRATION.delete(descriptor.slug);
+            if (!mod) {
+              fail(
+                'MFE_REGISTRATION_MISSING',
+                'Verified MFE script loaded but did not register a valid MfeModuleExportsV1 entry'
+              );
+              return;
+            }
+            setCachedModule(key, mod);
+            settled = true;
+            cleanup();
+            resolve(mod);
+          };
+
+          script.onerror = () => {
+            fail(
+              'MFE_SCRIPT_INTEGRITY_OR_NETWORK_ERROR',
+              'Browser blocked or failed to load the MFE bundle (SRI mismatch, CORS, CSP, or network error)'
+            );
+          };
+
+          doc.head.appendChild(script);
+        })
+    );
+
+  // Prevent unhandled rejection if caller aborts before the underlying browser script errors/times out
+  void scriptPromise.catch(() => {});
+
+  IN_FLIGHT_SCRIPT_LOADS.set(key, scriptPromise);
+  ACTIVE_LOAD_CHAINS.set(descriptor.slug, scriptPromise);
+  void scriptPromise.finally(() => {
+    if (IN_FLIGHT_SCRIPT_LOADS.get(key) === scriptPromise) {
+      IN_FLIGHT_SCRIPT_LOADS.delete(key);
     }
-
-    const script = doc.createElement('script');
-    script.type = 'module';
-    script.async = true;
-    script.crossOrigin = 'anonymous';
-    script.integrity = descriptor.mfe.integritySri;
-    script.src = resolvedEntryUrl;
-    script.dataset.webbiosMfe = descriptor.slug;
-
-    let settled = false;
-    const cleanup = () => {
-      clearTimeout(timer);
-      if (signal) {
-        signal.removeEventListener('abort', onAbort);
-      }
-      script.onload = null;
-      script.onerror = null;
-      if (script.parentNode) {
-        script.parentNode.removeChild(script);
-      }
-    };
-
-    const fail = (code: string, message: string) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(Object.assign(new Error(message), { code }));
-    };
-
-    const onAbort = () => fail('MFE_LOAD_ABORTED', 'MFE script load canceled');
-    if (signal) {
-      signal.addEventListener('abort', onAbort, { once: true });
+    if (ACTIVE_LOAD_CHAINS.get(descriptor.slug) === scriptPromise) {
+      ACTIVE_LOAD_CHAINS.delete(descriptor.slug);
     }
-
-    const timer = setTimeout(() => {
-      fail('MFE_SCRIPT_TIMEOUT', 'Timed out loading verified MFE bundle');
-    }, timeoutMs);
-
-    script.onload = () => {
-      if (settled) return;
-      const mod = registry.consume(descriptor.slug, descriptor.mfe.integritySha256);
-      if (!mod) {
-        fail(
-          'MFE_REGISTRATION_MISSING',
-          'Verified MFE script loaded but did not register a valid MfeModuleExportsV1 entry'
-        );
-        return;
-      }
-      settled = true;
-      cleanup();
-      resolve(mod);
-    };
-
-    script.onerror = () => {
-      fail(
-        'MFE_SCRIPT_INTEGRITY_OR_NETWORK_ERROR',
-        'Browser blocked or failed to load the MFE bundle (SRI mismatch, CORS, CSP, or network error)'
-      );
-    };
-
-    doc.head.appendChild(script);
   });
+
+  return raceWithAbort(scriptPromise, signal);
 }
 
 export interface BoundedLifecycleMonitorHandle {
@@ -290,8 +458,9 @@ export interface BoundedLifecycleMonitorHandle {
 
 /**
  * Bounded active-tab revocation monitor: checks `/v1/admin/apps/:slug/runtime` every `intervalMs`
- * (default 30s) and whenever the tab becomes visible (`visibilitychange`). Fails closed by
- * invoking `onRevoked` if the app is disabled, uninstalled, unauthorized, or changes `observedDigest`.
+ * (default 30s) with a bounded per-check timeout (`checkTimeoutMs`, default 8s) and whenever the
+ * tab becomes visible (`visibilitychange`). Fails closed by invoking `onRevoked` if the check
+ * times out/fails, or if the app is disabled, uninstalled, unauthorized, or changes `observedDigest`.
  */
 export function startMfeLifecycleMonitor(params: {
   expectedSlug: string;
@@ -300,18 +469,25 @@ export function startMfeLifecycleMonitor(params: {
   checkRuntime: (signal: AbortSignal) => Promise<MfeRuntimeDescriptor | null>;
   onRevoked: (reasonCode: string, nextDescriptor?: MfeRuntimeDescriptor | null) => void;
   intervalMs?: number;
+  checkTimeoutMs?: number;
   doc?: Pick<Document, 'visibilityState' | 'addEventListener' | 'removeEventListener'>;
 }): BoundedLifecycleMonitorHandle {
   const intervalMs = Math.max(1_000, params.intervalMs ?? MFE_DEFAULT_HEARTBEAT_MS);
+  const checkTimeoutMs = Math.max(250, params.checkTimeoutMs ?? MFE_DEFAULT_CHECK_TIMEOUT_MS);
   const doc = params.doc ?? (typeof document !== 'undefined' ? document : undefined);
 
   let stopped = false;
   let inFlight = false;
   let activeController: AbortController | null = null;
+  let activeCheckTimer: ReturnType<typeof setTimeout> | null = null;
 
   const stopInternal = () => {
     stopped = true;
     clearInterval(timer);
+    if (activeCheckTimer !== null) {
+      clearTimeout(activeCheckTimer);
+      activeCheckTimer = null;
+    }
     if (doc) {
       doc.removeEventListener('visibilitychange', onVisibilityChange);
     }
@@ -321,9 +497,16 @@ export function startMfeLifecycleMonitor(params: {
   const triggerCheck = async (): Promise<void> => {
     if (stopped || inFlight) return;
     inFlight = true;
-    activeController = new AbortController();
+    const controller = new AbortController();
+    activeController = controller;
+    let timedOut = false;
+    activeCheckTimer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, checkTimeoutMs);
+
     try {
-      const latest = await params.checkRuntime(activeController.signal);
+      const latest = await params.checkRuntime(controller.signal);
       if (stopped) return;
       if (!latest) {
         stopInternal();
@@ -343,10 +526,16 @@ export function startMfeLifecycleMonitor(params: {
     } catch {
       if (stopped) return;
       stopInternal();
-      params.onRevoked('MFE_RUNTIME_CHECK_FAILED', null);
+      params.onRevoked(timedOut ? 'MFE_RUNTIME_CHECK_TIMEOUT' : 'MFE_RUNTIME_CHECK_FAILED', null);
     } finally {
+      if (activeCheckTimer !== null) {
+        clearTimeout(activeCheckTimer);
+        activeCheckTimer = null;
+      }
       inFlight = false;
-      activeController = null;
+      if (activeController === controller) {
+        activeController = null;
+      }
     }
   };
 

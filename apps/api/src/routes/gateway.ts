@@ -388,9 +388,23 @@ export function createGatewayApp(options: CreateGatewayAppOptions = {}) {
     let verifiedMfeScriptConfig: { expectedSha256: string; allowCorsOrigin?: string } | undefined;
     if (isVerifiedMfeRoute) {
       let publisher = '';
+      let frontendDeclared = false;
       try {
-        const manifestParsed = JSON.parse(activeTarget.manifestJson) as { identity?: { publisher?: string } };
+        const manifestParsed = JSON.parse(activeTarget.manifestJson) as {
+          identity?: { publisher?: string };
+          frontend?: {
+            mode?: string;
+            entryAssetPath?: string;
+            publicEntryPath?: string;
+            contractVersion?: string;
+          };
+        };
         publisher = (manifestParsed?.identity?.publisher || '').trim();
+        frontendDeclared =
+          manifestParsed?.frontend?.mode === 'single-bundle-sri' &&
+          manifestParsed?.frontend?.entryAssetPath === MFE_ENTRY_ASSET_PATH &&
+          manifestParsed?.frontend?.publicEntryPath === MFE_PUBLIC_ENTRY_PATH &&
+          manifestParsed?.frontend?.contractVersion === '1.0.0';
       } catch {
         return sanitizedJsonError(
           503,
@@ -405,6 +419,15 @@ export function createGatewayApp(options: CreateGatewayAppOptions = {}) {
           403,
           'MFE_PUBLISHER_NOT_ALLOWED',
           'MFE serving is restricted strictly to verified first-party applications',
+          correlationId,
+          false
+        );
+      }
+      if (!frontendDeclared) {
+        return sanitizedJsonError(
+          404,
+          'MFE_NOT_DECLARED',
+          'Application manifest does not declare supported single-bundle-sri frontend contract v1.0.0',
           correlationId,
           false
         );
