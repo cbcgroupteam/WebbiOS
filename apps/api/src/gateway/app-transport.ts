@@ -432,6 +432,27 @@ export function buildSanitizedUpstreamRequestHeaders(params: {
   return out;
 }
 
+const ALLOWED_MFE_JS_MIME_TYPES = new Set([
+  'application/javascript',
+  'text/javascript',
+]);
+
+async function sha256HexBytes(bytes: Uint8Array): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+function timingSafeEqualHex(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
 export async function sanitizeUpstreamResponse(params: {
   upstreamResponse: Response;
   method: string;
@@ -441,6 +462,10 @@ export async function sanitizeUpstreamResponse(params: {
   maxResponseBytes?: number;
   signal?: AbortSignal;
   abortErrorFactory?: () => GatewayTransportError;
+  verifiedMfeScript?: {
+    expectedSha256: string;
+    allowCorsOrigin?: string;
+  };
 }): Promise<Response> {
   const {
     upstreamResponse,
@@ -450,6 +475,7 @@ export async function sanitizeUpstreamResponse(params: {
     serverTiming,
     signal,
     abortErrorFactory,
+    verifiedMfeScript,
   } = params;
   const maxResponseBytes = params.maxResponseBytes ?? MAX_GATEWAY_RESPONSE_BYTES;
 
@@ -464,7 +490,25 @@ export async function sanitizeUpstreamResponse(params: {
   }
 
   const upstreamContentType = upstreamResponse.headers.get('content-type');
-  if (isUnsafeExecutableContentType(upstreamContentType)) {
+  const normalizedMime = (upstreamContentType || '').split(';')[0].trim().toLowerCase();
+  if (verifiedMfeScript) {
+    if (upstreamResponse.status !== 200) {
+      await bestEffortCancel(upstreamResponse.body, 'mfe_non_200');
+      throw new GatewayTransportError(
+        502,
+        'MFE_UPSTREAM_ERROR',
+        `Upstream MFE entry returned HTTP ${upstreamResponse.status}`
+      );
+    }
+    if (!ALLOWED_MFE_JS_MIME_TYPES.has(normalizedMime)) {
+      await bestEffortCancel(upstreamResponse.body, 'mfe_invalid_mime');
+      throw new GatewayTransportError(
+        502,
+        'MFE_INVALID_CONTENT_TYPE',
+        'Upstream MFE entry must return JavaScript content type'
+      );
+    }
+  } else if (isUnsafeExecutableContentType(upstreamContentType)) {
     await bestEffortCancel(upstreamResponse.body, 'unsafe_content_type');
     throw new GatewayTransportError(
       502,
@@ -495,6 +539,21 @@ export async function sanitizeUpstreamResponse(params: {
     throw resolveAbortError(signal, abortErrorFactory);
   }
 
+  if (verifiedMfeScript) {
+    if (!bodyBytes || bodyBytes.byteLength === 0) {
+      throw new GatewayTransportError(502, 'MFE_EMPTY_ARTIFACT', 'Upstream MFE entry returned empty body');
+    }
+    const actualSha256 = await sha256HexBytes(bodyBytes);
+    const expectedSha256 = verifiedMfeScript.expectedSha256.trim().toLowerCase();
+    if (!/^[a-f0-9]{64}$/.test(expectedSha256) || !timingSafeEqualHex(actualSha256, expectedSha256)) {
+      throw new GatewayTransportError(
+        502,
+        'MFE_INTEGRITY_MISMATCH',
+        'Upstream MFE entry bytes failed SHA-256 verification against persisted release digest'
+      );
+    }
+  }
+
   const safeHeaders = new Headers();
   for (const [key, value] of upstreamResponse.headers.entries()) {
     const lower = key.toLowerCase();
@@ -503,7 +562,13 @@ export async function sanitizeUpstreamResponse(params: {
     }
   }
 
-  if (!safeHeaders.has('content-type') && bodyBytes && bodyBytes.byteLength > 0) {
+  if (verifiedMfeScript) {
+    safeHeaders.set('content-type', 'application/javascript; charset=utf-8');
+    if (verifiedMfeScript.allowCorsOrigin) {
+      safeHeaders.set('Access-Control-Allow-Origin', verifiedMfeScript.allowCorsOrigin);
+      safeHeaders.set('Vary', 'Origin');
+    }
+  } else if (!safeHeaders.has('content-type') && bodyBytes && bodyBytes.byteLength > 0) {
     safeHeaders.set('content-type', 'application/octet-stream');
   }
 

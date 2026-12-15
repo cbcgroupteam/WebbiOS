@@ -164,6 +164,287 @@ app.post('/update', checkPermission('apps:manage'), (c) => {
   );
 });
 
+const MFE_ENTRY_ASSET_PATH = 'frontend/remoteEntry.js';
+const MFE_PUBLIC_ENTRY_PATH = '/_mfe/remoteEntry.js';
+const SHA256_HEX_64_RE = /^[a-f0-9]{64}$/;
+
+function sha256HexToSri(hex: string): string {
+  const bytes = new Uint8Array(32);
+  for (let i = 0; i < 32; i += 1) {
+    bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return `sha256-${btoa(binary)}`;
+}
+
+/**
+ * Least-privilege runtime descriptor for opening an installed first-party Dynamic MFE app.
+ *
+ * Security invariants:
+ * - Strictly requires an authenticated human JWT session (API keys denied fail-closed).
+ * - Authoritatively verifies active DB principal, current DB role, and current DB role permissions.
+ * - Does NOT broaden `apps:view`: caller must be active DB `owner`, hold `apps:view`, or hold at
+ *   least one permission namespaced to `:slug` declared in the verified installation manifest.
+ * - Derives all release & integrity metadata exclusively from persisted D1 `wb_local_installations`
+ *   (fail-closed if inactive, out-of-sync, non-first-party, or missing verified MFE artifact digest).
+ */
+app.get('/:slug/runtime', async (c) => {
+  const slug = (c.req.param('slug') || '').trim();
+  if (!SLUG_RE.test(slug)) {
+    return c.json(
+      { success: false, error_code: 'INVALID_APP_SLUG', error: 'Invalid application slug.' },
+      400,
+      SECURITY_HEADERS
+    );
+  }
+
+  const human = getHumanPrincipal(c);
+  if (!human) {
+    return c.json(
+      {
+        success: false,
+        error_code: 'HUMAN_SESSION_REQUIRED',
+        error: 'An authenticated human session is required to load application runtime metadata.',
+      },
+      403,
+      SECURITY_HEADERS
+    );
+  }
+
+  const identity = getInstanceIdentity(c.env);
+  if (!identity) {
+    return c.json(
+      {
+        success: false,
+        error_code: 'CORE_INSTANCE_UNCONFIGURED',
+        error: 'Core instance identity is not configured.',
+      },
+      503,
+      SECURITY_HEADERS
+    );
+  }
+
+  try {
+    const dbUser = (await c.env.DB.prepare(
+      `SELECT u.id AS user_id, u.status AS user_status, u.role_id AS role_id, r.slug AS role_slug
+       FROM wb_users u
+       LEFT JOIN wb_roles r ON r.id = u.role_id
+       WHERE u.id = ?1
+       LIMIT 1`
+    )
+      .bind(human.sub)
+      .first()) as {
+      user_id: string;
+      user_status: string;
+      role_id: string | null;
+      role_slug: string | null;
+    } | null;
+
+    if (!dbUser || dbUser.user_status !== 'active') {
+      return c.json(
+        { success: false, error_code: 'PRINCIPAL_INACTIVE', error: 'User account is inactive or unavailable.' },
+        401,
+        SECURITY_HEADERS
+      );
+    }
+
+    const row = (await c.env.DB.prepare(
+      `SELECT *
+       FROM wb_local_installations
+       WHERE slug = ?1
+       LIMIT 1`
+    )
+      .bind(slug)
+      .first()) as LocalInstallationRecord | null;
+
+    if (!row || row.status === 'uninstalled') {
+      return c.json(
+        { success: false, error_code: 'APP_NOT_FOUND', error: 'Application is not installed.' },
+        404,
+        SECURITY_HEADERS
+      );
+    }
+
+    let parsedManifest: {
+      identity?: { name?: string; publisher?: string };
+      permissions?: Array<{ slug?: string }>;
+      frontend?: { mode?: string; entryAssetPath?: string; publicEntryPath?: string; contractVersion?: string };
+    } | null = null;
+    try {
+      parsedManifest = JSON.parse(row.manifest_json);
+    } catch {
+      return c.json(
+        { success: false, error_code: 'APP_METADATA_CORRUPT', error: 'Installed application manifest is corrupt.' },
+        503,
+        SECURITY_HEADERS
+      );
+    }
+
+    const declaredAppPermissions = new Set<string>();
+    for (const perm of parsedManifest?.permissions ?? []) {
+      if (typeof perm?.slug === 'string' && perm.slug.startsWith(`${slug}.`) && !perm.slug.includes('*')) {
+        declaredAppPermissions.add(perm.slug);
+      }
+    }
+
+    const isOwner = dbUser.role_slug === 'owner';
+    let authorized = isOwner;
+    if (!authorized && dbUser.role_id) {
+      const permRows = await c.env.DB.prepare(
+        `SELECT p.slug AS slug
+         FROM wb_role_permissions rp
+         INNER JOIN wb_permissions p ON p.id = rp.permission_id
+         WHERE rp.role_id = ?1`
+      )
+        .bind(dbUser.role_id)
+        .all();
+      const callerPerms = new Set(
+        ((permRows.results ?? []) as Array<{ slug?: string }>)
+          .map((p) => (typeof p.slug === 'string' ? p.slug : ''))
+          .filter(Boolean)
+      );
+      if (callerPerms.has('apps:view')) {
+        authorized = true;
+      } else {
+        for (const appPerm of declaredAppPermissions) {
+          if (callerPerms.has(appPerm)) {
+            authorized = true;
+            break;
+          }
+        }
+      }
+    }
+
+    if (!authorized) {
+      return c.json(
+        {
+          success: false,
+          error_code: 'APP_ACCESS_DENIED',
+          error: 'You do not have permission to access this application.',
+        },
+        403,
+        SECURITY_HEADERS
+      );
+    }
+
+    if (row.status !== 'active') {
+      return c.json(
+        {
+          success: false,
+          error_code: 'APP_NOT_ACTIVE',
+          error: 'Application is currently disabled or inactive.',
+        },
+        409,
+        SECURITY_HEADERS
+      );
+    }
+
+    const inSync =
+      row.observed_version !== null &&
+      row.observed_digest !== null &&
+      row.observed_version === row.desired_version &&
+      row.observed_digest === row.desired_digest;
+    if (!inSync) {
+      return c.json(
+        {
+          success: false,
+          error_code: 'APP_OUT_OF_SYNC',
+          error: 'Installed application release is out of sync and cannot be loaded.',
+        },
+        409,
+        SECURITY_HEADERS
+      );
+    }
+
+    const publisher = (parsedManifest?.identity?.publisher || '').trim();
+    if (publisher !== 'first-party') {
+      return c.json(
+        {
+          success: false,
+          error_code: 'MFE_PUBLISHER_NOT_ALLOWED',
+          error: 'Dynamic MFE loading is restricted strictly to verified first-party applications.',
+        },
+        403,
+        SECURITY_HEADERS
+      );
+    }
+
+    let assetIntegrity: Record<string, unknown> = {};
+    try {
+      const parsedIntegrity = JSON.parse(row.asset_integrity_json || '{}');
+      if (parsedIntegrity && typeof parsedIntegrity === 'object' && !Array.isArray(parsedIntegrity)) {
+        assetIntegrity = parsedIntegrity as Record<string, unknown>;
+      }
+    } catch {
+      return c.json(
+        {
+          success: false,
+          error_code: 'MFE_INTEGRITY_METADATA_CORRUPT',
+          error: 'Application asset integrity metadata is corrupt.',
+        },
+        503,
+        SECURITY_HEADERS
+      );
+    }
+
+    const rawEntrySha = assetIntegrity[MFE_ENTRY_ASSET_PATH];
+    const entrySha256 = typeof rawEntrySha === 'string' ? rawEntrySha.trim().toLowerCase() : '';
+    if (!SHA256_HEX_64_RE.test(entrySha256)) {
+      return c.json(
+        {
+          success: false,
+          error_code: 'MFE_ARTIFACT_UNAVAILABLE',
+          error: 'No verified single-bundle MFE artifact digest is registered for this application.',
+        },
+        404,
+        SECURITY_HEADERS
+      );
+    }
+
+    const versionTag = entrySha256.slice(0, 12);
+    return c.json(
+      {
+        success: true,
+        data: {
+          slug: row.slug,
+          name: parsedManifest?.identity?.name || row.slug,
+          publisher,
+          status: row.status,
+          observedVersion: row.observed_version,
+          observedDigest: row.observed_digest,
+          inSync: true,
+          revocationEpoch: row.revocation_epoch,
+          instanceId: identity.instanceId,
+          mfe: {
+            mode: 'single-bundle-sri',
+            contractVersion: '1.0.0',
+            entryAssetPath: MFE_ENTRY_ASSET_PATH,
+            publicEntryPath: MFE_PUBLIC_ENTRY_PATH,
+            gatewayEntryPath: `/v1/public/apps/${row.slug}${MFE_PUBLIC_ENTRY_PATH}?v=${versionTag}`,
+            integritySha256: entrySha256,
+            integritySri: sha256HexToSri(entrySha256),
+          },
+        },
+      },
+      200,
+      SECURITY_HEADERS
+    );
+  } catch {
+    return c.json(
+      {
+        success: false,
+        error_code: 'ADMIN_APPS_RUNTIME_ERROR',
+        error: 'Failed to load application runtime metadata.',
+      },
+      500,
+      SECURITY_HEADERS
+    );
+  }
+});
+
 /**
  * List authoritative Local Installation Registry records (zero outbound Control Plane call,
  * preserving Platform offline independence per AR-06).

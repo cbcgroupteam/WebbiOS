@@ -1,33 +1,71 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { webbios } from '../../api';
+import { getRuntimeConfig, webbios } from '../../api';
 import RemoteAppLoader from '../../components/RemoteAppLoader';
 import { RemoteErrorBoundary } from '../../components/RemoteErrorBoundary';
-import { isActiveAppStatus } from '../../utils/security';
+import { type MfeRuntimeDescriptor, isActiveAppStatus, validateMfeRuntimeDescriptor } from '../../utils/security';
 
 export default function AppContainer() {
   const { t } = useTranslation();
   const params = useParams<{ appSlug: string; '*': string }>();
-  const appSlug = params.appSlug;
+  const appSlug = (params.appSlug || '').trim();
   const subPath = params['*'] || '';
-  const [appInfo, setAppInfo] = useState<any>(null);
+  const [descriptor, setDescriptor] = useState<MfeRuntimeDescriptor | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [errorCode, setErrorCode] = useState<string | null>(null);
   const generationRef = useRef(0);
+
+  const apiOrigin = (() => {
+    try {
+      return getRuntimeConfig().apiOrigin;
+    } catch {
+      return '';
+    }
+  })();
+
+  const expectedInstanceId = (() => {
+    try {
+      return getRuntimeConfig().instanceId;
+    } catch {
+      return undefined;
+    }
+  })();
+
+  const fetchRuntimeDescriptor = useCallback(
+    async (signal: AbortSignal): Promise<MfeRuntimeDescriptor | null> => {
+      if (!appSlug || !/^[a-z][a-z0-9-]{1,31}$/.test(appSlug)) {
+        return null;
+      }
+      const res = await webbios.client.get(`/apps/${appSlug}/runtime`, { signal });
+      const validated = validateMfeRuntimeDescriptor(res?.data, {
+        appSlug,
+        apiOrigin,
+        expectedInstanceId,
+      });
+      if (!validated.ok) {
+        return null;
+      }
+      return validated.descriptor;
+    },
+    [appSlug, apiOrigin, expectedInstanceId]
+  );
 
   useEffect(() => {
     const controller = new AbortController();
     const generation = ++generationRef.current;
 
     // Immediately clear previous app state on navigation to prevent cross-app stale renders
-    setAppInfo(null);
+    setDescriptor(null);
     setError(null);
+    setErrorCode(null);
     setLoading(true);
 
-    async function fetchApp() {
-      if (!appSlug) {
+    async function loadRuntime() {
+      if (!appSlug || !/^[a-z][a-z0-9-]{1,31}$/.test(appSlug)) {
         if (generation === generationRef.current) {
+          setErrorCode('INVALID_APP_SLUG');
           setError(t('apps.container.notFound', 'App not found or not installed.'));
           setLoading(false);
         }
@@ -35,32 +73,43 @@ export default function AppContainer() {
       }
 
       try {
-        const res = await webbios.client.get('/apps', { signal: controller.signal });
+        const res = await webbios.client.get(`/apps/${appSlug}/runtime`, { signal: controller.signal });
         if (generation !== generationRef.current || controller.signal.aborted) return;
 
-        const apps = Array.isArray(res?.data) ? res.data : [];
-        const app = apps.find((a: any) => a.slug === appSlug);
-
-        if (!app) {
-          setError(t('apps.container.notFound', 'App not found or not installed.'));
+        const validated = validateMfeRuntimeDescriptor(res?.data, {
+          appSlug,
+          apiOrigin,
+          expectedInstanceId,
+        });
+        if (!validated.ok || !isActiveAppStatus(validated.descriptor.status)) {
+          const fail = validated.ok
+            ? { code: 'MFE_APP_NOT_ACTIVE', error: t('apps.container.inactive', 'Application is currently stopped or inactive and cannot be loaded.') }
+            : (validated as { ok: false; code: string; error: string });
+          setErrorCode(fail.code);
+          setError(fail.error);
           return;
         }
 
-        // Authoritative active/running state check (fail closed for stopped/inactive/uninstalled apps)
-        if (!isActiveAppStatus(app.status)) {
+        setDescriptor(validated.descriptor);
+      } catch (err: any) {
+        if (generation !== generationRef.current || controller.signal.aborted) return;
+        const status = Number(err?.status ?? 0);
+        const code = typeof err?.errorCode === 'string' ? err.errorCode : undefined;
+        setErrorCode(code ?? (status ? `HTTP_${status}` : 'RUNTIME_FETCH_ERROR'));
+        if (status === 403) {
+          setError(t('apps.container.accessDenied', 'You do not have permission to access this application.'));
+        } else if (status === 404) {
+          setError(t('apps.container.notFound', 'App not found or not installed.'));
+        } else if (status === 409) {
           setError(
             t(
               'apps.container.inactive',
-              'Application is currently stopped or inactive and cannot be loaded.'
+              'Application is currently stopped, out of sync, or inactive and cannot be loaded.'
             )
           );
-          return;
+        } else {
+          setError(err?.message || t('apps.container.errorFetching', 'Error fetching app info'));
         }
-
-        setAppInfo(app);
-      } catch (err: any) {
-        if (generation !== generationRef.current || controller.signal.aborted) return;
-        setError(err?.message || t('apps.container.errorFetching', 'Error fetching app info'));
       } finally {
         if (generation === generationRef.current && !controller.signal.aborted) {
           setLoading(false);
@@ -68,82 +117,38 @@ export default function AppContainer() {
       }
     }
 
-    void fetchApp();
+    void loadRuntime();
 
     return () => {
       generationRef.current += 1;
       controller.abort();
     };
-  }, [appSlug, t]);
+  }, [appSlug, apiOrigin, expectedInstanceId, t]);
 
   if (loading) {
     return <div className="p-6 text-gray-500">{t('apps.container.checking', 'Checking app...')}</div>;
   }
 
-  if (error || !appInfo) {
+  if (error || !descriptor) {
     return (
-      <div className="p-6 text-red-600" role="alert">
-        {error || t('apps.container.notFound', 'App not found or not installed.')}
+      <div className="p-6 text-red-600 dark:text-red-400" role="alert">
+        <p className="text-sm font-medium">{error || t('apps.container.notFound', 'App not found or not installed.')}</p>
+        {errorCode && <p className="mt-1 text-xs font-mono opacity-75">Code: {errorCode}</p>}
       </div>
     );
   }
-
-  if (!appInfo.workerUrl) {
-    return (
-      <div className="p-6 text-red-600" role="alert">
-        {t('apps.container.noWorkerUrl', 'App has no URL (workerUrl) provided. Please reconfigure.')}
-      </div>
-    );
-  }
-
-  // Determine module to load based on subPath
-  const getModuleName = (slug: string, path: string): string => {
-    const route = path.split('/')[0];
-    if (slug === 'crm') {
-      if (path === 'orders/new') return './CreateOrderPage';
-      if (path.startsWith('orders/') && path !== 'orders') return './OrderDetailPage';
-      if (route === 'settings') return './CRMSettingsPage';
-      if (route === 'customers') return './CustomersPage';
-      if (route === 'reports') return './ReportsPage';
-      if (route === 'products') return './ProductsPage';
-      if (route === 'attributes') return './AttributesPage';
-      if (path === 'product-types/new' || (path.startsWith('product-types/') && path !== 'product-types')) {
-        return './CreateProductTypePage';
-      }
-      if (route === 'product-types') return './ProductTypesPage';
-      if (path === 'collections/new' || (path.startsWith('collections/') && path !== 'collections')) {
-        return './CreateCollectionPage';
-      }
-      if (route === 'collections') return './CollectionsPage';
-      if (path === 'shops/new' || (path.startsWith('shops/') && path !== 'shops')) return './CreateShopPage';
-      if (route === 'shops') return './ShopsPage';
-      if (route === 'order-sources' || route === 'order_sources') return './OrderSourcesPage';
-      if (route === 'inventory') return './InventoryPage';
-      if (route === 'purchase_orders') return './PurchaseOrdersPage';
-      if (route === 'suppliers') return './SuppliersPage';
-      if (route === 'vendors') return './VendorsPage';
-      return './OrdersPage';
-    }
-    if (slug === 'theme-manager') {
-      if (route === 'ThemeBuilderPage') return './ThemeBuilderPage';
-      return './ThemesPage';
-    }
-    return './App';
-  };
-
-  const moduleName = getModuleName(appSlug || '', subPath);
 
   return (
     <div className="h-full w-full">
-      <RemoteErrorBoundary appSlug={appInfo.slug} resetKey={`${appInfo.slug}-${moduleName}`}>
+      <RemoteErrorBoundary appSlug={descriptor.slug} resetKey={`${descriptor.slug}-${descriptor.observedDigest}`}>
         <RemoteAppLoader
-          key={`${appInfo.slug}-${moduleName}`}
-          appSlug={appInfo.slug}
-          workerUrl={appInfo.workerUrl}
-          moduleName={moduleName}
-          appStatus={appInfo.status}
-          releaseMetadata={appInfo.releaseMetadata ?? null}
-          instanceId={appInfo.instanceId}
+          key={`${descriptor.slug}-${descriptor.observedDigest}`}
+          appSlug={descriptor.slug}
+          runtimeDescriptor={descriptor}
+          apiOrigin={apiOrigin}
+          instanceId={expectedInstanceId}
+          subPath={subPath}
+          onRefreshRuntime={fetchRuntimeDescriptor}
         />
       </RemoteErrorBoundary>
     </div>

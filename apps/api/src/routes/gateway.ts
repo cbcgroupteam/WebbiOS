@@ -75,6 +75,39 @@ export const JWKS_CACHE_MAX_AGE_SECONDS = 30;
 
 const APP_SLUG_RE = /^[a-z][a-z0-9-]{1,31}$/;
 const CORRELATION_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
+const MFE_PUBLIC_ENTRY_PATH = '/_mfe/remoteEntry.js';
+const MFE_ENTRY_ASSET_PATH = 'frontend/remoteEntry.js';
+const MFE_MAX_SCRIPT_BYTES = 2 * 1024 * 1024;
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
+
+function resolveStrictMfeCorsOrigin(
+  requestOrigin: string | undefined,
+  configuredAdminOrigin: string | undefined
+): string | undefined {
+  if (!configuredAdminOrigin?.trim()) return undefined;
+  let adminOriginNormalized: string;
+  try {
+    const parsed = new URL(configuredAdminOrigin.trim());
+    if (parsed.protocol !== 'https:' && parsed.hostname !== 'localhost' && parsed.hostname !== '127.0.0.1') {
+      return undefined;
+    }
+    adminOriginNormalized = parsed.origin;
+  } catch {
+    return undefined;
+  }
+  if (!requestOrigin?.trim()) {
+    return adminOriginNormalized;
+  }
+  try {
+    const parsedReq = new URL(requestOrigin.trim());
+    if (parsedReq.origin === adminOriginNormalized) {
+      return adminOriginNormalized;
+    }
+  } catch {
+    // ignore malformed Origin header
+  }
+  return undefined;
+}
 
 export interface GatewayRuntimeBindings {
   DB: D1Database;
@@ -350,6 +383,62 @@ export function createGatewayApp(options: CreateGatewayAppOptions = {}) {
       );
     }
     const policy: VerifiedGatewayPolicyV2 = (policyRes as { ok: true; policy: VerifiedGatewayPolicyV2 }).policy;
+
+    const isVerifiedMfeRoute = !isAuthenticated && method === 'GET' && pathname === MFE_PUBLIC_ENTRY_PATH;
+    let verifiedMfeScriptConfig: { expectedSha256: string; allowCorsOrigin?: string } | undefined;
+    if (isVerifiedMfeRoute) {
+      let publisher = '';
+      try {
+        const manifestParsed = JSON.parse(activeTarget.manifestJson) as { identity?: { publisher?: string } };
+        publisher = (manifestParsed?.identity?.publisher || '').trim();
+      } catch {
+        return sanitizedJsonError(
+          503,
+          'MFE_METADATA_CORRUPT',
+          'Application manifest metadata is corrupt',
+          correlationId,
+          false
+        );
+      }
+      if (publisher !== 'first-party') {
+        return sanitizedJsonError(
+          403,
+          'MFE_PUBLISHER_NOT_ALLOWED',
+          'MFE serving is restricted strictly to verified first-party applications',
+          correlationId,
+          false
+        );
+      }
+      let expectedSha256 = '';
+      try {
+        const integrityParsed = JSON.parse(activeTarget.assetIntegrityJson || '{}') as Record<string, unknown>;
+        const rawSha = integrityParsed[MFE_ENTRY_ASSET_PATH];
+        if (typeof rawSha === 'string') {
+          expectedSha256 = rawSha.trim().toLowerCase();
+        }
+      } catch {
+        return sanitizedJsonError(
+          503,
+          'MFE_INTEGRITY_METADATA_CORRUPT',
+          'Application asset integrity metadata is corrupt',
+          correlationId,
+          false
+        );
+      }
+      if (!SHA256_HEX_RE.test(expectedSha256)) {
+        return sanitizedJsonError(
+          404,
+          'MFE_ARTIFACT_UNAVAILABLE',
+          'No verified MFE artifact digest is registered for this application',
+          correlationId,
+          false
+        );
+      }
+      verifiedMfeScriptConfig = {
+        expectedSha256,
+        allowCorsOrigin: resolveStrictMfeCorsOrigin(c.req.header('Origin'), c.env.CORE_ADMIN_ORIGIN),
+      };
+    }
 
     const matchRes = matchGatewayRouteV2({
       policy,
@@ -643,9 +732,12 @@ export function createGatewayApp(options: CreateGatewayAppOptions = {}) {
           isAuthenticated,
           correlationId,
           serverTiming,
-          maxResponseBytes,
+          maxResponseBytes: verifiedMfeScriptConfig
+            ? Math.min(maxResponseBytes, MFE_MAX_SCRIPT_BYTES)
+            : maxResponseBytes,
           signal: budget.signal,
           abortErrorFactory: () => budget.toAbortError(),
+          verifiedMfeScript: verifiedMfeScriptConfig,
         });
       } catch (err: unknown) {
         if (err instanceof GatewayTransportError) {

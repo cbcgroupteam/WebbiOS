@@ -347,3 +347,44 @@ interface ManifestDependencyV2 {
 - **Effective Specification:** **`v2.0.0 — OFFICIAL — EFFECTIVE`** (`07/12/2026`). `Section 7` (`v2.0.0`) supersedes `v1.0.0`'s source manifest route schema (§3) for Generic App Gateway v2 and establishes the effective normative specifications for Manifest Schema `v2.0.0`, `wb-broker-user-proof+jwt`, and `POST /v1/broker/core/audit/events`. Layer 2A Signed Release Descriptor (`schemaVersion: "1.0.0"`) remains `OFFICIAL — EFFECTIVE` unchanged.
 - **Historical `v1.0.0` Retrieval:** Preserved verbatim at `main` commits `f6e87a5ff318e98adc673ee534510a2f3bb41325` (`05/12/2026`) and `c729d38e46c1383edaf7e5f6ad8ecc6dba0a8e7c`.
 - **Deferred / Not Verified Boundaries:** Ratification of `v2.0.0 — OFFICIAL — EFFECTIVE` does **not** unblock MFE runtime federation, does **not** enable `stable` channel promotion or self-approved downgrades, does **not** add `/v1/broker/core/me` or `/v1/broker/core/users/:id`, and does **not** claim live DEV verification or production readiness.
+
+---
+
+## 8. DRAFT Appendix — Generic First-Party Single-Bundle MFE Runtime Contract v1 (`v2.1.0 DRAFT — NOT RATIFIED`)
+
+> **STATUS: `v2.1.0 — DRAFT (UNRATIFIED)` — NOT EFFECTIVE FOR LIVE USE.**
+> This appendix is a **backward-compatible additive DRAFT** proposed on top of `v2.0.0 — OFFICIAL — EFFECTIVE`. It does **not** modify any effective clause in `Sections 1–7`, does **not** change `schemaVersion: "2.0.0"` for existing backend-only manifests, and does **not** unlock Live MFE deployment. Formal maintainer ratification under the contract ratification gate is required before any independent application may rely on this contract or enable live MFE delivery.
+
+### 8.1. Optional Manifest Extensions (Backward-Compatible with `schemaVersion: "2.0.0"`)
+
+1. **Menu Localization (`menus[].translations`):**
+   - Each entry in `menus[]` may declare an optional `translations` map supporting `{ vi?: string; en?: string }` (plain text, `1..120` chars, no control characters or `<`/`>`).
+   - `menus[].route` must remain confined under `/apps/<slug>` without path traversal, and `menus[].permissionSlug` must reference a permission declared in `permissions[]` of the same app (no implicit privilege grants).
+   - On install/update commit, Core persists `menus[].translations` into `wb_menus.translations` and deletes stale non-system `wb_menus` rows for `app_slug` that are no longer declared in `menus[]`. Disable (`is_visible = 0`), enable (`is_visible = 1`), and uninstall (`DELETE`) behavior remain unchanged.
+2. **Optional `frontend` Declaration (`mode: "single-bundle-sri"`):**
+   - Apps providing a first-party Dynamic MFE declare:
+     - `frontend.mode = "single-bundle-sri"`
+     - `frontend.entryAssetPath = "frontend/remoteEntry.js"`
+     - `frontend.publicEntryPath = "/_mfe/remoteEntry.js"`
+     - `frontend.contractVersion = "1.0.0"`
+   - Must simultaneously declare `GET /_mfe/remoteEntry.js` in `backend.routes.public` with `requiredScopes: ["<slug>.public.mfe"]`.
+
+### 8.2. End-to-End Artifact Provenance & Double Verification
+
+1. **Packaging & Layer 2A Binding:**
+   - The deterministic offline packager hashes `frontend/remoteEntry.js` (`<= 2 MiB`, single ES module bundle with zero secondary chunks) into Layer 2A `assetIntegrityManifest["frontend/remoteEntry.js"]` and verifies exact byte identity against the embedded payload served by the app Worker.
+2. **Core Gateway Verified Serving (`GET /v1/public/apps/:slug/_mfe/remoteEntry.js`):**
+   - Generic `/v1/apps/:slug/*` and `/v1/public/apps/:slug/*` routes retain `UNSAFE_EXECUTABLE_MIME_TYPES` blocking unchanged.
+   - Strictly on `GET /v1/public/apps/:slug/_mfe/remoteEntry.js`, Core Gateway verifies authoritative D1 `wb_local_installations` (`status === "active"`, `inSync`, `publisher === "first-party"`, valid 64-hex `asset_integrity_json["frontend/remoteEntry.js"]`), fetches bounded bytes (`<= 2 MiB`, `redirect: "manual"`), computes `SHA-256(bodyBytes)` server-side against D1 (failing closed `502 MFE_INTEGRITY_MISMATCH` on mismatch), and emits `Content-Type: application/javascript; charset=utf-8`, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, and single-origin `Access-Control-Allow-Origin: <CORE_ADMIN_ORIGIN>` when configured.
+
+### 8.3. Least-Privilege Runtime Discovery & Trusted Host Bridge (`MfeHostBridgeV1`)
+
+1. **Runtime Descriptor (`GET /v1/admin/apps/:slug/runtime`):**
+   - Requires an authenticated human JWT session (API keys denied fail-closed) and authoritative active DB principal check.
+   - Does **not** broaden `apps:view`: caller must be active DB `owner`, hold `apps:view`, or hold at least one namespaced permission declared in the installation's verified `manifest_json.permissions[]`.
+   - Returns only minimal runtime binding fields (`slug`, `name`, `publisher`, `status`, `observedVersion`, `observedDigest`, `inSync`, `revocationEpoch`, `instanceId`, `mfe.{mode, contractVersion, entryAssetPath, publicEntryPath, gatewayEntryPath, integritySha256, integritySri}`) with `Cache-Control: private, no-store`.
+2. **Browser Loading, Host Bridge & Honest Security Boundary:**
+   - Dashboard loads the verified bundle via a single `<script type="module" crossorigin="anonymous" integrity="sha256-...">` element without verify-then-refetch TOCTOU, Blob URLs, `eval`, or `'unsafe-inline'`.
+   - `MfeHostBridgeV1` exposes `{ contractVersion: "1.0.0", appSlug, observedVersion, observedDigest, subPath, locale, navigate, request }`. `request()` routes strictly through `/v1/apps/:slug/*` via scoped SDK transport without handing out raw JWT/refresh tokens and without weakening `/v1/admin` confinement.
+   - **Honest Boundary:** First-party MFE code executes in the host origin/DOM and is **trusted code, not a security sandbox**. Lifecycle revocation is **bounded** (`30s` heartbeat + `visibilitychange` + `401/403/503` trap triggering `unmount()` and DOM clear), not instant revocation and not an isolation guarantee against arbitrary script side effects.
+   - **Styling & CSP:** MFE UI uses documented stable host style primitives/classes without inline `<style>` tags or broad CSP relaxation (`style-src 'self'`; live `script-src 'self' <apiOrigin>` policy update remains gated separately outside local contract scope).

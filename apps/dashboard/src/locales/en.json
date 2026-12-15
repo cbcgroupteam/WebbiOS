@@ -49,7 +49,13 @@
       "retrying": "Retrying...",
       "retriedCount": "Tried {{count}} times",
       "loadingApp": "Loading application...",
-      "initializing": "Initializing application interface..."
+      "initializing": "Initializing application interface...",
+      "integrityError": "Remote application bundle failed integrity verification.",
+      "integrityNoticeTitle": "MFE Integrity Enforcement (Fail-Closed)",
+      "integrityNoticeBody": "First-party MFE bundles require active release state, server-verified SHA-256, and browser SRI matching.",
+      "containerUnavailable": "Application mount container is unavailable.",
+      "revokedTitle": "Application Session Updated",
+      "revokedMessage": "This application was disabled, updated, or your access changed. Reload to continue."
     },
     "pagination": {
       "prev": "Previous",
