@@ -350,10 +350,10 @@ interface ManifestDependencyV2 {
 
 ---
 
-## 8. DRAFT Appendix — Generic First-Party Single-Bundle MFE Runtime Contract v1 (`v2.1.0 DRAFT — NOT RATIFIED`)
+## 8. Generic First-Party Single-Bundle MFE Runtime Contract v1 (`v2.1.0 — OFFICIAL FOR LOCAL DEPENDENT ENGINEERING`)
 
-> **STATUS: `v2.1.0 — DRAFT (UNRATIFIED)` — NOT EFFECTIVE FOR LIVE USE.**
-> This appendix is a **backward-compatible additive DRAFT** proposed on top of `v2.0.0 — OFFICIAL — EFFECTIVE`. It does **not** modify any effective clause in `Sections 1–7`, does **not** change `schemaVersion: "2.0.0"` for existing backend-only manifests, and does **not** unlock Live MFE deployment. Formal maintainer ratification under the contract ratification gate is required before any independent application may rely on this contract or enable live MFE delivery.
+> **STATUS: `v2.1.0 — OFFICIAL — EFFECTIVE FOR LOCAL DEPENDENT ENGINEERING` (Ratified `15/12/2026` — Maintainer Contract Ratification Decision, Pass with Limitations; Live MFE Deployment Hold Retained).**
+> This section is a **backward-compatible additive specification** layered on top of `v2.0.0 — OFFICIAL — EFFECTIVE`. It does **not** modify any effective clause in `Sections 1–7`, does **not** change `schemaVersion: "2.0.0"` for existing backend-only manifests, and does **not** unlock Live MFE deployment or claim live production readiness. Independent first-party applications may rely on this ratified contract for local dependent engineering; live MFE delivery remains gated separately under an active Live MFE Hold pending target runtime validation, two-version App Independence proof, and maintainer release acceptance.
 
 ### 8.1. Optional Manifest Extensions (Backward-Compatible with `schemaVersion: "2.0.0"`)
 
