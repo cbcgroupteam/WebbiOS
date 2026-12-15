@@ -918,5 +918,182 @@
       }
     },
     "guideDocId": "01KY1EAKG3K6EMGQQYGDJTKG9W"
+  },
+  "lifecycle": {
+    "common": {
+      "unverified": "Chưa xác minh",
+      "checking": "Đang kiểm tra...",
+      "checkUpdates": "Kiểm tra bản mới",
+      "upToDate": "Đang ở phiên bản mới nhất",
+      "updateAvailable": "Có bản cập nhật mới",
+      "currentVersion": "Phiên bản hiện tại",
+      "nextVersion": "Phiên bản khả dụng",
+      "blockingOperationTitle": "Đang có tác vụ hệ thống chặn thực thi",
+      "blockingOperationDesc": "Vui lòng hoàn tất hoặc kiểm tra tác vụ đang hoạt động trước khi bắt đầu cập nhật mới.",
+      "downgradeBlocked": "Không hỗ trợ hạ phiên bản",
+      "incompatibleApps": "Một số ứng dụng chưa tương thích với phiên bản mới.",
+      "signatureUnverified": "Chưa xác minh chữ ký phát hành.",
+      "controlPlaneUnavailable": "Không thể kết nối kho phát hành lúc này. Các ứng dụng đang cài đặt vẫn hoạt động bình thường.",
+      "planBindingMismatch": "Kế hoạch tạo ra không khớp thông tin đã xem xét. Vui lòng kiểm tra và phê duyệt thủ công trong nhật ký."
+    },
+    "updates": {
+      "title": "Cập nhật hệ thống",
+      "subtitle": "Kiểm tra phiên bản hiện tại và cập nhật WebbiOS Core an toàn chỉ với một thao tác.",
+      "cardTitle": "WebbiOS Core",
+      "aligned": "Đồng bộ",
+      "mismatch": "Lệch phiên bản",
+      "unverifiedRuntime": "Chưa xác minh",
+      "updateNow": "Cập nhật lên v{{version}}",
+      "updatingNow": "Đang cập nhật...",
+      "approvedQueued": "Đã xác nhận cập nhật lên v{{version}}. Hệ thống đang triển khai.",
+      "redispatchSent": "Đã gửi lại yêu cầu triển khai.",
+      "redispatchPending": "Hệ thống triển khai chưa tiếp nhận yêu cầu. Vui lòng thử gửi lại sau.",
+      "journalTitle": "Lịch sử cập nhật hệ thống"
+    },
+    "apps": {
+      "installedTitle": "Ứng dụng đã cài đặt",
+      "installedSubtitle": "Quản lý trạng thái, cập nhật và bảo trì các ứng dụng trên hệ thống của bạn.",
+      "storeTitle": "Kho ứng dụng",
+      "storeSubtitle": "Khám phá, cài đặt và cập nhật các ứng dụng chính thức cho WebbiOS.",
+      "searchPlaceholder": "Tìm kiếm ứng dụng...",
+      "emptyInstalled": "Chưa có ứng dụng nào được cài đặt.",
+      "emptyStore": "Hiện chưa có ứng dụng khả dụng.",
+      "installedBadge": "Đã cài đặt • v{{version}}",
+      "updateAvailableBadge": "Có bản v{{version}}",
+      "dataRetained": "Dữ liệu đang được giữ lại",
+      "journalTitle": "Lịch sử thao tác ứng dụng",
+      "status": {
+        "active": "Đang hoạt động",
+        "disabled": "Đã tạm tắt",
+        "installed_inactive": "Chưa kích hoạt",
+        "uninstalled": "Đã gỡ (giữ dữ liệu)",
+        "recovery_required": "Cần kiểm tra phục hồi"
+      },
+      "actions": {
+        "install": "Cài đặt v{{version}}",
+        "installing": "Đang cài đặt...",
+        "update": "Cập nhật v{{version}}",
+        "updating": "Đang cập nhật...",
+        "reinstall": "Cài đặt lại",
+        "reinstalling": "Đang cài đặt lại...",
+        "disable": "Tạm tắt",
+        "enable": "Bật lại",
+        "uninstall": "Gỡ cài đặt",
+        "revoked": "Đã thu hồi"
+      },
+      "confirm": {
+        "disableTitle": "Tạm tắt ứng dụng {{name}}?",
+        "disableDesc": "Người dùng sẽ tạm thời không thể truy cập ứng dụng này cho đến khi bạn bật lại. Dữ liệu vẫn được bảo toàn.",
+        "disableConfirm": "Tạm tắt ứng dụng",
+        "uninstallTitle": "Gỡ cài đặt ứng dụng {{name}}?",
+        "uninstallDesc": "Đường dẫn, tên miền và menu của ứng dụng sẽ bị thu hồi. Cơ sở dữ liệu và tệp đã lưu vẫn được giữ nguyên để có thể cài lại sau.",
+        "uninstallConfirm": "Gỡ cài đặt",
+        "reinstallTitle": "Cài đặt lại {{name}} (v{{version}})?",
+        "reinstallDesc": "Hệ thống sẽ triển khai lại ứng dụng và kết nối với dữ liệu đã được giữ lại trước đó.",
+        "reinstallConfirm": "Xác nhận cài lại",
+        "cancel": "Hủy"
+      },
+      "notices": {
+        "enabled": "Đã bật lại ứng dụng {{name}}.",
+        "disabled": "Đã tạm tắt ứng dụng {{name}}.",
+        "uninstalled": "Đã gỡ cài đặt ứng dụng {{name}} (dữ liệu được giữ lại).",
+        "operationQueued": "Đã gửi yêu cầu cho {{name}} (v{{version}}). Đang theo dõi tiến trình."
+      }
+    },
+    "actions": {
+      "reloadPage": "Tải lại trang",
+      "refreshStatus": "Làm mới trạng thái",
+      "approvePending": "Phê duyệt kế hoạch",
+      "retryDispatch": "Gửi lại triển khai"
+    },
+    "progress": {
+      "idle": "Sẵn sàng",
+      "creatingPlan": "Đang tạo kế hoạch cập nhật có chữ ký...",
+      "authorizing": "Đang xác thực và gửi lệnh triển khai...",
+      "awaitingApproval": "Đang chờ phê duyệt kế hoạch.",
+      "dispatchPending": "Kế hoạch đã duyệt nhưng chưa được hệ thống triển khai tiếp nhận.",
+      "queued": "Đã tiếp nhận, đang xếp hàng triển khai...",
+      "deploying": "Đang triển khai phiên bản mới...",
+      "verifying": "Đang xác minh trạng thái hoạt động...",
+      "succeeded": "Hoàn tất thành công!",
+      "failed": "Tác vụ không thành công.",
+      "recoveryRequired": "Tác vụ tạm dừng và cần kiểm tra phục hồi.",
+      "compensated": "Tác vụ đã được dừng an toàn.",
+      "stepCounter": "Bước {{current}}/{{total}}",
+      "safeFailureGuidance": "Hệ thống không tự động thử lại hoặc hoàn tác để bảo vệ dữ liệu. Vui lòng xem chi tiết kỹ thuật trước khi thao tác tiếp."
+    },
+    "releaseNotes": {
+      "heading": "Ghi chú phát hành (v{{version}})",
+      "unavailable": "Chưa có ghi chú phát hành cho phiên bản này."
+    },
+    "diagnostics": {
+      "toggle": "Thông tin kỹ thuật & Chẩn đoán",
+      "detailsToggle": "Chi tiết kỹ thuật",
+      "coreApi": "Core API",
+      "adminDashboard": "Admin Dashboard",
+      "coreSchema": "Lược đồ D1 Core",
+      "migrationsApplied": "Đã áp dụng {{count}} migration",
+      "channelPolicy": "Chính sách kênh",
+      "dispatchStatus": "Trạng thái điều phối",
+      "dispatchConfigured": "Đã cấu hình",
+      "dispatchDisabled": "Chưa bật điều phối tự động",
+      "compatibilityHeading": "Tương thích ứng dụng"
+    },
+    "journal": {
+      "empty": "Chưa có lịch sử cập nhật hoặc cài đặt nào.",
+      "count": "{{count}} bản ghi"
+    },
+    "states": {
+      "planned": "Chờ phê duyệt",
+      "approved": "Đã duyệt",
+      "locked_executing": "Đang triển khai",
+      "verifying": "Đang xác minh",
+      "succeeded": "Thành công",
+      "failed": "Thất bại",
+      "compensated": "Đã dừng an toàn",
+      "recovery_required": "Cần phục hồi"
+    },
+    "operationTypes": {
+      "core_update": "Cập nhật Core",
+      "install": "Cài đặt",
+      "update": "Cập nhật",
+      "reinstall": "Cài đặt lại",
+      "disable": "Tạm tắt",
+      "enable": "Bật lại",
+      "uninstall": "Gỡ cài đặt"
+    },
+    "planReview": {
+      "title": "Xác nhận {{action}}: {{name}}",
+      "intro": "Vui lòng kiểm tra thông tin kế hoạch bất biến dưới đây trước khi phê duyệt triển khai:",
+      "actionLabel": "Hành động",
+      "targetLabel": "Phiên bản đích",
+      "hostLabel": "Tên miền đích",
+      "digestLabel": "Mã băm gói (SHA-256)",
+      "planHashLabel": "Mã kế hoạch (planHash)",
+      "operationIdLabel": "Mã tác vụ",
+      "expiresLabel": "Hết hạn lúc",
+      "coreResourceNote": "Phạm vi tài nguyên: cập nhật Core API Worker và Admin Dashboard Pages; không tự chạy HTTP DDL hay xóa dữ liệu hiện có.",
+      "appResourceNote": "Phạm vi tài nguyên: triển khai Worker và kiểm tra readiness/migration theo đúng kế hoạch ký số; dữ liệu D1/R2 hiện có được bảo toàn."
+    },
+    "material": {
+      "verifiedHeading": "Kế hoạch có chữ ký đã xác minh",
+      "incompleteTitle": "Thiếu thông tin tác động kế hoạch đầy đủ — không thể phê duyệt tự động",
+      "coreApiDigestLabel": "Core API",
+      "coreDashboardDigestLabel": "Dashboard",
+      "overlayVersionLabel": "Overlay v{{version}}",
+      "targetHostLabel": "Tên miền đích",
+      "compatibilityLabel": "Tương thích",
+      "compatibleOk": "Đạt yêu cầu",
+      "compatibleFail": "Không tương thích",
+      "resourcesLabel": "Tác động tài nguyên ({{count}})",
+      "migrationsZero": "Migration D1: 0 thay đổi lược đồ (đã xác minh)",
+      "migrationsCount": "Migration D1 đã xác minh ({{count}})",
+      "resourceActions": {
+        "create": "Tạo mới",
+        "update": "Cập nhật",
+        "reuse": "Dùng lại",
+        "retain": "Giữ lại"
+      }
+    }
   }
 }

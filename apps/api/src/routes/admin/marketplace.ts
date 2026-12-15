@@ -2,7 +2,12 @@ import { Hono } from 'hono';
 import { Env } from '../../bindings';
 import { authMiddleware } from '../../middlewares/auth';
 import { checkPermission } from '../../middlewares/rbac';
-import { fetchBoundedControlPlaneJson, resolveNormalizedHttpsBaseUrl } from '../../foundation/registry-repo';
+import {
+  buildVerifiedAppMaterialPreview,
+  fetchBoundedControlPlaneJson,
+  parseTrustedJwksJson,
+  resolveNormalizedHttpsBaseUrl,
+} from '../../foundation/registry-repo';
 
 const NO_STORE_HEADERS = {
   'Cache-Control': 'private, no-store',
@@ -94,11 +99,99 @@ app.get('/apps', async (c) => {
     );
   }
 
-  const items = Array.isArray(res.data.items)
+  const rawItems = Array.isArray(res.data.items)
     ? res.data.items
     : Array.isArray(res.data.data)
       ? res.data.data
       : [];
+
+  const publisherKeys = parseTrustedJwksJson(c.env.RELEASE_PUBLISHER_JWKS_JSON);
+  const installedRows = await c.env.DB.prepare(`SELECT slug, status FROM wb_local_installations`).all().catch(() => ({ results: [] }));
+  const installedStatusBySlug = new Map<string, string>();
+  for (const r of (installedRows.results ?? []) as Array<{ slug?: string; status?: string }>) {
+    if (typeof r?.slug === 'string' && typeof r?.status === 'string') {
+      installedStatusBySlug.set(r.slug, r.status);
+    }
+  }
+
+  // Return strictly sanitized catalog display fields (strip raw descriptorJwt, manifestJson, URLs, credentials)
+  const items: Array<Record<string, unknown>> = [];
+  for (const entry of rawItems) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const rec = entry as Record<string, unknown>;
+    const slug = typeof rec.slug === 'string' ? rec.slug.trim() : '';
+    if (!slug) continue;
+    const version = typeof rec.version === 'string' ? rec.version.trim() : undefined;
+    const latestVersion = typeof rec.latestVersion === 'string' ? rec.latestVersion.trim() : undefined;
+    const nested = Array.isArray(rec.availableReleases)
+      ? rec.availableReleases
+      : Array.isArray(rec.releases)
+        ? rec.releases
+        : [];
+    const versionSet = new Set<string>();
+    let hasSignedNested = false;
+    const releasePool: Array<Record<string, unknown>> = [];
+    for (const rel of nested.slice(0, 25)) {
+      if (!rel || typeof rel !== 'object' || Array.isArray(rel)) continue;
+      const r = rel as Record<string, unknown>;
+      if (r.status === 'revoked') continue;
+      releasePool.push(r);
+      const v = typeof r.version === 'string' ? r.version.trim() : '';
+      if (v) versionSet.add(v);
+      if (typeof r.descriptorJwt === 'string' && r.descriptorJwt.trim() && typeof r.manifestJson === 'string' && r.manifestJson) {
+        hasSignedNested = true;
+      }
+    }
+    releasePool.push(rec);
+    if (latestVersion) versionSet.add(latestVersion);
+    if (version) versionSet.add(version);
+    const hasSignedTop =
+      typeof rec.descriptorJwt === 'string' &&
+      rec.descriptorJwt.trim().length > 0 &&
+      typeof rec.manifestJson === 'string' &&
+      rec.manifestJson.length > 0;
+    const candidateVer = latestVersion || version || '';
+    const existingStatus = installedStatusBySlug.get(slug);
+    const opType: 'install' | 'update' | 'reinstall' = !existingStatus
+      ? 'install'
+      : existingStatus === 'uninstalled'
+        ? 'reinstall'
+        : 'update';
+    const matchedRel = candidateVer
+      ? releasePool.find((r) => {
+          const rv = typeof r.version === 'string' ? r.version.trim() : typeof r.latestVersion === 'string' ? r.latestVersion.trim() : '';
+          return rv === candidateVer && r.status !== 'revoked';
+        })
+      : undefined;
+    const materialPreview =
+      candidateVer && rec.status !== 'revoked'
+        ? await buildVerifiedAppMaterialPreview({
+            db: c.env.DB,
+            env: c.env,
+            publisherKeys,
+            slug,
+            targetVersion: candidateVer,
+            operationType: opType,
+            descriptorJwt: typeof matchedRel?.descriptorJwt === 'string' ? matchedRel.descriptorJwt.trim() : '',
+            manifestJson: typeof matchedRel?.manifestJson === 'string' ? matchedRel.manifestJson : null,
+          })
+        : null;
+
+    items.push({
+      slug,
+      ...(typeof rec.name === 'string' ? { name: rec.name } : {}),
+      ...(version ? { version } : {}),
+      ...(latestVersion ? { latestVersion } : {}),
+      ...(typeof rec.publisher === 'string' ? { publisher: rec.publisher } : {}),
+      ...(typeof rec.description === 'string' ? { description: rec.description } : {}),
+      ...(typeof rec.status === 'string' ? { status: rec.status } : {}),
+      ...(typeof rec.releaseId === 'string' ? { releaseId: rec.releaseId } : {}),
+      ...(typeof rec.bundleSha256 === 'string' ? { bundleSha256: rec.bundleSha256 } : {}),
+      availableVersions: Array.from(versionSet),
+      planReady: rec.status !== 'revoked' && (hasSignedTop || hasSignedNested),
+      ...(materialPreview ? { materialPreview } : {}),
+    });
+  }
 
   return c.json(
     {

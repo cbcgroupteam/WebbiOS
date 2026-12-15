@@ -1,8 +1,13 @@
 import { useState, useEffect, useCallback } from 'react';
 import { clearLegacyUpdateCaches } from '../utils/security';
+import {
+  resolveAuthorizedDiscoveryChannel,
+  type AuthorizedDiscoveryChannel,
+  type SanitizedMaterialSummary,
+} from '../utils/lifecycle-policy';
 import { webbios } from '../api';
 
-export type DiscoveryChannel = 'dev' | 'preview';
+export type DiscoveryChannel = AuthorizedDiscoveryChannel;
 
 export interface CoreRuntimeStatusData {
   releaseSlug: string;
@@ -30,6 +35,18 @@ export interface CoreRuntimeStatusData {
   activeBlockingOperation: { opId: string; state: string } | null;
 }
 
+export interface CoreAvailableReleaseItem {
+  version: string;
+  releaseId: string | null;
+  bundleSha256: string | null;
+  hasUpdate: boolean;
+  isDowngrade: boolean;
+  signatureVerified: boolean;
+  hasSignedComponentDigests: boolean;
+  planEligible: boolean;
+  materialPreview?: SanitizedMaterialSummary | null;
+}
+
 export interface CoreUpdateCheckData {
   channel: DiscoveryChannel;
   releaseSlug: string;
@@ -40,6 +57,8 @@ export interface CoreUpdateCheckData {
   hasUpdate: boolean;
   isDowngrade: boolean;
   signatureVerified: boolean;
+  hasSignedComponentDigests?: boolean;
+  planEligible?: boolean;
   allAppsCompatible: boolean;
   appCompatibility: Array<{
     slug: string;
@@ -47,6 +66,8 @@ export interface CoreUpdateCheckData {
     requiredCoreRange: string | null;
     compatible: boolean;
   }>;
+  materialPreview?: SanitizedMaterialSummary | null;
+  availableReleases?: CoreAvailableReleaseItem[];
 }
 
 /**
@@ -54,14 +75,18 @@ export interface CoreUpdateCheckData {
  * Never polls external legacy Platform endpoints from the browser and never invents
  * hardcoded fallback versions when runtime metadata is unavailable.
  */
-export function useUpdateChecker(autoCheck = false, initialChannel: DiscoveryChannel = 'preview') {
-  const [channel, setChannel] = useState<DiscoveryChannel>(initialChannel);
+export function useUpdateChecker(autoCheck = false, initialChannel?: DiscoveryChannel) {
+  const resolvedDefault = resolveAuthorizedDiscoveryChannel(initialChannel);
+  const [channel, setChannel] = useState<DiscoveryChannel>(
+    resolvedDefault.ok ? resolvedDefault.channel : 'preview'
+  );
   const [status, setStatus] = useState<CoreRuntimeStatusData | null>(null);
   const [checkResult, setCheckResult] = useState<CoreUpdateCheckData | null>(null);
   const [errorCode, setErrorCode] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [loadingStatus, setLoadingStatus] = useState(false);
   const [loadingCheck, setLoadingCheck] = useState(false);
+  const [creatingPlan, setCreatingPlan] = useState(false);
 
   const loadStatus = useCallback(async () => {
     clearLegacyUpdateCaches(typeof window !== 'undefined' ? window.localStorage : null);
@@ -125,6 +150,53 @@ export function useUpdateChecker(autoCheck = false, initialChannel: DiscoveryCha
     [channel]
   );
 
+  const createPlanFromCatalog = useCallback(
+    async (targetVersion: string, targetChannel: DiscoveryChannel = channel) => {
+      setCreatingPlan(true);
+      setErrorCode(null);
+      setMessage(null);
+      try {
+        const res = (await webbios.client.post('/updates/plans/from-catalog', {
+          channel: targetChannel,
+          targetVersion,
+        })) as {
+          success?: boolean;
+          data?: {
+            opId: string;
+            planHash: string;
+            targetSlug?: string | null;
+            targetVersion?: string | null;
+            targetDigest?: string | null;
+            targetOriginHost?: string | null;
+            expiresAt?: string | null;
+            operationType?: string | null;
+            materialSummary?: SanitizedMaterialSummary | null;
+            state: string;
+          };
+          note?: string;
+          error?: string;
+          error_code?: string;
+        };
+        if (res?.success && res.data) {
+          return { ok: true as const, data: res.data, note: res.note };
+        }
+        const code = res?.error_code || 'PLAN_CREATE_FAILED';
+        const msg = res?.error || 'Failed to create signed Core update plan.';
+        setErrorCode(code);
+        setMessage(msg);
+        return { ok: false as const, code, message: msg };
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'Failed to create signed Core update plan.';
+        setErrorCode('PLAN_CREATE_FAILED');
+        setMessage(msg);
+        return { ok: false as const, code: 'PLAN_CREATE_FAILED', message: msg };
+      } finally {
+        setCreatingPlan(false);
+      }
+    },
+    [channel]
+  );
+
   useEffect(() => {
     if (autoCheck) {
       void loadStatus();
@@ -144,7 +216,9 @@ export function useUpdateChecker(autoCheck = false, initialChannel: DiscoveryCha
     deferredMessage: message,
     loadingStatus,
     loadingCheck,
+    creatingPlan,
     loadStatus,
     checkUpdate,
+    createPlanFromCatalog,
   };
 }

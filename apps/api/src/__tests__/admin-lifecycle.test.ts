@@ -10,8 +10,11 @@ import authApp from '../routes/admin/auth';
 import appsApp from '../routes/admin/apps';
 import updatesApp from '../routes/admin/updates';
 import executorApp from '../routes/executor';
+import marketplaceApp from '../routes/admin/marketplace';
 import settingsApp from '../routes/admin/settings';
+import menusApp from '../routes/admin/menus';
 import publicApp from '../routes/public';
+import { CORE_SYSTEM_MENUS, ensureCoreSystemMenus } from '../foundation/system-menus';
 import { hashPassword, sha256Hex } from '../utils/crypto';
 import { generateEs256KeyPair, signEs256CompactJwt } from '../foundation/delegation-jwt';
 import { satisfiesSemVerRange, signReleaseDescriptor } from '../foundation/manifest-validator';
@@ -20,6 +23,8 @@ import {
   CORE_API_ARTIFACT_KEY,
   CORE_DASHBOARD_ARTIFACT_KEY,
   EXECUTOR_ASSERTION_TYP,
+  MANIFEST_SIGNER_ASSERTION_TYP,
+  MANIFEST_SIGNER_REQUIRED_ROLE,
   approveOperationPlan,
   canonicalJsonSerialize,
   claimOperationPlan,
@@ -150,8 +155,13 @@ function createSqliteD1(): { db: D1Database; raw: DatabaseSync; executedSql: str
       path text,
       app_slug text,
       sort_order integer DEFAULT 0,
+      position integer NOT NULL DEFAULT 0,
       is_visible integer DEFAULT 1,
-      permission_slug text
+      is_system integer NOT NULL DEFAULT 0,
+      is_category integer NOT NULL DEFAULT 0,
+      translations text DEFAULT '{}',
+      permission_slug text,
+      created_at text NOT NULL DEFAULT (datetime('now'))
     );
     CREATE TABLE wb_audit_logs (
       id text PRIMARY KEY NOT NULL,
@@ -5348,4 +5358,1215 @@ test('App resource ownership isolation: rejects stateless D1 refs, undeclared/du
     (fx3.raw.prepare(`SELECT status, physical_ref FROM wb_local_resources WHERE slug = 'alpha-app' AND logical_name = 'primary_db'`).get() as any)?.status,
     'active'
   );
+});
+
+test('R14 combined local suite (#7582490998 signer role isolation, B2 approved-plan reader, from-catalog, policy binding, CSRF Origin, redispatch, marketplace sanitization, legacy 503)', async () => {
+  const fx = await setupFixture();
+  const execKp = { ...(await generateEs256KeyPair()), kid: 'exec-iso-kid-1' };
+  const signerKp = { ...(await generateEs256KeyPair()), kid: 'signer-iso-kid-1' };
+  const feedBase = 'https://feed.example.org';
+  const feedReadToken = 'wb_feed_read_test_token_1234567890';
+  const dispatchToken = 'wb_dispatch_test_token_1234567890';
+  const signerIssuer = 'https://signer.example.org';
+  const signerPrincipal = 'tdt-manifest-signer';
+  const crmHost = 'crm.example.org';
+  const crmD1 = 'd1-crm-retained-01';
+
+  const crmManifestV1 = JSON.stringify(
+    makeAppManifestV2({
+      slug: 'crm',
+      name: 'CRM Foundation',
+      version: '1.0.0-rc.1',
+      coreRange: '>=1.0.0-rc.1 <2.0.0-0',
+      resources: { d1: { logicalName: 'primary_db', required: true }, r2: [], kv: [], queues: [] },
+    })
+  );
+  const crmManifestV2 = JSON.stringify(
+    makeAppManifestV2({
+      slug: 'crm',
+      name: 'CRM Foundation',
+      version: '1.0.0-rc.2',
+      coreRange: '>=1.0.0-rc.1 <2.0.0-0',
+      resources: { d1: { logicalName: 'primary_db', required: true }, r2: [], kv: [], queues: [] },
+    })
+  );
+  const coreDescRc2 = await fx.signDesc({
+    artifactType: 'core',
+    slug: 'webbios-core',
+    version: '1.0.0-rc.2',
+    bundleSha256: DIGEST_CORE_V2,
+    apiDigest: DIGEST_API_V2,
+    dashboardDigest: DIGEST_DASH_V2,
+  });
+  const crmDescV1 = await fx.signDesc({
+    artifactType: 'app',
+    slug: 'crm',
+    version: '1.0.0-rc.1',
+    bundleSha256: DIGEST_CRM_V1,
+    manifestSource: crmManifestV1,
+  });
+  const crmDescV2 = await fx.signDesc({
+    artifactType: 'app',
+    slug: 'crm',
+    version: '1.0.0-rc.2',
+    bundleSha256: DIGEST_CRM_V11,
+    manifestSource: crmManifestV2,
+  });
+
+  // 1. Legacy SemVer compat range blocks 2.0.0-rc.1 and accepts 1.0.0-rc.1 / 1.0.0-rc.2
+  assert.equal(satisfiesSemVerRange('1.0.0-rc.1', '>=1.0.0-rc.1 <2.0.0-0'), true);
+  assert.equal(satisfiesSemVerRange('1.0.0-rc.2', '>=1.0.0-rc.1 <2.0.0-0'), true);
+  assert.equal(satisfiesSemVerRange('2.0.0-rc.1', '>=1.0.0-rc.1 <2.0.0-0'), false);
+
+  const env: Env = {
+    ...fx.env,
+    CORE_RELEASE_VERSION: '1.0.0-rc.1',
+    CORE_API_VERSION: '1.0.0-rc.1',
+    CORE_DASHBOARD_VERSION: '1.0.0-rc.1',
+    PLATFORM_CONTROL_PLANE_URL: feedBase,
+    PLATFORM_RELEASE_READ_TOKEN: feedReadToken,
+    EXECUTOR_DISPATCH_ENABLED: 'true',
+    EXECUTOR_DISPATCH_URL: 'https://exec.example.org/v1/dispatch/approved',
+    EXECUTOR_DISPATCH_TOKEN: dispatchToken,
+    EXECUTOR_AUTH_JWKS_JSON: JSON.stringify({ keys: [{ ...execKp.publicJwk, kid: execKp.kid }] }),
+    MANIFEST_SIGNER_AUTH_JWKS_JSON: JSON.stringify({ keys: [{ ...signerKp.publicJwk, kid: signerKp.kid }] }),
+    MANIFEST_SIGNER_ISSUER: signerIssuer,
+    MANIFEST_SIGNER_PRINCIPAL: signerPrincipal,
+    APP_PROVISIONING_POLICY_JSON: JSON.stringify({
+      schemaVersion: '1.0.0',
+      apps: {
+        crm: {
+          targetOriginHost: crmHost,
+          resourceRefs: [{ logicalName: 'primary_db', resourceType: 'd1', physicalRef: crmD1 }],
+        },
+      },
+    }),
+  };
+
+  // 2. Legacy unsafe endpoints fail closed 503 with zero CRM tables written in Core D1
+  const beforeTables = (fx.raw.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name`).all() as Array<{ name: string }>).map((r) => r.name);
+  const legInstall = await appsApp.fetch(
+    new Request('https://api.example.org/install', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${fx.ownerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ slug: 'crm' }),
+    }),
+    env
+  );
+  assert.equal(legInstall.status, 503);
+  assert.equal(((await legInstall.json()) as any).error_code, 'LEGACY_APP_INSTALL_DISABLED');
+  const legUpdate = await appsApp.fetch(
+    new Request('https://api.example.org/update', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${fx.ownerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ slug: 'crm' }),
+    }),
+    env
+  );
+  assert.equal(legUpdate.status, 503);
+  assert.equal(((await legUpdate.json()) as any).error_code, 'LEGACY_APP_UPDATE_DISABLED');
+  const legCoreInstall = await updatesApp.fetch(
+    new Request('https://api.example.org/install', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${fx.ownerJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ shopId: INSTANCE_ID, targetId: 'webbios-core', type: 'core', version: '1.0.0-rc.2' }),
+    }),
+    env
+  );
+  assert.equal(legCoreInstall.status, 503);
+  assert.equal(((await legCoreInstall.json()) as any).error_code, 'CORE_UPDATE_DISPATCH_DEFERRED');
+  const afterTables = (fx.raw.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name`).all() as Array<{ name: string }>).map((r) => r.name);
+  assert.deepEqual(afterTables, beforeTables);
+
+  // Stub global fetch for authenticated release-feed and dispatch webhook
+  let dispatchCalls = 0;
+  let dispatchShouldAccept = false;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const u = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+    if (u.origin === feedBase) {
+      assert.equal(new Headers(init?.headers).get('authorization'), `Bearer ${feedReadToken}`);
+      if (u.pathname === '/api/v1/control-plane/channels/core/webbios-core/preview') {
+        return Response.json({
+          success: true,
+          data: {
+            version: '1.0.0-rc.2',
+            releaseId: 'rel_core_1.0.0-rc.2',
+            bundleSha256: DIGEST_CORE_V2,
+            descriptorJwt: coreDescRc2,
+            availableReleases: [
+              { version: '1.0.0-rc.2', releaseId: 'rel_core_1.0.0-rc.2', bundleSha256: DIGEST_CORE_V2, descriptorJwt: coreDescRc2 },
+            ],
+          },
+        });
+      }
+      if (u.pathname === '/api/v1/control-plane/catalog') {
+        return Response.json({
+          success: true,
+          items: [
+            {
+              slug: 'crm',
+              name: 'CRM Foundation',
+              publisher: 'first-party',
+              description: 'CRM app',
+              version: '1.0.0-rc.2',
+              latestVersion: '1.0.0-rc.2',
+              status: 'published',
+              descriptorJwt: crmDescV2,
+              manifestJson: crmManifestV2,
+              internalSecretField: 'must-be-stripped',
+              availableReleases: [
+                { version: '1.0.0-rc.2', releaseId: 'rel_crm_2', bundleSha256: DIGEST_CRM_V11, status: 'published', descriptorJwt: crmDescV2, manifestJson: crmManifestV2 },
+                { version: '1.0.0-rc.1', releaseId: 'rel_crm_1', bundleSha256: DIGEST_CRM_V1, status: 'published', descriptorJwt: crmDescV1, manifestJson: crmManifestV1 },
+              ],
+            },
+          ],
+        });
+      }
+    }
+    if (u.origin === 'https://exec.example.org' && u.pathname === '/v1/dispatch/approved') {
+      dispatchCalls += 1;
+      assert.equal(new Headers(init?.headers).get('authorization'), `Bearer ${dispatchToken}`);
+      return dispatchShouldAccept
+        ? new Response(JSON.stringify({ success: true }), { status: 202, headers: { 'x-dispatch-id': `run_test_${dispatchCalls}` } })
+        : new Response(JSON.stringify({ success: false }), { status: 503 });
+    }
+    throw new Error(`Unexpected outbound fetch: ${u.toString()}`);
+  }) as typeof fetch;
+
+  try {
+    // 3. Marketplace projection strips raw descriptorJwt, manifestJson & unknown upstream fields
+    const mktRes = await marketplaceApp.fetch(
+      new Request('https://api.example.org/apps?channel=preview', { headers: { Authorization: `Bearer ${fx.ownerJwt}` } }),
+      env
+    );
+    assert.equal(mktRes.status, 200);
+    const mktBody = (await mktRes.json()) as { data: Array<Record<string, unknown>> };
+    assert.equal(mktBody.data.length, 1);
+    assert.equal(mktBody.data[0].slug, 'crm');
+    assert.equal(mktBody.data[0].planReady, true);
+    assert.equal('descriptorJwt' in mktBody.data[0], false);
+    assert.equal('manifestJson' in mktBody.data[0], false);
+    assert.equal('internalSecretField' in mktBody.data[0], false);
+    assert.deepEqual(mktBody.data[0].availableVersions, ['1.0.0-rc.2', '1.0.0-rc.1']);
+
+    // 4. Cross-origin Origin header rejected 403 CSRF_ORIGIN_MISMATCH
+    const csrfRes = await updatesApp.fetch(
+      new Request('https://api.example.org/plans/from-catalog', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${fx.ownerJwt}`, Origin: 'https://evil.example.org', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ channel: 'preview', targetVersion: '1.0.0-rc.2' }),
+      }),
+      env
+    );
+    assert.equal(csrfRes.status, 403);
+    assert.equal(((await csrfRes.json()) as any).error_code, 'CSRF_ORIGIN_MISMATCH');
+
+    const nullOriginRes = await appsApp.fetch(
+      new Request('https://api.example.org/plans/from-catalog', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${fx.ownerJwt}`, Origin: 'null', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ operationType: 'install', slug: 'crm', channel: 'preview', targetVersion: '1.0.0-rc.1' }),
+      }),
+      env
+    );
+    assert.equal(nullOriginRes.status, 403);
+
+    // 5. Core check exposes ES256-verified availableReleases without descriptorJwt; Core from-catalog creates & approves plan
+    const checkRes = await updatesApp.fetch(
+      new Request('https://api.example.org/check?channel=preview', { headers: { Authorization: `Bearer ${fx.ownerJwt}` } }),
+      env
+    );
+    assert.equal(checkRes.status, 200);
+    const checkJson = (await checkRes.json()) as any;
+    assert.equal(checkJson.data.planEligible, true);
+    assert.equal(checkJson.data.availableReleases.length, 1);
+    assert.equal('descriptorJwt' in checkJson.data.availableReleases[0], false);
+
+    const corePlanRes = await updatesApp.fetch(
+      new Request('https://api.example.org/plans/from-catalog', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${fx.ownerJwt}`, Origin: 'https://admin.example.org', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ channel: 'preview', targetVersion: '1.0.0-rc.2' }),
+      }),
+      env
+    );
+    assert.equal(corePlanRes.status, 201);
+    const corePlan = (await corePlanRes.json()) as any;
+    const opId: string = corePlan.data.opId;
+    const planHash: string = corePlan.data.planHash;
+
+    // 6. Signer isolation (#7582490998) & Blocker B2 pre-claim approved-plan reader
+    const signSignerJwt = async (pathname: string, overrides: Record<string, unknown> = {}, key = signerKp, hdrOverrides: Record<string, unknown> = {}) => {
+      const now = Math.floor(Date.now() / 1000);
+      return signEs256CompactJwt(
+        { alg: 'ES256', typ: MANIFEST_SIGNER_ASSERTION_TYP, kid: key.kid, ...hdrOverrides },
+        {
+          iss: signerIssuer,
+          aud: INSTANCE_ID,
+          sub: signerPrincipal,
+          role: MANIFEST_SIGNER_REQUIRED_ROLE,
+          jti: `sj_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`,
+          htm: 'GET',
+          htu: pathname,
+          iat: now,
+          exp: now + 45,
+          ...overrides,
+        },
+        key.privateKey
+      );
+    };
+    const signExecJwt = async (method: string, pathname: string, key = execKp) => {
+      const now = Math.floor(Date.now() / 1000);
+      return signEs256CompactJwt(
+        { alg: 'ES256', typ: EXECUTOR_ASSERTION_TYP, kid: key.kid },
+        {
+          iss: EXECUTOR_ISSUER,
+          aud: INSTANCE_ID,
+          sub: 'exec-worker',
+          jti: `ej_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`,
+          htm: method,
+          htu: pathname,
+          iat: now,
+          exp: now + 45,
+        },
+        key.privateKey
+      );
+    };
+
+    const approvedPath = `/operations/${opId}/approved-plan`;
+    // Planned (not yet approved) -> 409 OPERATION_NOT_APPROVED
+    const preAppRes = await executorApp.fetch(
+      new Request(`https://api.example.org${approvedPath}?planHash=${planHash}`, {
+        headers: { 'X-WebbiOS-Signer-Assertion': await signSignerJwt(approvedPath) },
+      }),
+      env
+    );
+    assert.equal(preAppRes.status, 409);
+    assert.equal(((await preAppRes.json()) as any).error_code, 'OPERATION_NOT_APPROVED');
+
+    // Approve plan
+    const approveCoreRes = await updatesApp.fetch(
+      new Request(`https://api.example.org/plans/${opId}/approve`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${fx.ownerJwt}`, Origin: 'https://admin.example.org', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ expectedPlanHash: planHash }),
+      }),
+      env
+    );
+    assert.equal(approveCoreRes.status, 200);
+
+    // Valid signer JWT succeeds once and leaves state = 'approved' (no implicit claim)
+    const singleUseJwt = await signSignerJwt(approvedPath);
+    const okRead = await executorApp.fetch(
+      new Request(`https://api.example.org${approvedPath}?planHash=${planHash}`, {
+        headers: { 'X-WebbiOS-Signer-Assertion': singleUseJwt },
+      }),
+      env
+    );
+    assert.equal(okRead.status, 200);
+    const okReadJson = (await okRead.json()) as any;
+    assert.equal(okReadJson.data.state, 'approved');
+    assert.equal(okReadJson.data.targetVersion, '1.0.0-rc.2');
+    assert.equal(okReadJson.data.expectedOverlayConfigVersion, 2);
+
+    // Replay same jti -> 401 SIGNER_ASSERTION_REPLAYED
+    const replayRead = await executorApp.fetch(
+      new Request(`https://api.example.org${approvedPath}?planHash=${planHash}`, {
+        headers: { 'X-WebbiOS-Signer-Assertion': singleUseJwt },
+      }),
+      env
+    );
+    assert.equal(replayRead.status, 401);
+    assert.equal(((await replayRead.json()) as any).error_code, 'SIGNER_ASSERTION_REPLAYED');
+
+    // Executor JWT, bearer token, and mixed headers are all rejected 401 on /approved-plan
+    assert.equal(
+      (await executorApp.fetch(
+        new Request(`https://api.example.org${approvedPath}?planHash=${planHash}`, {
+          headers: { 'X-WebbiOS-Executor-Assertion': await signExecJwt('GET', approvedPath) },
+        }),
+        env
+      )).status,
+      401
+    );
+    assert.equal(
+      (await executorApp.fetch(
+        new Request(`https://api.example.org${approvedPath}?planHash=${planHash}`, {
+          headers: { Authorization: `Bearer ${EXECUTOR_TOKEN}` },
+        }),
+        env
+      )).status,
+      401
+    );
+    assert.equal(
+      (await executorApp.fetch(
+        new Request(`https://api.example.org${approvedPath}?planHash=${planHash}`, {
+          headers: {
+            'X-WebbiOS-Signer-Assertion': await signSignerJwt(approvedPath),
+            Authorization: `Bearer ${EXECUTOR_TOKEN}`,
+          },
+        }),
+        env
+      )).status,
+      401
+    );
+
+    // Wrong role / iss / sub / aud / htu rejected 401
+    for (const bad of [
+      { role: 'executor' },
+      { iss: EXECUTOR_ISSUER },
+      { sub: 'wrong-principal' },
+      { aud: 'wrong-instance' },
+      { htu: '/operations/other/approved-plan' },
+    ]) {
+      const r = await executorApp.fetch(
+        new Request(`https://api.example.org${approvedPath}?planHash=${planHash}`, {
+          headers: { 'X-WebbiOS-Signer-Assertion': await signSignerJwt(approvedPath, bad) },
+        }),
+        env
+      );
+      assert.equal(r.status, 401);
+    }
+
+    // Key overlap (same kid OR same (x,y) coordinates under renamed kid) fails closed 503 on BOTH endpoints
+    const overlapCoordEnv: Env = {
+      ...env,
+      MANIFEST_SIGNER_AUTH_JWKS_JSON: JSON.stringify({ keys: [{ ...execKp.publicJwk, kid: 'renamed-kid-99' }] }),
+    };
+    const overlapSignerRes = await executorApp.fetch(
+      new Request(`https://api.example.org${approvedPath}?planHash=${planHash}`, {
+        headers: { 'X-WebbiOS-Signer-Assertion': await signSignerJwt(approvedPath) },
+      }),
+      overlapCoordEnv
+    );
+    assert.equal(overlapSignerRes.status, 503);
+    assert.equal(((await overlapSignerRes.json()) as any).error_code, 'SIGNER_EXECUTOR_KEY_OVERLAP');
+
+    const overlapExecRes = await executorApp.fetch(
+      new Request('https://api.example.org/operations', {
+        headers: { 'X-WebbiOS-Executor-Assertion': await signExecJwt('GET', '/operations') },
+      }),
+      overlapCoordEnv
+    );
+    assert.equal(overlapExecRes.status, 503);
+    assert.equal(((await overlapExecRes.json()) as any).error_code, 'SIGNER_EXECUTOR_KEY_OVERLAP');
+
+    // Signer key rejected 401 on EVERY existing executor endpoint (even if masquerading as wb-executor-auth+jwt)
+    const executorRoutes: Array<{ method: 'GET' | 'POST'; path: string; body?: Record<string, unknown> }> = [
+      { method: 'GET', path: '/operations' },
+      { method: 'GET', path: `/operations/${opId}?claimId=cl_1&planHash=${planHash}` },
+      { method: 'GET', path: `/operations/${opId}/candidate-observation?claimId=cl_1&planHash=${planHash}` },
+      { method: 'POST', path: `/operations/${opId}/claim`, body: { expectedPlanHash: planHash, claimId: 'cl_1', claimNonce: 'cn_1' } },
+      { method: 'POST', path: `/operations/${opId}/heartbeat`, body: { claimId: 'cl_1', planHash } },
+      { method: 'POST', path: `/operations/${opId}/verifying`, body: { claimId: 'cl_1', planHash } },
+      { method: 'POST', path: `/operations/${opId}/receipt`, body: { receiptJwt: 'a.b.c' } },
+      { method: 'POST', path: '/apps/crm/client-keys', body: { kid: 'k-1', publicJwk: signerKp.publicJwk } },
+    ];
+    for (const rt of executorRoutes) {
+      const pathnameOnly = rt.path.split('?')[0];
+      const forgedExec = await signExecJwt(rt.method, pathnameOnly, signerKp);
+      const r = await executorApp.fetch(
+        new Request(`https://api.example.org${rt.path}`, {
+          method: rt.method,
+          headers: {
+            'X-WebbiOS-Executor-Assertion': forgedExec,
+            'X-WebbiOS-Signer-Assertion': await signSignerJwt(pathnameOnly),
+            ...(rt.body ? { 'Content-Type': 'application/json' } : {}),
+          },
+          body: rt.body ? JSON.stringify(rt.body) : undefined,
+        }),
+        env
+      );
+      assert.equal(r.status, 401, `Signer key must be rejected 401 on ${rt.method} ${rt.path}, got ${r.status}`);
+    }
+
+    // 7. App from-catalog rejects missing policy (503), unlisted slug (403), caller host/resource injection (400)
+    const noPol = await appsApp.fetch(
+      new Request('https://api.example.org/plans/from-catalog', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${fx.ownerJwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ operationType: 'install', slug: 'crm', channel: 'preview', targetVersion: '1.0.0-rc.1' }),
+      }),
+      { ...env, APP_PROVISIONING_POLICY_JSON: undefined }
+    );
+    assert.equal(noPol.status, 503);
+
+    const unlisted = await appsApp.fetch(
+      new Request('https://api.example.org/plans/from-catalog', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${fx.ownerJwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ operationType: 'install', slug: 'repair-service', channel: 'preview', targetVersion: '1.0.0-rc.1' }),
+      }),
+      env
+    );
+    assert.equal(unlisted.status, 403);
+
+    const injectedField = await appsApp.fetch(
+      new Request('https://api.example.org/plans/from-catalog', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${fx.ownerJwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ operationType: 'install', slug: 'crm', channel: 'preview', targetVersion: '1.0.0-rc.1', targetOriginHost: 'evil.example.org' }),
+      }),
+      env
+    );
+    assert.equal(injectedField.status, 400);
+
+    // 8. App from-catalog install plan succeeds with policy-bound host + D1, approve records dispatch failure, redispatch succeeds
+    const appPlanRes = await appsApp.fetch(
+      new Request('https://api.example.org/plans/from-catalog', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${fx.ownerJwt}`, Origin: 'https://admin.example.org', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ operationType: 'install', slug: 'crm', channel: 'preview', targetVersion: '1.0.0-rc.1' }),
+      }),
+      env
+    );
+    assert.equal(appPlanRes.status, 201);
+    const appPlan = (await appPlanRes.json()) as any;
+    assert.equal(appPlan.data.targetOriginHost, crmHost);
+
+    dispatchShouldAccept = false;
+    const appApproveRes = await appsApp.fetch(
+      new Request(`https://api.example.org/plans/${appPlan.data.opId}/approve`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${fx.ownerJwt}`, Origin: 'https://admin.example.org', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ expectedPlanHash: appPlan.data.planHash }),
+      }),
+      env
+    );
+    assert.equal(appApproveRes.status, 200);
+    assert.equal(((await appApproveRes.json()) as any).dispatch.accepted, false);
+
+    dispatchShouldAccept = true;
+    const redispRes = await appsApp.fetch(
+      new Request(`https://api.example.org/plans/${appPlan.data.opId}/redispatch`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${fx.ownerJwt}`, Origin: 'https://admin.example.org' },
+      }),
+      env
+    );
+    assert.equal(redispRes.status, 200);
+    const redispJson = (await redispRes.json()) as any;
+    assert.equal(redispJson.dispatch.accepted, true);
+    assert.ok(redispJson.dispatch.externalRef);
+
+    // 9. Commit CRM v1.0.0-rc.1, disable, enable, verify check-updates shows 1.0.0-rc.2, uninstall (retain), check-updates?includeUninstalled=true shows reinstall candidate
+    const claimCrm = await claimOperationPlan(fx.db, {
+      opId: appPlan.data.opId,
+      expectedInstanceId: INSTANCE_ID,
+      expectedPlanHash: appPlan.data.planHash,
+      claimId: 'cl_crm_r14_1',
+      claimedBy: 'exec-worker',
+      claimNonce: 'cn_crm_r14_1',
+      customDomainReady: true,
+      coreEnv: env,
+      resolvePublisherKey: async (kid) => (kid === fx.publisherKp.kid ? fx.publisherKp.publicJwk : null),
+    });
+    assert.equal(claimCrm.ok, true);
+    const adpCrm = await signOperatorAdapterPlan(
+      {
+        schemaVersion: '1.0.0',
+        planId: 'ap_crm_r14_1',
+        slug: 'crm',
+        instanceId: INSTANCE_ID,
+        originHost: crmHost,
+        workerScriptId: 'wb-tdt-app-crm',
+        releaseDigest: DIGEST_CRM_V1,
+        installationEpoch: 1,
+        workersDevDisabled: true,
+        previewUrlsDisabled: true,
+        approvedBy: 'u_owner',
+        approvedAt: Math.floor(Date.now() / 1000),
+      },
+      fx.adapterKp.kid,
+      fx.adapterKp.privateKey
+    );
+    const rcptCrm = await signOperationReceipt(
+      {
+        schemaVersion: '1.0.0',
+        iss: EXECUTOR_ISSUER,
+        aud: INSTANCE_ID,
+        opId: appPlan.data.opId,
+        planHash: appPlan.data.planHash,
+        claimId: 'cl_crm_r14_1',
+        receiptNonce: 'rc_crm_r14_1',
+        outcome: 'succeeded',
+        sideEffectsStarted: true,
+        readinessVerified: true,
+        readinessCheckedAt: new Date().toISOString(),
+        deploymentId: 'dep_crm_r14_1',
+        observedAppVersion: '1.0.0-rc.1',
+        observedAppDigest: DIGEST_CRM_V1,
+        signedAdapterPlanJwt: adpCrm,
+        provisionedResources: [{ logicalName: 'primary_db', resourceType: 'd1', physicalRef: crmD1 }],
+        iat: Math.floor(Date.now() / 1000),
+        exp: Math.floor(Date.now() / 1000) + 300,
+      },
+      fx.adapterKp.kid,
+      fx.adapterKp.privateKey
+    );
+    assert.equal(
+      (await commitOperationReceipt(fx.db, {
+        opId: appPlan.data.opId,
+        expectedIssuer: EXECUTOR_ISSUER,
+        expectedInstanceId: INSTANCE_ID,
+        receiptJwt: rcptCrm,
+        allowedZoneSuffix: '.example.org',
+        resolvePublisherKey: async (kid) => (kid === fx.publisherKp.kid ? fx.publisherKp.publicJwk : null),
+        resolveAdapterKey: async (kid) => (kid === fx.adapterKp.kid ? fx.adapterKp.publicJwk : null),
+      })).ok,
+      true
+    );
+
+    const updChk = await appsApp.fetch(
+      new Request('https://api.example.org/check-updates?channel=preview', { headers: { Authorization: `Bearer ${fx.ownerJwt}` } }),
+      env
+    );
+    assert.equal(updChk.status, 200);
+    const updChkJson = (await updChk.json()) as any;
+    assert.equal(updChkJson.data[0].slug, 'crm');
+    assert.equal(updChkJson.data[0].candidateVersion, '1.0.0-rc.2');
+
+    // Disable -> Enable -> Uninstall (retain D1) -> check-updates?includeUninstalled=true
+    assert.equal(
+      (await appsApp.fetch(
+        new Request('https://api.example.org/crm/disable', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${fx.ownerJwt}`, Origin: 'https://admin.example.org' },
+        }),
+        env
+      )).status,
+      200
+    );
+    assert.equal(
+      (await appsApp.fetch(
+        new Request('https://api.example.org/crm/enable', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${fx.ownerJwt}`, Origin: 'https://admin.example.org' },
+        }),
+        env
+      )).status,
+      200
+    );
+    assert.equal(
+      (await appsApp.fetch(
+        new Request('https://api.example.org/crm', {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${fx.ownerJwt}`, Origin: 'https://admin.example.org' },
+        }),
+        env
+      )).status,
+      200
+    );
+    const retainedRow = fx.raw.prepare(`SELECT status, physical_ref FROM wb_local_resources WHERE slug = 'crm' AND logical_name = 'primary_db'`).get() as any;
+    assert.equal(retainedRow.status, 'retained');
+    assert.equal(retainedRow.physical_ref, crmD1);
+
+    const reinstChk = await appsApp.fetch(
+      new Request('https://api.example.org/check-updates?channel=preview&includeUninstalled=true', {
+        headers: { Authorization: `Bearer ${fx.ownerJwt}` },
+      }),
+      env
+    );
+    assert.equal(reinstChk.status, 200);
+    const reinstChkJson = (await reinstChk.json()) as any;
+    assert.equal(reinstChkJson.reinstallCandidates[0].slug, 'crm');
+    assert.equal(reinstChkJson.reinstallCandidates[0].candidateVersion, '1.0.0-rc.2');
+
+    // Create reinstall plan via from-catalog preserving the same policy-bound retained D1
+    const reinstPlanRes = await appsApp.fetch(
+      new Request('https://api.example.org/plans/from-catalog', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${fx.ownerJwt}`, Origin: 'https://admin.example.org', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ operationType: 'reinstall', slug: 'crm', channel: 'preview', targetVersion: '1.0.0-rc.2' }),
+      }),
+      env
+    );
+    assert.equal(reinstPlanRes.status, 201);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+// ============================================================================
+// WP-TDT-02 (Option M1): Additive Idempotent Core System Menu Bootstrap Tests
+// ============================================================================
+
+test('WP-TDT-02 M1-1: Authorized human Owner GET /menus seeds exact 24 system nodes, is idempotent on repeat/concurrent calls, and preserves unrelated tables', async () => {
+  const fx = await setupFixture();
+  const nowSec = Math.floor(Date.now() / 1000);
+  // Seed an existing installed app & setting to prove zero unrelated mutations
+  fx.raw.prepare(`INSERT OR REPLACE INTO wb_settings (key, value, group_name) VALUES ('site.name', '"Test Site"', 'site')`).run();
+  fx.raw.prepare(`INSERT INTO wb_local_installations (slug, release_id, desired_version, observed_version, desired_digest, observed_digest, status, revocation_epoch, manifest_json, routes_allowlist_json, dependencies_json, asset_integrity_json) VALUES ('crm', 'rel_crm_1.0.0-rc.2', '1.0.0-rc.2', '1.0.0-rc.2', ?, ?, 'active', 4, '{"identity":{"name":"WebbiOS AI CRM"}}', '[]', '[]', '{}')`).run(DIGEST_CRM_V12, DIGEST_CRM_V12);
+
+  assert.equal((fx.raw.prepare(`SELECT COUNT(*) AS cnt FROM wb_menus`).get() as any).cnt, 0);
+
+  // Concurrent Owner GET calls must race-safely yield exact 24 nodes with 0 duplicates
+  const [r1, r2] = await Promise.all([
+    menusApp.fetch(new Request('https://api.example.org/', { headers: { Authorization: `Bearer ${fx.ownerJwt}` } }), fx.env),
+    menusApp.fetch(new Request('https://api.example.org/', { headers: { Authorization: `Bearer ${fx.ownerJwt}` } }), fx.env),
+  ]);
+  assert.equal(r1.status, 200);
+  assert.equal(r2.status, 200);
+  const body1: any = await r1.json();
+  assert.ok(Array.isArray(body1.data) && body1.data.length === 5); // Dashboard + 4 top-level categories
+
+  const dbRows = fx.raw.prepare(`SELECT id, parent_id, label, path, is_system, is_category, permission_slug, translations FROM wb_menus`).all() as any[];
+  assert.equal(dbRows.length, CORE_SYSTEM_MENUS.length);
+  assert.equal(dbRows.length, 24);
+  assert.equal(dbRows.filter((r) => r.is_system === 1).length, 24);
+  assert.equal(dbRows.filter((r) => r.is_category === 1).length, 4);
+
+  // Verify bilingual translations & exact parent graph
+  const updatesRow = dbRows.find((r) => r.id === 'sys_menu_updates');
+  assert.ok(updatesRow);
+  assert.equal(updatesRow.parent_id, 'sys_menu_cat_webbios');
+  assert.equal(updatesRow.path, '/webbios/updates');
+  const updatesTrans = JSON.parse(updatesRow.translations);
+  assert.equal(updatesTrans.vi, 'Cập nhật');
+  assert.equal(updatesTrans.en, 'Updates');
+
+  // Steady-state repeat call performs ZERO INSERT/UPDATE/DELETE writes
+  const sqlBeforeRepeat = fx.executedSql.length;
+  const r3 = await menusApp.fetch(new Request('https://api.example.org/', { headers: { Authorization: `Bearer ${fx.ownerJwt}` } }), fx.env);
+  assert.equal(r3.status, 200);
+  const repeatWrites = fx.executedSql.slice(sqlBeforeRepeat).filter((s) => /^\s*(INSERT|UPDATE|DELETE)/i.test(s));
+  assert.equal(repeatWrites.length, 0);
+
+  // Unrelated tables untouched
+  assert.equal((fx.raw.prepare(`SELECT value FROM wb_settings WHERE key='site.name'`).get() as any).value, '"Test Site"');
+  const crmRow = fx.raw.prepare(`SELECT observed_version, revocation_epoch, status FROM wb_local_installations WHERE slug='crm'`).get() as any;
+  assert.equal(crmRow.observed_version, '1.0.0-rc.2');
+  assert.equal(crmRow.revocation_epoch, 4);
+  assert.equal(crmRow.status, 'active');
+
+  // Staff with single permission sees only permitted / null-permission menus (RBAC preserved)
+  fx.raw.prepare(`INSERT INTO wb_users (id, email, password_hash, first_name, last_name, role_id, status) VALUES ('u_staff_menu', 'staff-menu@example.org', 'h', 'S', 'M', 'r_staff', 'active')`).run();
+  fx.raw.prepare(`INSERT INTO wb_sessions (id, user_id, refresh_token, expires_at) VALUES ('sid_staff_menu', 'u_staff_menu', 'rt_sm', '2099-01-01T00:00:00.000Z')`).run();
+  fx.raw.prepare(`INSERT OR IGNORE INTO wb_permissions (id, name, slug, group_name) VALUES ('p_dash', 'View dash', 'dashboard:view', 'dashboard')`).run();
+  fx.raw.prepare(`INSERT OR IGNORE INTO wb_role_permissions (role_id, permission_id) VALUES ('r_staff', 'p_dash')`).run();
+  const staffJwt = await sign({ sub: 'u_staff_menu', sid: 'sid_staff_menu', role: 'staff', exp: nowSec + 3600 }, JWT_SECRET);
+  const rStaff = await menusApp.fetch(new Request('https://api.example.org/', { headers: { Authorization: `Bearer ${staffJwt}` } }), fx.env);
+  assert.equal(rStaff.status, 200);
+  const staffBody: any = await rStaff.json();
+  const flatPaths: string[] = [];
+  const collect = (nodes: any[]) => { for (const n of nodes) { if (n.path) flatPaths.push(n.path); if (n.children) collect(n.children); } };
+  collect(staffBody.data);
+  assert.ok(flatPaths.includes('/'));
+  assert.ok(!flatPaths.includes('/users'));
+});
+
+test('WP-TDT-02 M1-2: Unauthenticated, non-owner (staff/admin), API key, missing user, or downgraded DB role NEVER triggers writes', async () => {
+  const fx = await setupFixture();
+  const nowSec = Math.floor(Date.now() / 1000);
+  fx.raw.prepare(`INSERT OR IGNORE INTO wb_roles (id, name, slug, is_system) VALUES ('r_admin_m', 'Admin', 'admin', 1)`).run();
+  fx.raw.prepare(`INSERT INTO wb_users (id, email, password_hash, first_name, last_name, role_id, status) VALUES ('u_staff_ro', 'staff-ro@example.org', 'h', 'S', 'R', 'r_staff', 'active')`).run();
+  fx.raw.prepare(`INSERT INTO wb_sessions (id, user_id, refresh_token, expires_at) VALUES ('sid_staff_ro', 'u_staff_ro', 'rt_sro', '2099-01-01T00:00:00.000Z')`).run();
+  fx.raw.prepare(`INSERT INTO wb_users (id, email, password_hash, first_name, last_name, role_id, status) VALUES ('u_admin_ro', 'admin-ro@example.org', 'h', 'A', 'R', 'r_admin_m', 'active')`).run();
+  fx.raw.prepare(`INSERT INTO wb_sessions (id, user_id, refresh_token, expires_at) VALUES ('sid_admin_ro', 'u_admin_ro', 'rt_aro', '2099-01-01T00:00:00.000Z')`).run();
+
+  // 1. Unauthenticated -> 401, 0 rows
+  const rUnauth = await menusApp.fetch(new Request('https://api.example.org/'), fx.env);
+  assert.equal(rUnauth.status, 401);
+
+  // 2. Staff -> 200, 0 writes
+  const staffJwt = await sign({ sub: 'u_staff_ro', sid: 'sid_staff_ro', role: 'staff', exp: nowSec + 3600 }, JWT_SECRET);
+  const rStaff = await menusApp.fetch(new Request('https://api.example.org/', { headers: { Authorization: `Bearer ${staffJwt}` } }), fx.env);
+  assert.equal(rStaff.status, 200);
+
+  // 3. Admin (non-owner) -> 200, 0 writes
+  const adminJwt = await sign({ sub: 'u_admin_ro', sid: 'sid_admin_ro', role: 'admin', exp: nowSec + 3600 }, JWT_SECRET);
+  const rAdmin = await menusApp.fetch(new Request('https://api.example.org/', { headers: { Authorization: `Bearer ${adminJwt}` } }), fx.env);
+  assert.equal(rAdmin.status, 200);
+
+  // 4. Stale JWT claiming role='owner' for a user whose DB role is actually 'staff' -> 0 writes!
+  const spoofedRoleJwt = await sign({ sub: 'u_staff_ro', sid: 'sid_staff_ro', role: 'owner', exp: nowSec + 3600 }, JWT_SECRET);
+  const rDowngraded = await menusApp.fetch(new Request('https://api.example.org/', { headers: { Authorization: `Bearer ${spoofedRoleJwt}` } }), fx.env);
+  assert.equal(rDowngraded.status, 200);
+
+  // 5. API Key -> 0 writes (existing menus.ts fails closed 401 on non-user api_key principal, 0 DB writes)
+  const menuApiKey = 'wb_sk_test_menus_readonly_key_123456';
+  const keyHash = await sha256Hex(menuApiKey);
+  fx.raw.prepare(`INSERT INTO wb_api_keys (id, name, secret_prefix, secret_hash, created_by, scopes, status) VALUES ('ak_menu_1', 'Test Key', 'wb_sk_te', ?, 'u_owner', '["menus:view"]', 'active')`).run(keyHash);
+  const rApiKey = await menusApp.fetch(new Request('https://api.example.org/', { headers: { Authorization: `Bearer ${menuApiKey}` } }), fx.env);
+  assert.equal(rApiKey.status, 401);
+
+  // 6. Missing DB user -> 401, 0 writes
+  const ghostJwt = await sign({ sub: 'u_missing_ghost', sid: 'sid_ghost', role: 'owner', exp: nowSec + 3600 }, JWT_SECRET);
+  const rGhost = await menusApp.fetch(new Request('https://api.example.org/', { headers: { Authorization: `Bearer ${ghostJwt}` } }), fx.env);
+  assert.equal(rGhost.status, 401);
+
+  assert.equal((fx.raw.prepare(`SELECT COUNT(*) AS cnt FROM wb_menus`).get() as any).cnt, 0);
+});
+
+test('WP-TDT-02 M1-3: Complete legacy random-ULID tree preserved with 0 writes; custom menus preserved alongside seed; partial/conflict fails closed; failed batch retries cleanly', async () => {
+  // A. Complete legacy random-ULID tree with customized label/visibility -> 0 writes, 100% preserved
+  const fxLegacy = await setupFixture();
+  const idMap = new Map<string, string>();
+  for (let i = 0; i < CORE_SYSTEM_MENUS.length; i++) {
+    idMap.set(CORE_SYSTEM_MENUS[i].id, `01LEGACYULID00000000000${String(i).padStart(2, '0')}`);
+  }
+  for (const node of CORE_SYSTEM_MENUS) {
+    const legId = idMap.get(node.id)!;
+    const legParent = node.parentId ? idMap.get(node.parentId)! : null;
+    const customLabel = node.id === 'sys_menu_dashboard' ? 'Custom Home Label' : node.labelVi;
+    fxLegacy.raw.prepare(
+      `INSERT INTO wb_menus (id, label, icon, path, parent_id, permission_slug, position, is_visible, is_system, is_category, translations) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?)`
+    ).run(legId, customLabel, node.icon, node.path, legParent, node.permissionSlug, node.position, node.isCategory, JSON.stringify({ vi: customLabel, en: node.labelEn, isCategory: node.isCategory === 1 }));
+  }
+  const sqlBeforeLegacy = fxLegacy.executedSql.length;
+  const legacyRes = await ensureCoreSystemMenus(fxLegacy.db, 'u_owner');
+  assert.equal(legacyRes.action, 'noop_complete');
+  assert.equal(legacyRes.inserted, 0);
+  assert.equal(fxLegacy.executedSql.slice(sqlBeforeLegacy).filter((s) => /^\s*(INSERT|UPDATE|DELETE)/i.test(s)).length, 0);
+  assert.equal((fxLegacy.raw.prepare(`SELECT label FROM wb_menus WHERE path='/'`).get() as any).label, 'Custom Home Label');
+
+  // B. Empty system tree + non-conflicting custom menu -> seeds 24 system nodes + preserves custom menu
+  const fxCustom = await setupFixture();
+  fxCustom.raw.prepare(`INSERT INTO wb_menus (id, label, path, position, is_visible, is_system, is_category) VALUES ('custom_01', 'My Custom Link', '/custom/page', 99, 1, 0, 0)`).run();
+  const customRes = await ensureCoreSystemMenus(fxCustom.db, 'u_owner');
+  assert.equal(customRes.action, 'seeded');
+  assert.equal(customRes.inserted, 24);
+  assert.equal((fxCustom.raw.prepare(`SELECT COUNT(*) AS cnt FROM wb_menus`).get() as any).cnt, 25);
+  assert.equal((fxCustom.raw.prepare(`SELECT label FROM wb_menus WHERE id='custom_01'`).get() as any).label, 'My Custom Link');
+
+  // C. Partial system tree (3 of 24) -> FAIL CLOSED, 0 writes
+  const fxPartial = await setupFixture();
+  for (const node of CORE_SYSTEM_MENUS.slice(0, 3)) {
+    fxPartial.raw.prepare(`INSERT INTO wb_menus (id, label, path, parent_id, position, is_visible, is_system, is_category) VALUES (?, ?, ?, ?, ?, 1, 1, ?)`).run(node.id, node.labelVi, node.path, node.parentId, node.position, node.isCategory);
+  }
+  const partialRes = await ensureCoreSystemMenus(fxPartial.db, 'u_owner');
+  assert.equal(partialRes.action, 'fail_closed');
+  assert.equal(partialRes.reason, 'PARTIAL_OR_AMBIGUOUS_SYSTEM_MENU_TREE');
+  assert.equal((fxPartial.raw.prepare(`SELECT COUNT(*) AS cnt FROM wb_menus`).get() as any).cnt, 3);
+
+  // D. Reserved ID collision by custom row -> FAIL CLOSED, 0 writes
+  const fxConflict = await setupFixture();
+  fxConflict.raw.prepare(`INSERT INTO wb_menus (id, label, path, position, is_visible, is_system, is_category) VALUES ('sys_menu_dashboard', 'Collision', '/other', 1, 1, 0, 0)`).run();
+  const conflictRes = await ensureCoreSystemMenus(fxConflict.db, 'u_owner');
+  assert.equal(conflictRes.action, 'fail_closed');
+  assert.match(conflictRes.reason, /^RESERVED_SYSTEM_MENU_ID_CONFLICT:/);
+  assert.equal((fxConflict.raw.prepare(`SELECT COUNT(*) AS cnt FROM wb_menus`).get() as any).cnt, 1);
+
+  // E. Failed atomic INSERT statement rollback does NOT mask failure; subsequent retry succeeds cleanly
+  const fxRetry = await setupFixture();
+  let failOnce = true;
+  const flakyDb = new Proxy(fxRetry.db, {
+    get(target, prop, receiver) {
+      if (prop === 'prepare') {
+        return (sql: string) => {
+          const stmt = target.prepare(sql);
+          if (/INSERT INTO wb_menus/i.test(sql) && failOnce) {
+            return new Proxy(stmt, {
+              get(sTarget, sProp, sReceiver) {
+                if (sProp === 'bind') {
+                  return (...args: unknown[]) => {
+                    const bound = sTarget.bind(...args);
+                    return new Proxy(bound, {
+                      get(bTarget, bProp, bReceiver) {
+                        if (bProp === 'run') {
+                          return async () => {
+                            if (failOnce) {
+                              failOnce = false;
+                              throw new Error('SIMULATED_TRANSIENT_D1_STATEMENT_ERROR');
+                            }
+                            return bTarget.run();
+                          };
+                        }
+                        return Reflect.get(bTarget, bProp, bReceiver);
+                      },
+                    });
+                  };
+                }
+                return Reflect.get(sTarget, sProp, sReceiver);
+              },
+            });
+          }
+          return stmt;
+        };
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  const flakyEnv: Env = { ...fxRetry.env, DB: flakyDb };
+  const firstGet = await menusApp.fetch(new Request('https://api.example.org/', { headers: { Authorization: `Bearer ${fxRetry.ownerJwt}` } }), flakyEnv);
+  assert.equal(firstGet.status, 200);
+  assert.equal((fxRetry.raw.prepare(`SELECT COUNT(*) AS cnt FROM wb_menus`).get() as any).cnt, 0);
+  const retryGet = await menusApp.fetch(new Request('https://api.example.org/', { headers: { Authorization: `Bearer ${fxRetry.ownerJwt}` } }), flakyEnv);
+  assert.equal(retryGet.status, 200);
+  assert.equal((fxRetry.raw.prepare(`SELECT COUNT(*) AS cnt FROM wb_menus`).get() as any).cnt, 24);
+});
+
+test('WP-TDT-02 M1-4 (IR-TDT02-M1-01 P1 Regression): Intervening conflicting writer (reserved parent ID, app-owned reserved path, partial system row, or concurrent owner downgrade) between SELECT and atomic INSERT commits ZERO bootstrap rows', async () => {
+  const makeInterveningDb = (fx: Awaited<ReturnType<typeof setupFixture>>, injectBeforeInsert: () => void) => {
+    let injected = false;
+    return new Proxy(fx.db, {
+      get(target, prop, receiver) {
+        if (prop === 'prepare') {
+          return (sql: string) => {
+            if (/INSERT INTO wb_menus/i.test(sql) && !injected) {
+              injected = true;
+              injectBeforeInsert();
+            }
+            return target.prepare(sql);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+  };
+
+  // Case 1: Intervening custom row with reserved parent ID `sys_menu_cat_apps` (exact IR-TDT02-M1-01 reproducer!)
+  const fx1 = await setupFixture();
+  const db1 = makeInterveningDb(fx1, () => {
+    fx1.raw.prepare(`INSERT INTO wb_menus (id, label, path, position, is_visible, is_system, is_category) VALUES ('sys_menu_cat_apps', 'Intervening Custom', '/custom-apps', 1, 1, 0, 0)`).run();
+  });
+  const res1 = await ensureCoreSystemMenus(db1, 'u_owner');
+  assert.equal(res1.action, 'fail_closed');
+  assert.equal(res1.inserted, 0);
+  assert.equal(res1.reason, 'ATOMIC_GUARD_REJECTED_CONCURRENT_CONFLICT_OR_REVOCATION');
+  const rows1 = fx1.raw.prepare(`SELECT id, is_system FROM wb_menus`).all() as any[];
+  assert.equal(rows1.length, 1);
+  assert.equal(rows1[0].id, 'sys_menu_cat_apps');
+  assert.equal(rows1[0].is_system, 0);
+
+  // Case 2: Intervening app-owned row occupying reserved Core path `/apps`
+  const fx2 = await setupFixture();
+  const db2 = makeInterveningDb(fx2, () => {
+    fx2.raw.prepare(`INSERT INTO wb_menus (id, label, path, app_slug, position, is_visible, is_system, is_category) VALUES ('app_crm_conflict', 'App Conflict', '/apps', 'crm', 1, 1, 0, 0)`).run();
+  });
+  const res2 = await ensureCoreSystemMenus(db2, 'u_owner');
+  assert.equal(res2.action, 'fail_closed');
+  assert.equal(res2.inserted, 0);
+  const rows2 = fx2.raw.prepare(`SELECT id, is_system FROM wb_menus`).all() as any[];
+  assert.equal(rows2.length, 1);
+  assert.equal(rows2[0].id, 'app_crm_conflict');
+
+  // Case 3: Intervening partial system row (`is_system = 1`)
+  const fx3 = await setupFixture();
+  const db3 = makeInterveningDb(fx3, () => {
+    fx3.raw.prepare(`INSERT INTO wb_menus (id, label, path, position, is_visible, is_system, is_category) VALUES ('legacy_partial_1', 'Partial', '/', 1, 1, 1, 0)`).run();
+  });
+  const res3 = await ensureCoreSystemMenus(db3, 'u_owner');
+  assert.equal(res3.action, 'fail_closed');
+  assert.equal(res3.inserted, 0);
+  const rows3 = fx3.raw.prepare(`SELECT id FROM wb_menus`).all() as any[];
+  assert.equal(rows3.length, 1);
+  assert.equal(rows3[0].id, 'legacy_partial_1');
+
+  // Case 4: Concurrent Owner role downgrade between SELECT and atomic INSERT -> 0 rows inserted!
+  const fx4 = await setupFixture();
+  const db4 = makeInterveningDb(fx4, () => {
+    fx4.raw.prepare(`UPDATE wb_users SET role_id = 'r_staff' WHERE id = 'u_owner'`).run();
+  });
+  const res4 = await ensureCoreSystemMenus(db4, 'u_owner');
+  assert.equal(res4.action, 'fail_closed');
+  assert.equal(res4.inserted, 0);
+  assert.equal((fx4.raw.prepare(`SELECT COUNT(*) AS cnt FROM wb_menus`).get() as any).cnt, 0);
+});
+
+test('WB-LIFECYCLE-UX-01 R3 Option A: authoritative materialPreview & materialSummary parity, legacy incomplete fail-closed, zero raw descriptor/physicalRef leak, and rc.2 backward compatibility', async () => {
+  const fx = await setupFixture();
+  const feedBase = 'https://feed.example.org';
+  const feedReadToken = 'wb_feed_read_r3_test_token_1234567890';
+  const crmHost = 'crm.example.org';
+  const crmSecretD1Uuid = 'd1-phys-uuid-private-should-never-leak-9999';
+  const mig0001Sha = '1f5df4bd5421573c4f4ac73e71566c6cd3000986f363e51f7e730bfb5a903d69';
+  const overlayDigestV1 = 'e'.repeat(64);
+
+  const crmManifestRc3 = JSON.stringify(
+    makeAppManifestV2({
+      slug: 'crm',
+      name: 'WebbiOS AI CRM',
+      version: '1.0.0-rc.3',
+      coreRange: '>=1.0.0-rc.1 <2.0.0-0',
+      resources: { d1: { logicalName: 'primary_db', required: true }, r2: [], kv: [], queues: [] },
+    })
+  );
+
+  const coreDescRc3 = await fx.signDesc({
+    artifactType: 'core',
+    slug: 'webbios-core',
+    version: '1.0.0-rc.3',
+    bundleSha256: DIGEST_CORE_V2,
+    apiDigest: DIGEST_API_V2,
+    dashboardDigest: DIGEST_DASH_V2,
+    migrationsDigests: [],
+  });
+  const crmDescRc3 = await fx.signDesc({
+    artifactType: 'app',
+    slug: 'crm',
+    version: '1.0.0-rc.3',
+    bundleSha256: DIGEST_CRM_V11,
+    manifestSource: crmManifestRc3,
+    migrationsDigests: [{ id: '0001_init', sha256: mig0001Sha }],
+  });
+
+  const env: Env = {
+    ...fx.env,
+    CORE_INSTANCE_ID: 'inst-r3-opt-a',
+    CORE_DOMAIN_MODE: 'custom_domain',
+    CORE_DOMAIN_READINESS: 'verified',
+    CORE_ADMIN_ORIGIN: 'https://admin.example.org',
+    CORE_API_ORIGIN: 'https://api.example.org',
+    GATEWAY_ALLOWED_ZONE_SUFFIX: 'example.org',
+    CORE_RELEASE_VERSION: '1.0.0-rc.2',
+    CORE_API_VERSION: '1.0.0-rc.2',
+    CORE_DASHBOARD_VERSION: '1.0.0-rc.2',
+    CORE_API_RELEASE_DIGEST: DIGEST_API_V1,
+    CORE_DASHBOARD_RELEASE_DIGEST: DIGEST_DASH_V1,
+    CORE_OVERLAY_CONFIG_VERSION: '2',
+    CORE_OVERLAY_DIGEST: overlayDigestV1,
+    PLATFORM_CONTROL_PLANE_URL: feedBase,
+    PLATFORM_RELEASE_READ_TOKEN: feedReadToken,
+    APP_PROVISIONING_POLICY_JSON: JSON.stringify({
+      schemaVersion: '1.0.0',
+      apps: {
+        crm: {
+          targetOriginHost: crmHost,
+          resourceRefs: [{ logicalName: 'primary_db', resourceType: 'd1', physicalRef: crmSecretD1Uuid }],
+        },
+      },
+    }),
+  };
+
+  // Seed aligned rc.2 Core state
+  fx.raw
+    .prepare(`INSERT OR REPLACE INTO wb_settings (key, value, updated_at) VALUES (?1, ?2, ?3)`)
+    .run(
+      'core_observed_state',
+      JSON.stringify({
+        coreReleaseVersion: '1.0.0-rc.2',
+        apiVersion: '1.0.0-rc.2',
+        apiReleaseDigest: DIGEST_API_V1,
+        dashboardVersion: '1.0.0-rc.2',
+        dashboardReleaseDigest: DIGEST_DASH_V1,
+        overlayConfigVersion: 2,
+        overlayDigest: overlayDigestV1,
+        source: 'receipt_verified',
+        versionState: 'aligned',
+      }),
+      '2026-12-14T12:00:00Z'
+    );
+
+  // Seed a legacy pre-R3 journal row (no materialMetadata) to verify legacy plans are NEVER treated as empty effects
+  fx.raw
+    .prepare(
+      `INSERT INTO wb_operation_journal (op_id, instance_lock_key, operation_type, target_slug, plan_hash, state, steps_json, created_at, updated_at)
+       VALUES ('op_legacy_pre_r3', 'inst-r3-opt-a:global', 'core_update', 'webbios-core', ?1, 'planned', ?2, '2026-12-14T11:00:00Z', '2026-12-14T11:00:00Z')`
+    )
+    .run(
+      'a'.repeat(64),
+      JSON.stringify({
+        envelopeVersion: '1.0.0',
+        plan: {
+          schemaVersion: '1.0.0',
+          opId: 'op_legacy_pre_r3',
+          artifactType: 'core',
+          targetSlug: 'webbios-core',
+          targetReleaseId: 'rel_legacy',
+          targetVersion: '1.0.0-rc.2',
+          targetDigest: 'd'.repeat(64),
+          createdBySub: 'u_owner',
+          expiresAt: '2026-12-14T14:00:00Z',
+        },
+        steps: [],
+      })
+    );
+
+  const origFetch = globalThis.fetch;
+  let tamperCatalogManifest = false;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.includes('/api/v1/control-plane/channels/core/webbios-core/preview')) {
+      return new Response(
+        JSON.stringify({
+          success: true,
+          data: {
+            version: '1.0.0-rc.3',
+            releaseId: 'rel_webbios-core_1.0.0-rc.3',
+            bundleSha256: DIGEST_CORE_V2,
+            descriptorJwt: coreDescRc3,
+            availableReleases: [
+              {
+                version: '1.0.0-rc.3',
+                releaseId: 'rel_webbios-core_1.0.0-rc.3',
+                bundleSha256: DIGEST_CORE_V2,
+                descriptorJwt: coreDescRc3,
+              },
+            ],
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/api/v1/control-plane/catalog?artifactType=app')) {
+      return new Response(
+        JSON.stringify({
+          success: true,
+          items: [
+            {
+              slug: 'crm',
+              name: 'WebbiOS AI CRM',
+              version: '1.0.0-rc.3',
+              latestVersion: '1.0.0-rc.3',
+              status: 'published',
+              releaseId: 'rel_crm_1.0.0-rc.3',
+              bundleSha256: DIGEST_CRM_V11,
+              descriptorJwt: crmDescRc3,
+              manifestJson: tamperCatalogManifest ? '{"tampered":true}' : crmManifestRc3,
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    throw new Error(`Unexpected external fetch in R3 Option A test: ${url}`);
+  }) as typeof fetch;
+
+  try {
+    const ownerHeaders = {
+      Authorization: `Bearer ${fx.ownerJwt}`,
+      Origin: 'https://admin.example.org',
+      'Content-Type': 'application/json',
+    };
+
+    // 1. Core GET /updates/check returns complete materialPreview + backward-compatible rc.2 fields
+    const chkRes = await updatesApp.fetch(
+      new Request('https://api.example.org/check?channel=preview', { headers: ownerHeaders }),
+      env
+    );
+    assert.equal(chkRes.status, 200);
+    const chkJson = (await chkRes.json()) as any;
+    assert.equal(chkJson.success, true);
+    assert.equal(chkJson.data.candidateVersion, '1.0.0-rc.3');
+    assert.equal(chkJson.data.planEligible, true);
+    assert.equal(chkJson.data.materialPreview.complete, true);
+    assert.equal(chkJson.data.materialPreview.targetDigest, DIGEST_CORE_V2);
+    assert.equal(chkJson.data.materialPreview.coreApiReleaseDigest, DIGEST_API_V2);
+    assert.equal(chkJson.data.materialPreview.coreDashboardReleaseDigest, DIGEST_DASH_V2);
+    assert.equal(chkJson.data.materialPreview.expectedOverlayConfigVersion, 3);
+    assert.deepEqual(chkJson.data.materialPreview.migrations, []);
+    assert.equal(chkJson.data.materialPreview.resourceDiff.length, 3);
+    assert.equal(JSON.stringify(chkJson).includes(coreDescRc3), false, 'Must never expose raw descriptorJwt');
+
+    // 2. Core POST /updates/plans/from-catalog returns exact matching materialSummary
+    const corePlanRes = await updatesApp.fetch(
+      new Request('https://api.example.org/plans/from-catalog', {
+        method: 'POST',
+        headers: ownerHeaders,
+        body: JSON.stringify({ channel: 'preview', targetVersion: '1.0.0-rc.3' }),
+      }),
+      env
+    );
+    assert.equal(corePlanRes.status, 201);
+    const corePlanJson = (await corePlanRes.json()) as any;
+    assert.equal(corePlanJson.data.materialSummary.complete, true);
+    assert.deepEqual(corePlanJson.data.materialSummary, chkJson.data.materialPreview);
+    assert.equal(JSON.stringify(corePlanJson).includes(coreDescRc3), false);
+
+    // 3. GET /updates/operations exposes complete materialSummary for R3 plan AND fail-closed incomplete for legacy plan!
+    const opsRes = await updatesApp.fetch(
+      new Request('https://api.example.org/operations', { headers: ownerHeaders }),
+      env
+    );
+    assert.equal(opsRes.status, 200);
+    const opsJson = (await opsRes.json()) as any;
+    const legacyRow = opsJson.data.find((o: any) => o.opId === 'op_legacy_pre_r3');
+    assert.ok(legacyRow);
+    assert.equal(legacyRow.materialSummary.complete, false);
+    assert.equal(legacyRow.materialSummary.reason, 'LEGACY_PLAN_MATERIAL_UNAVAILABLE');
+    assert.equal(legacyRow.materialSummary.migrations, null, 'Legacy incomplete plan MUST NOT coerce migrations to []');
+    assert.equal(legacyRow.materialSummary.resourceDiff, null);
+    assert.equal(legacyRow.materialSummary.compatibilityReport, null);
+
+    // 4. App Marketplace GET /marketplace/apps returns complete ES256-verified materialPreview with zero secret/physicalRef leak
+    const mktRes = await marketplaceApp.fetch(
+      new Request('https://api.example.org/apps?channel=preview', { headers: ownerHeaders }),
+      env
+    );
+    assert.equal(mktRes.status, 200);
+    const mktJson = (await mktRes.json()) as any;
+    const crmStore = mktJson.data.find((i: any) => i.slug === 'crm');
+    assert.ok(crmStore);
+    assert.equal(crmStore.planReady, true);
+    assert.equal(crmStore.materialPreview.complete, true);
+    assert.equal(crmStore.materialPreview.targetDigest, DIGEST_CRM_V11);
+    assert.equal(crmStore.materialPreview.targetOriginHost, crmHost);
+    assert.deepEqual(crmStore.materialPreview.migrations, [{ id: '0001_init', sha256: mig0001Sha }]);
+    assert.equal(crmStore.materialPreview.compatibilityReport.allCompatible, true);
+    assert.equal(JSON.stringify(mktJson).includes(crmSecretD1Uuid), false, 'Must NEVER expose raw D1 physicalRef UUID');
+    assert.equal(JSON.stringify(mktJson).includes(crmDescRc3), false, 'Must NEVER expose raw descriptorJwt');
+    assert.equal(JSON.stringify(mktJson).includes(crmManifestRc3), false, 'Must NEVER expose raw manifestJson');
+
+    // 5. App POST /apps/plans/from-catalog (install) produces materialSummary 100% identical to marketplace materialPreview!
+    const appPlanRes = await appsApp.fetch(
+      new Request('https://api.example.org/plans/from-catalog', {
+        method: 'POST',
+        headers: ownerHeaders,
+        body: JSON.stringify({ operationType: 'install', slug: 'crm', channel: 'preview', targetVersion: '1.0.0-rc.3' }),
+      }),
+      env
+    );
+    assert.equal(appPlanRes.status, 201);
+    const appPlanJson = (await appPlanRes.json()) as any;
+    assert.equal(appPlanJson.data.materialSummary.complete, true);
+    assert.deepEqual(appPlanJson.data.materialSummary, crmStore.materialPreview);
+    assert.equal(JSON.stringify(appPlanJson).includes(crmSecretD1Uuid), false);
+
+    // 6. App Update parity: seed installed crm@1.0.0-rc.2 -> GET /apps/check-updates materialPreview === POST /apps/plans/from-catalog (update) materialSummary
+    fx.raw
+      .prepare(
+        `INSERT INTO wb_local_installations
+          (slug, release_id, desired_version, observed_version, desired_digest, observed_digest, status, revocation_epoch, manifest_json, created_at, updated_at)
+         VALUES ('crm', 'rel_crm_1.0.0-rc.2', '1.0.0-rc.2', '1.0.0-rc.2', ?1, ?1, 'active', 1, ?2, '2026-12-14T11:30:00Z', '2026-12-14T11:30:00Z')`
+      )
+      .run(DIGEST_CRM_V1, crmManifestRc3);
+    fx.raw
+      .prepare(
+        `INSERT INTO wb_local_resources
+          (id, slug, logical_name, resource_type, physical_ref, retention_policy, status, created_at, updated_at)
+         VALUES ('res_crm_db_1', 'crm', 'primary_db', 'd1', ?1, 'retain', 'active', '2026-12-14T11:30:00Z', '2026-12-14T11:30:00Z')`
+      )
+      .run(crmSecretD1Uuid);
+
+    const appChkRes = await appsApp.fetch(
+      new Request('https://api.example.org/check-updates?channel=preview', { headers: ownerHeaders }),
+      env
+    );
+    assert.equal(appChkRes.status, 200);
+    const appChkJson = (await appChkRes.json()) as any;
+    const crmUpd = appChkJson.data.find((u: any) => u.slug === 'crm');
+    assert.ok(crmUpd);
+    assert.equal(crmUpd.materialPreview.complete, true);
+    assert.equal(crmUpd.materialPreview.targetDigest, DIGEST_CRM_V11);
+    assert.equal(JSON.stringify(appChkJson).includes(crmSecretD1Uuid), false, 'check-updates must NEVER leak physicalRef UUID');
+
+    const appUpdPlanRes = await appsApp.fetch(
+      new Request('https://api.example.org/plans/from-catalog', {
+        method: 'POST',
+        headers: ownerHeaders,
+        body: JSON.stringify({ operationType: 'update', slug: 'crm', channel: 'preview', targetVersion: '1.0.0-rc.3' }),
+      }),
+      env
+    );
+    assert.equal(appUpdPlanRes.status, 201);
+    const appUpdPlanJson = (await appUpdPlanRes.json()) as any;
+    assert.equal(appUpdPlanJson.data.materialSummary.complete, true);
+    assert.deepEqual(appUpdPlanJson.data.materialSummary, crmUpd.materialPreview);
+    assert.equal(JSON.stringify(appUpdPlanJson).includes(crmSecretD1Uuid), false);
+
+    // 7. Tampered catalog manifest -> materialPreview fails closed (complete: false, migrations: null)!
+    tamperCatalogManifest = true;
+    const mktTamperRes = await marketplaceApp.fetch(
+      new Request('https://api.example.org/apps?channel=preview', { headers: ownerHeaders }),
+      env
+    );
+    assert.equal(mktTamperRes.status, 200);
+    const mktTamperJson = (await mktTamperRes.json()) as any;
+    assert.equal(mktTamperJson.data[0].materialPreview.complete, false);
+    assert.equal(mktTamperJson.data[0].materialPreview.migrations, null);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });

@@ -890,5 +890,182 @@
       }
     },
     "guideDocId": "01KY1EAKG3K6EMGQQYGDJTKG9W"
+  },
+  "lifecycle": {
+    "common": {
+      "unverified": "Unverified",
+      "checking": "Checking...",
+      "checkUpdates": "Check for updates",
+      "upToDate": "Up to date",
+      "updateAvailable": "Update available",
+      "currentVersion": "Current version",
+      "nextVersion": "Available version",
+      "blockingOperationTitle": "Active blocking operation",
+      "blockingOperationDesc": "Please wait for or resolve the active operation before starting a new update.",
+      "downgradeBlocked": "Downgrades are not supported",
+      "incompatibleApps": "One or more installed applications are incompatible with this version.",
+      "signatureUnverified": "Release signature could not be verified.",
+      "controlPlaneUnavailable": "Release catalog is temporarily unavailable. Installed applications continue running normally.",
+      "planBindingMismatch": "The created plan did not match the reviewed release metadata. Please review and approve manually in the operation history."
+    },
+    "updates": {
+      "title": "System Updates",
+      "subtitle": "Check your current version and update WebbiOS Core safely with a single action.",
+      "cardTitle": "WebbiOS Core",
+      "aligned": "Aligned",
+      "mismatch": "Version mismatch",
+      "unverifiedRuntime": "Unverified",
+      "updateNow": "Update to v{{version}}",
+      "updatingNow": "Updating...",
+      "approvedQueued": "Update to v{{version}} authorized. Deployment is in progress.",
+      "redispatchSent": "Deployment request re-dispatched.",
+      "redispatchPending": "The deployment executor did not accept the request yet. You can retry manually.",
+      "journalTitle": "System Update History"
+    },
+    "apps": {
+      "installedTitle": "Installed Applications",
+      "installedSubtitle": "Manage status, updates, and maintenance for your installed applications.",
+      "storeTitle": "App Store",
+      "storeSubtitle": "Discover, install, and update official applications for WebbiOS.",
+      "searchPlaceholder": "Search applications...",
+      "emptyInstalled": "No applications are installed yet.",
+      "emptyStore": "No applications are available right now.",
+      "installedBadge": "Installed • v{{version}}",
+      "updateAvailableBadge": "v{{version}} available",
+      "dataRetained": "Data retained",
+      "journalTitle": "Application Operation History",
+      "status": {
+        "active": "Active",
+        "disabled": "Disabled",
+        "installed_inactive": "Inactive",
+        "uninstalled": "Uninstalled (data retained)",
+        "recovery_required": "Recovery required"
+      },
+      "actions": {
+        "install": "Install v{{version}}",
+        "installing": "Installing...",
+        "update": "Update to v{{version}}",
+        "updating": "Updating...",
+        "reinstall": "Reinstall",
+        "reinstalling": "Reinstalling...",
+        "disable": "Disable",
+        "enable": "Enable",
+        "uninstall": "Uninstall",
+        "revoked": "Revoked"
+      },
+      "confirm": {
+        "disableTitle": "Disable {{name}}?",
+        "disableDesc": "Users will temporarily lose access to this application until you enable it again. All data remains preserved.",
+        "disableConfirm": "Disable application",
+        "uninstallTitle": "Uninstall {{name}}?",
+        "uninstallDesc": "Routes, host mapping, and menus will be revoked. Database and stored files remain retained for future reinstallation.",
+        "uninstallConfirm": "Uninstall",
+        "reinstallTitle": "Reinstall {{name}} (v{{version}})?",
+        "reinstallDesc": "The application will be re-provisioned and reconnected to its previously retained data.",
+        "reinstallConfirm": "Confirm reinstall",
+        "cancel": "Cancel"
+      },
+      "notices": {
+        "enabled": "{{name}} has been enabled.",
+        "disabled": "{{name}} has been disabled.",
+        "uninstalled": "{{name}} has been uninstalled (data retained).",
+        "operationQueued": "Operation started for {{name}} (v{{version}}). Tracking live progress."
+      }
+    },
+    "actions": {
+      "reloadPage": "Reload page",
+      "refreshStatus": "Refresh status",
+      "approvePending": "Approve plan",
+      "retryDispatch": "Retry dispatch"
+    },
+    "progress": {
+      "idle": "Ready",
+      "creatingPlan": "Creating signed operation plan...",
+      "authorizing": "Authorizing and dispatching deployment...",
+      "awaitingApproval": "Plan is awaiting explicit approval.",
+      "dispatchPending": "Plan is approved but has not been accepted by the executor yet.",
+      "queued": "Accepted and queued for deployment...",
+      "deploying": "Deploying new version...",
+      "verifying": "Verifying runtime readiness...",
+      "succeeded": "Completed successfully!",
+      "failed": "Operation failed.",
+      "recoveryRequired": "Operation paused and requires recovery inspection.",
+      "compensated": "Operation was safely halted.",
+      "stepCounter": "Step {{current}} of {{total}}",
+      "safeFailureGuidance": "Automatic retry and rollback are disabled to protect your data. Review technical details before taking further action."
+    },
+    "releaseNotes": {
+      "heading": "Release Notes (v{{version}})",
+      "unavailable": "No release notes available for this version."
+    },
+    "diagnostics": {
+      "toggle": "Technical Diagnostics",
+      "detailsToggle": "Technical details",
+      "coreApi": "Core API",
+      "adminDashboard": "Admin Dashboard",
+      "coreSchema": "Core D1 Schema",
+      "migrationsApplied": "{{count}} migrations applied",
+      "channelPolicy": "Channel policy",
+      "dispatchStatus": "Executor dispatch",
+      "dispatchConfigured": "Configured",
+      "dispatchDisabled": "Manual executor mode",
+      "compatibilityHeading": "Application compatibility"
+    },
+    "journal": {
+      "empty": "No update or installation history recorded yet.",
+      "count": "{{count}} entries"
+    },
+    "states": {
+      "planned": "Awaiting approval",
+      "approved": "Approved",
+      "locked_executing": "Deploying",
+      "verifying": "Verifying",
+      "succeeded": "Succeeded",
+      "failed": "Failed",
+      "compensated": "Halted",
+      "recovery_required": "Recovery required"
+    },
+    "operationTypes": {
+      "core_update": "Core Update",
+      "install": "Install",
+      "update": "Update",
+      "reinstall": "Reinstall",
+      "disable": "Disable",
+      "enable": "Enable",
+      "uninstall": "Uninstall"
+    },
+    "planReview": {
+      "title": "Confirm {{action}}: {{name}}",
+      "intro": "Review the exact immutable plan details below before authorizing execution:",
+      "actionLabel": "Intended action",
+      "targetLabel": "Target release",
+      "hostLabel": "Target host",
+      "digestLabel": "Artifact digest (SHA-256)",
+      "planHashLabel": "Plan hash",
+      "operationIdLabel": "Operation ID",
+      "expiresLabel": "Expires at",
+      "coreResourceNote": "Resource & migration scope: deploys Core API Worker and Admin Dashboard Pages; no HTTP DDL or destructive data changes.",
+      "appResourceNote": "Resource & migration scope: deploys App Worker and verifies signed readiness/migrations per immutable plan; existing D1/R2 data is preserved."
+    },
+    "material": {
+      "verifiedHeading": "Verified signed plan effects",
+      "incompleteTitle": "Incomplete material plan metadata — automatic approval blocked",
+      "coreApiDigestLabel": "Core API",
+      "coreDashboardDigestLabel": "Dashboard",
+      "overlayVersionLabel": "Overlay v{{version}}",
+      "targetHostLabel": "Target host",
+      "compatibilityLabel": "Compatibility",
+      "compatibleOk": "Compatible",
+      "compatibleFail": "Incompatible",
+      "resourcesLabel": "Resource effects ({{count}})",
+      "migrationsZero": "D1 migrations: 0 schema changes (verified)",
+      "migrationsCount": "Verified D1 migrations ({{count}})",
+      "resourceActions": {
+        "create": "Create",
+        "update": "Update",
+        "reuse": "Reuse",
+        "retain": "Retain"
+      }
+    }
   }
 }

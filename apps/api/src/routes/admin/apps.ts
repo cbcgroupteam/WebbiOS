@@ -14,9 +14,13 @@ import {
 } from '../../foundation/manifest-validator';
 import {
   LocalInstallationRecord,
+  MaterialCompatibilityItem,
   OperationJournalRow,
   RetainedResourceSnapshotEntry,
+  SanitizedMaterialSummary,
   approveOperationPlan,
+  buildAppMaterialMetadata,
+  buildVerifiedAppMaterialPreview,
   canonicalJsonSerialize,
   captureDependencySnapshot,
   checkLocalResourceOwnershipConflicts,
@@ -29,6 +33,7 @@ import {
   getObservedCoreState,
   isValidProvisionedOriginHost,
   listLocalResources,
+  parseAppProvisioningPolicyJson,
   parseTrustedJwksJson,
   recordOperationDispatch,
   resolveNormalizedHttpsBaseUrl,
@@ -36,6 +41,7 @@ import {
   uninstallLocalInstallationGuarded,
   validateAppResourceRefsAgainstManifest,
   validateRetainedResourcesForReinstall,
+  verifyAdminMutationOrigin,
   verifySignedAppManifestSource,
 } from '../../foundation/registry-repo';
 import { generateToken } from '../../utils/crypto';
@@ -49,6 +55,14 @@ const ALLOWED_PLAN_FIELDS = new Set([
   'manifest',
   'targetOriginHost',
   'resourceRefs',
+  'quiesceOnDeploy',
+  'expiresInSeconds',
+]);
+const ALLOWED_CATALOG_PLAN_FIELDS = new Set([
+  'operationType',
+  'slug',
+  'channel',
+  'targetVersion',
   'quiesceOnDeploy',
   'expiresInSeconds',
 ]);
@@ -282,13 +296,81 @@ app.get('/check-updates', checkPermission('apps:view'), async (c) => {
     version?: string;
     latestVersion?: string;
     status?: string;
+    descriptorJwt?: string;
+    manifestJson?: string;
+    availableReleases?: Array<{ version?: string; status?: string; descriptorJwt?: string; manifestJson?: string }>;
+    releases?: Array<{ version?: string; status?: string; descriptorJwt?: string; manifestJson?: string }>;
   }>;
+  const publisherKeys = parseTrustedJwksJson(c.env.RELEASE_PUBLISHER_JWKS_JSON);
 
+  const findSignedCatalogRelease = (
+    entry: (typeof catalogItems)[number] | undefined,
+    targetVer: string
+  ): { descriptorJwt: string; manifestJson: string | null } => {
+    if (!entry) return { descriptorJwt: '', manifestJson: null };
+    const pool = [
+      ...(Array.isArray(entry.availableReleases) ? entry.availableReleases.slice(0, 25) : []),
+      ...(Array.isArray(entry.releases) ? entry.releases.slice(0, 25) : []),
+      entry,
+    ];
+    const matched = pool.find((r) => {
+      if (!r || r.status === 'revoked') return false;
+      const v = (r.version || (r as { latestVersion?: string }).latestVersion || '').trim();
+      return v === targetVer;
+    });
+    return {
+      descriptorJwt: typeof matched?.descriptorJwt === 'string' ? matched.descriptorJwt.trim() : '',
+      manifestJson: typeof matched?.manifestJson === 'string' ? matched.manifestJson : null,
+    };
+  };
+
+  const extractAvailableVersions = (entry: (typeof catalogItems)[number] | undefined): string[] => {
+    if (!entry || entry.status === 'revoked') return [];
+    const list = Array.isArray(entry.availableReleases)
+      ? entry.availableReleases
+      : Array.isArray(entry.releases)
+        ? entry.releases
+        : [];
+    const set = new Set<string>();
+    for (const rel of list) {
+      if (rel && rel.status !== 'revoked' && typeof rel.version === 'string' && rel.version.trim()) {
+        set.add(rel.version.trim());
+      }
+    }
+    const primary = (entry.latestVersion || entry.version || '').trim();
+    if (primary) set.add(primary);
+    return Array.from(set).sort((a, b) => {
+      try {
+        return compareSemVer(b, a);
+      } catch {
+        return 0;
+      }
+    });
+  };
+
+  const includeUninstalled = (c.req.query('includeUninstalled') || '').trim().toLowerCase() === 'true';
   const installedRows = await c.env.DB.prepare(
-    `SELECT slug, desired_version, observed_version, status FROM wb_local_installations WHERE status != 'uninstalled'`
+    includeUninstalled
+      ? `SELECT slug, desired_version, observed_version, status FROM wb_local_installations`
+      : `SELECT slug, desired_version, observed_version, status FROM wb_local_installations WHERE status != 'uninstalled'`
   ).all();
 
-  const updates: Array<{ slug: string; currentVersion: string; candidateVersion: string; channel: string }> = [];
+  const updates: Array<{
+    slug: string;
+    currentVersion: string;
+    candidateVersion: string;
+    availableVersions: string[];
+    channel: string;
+    materialPreview: SanitizedMaterialSummary;
+  }> = [];
+  const reinstallCandidates: Array<{
+    slug: string;
+    previousVersion: string;
+    candidateVersion: string;
+    availableVersions: string[];
+    channel: string;
+    materialPreview: SanitizedMaterialSummary;
+  }> = [];
   for (const row of (installedRows.results ?? []) as Array<{
     slug: string;
     desired_version: string;
@@ -296,19 +378,83 @@ app.get('/check-updates', checkPermission('apps:view'), async (c) => {
     status: string;
   }>) {
     const entry = catalogItems.find((item) => item && item.slug === row.slug && item.status !== 'revoked');
-    const candidate = (entry?.latestVersion || entry?.version || '').trim();
+    const availableVersions = extractAvailableVersions(entry);
+    const candidate = (entry?.latestVersion || entry?.version || availableVersions[0] || '').trim();
     const current = (row.observed_version || row.desired_version).trim();
     if (!candidate) continue;
     try {
-      if (compareSemVer(candidate, current) > 0) {
-        updates.push({ slug: row.slug, currentVersion: current, candidateVersion: candidate, channel: rawChannel });
+      if (row.status === 'uninstalled') {
+        const eligible = availableVersions.filter((v) => {
+          try {
+            return compareSemVer(v, row.desired_version.trim()) >= 0;
+          } catch {
+            return false;
+          }
+        });
+        if (compareSemVer(candidate, row.desired_version.trim()) >= 0) {
+          const signedMeta = findSignedCatalogRelease(entry, candidate);
+          const materialPreview = await buildVerifiedAppMaterialPreview({
+            db: c.env.DB,
+            env: c.env,
+            publisherKeys,
+            slug: row.slug,
+            targetVersion: candidate,
+            operationType: 'reinstall',
+            descriptorJwt: signedMeta.descriptorJwt,
+            manifestJson: signedMeta.manifestJson,
+          });
+          reinstallCandidates.push({
+            slug: row.slug,
+            previousVersion: row.desired_version.trim(),
+            candidateVersion: candidate,
+            availableVersions: eligible,
+            channel: rawChannel,
+            materialPreview,
+          });
+        }
+      } else if (compareSemVer(candidate, current) > 0) {
+        const eligible = availableVersions.filter((v) => {
+          try {
+            return compareSemVer(v, current) > 0;
+          } catch {
+            return false;
+          }
+        });
+        const signedMeta = findSignedCatalogRelease(entry, candidate);
+        const materialPreview = await buildVerifiedAppMaterialPreview({
+          db: c.env.DB,
+          env: c.env,
+          publisherKeys,
+          slug: row.slug,
+          targetVersion: candidate,
+          operationType: 'update',
+          descriptorJwt: signedMeta.descriptorJwt,
+          manifestJson: signedMeta.manifestJson,
+        });
+        updates.push({
+          slug: row.slug,
+          currentVersion: current,
+          candidateVersion: candidate,
+          availableVersions: eligible,
+          channel: rawChannel,
+          materialPreview,
+        });
       }
     } catch {
       // Skip non-SemVer entries fail-closed
     }
   }
 
-  return c.json({ success: true, channel: rawChannel, data: updates }, 200, SECURITY_HEADERS);
+  return c.json(
+    {
+      success: true,
+      channel: rawChannel,
+      data: updates,
+      ...(includeUninstalled ? { reinstallCandidates } : {}),
+    },
+    200,
+    SECURITY_HEADERS
+  );
 });
 
 app.get('/operations', checkPermission('apps:view'), async (c) => {
@@ -332,6 +478,324 @@ app.get('/operations/:opId', checkPermission('apps:view'), async (c) => {
   return c.json({ success: true, data: sanitizeOperationForAdmin(row) }, 200, SECURITY_HEADERS);
 });
 
+async function createVerifiedAppLifecyclePlan(
+  c: any,
+  input: {
+    actor: { sub: string; sid: string };
+    identity: { instanceId: string; lockKey: string };
+    publisherKeys: Map<string, any>;
+    operationType: 'install' | 'update' | 'reinstall';
+    signedDescriptorJwt: string;
+    manifest: unknown;
+    expectedSlug?: string;
+    expectedVersion?: string;
+    targetOriginHost: string;
+    resourceRefs: Array<{ logicalName: string; resourceType: 'd1' | 'r2' | 'kv'; physicalRef: string }>;
+    quiesceOnDeploy: boolean;
+    expiresInSeconds?: number;
+  }
+) {
+  const { actor, identity, publisherKeys, operationType, signedDescriptorJwt, manifest: manifestInput, resourceRefs } = input;
+  const descRes = await verifySignedReleaseDescriptor({
+    descriptorJwt: signedDescriptorJwt,
+    resolvePublisherKey: async (kid) => publisherKeys.get(kid) ?? null,
+  });
+  if (!descRes.ok) {
+    const err = descRes as { ok: false; code: string; error: string };
+    return c.json({ success: false, error_code: err.code, error: err.error }, 400, SECURITY_HEADERS);
+  }
+  const { descriptor } = descRes;
+  if (descriptor.artifactType !== 'app' || !isValidCanonicalReleaseSlug(descriptor.slug)) {
+    return c.json(
+      { success: false, error_code: 'NOT_AN_APP_DESCRIPTOR', error: 'Descriptor must reference a canonical app slug' },
+      400,
+      SECURITY_HEADERS
+    );
+  }
+  if ((input.expectedSlug && descriptor.slug !== input.expectedSlug) || (input.expectedVersion && descriptor.version !== input.expectedVersion)) {
+    return c.json(
+      {
+        success: false,
+        error_code: 'CATALOG_DESCRIPTOR_MISMATCH',
+        error: 'Signed descriptor identity does not match requested catalog slug/version.',
+      },
+      502,
+      SECURITY_HEADERS
+    );
+  }
+
+  // Verify exact publisher-signed UTF-8 app.manifest.json bytes BEFORE JSON parse or v2 validation (LC2-R11-OBS-02)
+  const manifestRes = await verifySignedAppManifestSource({
+    manifestSource: manifestInput,
+    descriptor,
+  });
+  if (!manifestRes.ok) {
+    const err = manifestRes as { ok: false; code: string; error: string; details?: string[] };
+    return c.json(
+      {
+        success: false,
+        error_code: err.code,
+        error: err.error,
+        ...(err.details ? { details: err.details } : {}),
+      },
+      400,
+      SECURITY_HEADERS
+    );
+  }
+  const { manifest, manifestSource, manifestSha256 } = manifestRes;
+
+  const hostRes = isValidProvisionedOriginHost(input.targetOriginHost, c.env.GATEWAY_ALLOWED_ZONE_SUFFIX, {
+    requireZoneSuffix: true,
+  });
+  if (!hostRes.ok) {
+    return c.json({ success: false, error_code: 'INVALID_ORIGIN_HOST', error: (hostRes as { ok: false; error: string }).error }, 400, SECURITY_HEADERS);
+  }
+  const normalizedOriginHost = hostRes.normalizedHost;
+
+  // Core compatibility & aligned state check against observed runtime Core state (LC-R3-01 / LC-AUD-07)
+  const observedCore = await getObservedCoreState(c.env.DB, c.env);
+  if (observedCore.versionState === 'db_error' || observedCore.versionState === 'corrupt_state') {
+    return c.json(
+      {
+        success: false,
+        error_code: observedCore.errorCode || 'OBSERVED_CORE_STATE_UNVERIFIABLE',
+        error: 'Cannot plan app lifecycle operation while Core observed runtime state is unreadable or corrupt.',
+      },
+      503,
+      SECURITY_HEADERS
+    );
+  }
+  if (observedCore.versionState === 'intermediate_mismatch') {
+    return c.json(
+      {
+        success: false,
+        error_code: 'CORE_STATE_NOT_ALIGNED',
+        error: 'Cannot plan app lifecycle operation while Core is in intermediate_mismatch.',
+      },
+      409,
+      SECURITY_HEADERS
+    );
+  }
+  const activeCoreVersion = observedCore.coreReleaseVersion || observedCore.apiVersion;
+  if (!activeCoreVersion) {
+    return c.json(
+      { success: false, error_code: 'CORE_VERSION_UNVERIFIED', error: 'Cannot verify compatibility without authoritative observed Core version.' },
+      409,
+      SECURITY_HEADERS
+    );
+  }
+  if (!satisfiesSemVerRange(activeCoreVersion, manifest.compatibility.core)) {
+    return c.json(
+      {
+        success: false,
+        error_code: 'INCOMPATIBLE_CORE_VERSION',
+        error: `App requires Core "${manifest.compatibility.core}", observed Core is "${activeCoreVersion}".`,
+      },
+      409,
+      SECURITY_HEADERS
+    );
+  }
+
+  // Required dependency contracts check (DP-01..03)
+  const depCheck = await checkRequiredDependencies(c.env.DB, manifest.dependencies.required);
+  if (!depCheck.ok) {
+    return c.json(
+      {
+        success: false,
+        error_code: 'MISSING_REQUIRED_DEPENDENCY',
+        error: 'One or more required dependency contracts are missing or inactive.',
+        details: (depCheck as { ok: false; missing: unknown[] }).missing,
+      },
+      409,
+      SECURITY_HEADERS
+    );
+  }
+
+  const existing = (await c.env.DB.prepare(`SELECT * FROM wb_local_installations WHERE slug = ?1 LIMIT 1`)
+    .bind(descriptor.slug)
+    .first()) as LocalInstallationRecord | null;
+
+  if (existing?.status === 'recovery_required') {
+    return c.json(
+      { success: false, error_code: 'APP_RECOVERY_REQUIRED', error: `App "${descriptor.slug}" requires operator reconciliation before new operations.` },
+      409,
+      SECURITY_HEADERS
+    );
+  }
+  if (operationType === 'install' && existing) {
+    return c.json(
+      {
+        success: false,
+        error_code: 'APP_ALREADY_EXISTS',
+        error:
+          existing.status === 'uninstalled'
+            ? `App "${descriptor.slug}" has a retained tombstone; use operationType "reinstall".`
+            : `App "${descriptor.slug}" is already installed (${existing.status}); use operationType "update".`,
+      },
+      409,
+      SECURITY_HEADERS
+    );
+  }
+  if (operationType === 'update') {
+    if (!existing || existing.status === 'uninstalled') {
+      return c.json({ success: false, error_code: 'APP_NOT_INSTALLED', error: `App "${descriptor.slug}" is not currently installed.` }, 404, SECURITY_HEADERS);
+    }
+    if (compareSemVer(descriptor.version, existing.desired_version) <= 0) {
+      return c.json(
+        {
+          success: false,
+          error_code: 'DOWNGRADE_BLOCKED',
+          error: `Target version "${descriptor.version}" must be strictly greater than "${existing.desired_version}".`,
+        },
+        409,
+        SECURITY_HEADERS
+      );
+    }
+  }
+
+  // Validate resourceRefs against publisher-verified manifest declarations (incl. empty stateless set & duplicates)
+  const resourceDeclCheck = validateAppResourceRefsAgainstManifest({
+    manifest,
+    resourceRefs,
+    sourceLabel: 'plan',
+  });
+  if (!resourceDeclCheck.ok) {
+    const err = resourceDeclCheck as { ok: false; code: string; error: string };
+    return c.json({ success: false, error_code: err.code, error: err.error }, 400, SECURITY_HEADERS);
+  }
+
+  let retainedResources: unknown[] = [];
+  let expectedRetainedResourcesSnapshot: RetainedResourceSnapshotEntry[] | undefined;
+  if (operationType === 'reinstall') {
+    if (!existing || existing.status !== 'uninstalled') {
+      return c.json(
+        { success: false, error_code: 'APP_NOT_UNINSTALLED', error: `Reinstall requires app "${descriptor.slug}" to be in "uninstalled" state.` },
+        409,
+        SECURITY_HEADERS
+      );
+    }
+    if (compareSemVer(descriptor.version, existing.desired_version) < 0) {
+      return c.json(
+        {
+          success: false,
+          error_code: 'DOWNGRADE_BLOCKED',
+          error: `Reinstall version "${descriptor.version}" cannot be lower than previously installed "${existing.desired_version}".`,
+        },
+        409,
+        SECURITY_HEADERS
+      );
+    }
+    const retainCheck = await validateRetainedResourcesForReinstall(c.env.DB, descriptor.slug, resourceDeclCheck.normalized);
+    if (!retainCheck.ok) {
+      const err = retainCheck as { ok: false; code: string; error: string };
+      return c.json({ success: false, error_code: err.code, error: err.error }, 409, SECURITY_HEADERS);
+    }
+    expectedRetainedResourcesSnapshot = retainCheck.retained.map((r) => ({
+      logicalName: r.logical_name,
+      resourceType: r.resource_type,
+      physicalRef: r.physical_ref,
+      status: r.status,
+    }));
+    retainedResources = retainCheck.retained.map((r) => ({
+      logicalName: r.logical_name,
+      resourceType: r.resource_type,
+      status: r.status,
+    }));
+  }
+
+  // Enforce cross-owner (active + retained) & same-owner physical resource ownership exclusivity
+  const ownershipCheck = await checkLocalResourceOwnershipConflicts(c.env.DB, {
+    targetSlug: descriptor.slug,
+    resourceRefs: resourceDeclCheck.normalized,
+  });
+  if (!ownershipCheck.ok) {
+    const err = ownershipCheck as { ok: false; code: string; error: string };
+    return c.json({ success: false, error_code: err.code, error: err.error }, 409, SECURITY_HEADERS);
+  }
+
+  const expectedDependencySnapshot = await captureDependencySnapshot(c.env.DB, manifest.dependencies.required);
+  const existingLocalResources = await listLocalResources(c.env.DB, descriptor.slug);
+  const depMaterialChecks: MaterialCompatibilityItem[] = manifest.dependencies.required.map((dep) => ({
+    slug: dep.slug,
+    status: 'active',
+    requiredRange: dep.slug === 'core' ? (dep.versionRange ?? manifest.compatibility.core ?? null) : (dep.versionRange ?? null),
+    compatible: true,
+  }));
+  const materialMetadata = buildAppMaterialMetadata({
+    operationType,
+    descriptor,
+    manifestSha256,
+    requiredCoreRange: manifest.compatibility.core ?? null,
+    activeCoreVersion,
+    coreCompatible: true,
+    targetOriginHost: normalizedOriginHost,
+    resourceRefs: resourceDeclCheck.normalized,
+    existingLocalResources,
+    dependencyChecks: depMaterialChecks,
+  });
+  const nowMs = Date.now();
+  const ttlRaw = typeof input.expiresInSeconds === 'number' ? input.expiresInSeconds : 900;
+  const ttlSec = Math.max(60, Math.min(3600, Math.floor(ttlRaw)));
+  const opId = `op_${ulid()}`;
+
+  const planRes = await createOperationPlan(c.env.DB, {
+    schemaVersion: '1.0.0',
+    opId,
+    instanceId: identity.instanceId,
+    instanceLockKey: identity.lockKey,
+    operationType,
+    artifactType: 'app',
+    targetSlug: descriptor.slug,
+    targetReleaseId: descriptor.releaseId,
+    targetVersion: descriptor.version,
+    targetDigest: descriptor.bundleSha256,
+    manifestSha256,
+    manifestJson: manifestSource,
+    routesAllowlistJson: canonicalJsonSerialize(manifest.backend?.routes ?? { public: [], admin: [] }),
+    dependenciesJson: canonicalJsonSerialize(manifest.dependencies),
+    assetIntegrityJson: canonicalJsonSerialize(descriptor.assetIntegrityManifest),
+    descriptorJwt: signedDescriptorJwt,
+    targetOriginHost: normalizedOriginHost,
+    resourceRefs: resourceDeclCheck.normalized,
+    coreApiVersion: observedCore.apiVersion,
+    coreApiReleaseDigest: observedCore.apiReleaseDigest,
+    coreDashboardVersion: observedCore.dashboardVersion,
+    coreDashboardReleaseDigest: observedCore.dashboardReleaseDigest,
+    expectedOverlayConfigVersion: observedCore.overlayConfigVersion,
+    expectedStatus: existing?.status ?? 'not_installed',
+    expectedRevocationEpoch: existing?.revocation_epoch ?? null,
+    expectedDesiredVersion: existing?.desired_version ?? null,
+    expectedObservedVersion: existing?.observed_version ?? null,
+    expectedObservedDigest: existing?.observed_digest ?? null,
+    expectedCoreReleaseVersion: activeCoreVersion,
+    expectedDependencySnapshot,
+    ...(expectedRetainedResourcesSnapshot !== undefined ? { expectedRetainedResourcesSnapshot } : {}),
+    materialMetadata,
+    quiesceOnDeploy: input.quiesceOnDeploy,
+    createdBySub: actor.sub,
+    createdBySid: actor.sid,
+    nonce: generateToken(16),
+    createdAt: new Date(nowMs).toISOString(),
+    expiresAt: new Date(nowMs + ttlSec * 1000).toISOString(),
+  });
+
+  if (!planRes.ok) {
+    const err = planRes as { ok: false; status: 400 | 404 | 409 | 500; code: string; error: string };
+    return c.json({ success: false, error_code: err.code, error: err.error }, err.status, SECURITY_HEADERS);
+  }
+
+  return c.json(
+    {
+      success: true,
+      data: sanitizeOperationForAdmin(planRes.row),
+      retainedResources,
+      note: 'Plan created in "planned" state (zero deployment executed). Approve and execute via an authorized executor.',
+    },
+    201,
+    SECURITY_HEADERS
+  );
+}
+
 /**
  * Create an immutable, integrity-hashed App lifecycle operation plan (`install` | `update` | `reinstall`).
  * Human JWT only; enforces signed Layer 2A descriptor, Manifest v2.0.0, Core SemVer compatibility,
@@ -348,6 +812,11 @@ app.post(
     requireNonEmptyJson: true,
   }),
   async (c) => {
+    const originCheck = verifyAdminMutationOrigin(c.req.header('origin'), c.env.CORE_ADMIN_ORIGIN, c.req.url);
+    if (!originCheck.ok) {
+      const err = originCheck as { ok: false; status: 403; code: string; error: string };
+      return c.json({ success: false, error_code: err.code, error: err.error }, err.status, SECURITY_HEADERS);
+    }
     const actor = getHumanPrincipal(c);
     if (!actor) {
       return c.json(
@@ -420,44 +889,6 @@ app.post(
       );
     }
 
-    const signedDescriptorJwt = typeof rec.signedDescriptorJwt === 'string' ? rec.signedDescriptorJwt.trim() : '';
-    const descRes = await verifySignedReleaseDescriptor({
-      descriptorJwt: signedDescriptorJwt,
-      resolvePublisherKey: async (kid) => publisherKeys.get(kid) ?? null,
-    });
-    if (!descRes.ok) {
-      const err = descRes as { ok: false; code: string; error: string };
-      return c.json({ success: false, error_code: err.code, error: err.error }, 400, SECURITY_HEADERS);
-    }
-    const { descriptor } = descRes;
-    if (descriptor.artifactType !== 'app' || !isValidCanonicalReleaseSlug(descriptor.slug)) {
-      return c.json(
-        { success: false, error_code: 'NOT_AN_APP_DESCRIPTOR', error: 'Descriptor must reference a canonical app slug' },
-        400,
-        SECURITY_HEADERS
-      );
-    }
-
-    // Verify exact publisher-signed UTF-8 app.manifest.json bytes BEFORE JSON parse or v2 validation (LC2-R11-OBS-02)
-    const manifestRes = await verifySignedAppManifestSource({
-      manifestSource: rec.manifest,
-      descriptor,
-    });
-    if (!manifestRes.ok) {
-      const err = manifestRes as { ok: false; code: string; error: string; details?: string[] };
-      return c.json(
-        {
-          success: false,
-          error_code: err.code,
-          error: err.error,
-          ...(err.details ? { details: err.details } : {}),
-        },
-        400,
-        SECURITY_HEADERS
-      );
-    }
-    const { manifest, manifestSource, manifestSha256 } = manifestRes;
-
     // Target originHost & zone suffix validation strictly preserves ADR-TRANSPORT-001 (T2 mandatory binding)
     if (typeof rec.targetOriginHost !== 'string' || !rec.targetOriginHost.trim()) {
       return c.json(
@@ -469,117 +900,6 @@ app.post(
         400,
         SECURITY_HEADERS
       );
-    }
-    const hostRes = isValidProvisionedOriginHost(rec.targetOriginHost, c.env.GATEWAY_ALLOWED_ZONE_SUFFIX, {
-      requireZoneSuffix: true,
-    });
-    if (!hostRes.ok) {
-      return c.json({ success: false, error_code: 'INVALID_ORIGIN_HOST', error: (hostRes as { ok: false; error: string }).error }, 400, SECURITY_HEADERS);
-    }
-    const normalizedOriginHost = hostRes.normalizedHost;
-
-    // Core compatibility & aligned state check against observed runtime Core state (LC-R3-01 / LC-AUD-07)
-    const observedCore = await getObservedCoreState(c.env.DB, c.env);
-    if (
-      observedCore.versionState === 'db_error' ||
-      observedCore.versionState === 'corrupt_state'
-    ) {
-      return c.json(
-        {
-          success: false,
-          error_code: observedCore.errorCode || 'OBSERVED_CORE_STATE_UNVERIFIABLE',
-          error: 'Cannot plan app lifecycle operation while Core observed runtime state is unreadable or corrupt.',
-        },
-        503,
-        SECURITY_HEADERS
-      );
-    }
-    if (observedCore.versionState === 'intermediate_mismatch') {
-      return c.json(
-        {
-          success: false,
-          error_code: 'CORE_STATE_NOT_ALIGNED',
-          error: 'Cannot plan app lifecycle operation while Core is in intermediate_mismatch.',
-        },
-        409,
-        SECURITY_HEADERS
-      );
-    }
-    const activeCoreVersion = observedCore.coreReleaseVersion || observedCore.apiVersion;
-    if (!activeCoreVersion) {
-      return c.json(
-        { success: false, error_code: 'CORE_VERSION_UNVERIFIED', error: 'Cannot verify compatibility without authoritative observed Core version.' },
-        409,
-        SECURITY_HEADERS
-      );
-    }
-    if (!satisfiesSemVerRange(activeCoreVersion, manifest.compatibility.core)) {
-      return c.json(
-        {
-          success: false,
-          error_code: 'INCOMPATIBLE_CORE_VERSION',
-          error: `App requires Core "${manifest.compatibility.core}", observed Core is "${activeCoreVersion}".`,
-        },
-        409,
-        SECURITY_HEADERS
-      );
-    }
-
-    // Required dependency contracts check (DP-01..03)
-    const depCheck = await checkRequiredDependencies(c.env.DB, manifest.dependencies.required);
-    if (!depCheck.ok) {
-      return c.json(
-        {
-          success: false,
-          error_code: 'MISSING_REQUIRED_DEPENDENCY',
-          error: 'One or more required dependency contracts are missing or inactive.',
-          details: (depCheck as { ok: false; missing: unknown[] }).missing,
-        },
-        409,
-        SECURITY_HEADERS
-      );
-    }
-
-    const existing = (await c.env.DB.prepare(`SELECT * FROM wb_local_installations WHERE slug = ?1 LIMIT 1`)
-      .bind(descriptor.slug)
-      .first()) as LocalInstallationRecord | null;
-
-    if (existing?.status === 'recovery_required') {
-      return c.json(
-        { success: false, error_code: 'APP_RECOVERY_REQUIRED', error: `App "${descriptor.slug}" requires operator reconciliation before new operations.` },
-        409,
-        SECURITY_HEADERS
-      );
-    }
-    if (operationType === 'install' && existing) {
-      return c.json(
-        {
-          success: false,
-          error_code: 'APP_ALREADY_EXISTS',
-          error:
-            existing.status === 'uninstalled'
-              ? `App "${descriptor.slug}" has a retained tombstone; use operationType "reinstall".`
-              : `App "${descriptor.slug}" is already installed (${existing.status}); use operationType "update".`,
-        },
-        409,
-        SECURITY_HEADERS
-      );
-    }
-    if (operationType === 'update') {
-      if (!existing || existing.status === 'uninstalled') {
-        return c.json({ success: false, error_code: 'APP_NOT_INSTALLED', error: `App "${descriptor.slug}" is not currently installed.` }, 404, SECURITY_HEADERS);
-      }
-      if (compareSemVer(descriptor.version, existing.desired_version) <= 0) {
-        return c.json(
-          {
-            success: false,
-            error_code: 'DOWNGRADE_BLOCKED',
-            error: `Target version "${descriptor.version}" must be strictly greater than "${existing.desired_version}".`,
-          },
-          409,
-          SECURITY_HEADERS
-        );
-      }
     }
 
     const resourceRefs: Array<{ logicalName: string; resourceType: 'd1' | 'r2' | 'kv'; physicalRef: string }> = [];
@@ -617,127 +937,242 @@ app.post(
       }
     }
 
-    // Validate resourceRefs against publisher-verified manifest declarations (incl. empty stateless set & duplicates)
-    const resourceDeclCheck = validateAppResourceRefsAgainstManifest({
-      manifest,
-      resourceRefs,
-      sourceLabel: 'plan',
-    });
-    if (!resourceDeclCheck.ok) {
-      const err = resourceDeclCheck as { ok: false; code: string; error: string };
-      return c.json({ success: false, error_code: err.code, error: err.error }, 400, SECURITY_HEADERS);
-    }
-
-    let retainedResources: unknown[] = [];
-    let expectedRetainedResourcesSnapshot: RetainedResourceSnapshotEntry[] | undefined;
-    if (operationType === 'reinstall') {
-      if (!existing || existing.status !== 'uninstalled') {
-        return c.json(
-          { success: false, error_code: 'APP_NOT_UNINSTALLED', error: `Reinstall requires app "${descriptor.slug}" to be in "uninstalled" state.` },
-          409,
-          SECURITY_HEADERS
-        );
-      }
-      if (compareSemVer(descriptor.version, existing.desired_version) < 0) {
-        return c.json(
-          {
-            success: false,
-            error_code: 'DOWNGRADE_BLOCKED',
-            error: `Reinstall version "${descriptor.version}" cannot be lower than previously installed "${existing.desired_version}".`,
-          },
-          409,
-          SECURITY_HEADERS
-        );
-      }
-      const retainCheck = await validateRetainedResourcesForReinstall(c.env.DB, descriptor.slug, resourceDeclCheck.normalized);
-      if (!retainCheck.ok) {
-        const err = retainCheck as { ok: false; code: string; error: string };
-        return c.json({ success: false, error_code: err.code, error: err.error }, 409, SECURITY_HEADERS);
-      }
-      expectedRetainedResourcesSnapshot = retainCheck.retained.map((r) => ({
-        logicalName: r.logical_name,
-        resourceType: r.resource_type,
-        physicalRef: r.physical_ref,
-        status: r.status,
-      }));
-      retainedResources = retainCheck.retained.map((r) => ({
-        logicalName: r.logical_name,
-        resourceType: r.resource_type,
-        status: r.status,
-      }));
-    }
-
-    // Enforce cross-owner (active + retained) & same-owner physical resource ownership exclusivity
-    const ownershipCheck = await checkLocalResourceOwnershipConflicts(c.env.DB, {
-      targetSlug: descriptor.slug,
-      resourceRefs: resourceDeclCheck.normalized,
-    });
-    if (!ownershipCheck.ok) {
-      const err = ownershipCheck as { ok: false; code: string; error: string };
-      return c.json({ success: false, error_code: err.code, error: err.error }, 409, SECURITY_HEADERS);
-    }
-
-    const expectedDependencySnapshot = await captureDependencySnapshot(c.env.DB, manifest.dependencies.required);
-    const nowMs = Date.now();
-    const ttlRaw = typeof rec.expiresInSeconds === 'number' ? rec.expiresInSeconds : 900;
-    const ttlSec = Math.max(60, Math.min(3600, Math.floor(ttlRaw)));
-    const opId = `op_${ulid()}`;
-
-    const planRes = await createOperationPlan(c.env.DB, {
-      schemaVersion: '1.0.0',
-      opId,
-      instanceId: identity.instanceId,
-      instanceLockKey: identity.lockKey,
+    return createVerifiedAppLifecyclePlan(c, {
+      actor,
+      identity,
+      publisherKeys,
       operationType: operationType as 'install' | 'update' | 'reinstall',
-      artifactType: 'app',
-      targetSlug: descriptor.slug,
-      targetReleaseId: descriptor.releaseId,
-      targetVersion: descriptor.version,
-      targetDigest: descriptor.bundleSha256,
-      manifestSha256,
-      manifestJson: manifestSource,
-      routesAllowlistJson: canonicalJsonSerialize(manifest.backend?.routes ?? { public: [], admin: [] }),
-      dependenciesJson: canonicalJsonSerialize(manifest.dependencies),
-      assetIntegrityJson: canonicalJsonSerialize(descriptor.assetIntegrityManifest),
-      descriptorJwt: signedDescriptorJwt,
-      targetOriginHost: normalizedOriginHost,
-      resourceRefs: resourceDeclCheck.normalized,
-      coreApiVersion: observedCore.apiVersion,
-      coreApiReleaseDigest: observedCore.apiReleaseDigest,
-      coreDashboardVersion: observedCore.dashboardVersion,
-      coreDashboardReleaseDigest: observedCore.dashboardReleaseDigest,
-      expectedOverlayConfigVersion: observedCore.overlayConfigVersion,
-      expectedStatus: existing?.status ?? 'not_installed',
-      expectedRevocationEpoch: existing?.revocation_epoch ?? null,
-      expectedDesiredVersion: existing?.desired_version ?? null,
-      expectedObservedVersion: existing?.observed_version ?? null,
-      expectedObservedDigest: existing?.observed_digest ?? null,
-      expectedCoreReleaseVersion: activeCoreVersion,
-      expectedDependencySnapshot,
-      ...(expectedRetainedResourcesSnapshot !== undefined ? { expectedRetainedResourcesSnapshot } : {}),
+      signedDescriptorJwt: typeof rec.signedDescriptorJwt === 'string' ? rec.signedDescriptorJwt.trim() : '',
+      manifest: rec.manifest,
+      targetOriginHost: rec.targetOriginHost,
+      resourceRefs,
       quiesceOnDeploy: Boolean(rec.quiesceOnDeploy === true),
-      createdBySub: actor.sub,
-      createdBySid: actor.sid,
-      nonce: generateToken(16),
-      createdAt: new Date(nowMs).toISOString(),
-      expiresAt: new Date(nowMs + ttlSec * 1000).toISOString(),
+      expiresInSeconds: typeof rec.expiresInSeconds === 'number' ? rec.expiresInSeconds : undefined,
     });
+  }
+);
 
-    if (!planRes.ok) {
-      const err = planRes as { ok: false; status: 400 | 404 | 409 | 500; code: string; error: string };
+/**
+ * Server-side catalog-backed App lifecycle plan creation (`POST /v1/admin/apps/plans/from-catalog`).
+ * Resolves signed `descriptorJwt` + exact UTF-8 `manifestJson` strictly from the authenticated Control Plane
+ * feed, and resolves `targetOriginHost` + `resourceRefs` strictly from env-bound `APP_PROVISIONING_POLICY_JSON`.
+ * Browser clients never supply artifact URLs, host overrides, or physical D1/R2/KV database IDs.
+ */
+app.post(
+  '/plans/from-catalog',
+  checkPermission('apps:manage'),
+  createBodyLimitMiddleware({
+    maxBytes: 4096,
+    mode: 'json',
+    maxJsonDepth: 3,
+    requireNonEmptyJson: true,
+  }),
+  async (c) => {
+    const originCheck = verifyAdminMutationOrigin(c.req.header('origin'), c.env.CORE_ADMIN_ORIGIN, c.req.url);
+    if (!originCheck.ok) {
+      const err = originCheck as { ok: false; status: 403; code: string; error: string };
       return c.json({ success: false, error_code: err.code, error: err.error }, err.status, SECURITY_HEADERS);
     }
+    const actor = getHumanPrincipal(c);
+    if (!actor) {
+      return c.json(
+        { success: false, error_code: 'HUMAN_SESSION_REQUIRED', error: 'Creating lifecycle plans requires a human session JWT.' },
+        403,
+        SECURITY_HEADERS
+      );
+    }
+    const identity = getInstanceIdentity(c.env);
+    if (!identity) {
+      return c.json({ success: false, error_code: 'INSTANCE_UNCONFIGURED', error: 'CORE_INSTANCE_ID must be configured.' }, 503, SECURITY_HEADERS);
+    }
+    const publisherKeys = parseTrustedJwksJson(c.env.RELEASE_PUBLISHER_JWKS_JSON);
+    if (!publisherKeys) {
+      return c.json(
+        { success: false, error_code: 'PUBLISHER_JWKS_UNCONFIGURED', error: 'RELEASE_PUBLISHER_JWKS_JSON is not configured or invalid.' },
+        503,
+        SECURITY_HEADERS
+      );
+    }
+    const baseUrl = resolveNormalizedHttpsBaseUrl(c.env.PLATFORM_CONTROL_PLANE_URL);
+    const readToken = (c.env.PLATFORM_RELEASE_READ_TOKEN || '').trim();
+    if (!baseUrl || !readToken) {
+      return c.json(
+        {
+          success: false,
+          deferred: true,
+          error_code: 'CONTROL_PLANE_UNCONFIGURED',
+          error: 'Control Plane URL or release:read token is not configured.',
+        },
+        503,
+        SECURITY_HEADERS
+      );
+    }
 
-    return c.json(
-      {
-        success: true,
-        data: sanitizeOperationForAdmin(planRes.row),
-        retainedResources,
-        note: 'Plan created in "planned" state (zero deployment executed). Approve and execute via an authorized executor.',
-      },
-      201,
-      SECURITY_HEADERS
-    );
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ success: false, error_code: 'INVALID_JSON_BODY', error: 'Malformed JSON body' }, 400, SECURITY_HEADERS);
+    }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return c.json({ success: false, error_code: 'INVALID_PLAN_BODY', error: 'Body must be a JSON object' }, 400, SECURITY_HEADERS);
+    }
+    const rec = body as Record<string, unknown>;
+    for (const key of Object.keys(rec)) {
+      if (!ALLOWED_CATALOG_PLAN_FIELDS.has(key)) {
+        return c.json({ success: false, error_code: 'UNKNOWN_FIELDS', error: `Unsupported field: ${key}` }, 400, SECURITY_HEADERS);
+      }
+    }
+    const operationType = typeof rec.operationType === 'string' ? rec.operationType.trim().toLowerCase() : '';
+    if (operationType === 'rollback') {
+      return c.json(
+        { success: false, deferred: true, error_code: 'ROLLBACK_DEFERRED', error: 'Automated or self-approved rollback is deferred.' },
+        503,
+        SECURITY_HEADERS
+      );
+    }
+    if (!ALLOWED_PLAN_OPS.has(operationType)) {
+      return c.json(
+        { success: false, error_code: 'INVALID_OPERATION_TYPE', error: 'operationType must be install, update, or reinstall' },
+        400,
+        SECURITY_HEADERS
+      );
+    }
+    const rawChannel = typeof rec.channel === 'string' ? rec.channel.trim().toLowerCase() : 'preview';
+    if (rawChannel === 'stable') {
+      return c.json({ success: false, deferred: true, error_code: 'STABLE_CHANNEL_DEFERRED', error: 'Stable channel is deferred.' }, 503, SECURITY_HEADERS);
+    }
+    if (!ALLOWED_DISCOVERY_CHANNELS.has(rawChannel)) {
+      return c.json({ success: false, error_code: 'INVALID_CHANNEL', error: 'Channel must be dev or preview.' }, 400, SECURITY_HEADERS);
+    }
+    const slug = typeof rec.slug === 'string' ? rec.slug.trim() : '';
+    if (!isValidCanonicalReleaseSlug(slug)) {
+      return c.json({ success: false, error_code: 'INVALID_SLUG', error: 'Invalid canonical app slug.' }, 400, SECURITY_HEADERS);
+    }
+    const targetVersion = typeof rec.targetVersion === 'string' ? rec.targetVersion.trim() : '';
+    if (!targetVersion || targetVersion.length > 64) {
+      return c.json({ success: false, error_code: 'INVALID_TARGET_VERSION', error: 'targetVersion is required.' }, 400, SECURITY_HEADERS);
+    }
+
+    if (!isCustomDomainTransportReady(c.env)) {
+      return c.json(
+        {
+          success: false,
+          error_code: 'CUSTOM_DOMAIN_REQUIRED',
+          error:
+            'Instance is running in T2 Basic Mode (free_domain or unverified custom_domain). Per-App Custom Domain transport requires a verified custom domain.',
+        },
+        409,
+        SECURITY_HEADERS
+      );
+    }
+
+    const policyRes = parseAppProvisioningPolicyJson(c.env.APP_PROVISIONING_POLICY_JSON);
+    if (!policyRes.ok) {
+      const err = policyRes as { ok: false; code: string; error: string };
+      return c.json({ success: false, error_code: err.code, error: err.error }, 503, SECURITY_HEADERS);
+    }
+    const appPolicy = policyRes.apps.get(slug);
+    if (!appPolicy) {
+      return c.json(
+        {
+          success: false,
+          error_code: 'APP_NOT_IN_PROVISIONING_POLICY',
+          error: `App "${slug}" is not allowlisted in instance APP_PROVISIONING_POLICY_JSON.`,
+        },
+        403,
+        SECURITY_HEADERS
+      );
+    }
+
+    const catalogRes = await fetchBoundedControlPlaneJson({
+      baseUrl,
+      pathWithQuery: `/api/v1/control-plane/catalog?artifactType=app&channel=${encodeURIComponent(rawChannel)}&limit=50`,
+      bearerToken: readToken,
+      maxBytes: 1024 * 1024,
+    });
+    if (!catalogRes.ok) {
+      const err = catalogRes as { ok: false; status: number; code: string; error: string };
+      const status = (err.status === 404 || err.status === 502 || err.status === 503 || err.status === 504 ? err.status : 502) as
+        | 404
+        | 502
+        | 503
+        | 504;
+      return c.json({ success: false, error_code: err.code, error: err.error }, status, SECURITY_HEADERS);
+    }
+    const items = (Array.isArray(catalogRes.data.items)
+      ? catalogRes.data.items
+      : Array.isArray(catalogRes.data.data)
+        ? catalogRes.data.data
+        : []) as Array<Record<string, unknown>>;
+    const appItem = items.find((it) => it && typeof it === 'object' && it.slug === slug);
+    if (!appItem) {
+      return c.json(
+        { success: false, error_code: 'APP_RELEASE_NOT_FOUND', error: `App "${slug}" was not found on channel "${rawChannel}".` },
+        404,
+        SECURITY_HEADERS
+      );
+    }
+    const releasePool: Array<Record<string, unknown>> = [];
+    const nested = Array.isArray(appItem.availableReleases)
+      ? appItem.availableReleases
+      : Array.isArray(appItem.releases)
+        ? appItem.releases
+        : [];
+    for (const rel of nested.slice(0, 25)) {
+      if (rel && typeof rel === 'object' && !Array.isArray(rel)) releasePool.push(rel as Record<string, unknown>);
+    }
+    releasePool.push(appItem);
+    const matched = releasePool.find((rel) => {
+      const v = typeof rel.version === 'string' ? rel.version.trim() : typeof rel.latestVersion === 'string' ? rel.latestVersion.trim() : '';
+      return v === targetVersion;
+    });
+    if (!matched) {
+      return c.json(
+        {
+          success: false,
+          error_code: 'RELEASE_VERSION_NOT_FOUND',
+          error: `Release "${slug}@${targetVersion}" was not found on channel "${rawChannel}".`,
+        },
+        404,
+        SECURITY_HEADERS
+      );
+    }
+    if (appItem.status === 'revoked' || matched.status === 'revoked') {
+      return c.json(
+        { success: false, error_code: 'RELEASE_REVOKED', error: `Release "${slug}@${targetVersion}" has been revoked.` },
+        410,
+        SECURITY_HEADERS
+      );
+    }
+    const signedDescriptorJwt = typeof matched.descriptorJwt === 'string' ? matched.descriptorJwt.trim() : '';
+    const manifestJson = typeof matched.manifestJson === 'string' ? matched.manifestJson : null;
+    if (!signedDescriptorJwt || !manifestJson) {
+      return c.json(
+        {
+          success: false,
+          error_code: 'CATALOG_MISSING_SIGNED_METADATA',
+          error: `Catalog record for "${slug}@${targetVersion}" must supply signed descriptorJwt and raw UTF-8 manifestJson.`,
+        },
+        502,
+        SECURITY_HEADERS
+      );
+    }
+
+    return createVerifiedAppLifecyclePlan(c, {
+      actor,
+      identity,
+      publisherKeys,
+      operationType: operationType as 'install' | 'update' | 'reinstall',
+      signedDescriptorJwt,
+      manifest: manifestJson,
+      expectedSlug: slug,
+      expectedVersion: targetVersion,
+      targetOriginHost: appPolicy.targetOriginHost,
+      resourceRefs: appPolicy.resourceRefs,
+      quiesceOnDeploy: Boolean(rec.quiesceOnDeploy === true),
+      expiresInSeconds: typeof rec.expiresInSeconds === 'number' ? rec.expiresInSeconds : undefined,
+    });
   }
 );
 
@@ -751,6 +1186,11 @@ app.post(
     requireNonEmptyJson: true,
   }),
   async (c) => {
+    const originCheck = verifyAdminMutationOrigin(c.req.header('origin'), c.env.CORE_ADMIN_ORIGIN, c.req.url);
+    if (!originCheck.ok) {
+      const err = originCheck as { ok: false; status: 403; code: string; error: string };
+      return c.json({ success: false, error_code: err.code, error: err.error }, err.status, SECURITY_HEADERS);
+    }
     const actor = getHumanPrincipal(c);
     if (!actor) {
       return c.json(
@@ -838,7 +1278,66 @@ app.post(
   }
 );
 
+app.post('/plans/:opId/redispatch', checkPermission('apps:manage'), async (c) => {
+  const originCheck = verifyAdminMutationOrigin(c.req.header('origin'), c.env.CORE_ADMIN_ORIGIN, c.req.url);
+  if (!originCheck.ok) {
+    const err = originCheck as { ok: false; status: 403; code: string; error: string };
+    return c.json({ success: false, error_code: err.code, error: err.error }, err.status, SECURITY_HEADERS);
+  }
+  const actor = getHumanPrincipal(c);
+  if (!actor) {
+    return c.json(
+      { success: false, error_code: 'HUMAN_SESSION_REQUIRED', error: 'Re-dispatching plans requires a human session JWT.' },
+      403,
+      SECURITY_HEADERS
+    );
+  }
+  const identity = getInstanceIdentity(c.env);
+  if (!identity) {
+    return c.json({ success: false, error_code: 'INSTANCE_UNCONFIGURED', error: 'CORE_INSTANCE_ID must be configured.' }, 503, SECURITY_HEADERS);
+  }
+  const opId = c.req.param('opId');
+  const row = (await c.env.DB.prepare(
+    `SELECT * FROM wb_operation_journal WHERE op_id = ?1 AND operation_type != 'core_update' LIMIT 1`
+  )
+    .bind(opId)
+    .first()) as OperationJournalRow | null;
+  if (!row) {
+    return c.json({ success: false, error_code: 'OPERATION_NOT_FOUND', error: 'App lifecycle operation not found.' }, 404, SECURITY_HEADERS);
+  }
+  if (row.state !== 'approved') {
+    return c.json(
+      { success: false, error_code: 'OPERATION_NOT_APPROVED', error: `Only approved app operations can be re-dispatched (state=${row.state}).` },
+      409,
+      SECURITY_HEADERS
+    );
+  }
+  const dispatch = await dispatchApprovedOperation({
+    enabled: c.env.EXECUTOR_DISPATCH_ENABLED === 'true',
+    dispatchUrl: c.env.EXECUTOR_DISPATCH_URL,
+    dispatchToken: c.env.EXECUTOR_DISPATCH_TOKEN,
+    instanceId: identity.instanceId,
+    opId: row.op_id,
+    planHash: row.plan_hash,
+    nowIso: new Date().toISOString(),
+  });
+  await recordOperationDispatch(c.env.DB, {
+    opId: row.op_id,
+    expectedPlanHash: row.plan_hash,
+    dispatch,
+  });
+  const refreshed = (await c.env.DB.prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
+    .bind(row.op_id)
+    .first()) as OperationJournalRow;
+  return c.json({ success: true, data: sanitizeOperationForAdmin(refreshed), dispatch }, 200, SECURITY_HEADERS);
+});
+
 async function handleDisable(c: any, slug: string) {
+  const originCheck = verifyAdminMutationOrigin(c.req.header('origin'), c.env.CORE_ADMIN_ORIGIN, c.req.url);
+  if (!originCheck.ok) {
+    const err = originCheck as { ok: false; status: 403; code: string; error: string };
+    return c.json({ success: false, error_code: err.code, error: err.error }, err.status, SECURITY_HEADERS);
+  }
   const actor = getHumanPrincipal(c);
   if (!actor) {
     return c.json(
@@ -876,6 +1375,11 @@ async function handleDisable(c: any, slug: string) {
 }
 
 async function handleEnable(c: any, slug: string) {
+  const originCheck = verifyAdminMutationOrigin(c.req.header('origin'), c.env.CORE_ADMIN_ORIGIN, c.req.url);
+  if (!originCheck.ok) {
+    const err = originCheck as { ok: false; status: 403; code: string; error: string };
+    return c.json({ success: false, error_code: err.code, error: err.error }, err.status, SECURITY_HEADERS);
+  }
   const actor = getHumanPrincipal(c);
   if (!actor) {
     return c.json(
@@ -953,6 +1457,11 @@ app.post(
   checkPermission('apps:manage'),
   createBodyLimitMiddleware({ maxBytes: 8192, mode: 'json', maxJsonDepth: 4, requireNonEmptyJson: true }),
   async (c) => {
+    const originCheck = verifyAdminMutationOrigin(c.req.header('origin'), c.env.CORE_ADMIN_ORIGIN, c.req.url);
+    if (!originCheck.ok) {
+      const err = originCheck as { ok: false; status: 403; code: string; error: string };
+      return c.json({ success: false, error_code: err.code, error: err.error }, err.status, SECURITY_HEADERS);
+    }
     const actor = getHumanPrincipal(c);
     if (!actor) {
       return c.json(
@@ -1012,6 +1521,11 @@ app.post(
  *   marks local resources `retained`, executes zero DROP TABLE statements, and issues zero outbound requests.
  */
 app.delete('/:id', checkPermission('apps:manage'), async (c) => {
+  const originCheck = verifyAdminMutationOrigin(c.req.header('origin'), c.env.CORE_ADMIN_ORIGIN, c.req.url);
+  if (!originCheck.ok) {
+    const err = originCheck as { ok: false; status: 403; code: string; error: string };
+    return c.json({ success: false, error_code: err.code, error: err.error }, err.status, SECURITY_HEADERS);
+  }
   const actor = getHumanPrincipal(c);
   if (!actor) {
     return c.json(

@@ -6,6 +6,7 @@ import { checkPermission } from '../../middlewares/rbac';
 import { createBodyLimitMiddleware } from '../../middlewares/body-limit';
 import { sha256HexString } from '../../foundation/delegation-jwt';
 import {
+  ReleaseDescriptorPayload,
   compareSemVer,
   satisfiesSemVerRange,
   verifySignedReleaseDescriptor,
@@ -14,9 +15,11 @@ import {
   DEFAULT_CORE_RELEASE_SLUG,
   OperationJournalRow,
   RestoreObservedCoreEvidence,
+  SanitizedMaterialSummary,
   StoppedExecutorEvidence,
   approveOperationPlan,
   authenticateExecutorRequest,
+  buildCoreMaterialMetadata,
   canonicalJsonSerialize,
   captureInstalledAppsSnapshot,
   claimOperationPlan,
@@ -35,6 +38,8 @@ import {
   resolveInstanceBindingSnapshot,
   resolveNormalizedHttpsBaseUrl,
   sanitizeOperationForAdmin,
+  toSanitizedMaterialSummary,
+  verifyAdminMutationOrigin,
 } from '../../foundation/registry-repo';
 import { generateToken } from '../../utils/crypto';
 
@@ -49,6 +54,7 @@ const ALLOWED_DISCOVERY_CHANNELS = new Set(['dev', 'preview']);
 // Caller-supplied component versions/digests/overlay version are strictly forbidden (LC-F03):
 // target Core API & Dashboard identities are extracted exclusively from the publisher-signed Layer 2A descriptor.
 const ALLOWED_CORE_PLAN_FIELDS = new Set(['signedDescriptorJwt', 'expiresInSeconds']);
+const ALLOWED_CORE_CATALOG_PLAN_FIELDS = new Set(['channel', 'targetVersion', 'expiresInSeconds']);
 const FORBIDDEN_CALLER_COMPONENT_FIELDS = new Set([
   'coreApiVersion',
   'coreApiReleaseDigest',
@@ -311,6 +317,8 @@ app.get('/check', authMiddleware, checkPermission('settings:view'), async (c) =>
 
   let signatureVerified = false;
   let hasSignedComponentDigests = false;
+  let verifiedPrimaryDescriptor: ReleaseDescriptorPayload | null = null;
+  let primaryCompDigests: { apiDigest: string; dashboardDigest: string } | null = null;
   const publisherKeys = parseTrustedJwksJson(c.env.RELEASE_PUBLISHER_JWKS_JSON);
   if (publisherKeys) {
     if (!descriptorJwt) {
@@ -328,11 +336,54 @@ app.get('/check', authMiddleware, checkPermission('settings:view'), async (c) =>
       return jsonResponse(502, { success: false, error_code: 'DESCRIPTOR_CHANNEL_MISMATCH', error: 'Signed descriptor does not match channel metadata' });
     }
     signatureVerified = true;
-    hasSignedComponentDigests = extractSignedCoreComponentDigests(verifyRes.descriptor).ok;
+    verifiedPrimaryDescriptor = verifyRes.descriptor;
+    const compOut = extractSignedCoreComponentDigests(verifyRes.descriptor);
+    hasSignedComponentDigests = compOut.ok;
+    if (compOut.ok) {
+      primaryCompDigests = { apiDigest: compOut.apiDigest, dashboardDigest: compOut.dashboardDigest };
+    }
   }
 
   const observed = await getObservedCoreState(c.env.DB, c.env);
   const currentVersion = observed.coreReleaseVersion || observed.apiVersion;
+  const nextOverlayConfigVersion =
+    typeof observed.overlayConfigVersion === 'number' && Number.isInteger(observed.overlayConfigVersion) && observed.overlayConfigVersion >= 1
+      ? observed.overlayConfigVersion + 1
+      : null;
+  const buildCorePreview = (
+    desc: ReleaseDescriptorPayload | null,
+    comp: { apiDigest: string; dashboardDigest: string } | null,
+    compat: Array<{ slug: string; status: string; requiredCoreRange: string | null; compatible: boolean }>,
+    fallbackReleaseId: string | null,
+    fallbackBundleSha: string | null
+  ): SanitizedMaterialSummary => {
+    if (!desc || !comp) {
+      return {
+        complete: false,
+        reason: !publisherKeys ? 'PUBLISHER_JWKS_UNCONFIGURED' : !desc ? 'SIGNATURE_UNVERIFIED' : 'COMPONENT_DIGESTS_MISSING',
+        targetReleaseId: fallbackReleaseId,
+        targetDigest: fallbackBundleSha,
+        manifestSha256: null,
+        coreApiReleaseDigest: null,
+        coreDashboardReleaseDigest: null,
+        expectedOverlayConfigVersion: nextOverlayConfigVersion,
+        targetOriginHost: null,
+        compatibilityReport: null,
+        resourceDiff: null,
+        migrations: null,
+      };
+    }
+    return toSanitizedMaterialSummary(
+      buildCoreMaterialMetadata({
+        descriptor: desc,
+        coreApiReleaseDigest: comp.apiDigest,
+        coreDashboardReleaseDigest: comp.dashboardDigest,
+        expectedOverlayConfigVersion: nextOverlayConfigVersion,
+        prevOverlayConfigVersion: observed.overlayConfigVersion ?? null,
+        appCompatibility: compat,
+      })
+    );
+  };
   let comparison: -1 | 0 | 1 | null = null;
   if (currentVersion) {
     try {
@@ -344,6 +395,105 @@ app.get('/check', authMiddleware, checkPermission('settings:view'), async (c) =>
 
   const appCompatibility = await evaluateInstalledAppsCoreCompatibility(c.env.DB, candidateVersion);
   const allAppsCompatible = appCompatibility.every((a) => a.compatible);
+  const primaryMaterialPreview = buildCorePreview(
+    verifiedPrimaryDescriptor,
+    primaryCompDigests,
+    appCompatibility,
+    typeof payload.releaseId === 'string' ? payload.releaseId : null,
+    typeof payload.bundleSha256 === 'string' ? payload.bundleSha256 : null
+  );
+
+  const rawEntries = Array.isArray(payload.availableReleases)
+    ? (payload.availableReleases.slice(0, 25) as unknown[])
+    : [payload];
+  const seenVersions = new Set<string>();
+  const availableReleases: Array<{
+    version: string;
+    releaseId: string | null;
+    bundleSha256: string | null;
+    hasUpdate: boolean;
+    isDowngrade: boolean;
+    signatureVerified: boolean;
+    hasSignedComponentDigests: boolean;
+    planEligible: boolean;
+    materialPreview: SanitizedMaterialSummary;
+  }> = [];
+  for (const item of rawEntries) {
+    if (!isPlainObject(item) || item.status === 'revoked') continue;
+    const ver = typeof item.version === 'string' ? item.version.trim() : '';
+    if (!ver || !SAFE_VERSION_RE.test(ver) || seenVersions.has(ver)) continue;
+    let entrySigOk = false;
+    let entryCompOk = false;
+    let entryDesc: ReleaseDescriptorPayload | null = null;
+    let entryCompDigests: { apiDigest: string; dashboardDigest: string } | null = null;
+    const entryJwt = typeof item.descriptorJwt === 'string' ? item.descriptorJwt.trim() : '';
+    if (publisherKeys) {
+      if (!entryJwt) continue;
+      const vRes = await verifySignedReleaseDescriptor({
+        descriptorJwt: entryJwt,
+        resolvePublisherKey: async (kid) => publisherKeys.get(kid) ?? null,
+      });
+      if (
+        !vRes.ok ||
+        vRes.descriptor.artifactType !== 'core' ||
+        vRes.descriptor.slug !== DEFAULT_CORE_RELEASE_SLUG ||
+        vRes.descriptor.version !== ver
+      ) {
+        continue;
+      }
+      entrySigOk = true;
+      entryDesc = vRes.descriptor;
+      const eCompOut = extractSignedCoreComponentDigests(vRes.descriptor);
+      entryCompOk = eCompOut.ok;
+      if (eCompOut.ok) {
+        entryCompDigests = { apiDigest: eCompOut.apiDigest, dashboardDigest: eCompOut.dashboardDigest };
+      }
+    }
+    let entryCmp: -1 | 0 | 1 | null = null;
+    if (currentVersion) {
+      try {
+        entryCmp = compareSemVer(ver, currentVersion);
+      } catch {
+        entryCmp = null;
+      }
+    }
+    const entryCompat = ver === candidateVersion ? appCompatibility : await evaluateInstalledAppsCoreCompatibility(c.env.DB, ver);
+    const entryAppsOk = entryCompat.every((a) => a.compatible);
+    seenVersions.add(ver);
+    const entryReleaseId = typeof item.releaseId === 'string' ? item.releaseId : null;
+    const entryBundleSha = typeof item.bundleSha256 === 'string' ? item.bundleSha256 : null;
+    availableReleases.push({
+      version: ver,
+      releaseId: entryReleaseId,
+      bundleSha256: entryBundleSha,
+      hasUpdate: entryCmp === 1,
+      isDowngrade: entryCmp === -1,
+      signatureVerified: entrySigOk,
+      hasSignedComponentDigests: entryCompOk,
+      planEligible: entrySigOk && entryCompOk && entryAppsOk && entryCmp === 1,
+      materialPreview: buildCorePreview(entryDesc, entryCompDigests, entryCompat, entryReleaseId, entryBundleSha),
+    });
+  }
+  if (!seenVersions.has(candidateVersion)) {
+    availableReleases.unshift({
+      version: candidateVersion,
+      releaseId: typeof payload.releaseId === 'string' ? payload.releaseId : null,
+      bundleSha256: typeof payload.bundleSha256 === 'string' ? payload.bundleSha256 : null,
+      hasUpdate: comparison === 1,
+      isDowngrade: comparison === -1,
+      signatureVerified,
+      hasSignedComponentDigests,
+      planEligible: signatureVerified && hasSignedComponentDigests && allAppsCompatible && comparison === 1,
+      materialPreview: primaryMaterialPreview,
+    });
+  }
+  availableReleases.sort((a, b) => {
+    try {
+      return compareSemVer(b.version, a.version);
+    } catch {
+      return 0;
+    }
+  });
 
   return jsonResponse(200, {
     success: true,
@@ -361,6 +511,8 @@ app.get('/check', authMiddleware, checkPermission('settings:view'), async (c) =>
       planEligible: signatureVerified && hasSignedComponentDigests && allAppsCompatible && comparison === 1,
       allAppsCompatible,
       appCompatibility,
+      materialPreview: primaryMaterialPreview,
+      availableReleases,
     },
   });
 });
@@ -381,6 +533,186 @@ app.get('/operations/:opId', authMiddleware, checkPermission('settings:view'), a
   return jsonResponse(200, { success: true, data: sanitizeOperationForAdmin(row) });
 });
 
+async function createVerifiedCoreUpdatePlan(params: {
+  env: Env;
+  actor: { sub: string; sid: string };
+  identity: { instanceId: string; lockKey: string };
+  publisherKeys: Map<string, any>;
+  descriptorJwt: string;
+  expectedTargetVersion?: string;
+  expiresInSeconds?: number;
+}): Promise<Response> {
+  const { env, actor, identity, publisherKeys, descriptorJwt, expectedTargetVersion, expiresInSeconds } = params;
+  const descRes = await verifySignedReleaseDescriptor({
+    descriptorJwt,
+    resolvePublisherKey: async (kid) => publisherKeys.get(kid) ?? null,
+  });
+  if (!descRes.ok) {
+    const err = descRes as { ok: false; code: string; error: string };
+    return jsonResponse(400, { success: false, error_code: err.code, error: err.error });
+  }
+  const { descriptor } = descRes;
+  if (descriptor.artifactType !== 'core' || descriptor.slug !== DEFAULT_CORE_RELEASE_SLUG) {
+    return jsonResponse(400, {
+      success: false,
+      error_code: 'INVALID_CORE_DESCRIPTOR',
+      error: `Core update descriptor must have artifactType "core" and slug "${DEFAULT_CORE_RELEASE_SLUG}".`,
+    });
+  }
+  if (expectedTargetVersion && descriptor.version !== expectedTargetVersion) {
+    return jsonResponse(502, {
+      success: false,
+      error_code: 'DESCRIPTOR_CHANNEL_MISMATCH',
+      error: `Signed descriptor version "${descriptor.version}" does not match requested targetVersion "${expectedTargetVersion}".`,
+    });
+  }
+
+  // Fail-closed LC-F03: extract distinct API & Dashboard digests exclusively from publisher-signed assetIntegrityManifest
+  const compRes = extractSignedCoreComponentDigests(descriptor);
+  if (!compRes.ok) {
+    const err = compRes as { ok: false; code: string; error: string };
+    return jsonResponse(503, { success: false, deferred: true, error_code: err.code, error: err.error });
+  }
+  const { apiDigest: coreApiDigest, dashboardDigest: coreDashDigest } = compRes as {
+    ok: true;
+    apiDigest: string;
+    dashboardDigest: string;
+  };
+
+  const instanceBinding = resolveInstanceBindingSnapshot(env);
+  if (!instanceBinding) {
+    return jsonResponse(503, {
+      success: false,
+      error_code: 'INSTANCE_CONFIG_INCOMPLETE',
+      error: 'Complete instance runtime binding (CORE_INSTANCE_ID, CORE_DOMAIN_MODE, CORE_ADMIN_ORIGIN, CORE_API_ORIGIN) is required before planning a Core update.',
+    });
+  }
+
+  const observed = await getObservedCoreState(env.DB, env);
+  if (observed.versionState === 'db_error' || observed.versionState === 'corrupt_state') {
+    return jsonResponse(503, {
+      success: false,
+      error_code: observed.errorCode || 'OBSERVED_CORE_STATE_UNVERIFIABLE',
+      error: 'Cannot plan Core update while persisted Core runtime state is unreadable or corrupt.',
+    });
+  }
+  const currentVersion = observed.coreReleaseVersion || observed.apiVersion;
+  if (
+    observed.versionState !== 'aligned' ||
+    !currentVersion ||
+    !observed.apiVersion ||
+    !observed.apiReleaseDigest ||
+    !SHA256_HEX_RE.test(observed.apiReleaseDigest) ||
+    !observed.dashboardVersion ||
+    !observed.dashboardReleaseDigest ||
+    !SHA256_HEX_RE.test(observed.dashboardReleaseDigest) ||
+    typeof observed.overlayConfigVersion !== 'number' ||
+    !Number.isInteger(observed.overlayConfigVersion) ||
+    observed.overlayConfigVersion < 1 ||
+    !observed.overlayDigest ||
+    !SHA256_HEX_RE.test(observed.overlayDigest)
+  ) {
+    return jsonResponse(observed.versionState === 'intermediate_mismatch' ? 409 : 503, {
+      success: false,
+      error_code: observed.versionState === 'intermediate_mismatch' ? 'CORE_STATE_NOT_ALIGNED' : 'INSTANCE_CONFIG_INCOMPLETE',
+      error:
+        'Authoritative aligned baseline Core API, Dashboard, and overlay identity (versions, 64-hex digests, overlayConfigVersion) is required before planning a Core update.',
+    });
+  }
+  if (compareSemVer(descriptor.version, currentVersion) <= 0) {
+    return jsonResponse(409, {
+      success: false,
+      error_code: 'DOWNGRADE_BLOCKED',
+      error: `Target Core version "${descriptor.version}" must be strictly greater than observed "${currentVersion}".`,
+    });
+  }
+
+  const installedAppsSnapshot = await captureInstalledAppsSnapshot(env.DB);
+  if (installedAppsSnapshot.some((a) => a.status === 'recovery_required')) {
+    return jsonResponse(409, {
+      success: false,
+      error_code: 'APP_RECOVERY_REQUIRED',
+      error: 'Cannot plan Core update while an installed app requires operator recovery.',
+    });
+  }
+  const appCompat = await evaluateInstalledAppsCoreCompatibility(env.DB, descriptor.version);
+  const incompatible = appCompat.filter((a) => !a.compatible);
+  if (incompatible.length > 0) {
+    return jsonResponse(409, {
+      success: false,
+      error_code: 'INCOMPATIBLE_INSTALLED_APP',
+      error: `Upgrade to "${descriptor.version}" blocked by incompatible installed app(s): ${incompatible.map((i) => i.slug).join(', ')}`,
+      incompatible,
+    });
+  }
+
+  const expectedOverlayConfigVersion = observed.overlayConfigVersion + 1;
+  const materialMetadata = buildCoreMaterialMetadata({
+    descriptor,
+    coreApiReleaseDigest: coreApiDigest,
+    coreDashboardReleaseDigest: coreDashDigest,
+    expectedOverlayConfigVersion,
+    prevOverlayConfigVersion: observed.overlayConfigVersion,
+    appCompatibility: appCompat,
+  });
+  const nowMs = Date.now();
+  const ttlSec = Math.max(60, Math.min(3600, Math.floor(typeof expiresInSeconds === 'number' ? expiresInSeconds : 900)));
+  const planRes = await createOperationPlan(env.DB, {
+    schemaVersion: '1.0.0',
+    opId: `op_${ulid()}`,
+    instanceId: identity.instanceId,
+    instanceLockKey: identity.lockKey,
+    operationType: 'core_update',
+    artifactType: 'core',
+    targetSlug: DEFAULT_CORE_RELEASE_SLUG,
+    targetReleaseId: descriptor.releaseId,
+    targetVersion: descriptor.version,
+    targetDigest: descriptor.bundleSha256,
+    manifestSha256: null,
+    manifestJson: null,
+    routesAllowlistJson: null,
+    dependenciesJson: null,
+    assetIntegrityJson: canonicalJsonSerialize(descriptor.assetIntegrityManifest),
+    descriptorJwt,
+    targetOriginHost: null,
+    resourceRefs: [],
+    coreApiVersion: descriptor.version,
+    coreApiReleaseDigest: coreApiDigest,
+    coreDashboardVersion: descriptor.version,
+    coreDashboardReleaseDigest: coreDashDigest,
+    expectedOverlayConfigVersion,
+    expectedStatus: observed.versionState,
+    expectedRevocationEpoch: null,
+    expectedDesiredVersion: currentVersion,
+    expectedObservedVersion: currentVersion,
+    expectedObservedDigest: observed.apiReleaseDigest,
+    expectedCoreReleaseVersion: currentVersion,
+    expectedPrevCoreApiDigest: observed.apiReleaseDigest,
+    expectedPrevCoreDashboardDigest: observed.dashboardReleaseDigest,
+    expectedPrevOverlayConfigVersion: observed.overlayConfigVersion,
+    expectedPrevOverlayDigest: observed.overlayDigest,
+    expectedInstanceBinding: instanceBinding,
+    expectedInstalledAppsSnapshot: installedAppsSnapshot,
+    materialMetadata,
+    quiesceOnDeploy: false,
+    createdBySub: actor.sub,
+    createdBySid: actor.sid,
+    nonce: generateToken(16),
+    createdAt: new Date(nowMs).toISOString(),
+    expiresAt: new Date(nowMs + ttlSec * 1000).toISOString(),
+  });
+  if (!planRes.ok) {
+    const err = planRes as { ok: false; status: 400 | 404 | 409 | 500; code: string; error: string };
+    return jsonResponse(err.status, { success: false, error_code: err.code, error: err.error });
+  }
+  return jsonResponse(201, {
+    success: true,
+    data: sanitizeOperationForAdmin(planRes.row),
+    appCompatibility: appCompat,
+    note: 'Core update plan created (not yet executed). Approve and execute via external operator/executor; two-service API + Dashboard rollout is verified independently.',
+  });
+}
+
 /**
  * Create an immutable signed Core update plan (`webbios-core`, human JWT + `settings:edit`).
  * Binds distinct optional API and Dashboard release identities & overlay configVersion (R2-IR-01).
@@ -396,6 +728,11 @@ app.post(
     requireNonEmptyJson: true,
   }),
   async (c) => {
+    const originCheck = verifyAdminMutationOrigin(c.req.header('origin'), c.env.CORE_ADMIN_ORIGIN, c.req.url);
+    if (!originCheck.ok) {
+      const err = originCheck as { ok: false; status: 403; code: string; error: string };
+      return jsonResponse(err.status, { success: false, error_code: err.code, error: err.error });
+    }
     const actor = getHumanPrincipal(c);
     if (!actor) {
       return jsonResponse(403, { success: false, error_code: 'HUMAN_SESSION_REQUIRED', error: 'Core update plans require a human session JWT.' });
@@ -432,157 +769,141 @@ app.post(
     }
 
     const descriptorJwt = typeof body.signedDescriptorJwt === 'string' ? body.signedDescriptorJwt.trim() : '';
-    const descRes = await verifySignedReleaseDescriptor({
+    return createVerifiedCoreUpdatePlan({
+      env: c.env,
+      actor,
+      identity,
+      publisherKeys,
       descriptorJwt,
-      resolvePublisherKey: async (kid) => publisherKeys.get(kid) ?? null,
+      expiresInSeconds: typeof body.expiresInSeconds === 'number' ? body.expiresInSeconds : undefined,
     });
-    if (!descRes.ok) {
-      const err = descRes as { ok: false; code: string; error: string };
-      return jsonResponse(400, { success: false, error_code: err.code, error: err.error });
-    }
-    const { descriptor } = descRes;
-    if (descriptor.artifactType !== 'core' || descriptor.slug !== DEFAULT_CORE_RELEASE_SLUG) {
-      return jsonResponse(400, {
-        success: false,
-        error_code: 'INVALID_CORE_DESCRIPTOR',
-        error: `Core update descriptor must have artifactType "core" and slug "${DEFAULT_CORE_RELEASE_SLUG}".`,
-      });
-    }
+  }
+);
 
-    // Fail-closed LC-F03: extract distinct API & Dashboard digests exclusively from publisher-signed assetIntegrityManifest
-    const compRes = extractSignedCoreComponentDigests(descriptor);
-    if (!compRes.ok) {
-      const err = compRes as { ok: false; code: string; error: string };
-      return jsonResponse(503, { success: false, deferred: true, error_code: err.code, error: err.error });
-    }
-    const { apiDigest: coreApiDigest, dashboardDigest: coreDashDigest } = compRes as {
-      ok: true;
-      apiDigest: string;
-      dashboardDigest: string;
-    };
-
-    const instanceBinding = resolveInstanceBindingSnapshot(c.env);
-    if (!instanceBinding) {
-      return jsonResponse(503, {
-        success: false,
-        error_code: 'INSTANCE_CONFIG_INCOMPLETE',
-        error: 'Complete instance runtime binding (CORE_INSTANCE_ID, CORE_DOMAIN_MODE, CORE_ADMIN_ORIGIN, CORE_API_ORIGIN) is required before planning a Core update.',
-      });
-    }
-
-    const observed = await getObservedCoreState(c.env.DB, c.env);
-    if (observed.versionState === 'db_error' || observed.versionState === 'corrupt_state') {
-      return jsonResponse(503, {
-        success: false,
-        error_code: observed.errorCode || 'OBSERVED_CORE_STATE_UNVERIFIABLE',
-        error: 'Cannot plan Core update while persisted Core runtime state is unreadable or corrupt.',
-      });
-    }
-    const currentVersion = observed.coreReleaseVersion || observed.apiVersion;
-    if (
-      observed.versionState !== 'aligned' ||
-      !currentVersion ||
-      !observed.apiVersion ||
-      !observed.apiReleaseDigest ||
-      !SHA256_HEX_RE.test(observed.apiReleaseDigest) ||
-      !observed.dashboardVersion ||
-      !observed.dashboardReleaseDigest ||
-      !SHA256_HEX_RE.test(observed.dashboardReleaseDigest) ||
-      typeof observed.overlayConfigVersion !== 'number' ||
-      !Number.isInteger(observed.overlayConfigVersion) ||
-      observed.overlayConfigVersion < 1 ||
-      !observed.overlayDigest ||
-      !SHA256_HEX_RE.test(observed.overlayDigest)
-    ) {
-      return jsonResponse(observed.versionState === 'intermediate_mismatch' ? 409 : 503, {
-        success: false,
-        error_code: observed.versionState === 'intermediate_mismatch' ? 'CORE_STATE_NOT_ALIGNED' : 'INSTANCE_CONFIG_INCOMPLETE',
-        error:
-          'Authoritative aligned baseline Core API, Dashboard, and overlay identity (versions, 64-hex digests, overlayConfigVersion) is required before planning a Core update.',
-      });
-    }
-    if (compareSemVer(descriptor.version, currentVersion) <= 0) {
-      return jsonResponse(409, {
-        success: false,
-        error_code: 'DOWNGRADE_BLOCKED',
-        error: `Target Core version "${descriptor.version}" must be strictly greater than observed "${currentVersion}".`,
-      });
-    }
-
-    const installedAppsSnapshot = await captureInstalledAppsSnapshot(c.env.DB);
-    if (installedAppsSnapshot.some((a) => a.status === 'recovery_required')) {
-      return jsonResponse(409, {
-        success: false,
-        error_code: 'APP_RECOVERY_REQUIRED',
-        error: 'Cannot plan Core update while an installed app requires operator recovery.',
-      });
-    }
-    const appCompat = await evaluateInstalledAppsCoreCompatibility(c.env.DB, descriptor.version);
-    const incompatible = appCompat.filter((a) => !a.compatible);
-    if (incompatible.length > 0) {
-      return jsonResponse(409, {
-        success: false,
-        error_code: 'INCOMPATIBLE_INSTALLED_APP',
-        error: `Upgrade to "${descriptor.version}" blocked by incompatible installed app(s): ${incompatible.map((i) => i.slug).join(', ')}`,
-        incompatible,
-      });
-    }
-
-    const expectedOverlayConfigVersion = observed.overlayConfigVersion + 1;
-    const nowMs = Date.now();
-    const ttlSec = Math.max(60, Math.min(3600, Math.floor(typeof body.expiresInSeconds === 'number' ? body.expiresInSeconds : 900)));
-    const planRes = await createOperationPlan(c.env.DB, {
-      schemaVersion: '1.0.0',
-      opId: `op_${ulid()}`,
-      instanceId: identity.instanceId,
-      instanceLockKey: identity.lockKey,
-      operationType: 'core_update',
-      artifactType: 'core',
-      targetSlug: DEFAULT_CORE_RELEASE_SLUG,
-      targetReleaseId: descriptor.releaseId,
-      targetVersion: descriptor.version,
-      targetDigest: descriptor.bundleSha256,
-      manifestSha256: null,
-      manifestJson: null,
-      routesAllowlistJson: null,
-      dependenciesJson: null,
-      assetIntegrityJson: canonicalJsonSerialize(descriptor.assetIntegrityManifest),
-      descriptorJwt,
-      targetOriginHost: null,
-      resourceRefs: [],
-      coreApiVersion: descriptor.version,
-      coreApiReleaseDigest: coreApiDigest,
-      coreDashboardVersion: descriptor.version,
-      coreDashboardReleaseDigest: coreDashDigest,
-      expectedOverlayConfigVersion,
-      expectedStatus: observed.versionState,
-      expectedRevocationEpoch: null,
-      expectedDesiredVersion: currentVersion,
-      expectedObservedVersion: currentVersion,
-      expectedObservedDigest: observed.apiReleaseDigest,
-      expectedCoreReleaseVersion: currentVersion,
-      expectedPrevCoreApiDigest: observed.apiReleaseDigest,
-      expectedPrevCoreDashboardDigest: observed.dashboardReleaseDigest,
-      expectedPrevOverlayConfigVersion: observed.overlayConfigVersion,
-      expectedPrevOverlayDigest: observed.overlayDigest,
-      expectedInstanceBinding: instanceBinding,
-      expectedInstalledAppsSnapshot: installedAppsSnapshot,
-      quiesceOnDeploy: false,
-      createdBySub: actor.sub,
-      createdBySid: actor.sid,
-      nonce: generateToken(16),
-      createdAt: new Date(nowMs).toISOString(),
-      expiresAt: new Date(nowMs + ttlSec * 1000).toISOString(),
-    });
-    if (!planRes.ok) {
-      const err = planRes as { ok: false; status: 400 | 404 | 409 | 500; code: string; error: string };
+/**
+ * Server-side catalog-backed Core update plan creation (`POST /v1/admin/updates/plans/from-catalog`).
+ * Browser selects only `(channel, targetVersion)`; Core fetches and ES256-verifies the signed
+ * Layer 2A descriptor strictly server-side from the configured Control Plane / private release feed.
+ */
+app.post(
+  '/plans/from-catalog',
+  authMiddleware,
+  checkPermission('settings:edit'),
+  createBodyLimitMiddleware({
+    maxBytes: 4096,
+    mode: 'json',
+    maxJsonDepth: 3,
+    requireNonEmptyJson: true,
+  }),
+  async (c) => {
+    const originCheck = verifyAdminMutationOrigin(c.req.header('origin'), c.env.CORE_ADMIN_ORIGIN, c.req.url);
+    if (!originCheck.ok) {
+      const err = originCheck as { ok: false; status: 403; code: string; error: string };
       return jsonResponse(err.status, { success: false, error_code: err.code, error: err.error });
     }
-    return jsonResponse(201, {
-      success: true,
-      data: sanitizeOperationForAdmin(planRes.row),
-      appCompatibility: appCompat,
-      note: 'Core update plan created (not yet executed). Approve and execute via external operator/executor; two-service API + Dashboard rollout is verified independently.',
+    const actor = getHumanPrincipal(c);
+    if (!actor) {
+      return jsonResponse(403, { success: false, error_code: 'HUMAN_SESSION_REQUIRED', error: 'Core update plans require a human session JWT.' });
+    }
+    const identity = getInstanceIdentity(c.env);
+    if (!identity) {
+      return jsonResponse(503, { success: false, error_code: 'INSTANCE_UNCONFIGURED', error: 'CORE_INSTANCE_ID must be configured.' });
+    }
+    const publisherKeys = parseTrustedJwksJson(c.env.RELEASE_PUBLISHER_JWKS_JSON);
+    if (!publisherKeys) {
+      return jsonResponse(503, { success: false, error_code: 'PUBLISHER_JWKS_UNCONFIGURED', error: 'RELEASE_PUBLISHER_JWKS_JSON is not configured.' });
+    }
+    const baseUrl = resolveNormalizedHttpsBaseUrl(c.env.PLATFORM_CONTROL_PLANE_URL);
+    const readToken = (c.env.PLATFORM_RELEASE_READ_TOKEN || '').trim();
+    if (!baseUrl || !readToken) {
+      return jsonResponse(503, {
+        success: false,
+        deferred: true,
+        error_code: 'CONTROL_PLANE_UNCONFIGURED',
+        error: 'Control Plane URL or release:read token is not configured for this instance.',
+      });
+    }
+
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      return jsonResponse(400, { success: false, error_code: 'INVALID_JSON_BODY', error: 'Malformed JSON body' });
+    }
+    if (!isPlainObject(body)) {
+      return jsonResponse(400, { success: false, error_code: 'INVALID_BODY', error: 'Body must be a JSON object' });
+    }
+    for (const k of Object.keys(body)) {
+      if (!ALLOWED_CORE_CATALOG_PLAN_FIELDS.has(k)) {
+        return jsonResponse(400, { success: false, error_code: 'UNKNOWN_FIELDS', error: `Unsupported field: ${k}` });
+      }
+    }
+    const rawChannel = typeof body.channel === 'string' ? body.channel.trim().toLowerCase() : 'preview';
+    if (rawChannel === 'stable') {
+      return jsonResponse(503, { success: false, deferred: true, error_code: 'STABLE_CHANNEL_DEFERRED', error: 'Stable channel promotion is deferred.' });
+    }
+    if (!ALLOWED_DISCOVERY_CHANNELS.has(rawChannel)) {
+      return jsonResponse(400, { success: false, error_code: 'INVALID_CHANNEL', error: 'Channel must be dev or preview.' });
+    }
+    const targetVersion = typeof body.targetVersion === 'string' ? body.targetVersion.trim() : '';
+    if (!targetVersion || !SAFE_VERSION_RE.test(targetVersion)) {
+      return jsonResponse(400, { success: false, error_code: 'INVALID_TARGET_VERSION', error: 'A valid targetVersion SemVer string is required.' });
+    }
+
+    const res = await fetchBoundedControlPlaneJson({
+      baseUrl,
+      pathWithQuery: `/api/v1/control-plane/channels/core/${DEFAULT_CORE_RELEASE_SLUG}/${encodeURIComponent(rawChannel)}`,
+      bearerToken: readToken,
+    });
+    if (!res.ok) {
+      const status = (res.status === 404 || res.status === 502 || res.status === 503 || res.status === 504 ? res.status : 502) as
+        | 404
+        | 502
+        | 503
+        | 504;
+      const err = res as { ok: false; code: string; error: string };
+      return jsonResponse(status, { success: false, error_code: err.code, error: err.error });
+    }
+    const payload = (isPlainObject(res.data.data) ? res.data.data : res.data) as Record<string, unknown>;
+    const candidates: Record<string, unknown>[] = [];
+    if (Array.isArray(payload.availableReleases)) {
+      for (const item of payload.availableReleases.slice(0, 25)) {
+        if (isPlainObject(item)) candidates.push(item);
+      }
+    }
+    candidates.push(payload);
+    const matched = candidates.find((entry) => typeof entry.version === 'string' && entry.version.trim() === targetVersion);
+    if (!matched) {
+      return jsonResponse(404, {
+        success: false,
+        error_code: 'RELEASE_VERSION_NOT_FOUND',
+        error: `Core release version "${targetVersion}" was not found on channel "${rawChannel}".`,
+      });
+    }
+    if (matched.status === 'revoked') {
+      return jsonResponse(409, {
+        success: false,
+        error_code: 'RELEASE_REVOKED',
+        error: `Core release version "${targetVersion}" has been revoked.`,
+      });
+    }
+    const descriptorJwt = typeof matched.descriptorJwt === 'string' ? matched.descriptorJwt.trim() : '';
+    if (!descriptorJwt) {
+      return jsonResponse(502, {
+        success: false,
+        error_code: 'MISSING_DESCRIPTOR_JWT',
+        error: 'Matched release record is missing signed descriptorJwt.',
+      });
+    }
+
+    return createVerifiedCoreUpdatePlan({
+      env: c.env,
+      actor,
+      identity,
+      publisherKeys,
+      descriptorJwt,
+      expectedTargetVersion: targetVersion,
+      expiresInSeconds: typeof body.expiresInSeconds === 'number' ? body.expiresInSeconds : undefined,
     });
   }
 );
@@ -598,6 +919,11 @@ app.post(
     requireNonEmptyJson: true,
   }),
   async (c) => {
+    const originCheck = verifyAdminMutationOrigin(c.req.header('origin'), c.env.CORE_ADMIN_ORIGIN, c.req.url);
+    if (!originCheck.ok) {
+      const err = originCheck as { ok: false; status: 403; code: string; error: string };
+      return jsonResponse(err.status, { success: false, error_code: err.code, error: err.error });
+    }
     const actor = getHumanPrincipal(c);
     if (!actor) {
       return jsonResponse(403, { success: false, error_code: 'HUMAN_SESSION_REQUIRED', error: 'Core update approval requires a human session JWT.' });
@@ -673,6 +999,11 @@ app.post(
   authMiddleware,
   checkPermission('settings:edit'),
   async (c) => {
+    const originCheck = verifyAdminMutationOrigin(c.req.header('origin'), c.env.CORE_ADMIN_ORIGIN, c.req.url);
+    if (!originCheck.ok) {
+      const err = originCheck as { ok: false; status: 403; code: string; error: string };
+      return jsonResponse(err.status, { success: false, error_code: err.code, error: err.error });
+    }
     const actor = getHumanPrincipal(c);
     if (!actor) {
       return jsonResponse(403, { success: false, error_code: 'HUMAN_SESSION_REQUIRED', error: 'Re-dispatching plans requires a human session JWT.' });

@@ -1477,6 +1477,60 @@ export async function captureInstalledAppsSnapshot(db: D1Database): Promise<Inst
   }));
 }
 
+export interface MaterialMigrationItem {
+  id: string;
+  sha256: string;
+}
+
+export interface MaterialResourceEffect {
+  logicalName: string;
+  resourceType: 'worker' | 'pages' | 'd1' | 'r2' | 'kv' | 'custom_domain';
+  action: 'create' | 'update' | 'reuse' | 'retain';
+}
+
+export interface MaterialCompatibilityItem {
+  slug: string;
+  status: string;
+  requiredRange: string | null;
+  compatible: boolean;
+}
+
+export interface MaterialCompatibilityReport {
+  allCompatible: boolean;
+  requiredCoreRange?: string | null;
+  activeCoreVersion?: string | null;
+  checks: MaterialCompatibilityItem[];
+}
+
+export interface MaterialPlanMetadata {
+  schemaVersion: '1.0.0';
+  targetReleaseId: string;
+  targetDigest: string;
+  manifestSha256: string | null;
+  coreApiReleaseDigest: string | null;
+  coreDashboardReleaseDigest: string | null;
+  expectedOverlayConfigVersion: number | null;
+  targetOriginHost: string | null;
+  compatibilityReport: MaterialCompatibilityReport;
+  resourceDiff: MaterialResourceEffect[];
+  migrations: MaterialMigrationItem[];
+}
+
+export interface SanitizedMaterialSummary {
+  complete: boolean;
+  reason?: string;
+  targetReleaseId: string | null;
+  targetDigest: string | null;
+  manifestSha256: string | null;
+  coreApiReleaseDigest: string | null;
+  coreDashboardReleaseDigest: string | null;
+  expectedOverlayConfigVersion: number | null;
+  targetOriginHost: string | null;
+  compatibilityReport: MaterialCompatibilityReport | null;
+  resourceDiff: MaterialResourceEffect[] | null;
+  migrations: MaterialMigrationItem[] | null;
+}
+
 export interface ImmutableOperationPlanPayload {
   schemaVersion: '1.0.0';
   opId: string;
@@ -1515,6 +1569,7 @@ export interface ImmutableOperationPlanPayload {
   expectedDependencySnapshot?: DependencySnapshotEntry[];
   expectedInstalledAppsSnapshot?: InstalledAppSnapshotEntry[];
   expectedRetainedResourcesSnapshot?: RetainedResourceSnapshotEntry[];
+  materialMetadata?: MaterialPlanMetadata;
   quiesceOnDeploy: boolean;
   createdBySub: string;
   createdBySid: string;
@@ -4316,21 +4371,62 @@ export async function listApprovedOperationsForExecutor(
 }
 
 export const EXECUTOR_ASSERTION_TYP = 'wb-executor-auth+jwt';
+export const MANIFEST_SIGNER_ASSERTION_TYP = 'wb-manifest-signer-auth+jwt';
+export const MANIFEST_SIGNER_REQUIRED_ROLE = 'approved_plan_reader';
+export const MANIFEST_SIGNER_REPLAY_CALLER = '__wb_manifest_signer__';
+
+function canonicalEs256PublicKeyFingerprint(jwk: Es256PublicJwk): string {
+  return `${jwk.kty}|${jwk.crv}|${jwk.x}|${jwk.y}`;
+}
+
+/**
+ * Fail-closed key-isolation check between Executor JWKS and Restricted Manifest Signer JWKS.
+ * Returns true if raw non-empty payloads match verbatim, or if any `kid` OR canonical EC P-256
+ * public coordinate tuple `(kty, crv, x, y)` overlaps (`#7582490998`).
+ */
+export function jwksShareAnyKeyOrKid(
+  a: ReadonlyMap<string, Es256PublicJwk> | null,
+  b: ReadonlyMap<string, Es256PublicJwk> | null
+): boolean {
+  if (!a || !b) return false;
+  const bFingerprints = new Set<string>();
+  for (const jwk of b.values()) {
+    bFingerprints.add(canonicalEs256PublicKeyFingerprint(jwk));
+  }
+  for (const [kid, jwk] of a.entries()) {
+    if (b.has(kid)) return true;
+    if (bFingerprints.has(canonicalEs256PublicKeyFingerprint(jwk))) return true;
+  }
+  return false;
+}
+
+function hasSignerExecutorJwksOverlap(
+  executorRaw: string | undefined,
+  executorJwks: ReadonlyMap<string, Es256PublicJwk> | null,
+  signerRaw: string | undefined,
+  signerJwks: ReadonlyMap<string, Es256PublicJwk> | null
+): boolean {
+  const execTrim = (executorRaw || '').trim();
+  const signerTrim = (signerRaw || '').trim();
+  if (execTrim && signerTrim && execTrim === signerTrim) return true;
+  return jwksShareAnyKeyOrKid(executorJwks, signerJwks);
+}
 
 /**
  * Rotatable fail-closed Executor caller authentication:
  * 1. Preferred: Short-lived ES256 `X-WebbiOS-Executor-Assertion` JWT signed by a trusted key in
- *    `EXECUTOR_AUTH_JWKS_JSON` (or `ADAPTER_SIGNING_JWKS_JSON` when `EXECUTOR_AUTH_JWKS_JSON` is set),
- *    bound to `iss === EXECUTOR_ISSUER`, `aud === CORE_INSTANCE_ID`, `exp - iat <= 60s`, and method/path.
+ *    `EXECUTOR_AUTH_JWKS_JSON` (strictly disjoint from `MANIFEST_SIGNER_AUTH_JWKS_JSON`),
+ *    bound to `iss === EXECUTOR_ISSUER`, `aud === CORE_INSTANCE_ID`, `exp - iat <= 65s`, and method/path.
  * 2. Rotatable Bearer token fallback: matches any 64-hex SHA-256 entry in `EXECUTOR_CLAIM_TOKEN_HASHES`
  *    (comma-separated for zero-downtime rotation) or `EXECUTOR_CLAIM_TOKEN_HASH`.
- * Completely isolated from Admin JWTs and `wb_sk_*` API keys.
+ * Completely isolated from Admin JWTs, Manifest Signer assertions, and `wb_sk_*` API keys.
  */
 export async function authenticateExecutorRequest(params: {
   env: {
     CORE_INSTANCE_ID?: string;
     EXECUTOR_ISSUER?: string;
     EXECUTOR_AUTH_JWKS_JSON?: string;
+    MANIFEST_SIGNER_AUTH_JWKS_JSON?: string;
     EXECUTOR_CLAIM_TOKEN_HASH?: string;
     EXECUTOR_CLAIM_TOKEN_HASHES?: string;
   };
@@ -4346,6 +4442,15 @@ export async function authenticateExecutorRequest(params: {
   | { ok: false; status: 401 | 503; code: string; error: string }
 > {
   const jwks = parseTrustedJwksJson(params.env.EXECUTOR_AUTH_JWKS_JSON);
+  const signerJwks = parseTrustedJwksJson(params.env.MANIFEST_SIGNER_AUTH_JWKS_JSON);
+  if (hasSignerExecutorJwksOverlap(params.env.EXECUTOR_AUTH_JWKS_JSON, jwks, params.env.MANIFEST_SIGNER_AUTH_JWKS_JSON, signerJwks)) {
+    return {
+      ok: false,
+      status: 503,
+      code: 'SIGNER_EXECUTOR_KEY_OVERLAP',
+      error: 'EXECUTOR_AUTH_JWKS_JSON and MANIFEST_SIGNER_AUTH_JWKS_JSON must be strictly disjoint (no shared kid or public key).',
+    };
+  }
   const hashSet = new Set<string>();
   const singleHash = (params.env.EXECUTOR_CLAIM_TOKEN_HASH || '').trim().toLowerCase();
   if (SHA256_HEX_RE.test(singleHash)) hashSet.add(singleHash);
@@ -4490,6 +4595,497 @@ export async function authenticateExecutorRequest(params: {
     return { ok: false, status: 401, code: 'UNAUTHORIZED', error: 'Executor token mismatch' };
   }
   return { ok: true, authMode: 'bearer_hash', principal: 'executor-bearer' };
+}
+
+/**
+ * Strictly isolated fail-closed authentication for the instance-local Operator Manifest Signer
+ * read-only pre-claim endpoint (`GET /v1/executor/operations/:opId/approved-plan`, `#7582490998`).
+ * - Requires dedicated `MANIFEST_SIGNER_AUTH_JWKS_JSON`, strictly disjoint from `EXECUTOR_AUTH_JWKS_JSON`.
+ * - Accepts ONLY `X-WebbiOS-Signer-Assertion` (`typ: wb-manifest-signer-auth+jwt`, `alg: ES256`,
+ *   `role: approved_plan_reader`, exact `iss`/`aud`/`sub`/`htm=GET`/`htu`, lifetime `<= 65s`).
+ * - Rejects requests carrying `Authorization` or `X-WebbiOS-Executor-Assertion`.
+ * - Enforces atomic single-use `jti` replay protection via existing `wb_broker_jti_replay`.
+ */
+export async function authenticateManifestSignerRequest(params: {
+  env: {
+    CORE_INSTANCE_ID?: string;
+    EXECUTOR_AUTH_JWKS_JSON?: string;
+    MANIFEST_SIGNER_AUTH_JWKS_JSON?: string;
+    MANIFEST_SIGNER_ISSUER?: string;
+    MANIFEST_SIGNER_PRINCIPAL?: string;
+  };
+  db: D1Database;
+  signerAssertionHeader: string | undefined;
+  executorAssertionHeader?: string | undefined;
+  authHeader?: string | undefined;
+  method: string;
+  pathname: string;
+  nowSec?: number;
+}): Promise<
+  | { ok: true; principal: string; kid: string; jti: string }
+  | { ok: false; status: 401 | 503; code: string; error: string }
+> {
+  const signerJwks = parseTrustedJwksJson(params.env.MANIFEST_SIGNER_AUTH_JWKS_JSON);
+  const executorJwks = parseTrustedJwksJson(params.env.EXECUTOR_AUTH_JWKS_JSON);
+  if (hasSignerExecutorJwksOverlap(params.env.EXECUTOR_AUTH_JWKS_JSON, executorJwks, params.env.MANIFEST_SIGNER_AUTH_JWKS_JSON, signerJwks)) {
+    return {
+      ok: false,
+      status: 503,
+      code: 'SIGNER_EXECUTOR_KEY_OVERLAP',
+      error: 'EXECUTOR_AUTH_JWKS_JSON and MANIFEST_SIGNER_AUTH_JWKS_JSON must be strictly disjoint (no shared kid or public key).',
+    };
+  }
+  const expectedIssuer = (params.env.MANIFEST_SIGNER_ISSUER || '').trim();
+  const expectedPrincipal = (params.env.MANIFEST_SIGNER_PRINCIPAL || '').trim();
+  const expectedInstanceId = (params.env.CORE_INSTANCE_ID || '').trim();
+  if (!signerJwks || !expectedIssuer || !expectedPrincipal || !expectedInstanceId) {
+    return {
+      ok: false,
+      status: 503,
+      code: 'SIGNER_BOUNDARY_UNCONFIGURED',
+      error: 'MANIFEST_SIGNER_AUTH_JWKS_JSON, MANIFEST_SIGNER_ISSUER, MANIFEST_SIGNER_PRINCIPAL, and CORE_INSTANCE_ID are required.',
+    };
+  }
+  if ((params.authHeader || '').trim() || (params.executorAssertionHeader || '').trim()) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'SIGNER_DEDICATED_HEADER_ONLY',
+      error: 'Only X-WebbiOS-Signer-Assertion is permitted on the approved-plan reader endpoint.',
+    };
+  }
+  const assertionJwt = (params.signerAssertionHeader || '').trim();
+  if (!assertionJwt) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'SIGNER_ASSERTION_REQUIRED',
+      error: 'X-WebbiOS-Signer-Assertion ES256 JWT is required.',
+    };
+  }
+  if (params.method.toUpperCase() !== 'GET') {
+    return {
+      ok: false,
+      status: 401,
+      code: 'SIGNER_METHOD_FORBIDDEN',
+      error: 'Manifest signer assertions are restricted to HTTP GET.',
+    };
+  }
+
+  const parsed = parseCompactJwtUnverified(assertionJwt);
+  if (!parsed) {
+    return { ok: false, status: 401, code: 'MALFORMED_SIGNER_ASSERTION', error: 'Malformed manifest signer assertion JWT' };
+  }
+  const { header, payload, signingInput, signatureBytes } = parsed;
+  if (
+    header.alg !== 'ES256' ||
+    header.typ !== MANIFEST_SIGNER_ASSERTION_TYP ||
+    typeof header.kid !== 'string' ||
+    !SAFE_ID_RE.test(header.kid)
+  ) {
+    return { ok: false, status: 401, code: 'INVALID_SIGNER_ASSERTION_HEADER', error: 'Invalid manifest signer assertion header' };
+  }
+  const pubJwk = signerJwks.get(header.kid);
+  if (!pubJwk) {
+    return { ok: false, status: 401, code: 'UNTRUSTED_SIGNER_KID', error: 'Unknown or revoked manifest signer key' };
+  }
+  let key: CryptoKey;
+  try {
+    key = await importEs256PublicKey(pubJwk);
+  } catch {
+    return { ok: false, status: 401, code: 'INVALID_SIGNER_KEY', error: 'Manifest signer key could not be imported' };
+  }
+  const sigOk = await verifyEs256Signature(signingInput, signatureBytes, key);
+  if (!sigOk) {
+    return { ok: false, status: 401, code: 'INVALID_SIGNER_SIGNATURE', error: 'Manifest signer assertion signature verification failed' };
+  }
+  const nowSec = params.nowSec ?? Math.floor(Date.now() / 1000);
+  const iat = Number(payload.iat);
+  const exp = Number(payload.exp);
+  if (
+    payload.iss !== expectedIssuer ||
+    payload.aud !== expectedInstanceId ||
+    payload.sub !== expectedPrincipal ||
+    payload.role !== MANIFEST_SIGNER_REQUIRED_ROLE ||
+    typeof payload.jti !== 'string' ||
+    !SAFE_ID_RE.test(payload.jti) ||
+    !Number.isFinite(iat) ||
+    !Number.isFinite(exp) ||
+    exp <= iat ||
+    exp - iat > 65 ||
+    iat > nowSec + 5 ||
+    exp <= nowSec - 5
+  ) {
+    return { ok: false, status: 401, code: 'INVALID_SIGNER_CLAIMS', error: 'Manifest signer assertion claims, role, or lifetime invalid' };
+  }
+  if (typeof payload.htm !== 'string' || payload.htm !== 'GET') {
+    return { ok: false, status: 401, code: 'SIGNER_METHOD_MISMATCH', error: 'Manifest signer assertion requires exact htm="GET"' };
+  }
+  if (typeof payload.htu !== 'string' || payload.htu.length === 0 || payload.htu !== params.pathname) {
+    return { ok: false, status: 401, code: 'SIGNER_PATH_MISMATCH', error: 'Manifest signer assertion requires exact matching htu pathname' };
+  }
+
+  // Atomic single-use jti replay guard reusing existing Core `wb_broker_jti_replay` table (zero schema change)
+  try {
+    const nowIso = new Date(nowSec * 1000).toISOString();
+    const expiresIso = new Date((exp + 10) * 1000).toISOString();
+    const pathHash = await sha256HexString(params.pathname);
+    const emptyBodyHash = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+    const ins = await params.db
+      .prepare(
+        `INSERT OR IGNORE INTO wb_broker_jti_replay
+           (caller_service, jti, target_slug, method, path_hash, body_sha256, expires_at, created_at)
+         VALUES (?1, ?2, ?3, 'GET', ?4, ?5, ?6, ?7)`
+      )
+      .bind(MANIFEST_SIGNER_REPLAY_CALLER, payload.jti, '__approved_plan__', pathHash, emptyBodyHash, expiresIso, nowIso)
+      .run();
+    if (Number(ins.meta?.changes ?? 0) !== 1) {
+      return { ok: false, status: 401, code: 'SIGNER_ASSERTION_REPLAYED', error: 'Manifest signer assertion jti has already been consumed.' };
+    }
+  } catch {
+    return {
+      ok: false,
+      status: 503,
+      code: 'SIGNER_REPLAY_GUARD_FAILED',
+      error: 'Unable to record single-use manifest signer assertion replay nonce.',
+    };
+  }
+
+  return { ok: true, principal: expectedPrincipal, kid: header.kid, jti: payload.jti };
+}
+
+export interface ApprovedOperationPlanForSigner {
+  opId: string;
+  instanceId: string;
+  planHash: string;
+  state: 'approved';
+  operationType: 'core_update' | 'install' | 'update' | 'reinstall';
+  artifactType: 'core' | 'app';
+  targetSlug: string;
+  targetReleaseId: string | null;
+  targetVersion: string;
+  targetDigest: string;
+  descriptorJwt: string;
+  manifestJson: string | null;
+  manifestSha256: string | null;
+  targetOriginHost: string | null;
+  resourceRefs: Array<{ logicalName: string; resourceType: 'd1' | 'r2' | 'kv'; physicalRef: string }>;
+  coreApiVersion: string | null;
+  coreApiReleaseDigest: string | null;
+  coreDashboardVersion: string | null;
+  coreDashboardReleaseDigest: string | null;
+  expectedOverlayConfigVersion: number | null;
+  expectedInstanceBinding: {
+    instanceId: string;
+    domainMode: string | null;
+    adminOrigin: string | null;
+    apiOrigin: string | null;
+    apiBaseUrl: string | null;
+  } | null;
+  planExpiresAt: string;
+  approval: {
+    expectedPlanHash: string;
+    approvedBySub: string;
+    approvedAt: string;
+    approvalExpiresAt: string;
+  };
+  approvalHash: string | null;
+}
+
+/**
+ * Strictly read-only pre-claim snapshot of an approved, unexpired operation plan for the dedicated
+ * instance-local operator manifest signer (Blocker B2). Never mutates journal state or creates a claim.
+ */
+export async function readApprovedOperationPlanForSigner(
+  db: D1Database,
+  params: { opId: string; expectedInstanceId: string; expectedPlanHash: string; nowIso?: string }
+): Promise<
+  | { ok: true; data: ApprovedOperationPlanForSigner }
+  | { ok: false; status: 400 | 404 | 409; code: string; error: string }
+> {
+  const opId = (params.opId || '').trim();
+  const expectedInstanceId = (params.expectedInstanceId || '').trim();
+  const expectedPlanHash = (params.expectedPlanHash || '').trim().toLowerCase();
+  if (!opId || !SAFE_ID_RE.test(opId)) {
+    return { ok: false, status: 400, code: 'INVALID_OP_ID', error: 'Invalid operation ID.' };
+  }
+  if (!SHA256_HEX_RE.test(expectedPlanHash)) {
+    return { ok: false, status: 400, code: 'INVALID_PLAN_HASH', error: 'Query parameter planHash must be a 64-hex SHA-256.' };
+  }
+  const row = (await db
+    .prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
+    .bind(opId)
+    .first()) as OperationJournalRow | null;
+  if (!row) {
+    return { ok: false, status: 404, code: 'OPERATION_NOT_FOUND', error: 'Operation not found.' };
+  }
+  const envelope = parseOperationEnvelope(row.steps_json);
+  if (!envelope || envelope.plan.instanceId !== expectedInstanceId) {
+    return { ok: false, status: 404, code: 'OPERATION_NOT_FOUND', error: 'Operation not found for this instance.' };
+  }
+  if (!timingSafeEqualStrings(row.plan_hash.toLowerCase(), expectedPlanHash)) {
+    return { ok: false, status: 409, code: 'PLAN_HASH_MISMATCH', error: 'Requested planHash does not match stored operation plan.' };
+  }
+  const recomputedPlanHash = await sha256HexString(canonicalJsonSerialize(envelope.plan));
+  if (!timingSafeEqualStrings(recomputedPlanHash, row.plan_hash.toLowerCase())) {
+    return { ok: false, status: 409, code: 'PLAN_INTEGRITY_MISMATCH', error: 'Stored operation plan failed integrity hash check.' };
+  }
+  if (row.state !== 'approved') {
+    return {
+      ok: false,
+      status: 409,
+      code: 'OPERATION_NOT_APPROVED',
+      error: `Approved-plan snapshot is only available in state "approved" (current="${row.state}").`,
+    };
+  }
+  if (!envelope.approval || !timingSafeEqualStrings(envelope.approval.expectedPlanHash.toLowerCase(), row.plan_hash.toLowerCase())) {
+    return { ok: false, status: 409, code: 'APPROVAL_MISSING_OR_INVALID', error: 'Operation is missing a valid bound approval payload.' };
+  }
+  if (envelope.approvalHash) {
+    const recomputedApprovalHash = await sha256HexString(
+      canonicalJsonSerialize({ planHash: row.plan_hash, approval: envelope.approval })
+    );
+    if (!timingSafeEqualStrings(recomputedApprovalHash, envelope.approvalHash.toLowerCase())) {
+      return { ok: false, status: 409, code: 'APPROVAL_INTEGRITY_MISMATCH', error: 'Stored approval payload failed integrity hash check.' };
+    }
+  }
+  const nowMs = Date.parse(params.nowIso ?? new Date().toISOString());
+  const planExpiresMs = Date.parse(envelope.plan.expiresAt);
+  const approvalExpiresMs = Date.parse(envelope.approval.approvalExpiresAt);
+  if (!Number.isFinite(planExpiresMs) || nowMs >= planExpiresMs) {
+    return { ok: false, status: 409, code: 'PLAN_EXPIRED', error: 'Operation plan has expired.' };
+  }
+  if (!Number.isFinite(approvalExpiresMs) || nowMs >= approvalExpiresMs) {
+    return { ok: false, status: 409, code: 'APPROVAL_EXPIRED', error: 'Operation approval has expired.' };
+  }
+
+  if (
+    envelope.plan.operationType !== 'core_update' &&
+    envelope.plan.operationType !== 'install' &&
+    envelope.plan.operationType !== 'update' &&
+    envelope.plan.operationType !== 'reinstall'
+  ) {
+    return { ok: false, status: 409, code: 'UNSUPPORTED_OPERATION_TYPE', error: 'Operation type is not eligible for manifest signing.' };
+  }
+
+  return {
+    ok: true,
+    data: {
+      opId: row.op_id,
+      instanceId: envelope.plan.instanceId,
+      planHash: row.plan_hash,
+      state: 'approved',
+      operationType: envelope.plan.operationType,
+      artifactType: envelope.plan.artifactType,
+      targetSlug: envelope.plan.targetSlug,
+      targetReleaseId: envelope.plan.targetReleaseId ?? null,
+      targetVersion: envelope.plan.targetVersion,
+      targetDigest: envelope.plan.targetDigest,
+      descriptorJwt: envelope.plan.descriptorJwt,
+      manifestJson: envelope.plan.manifestJson ?? null,
+      manifestSha256: envelope.plan.manifestSha256 ?? null,
+      targetOriginHost: envelope.plan.targetOriginHost ?? null,
+      resourceRefs: Array.isArray(envelope.plan.resourceRefs) ? envelope.plan.resourceRefs : [],
+      coreApiVersion: envelope.plan.coreApiVersion ?? null,
+      coreApiReleaseDigest: envelope.plan.coreApiReleaseDigest ?? null,
+      coreDashboardVersion: envelope.plan.coreDashboardVersion ?? null,
+      coreDashboardReleaseDigest: envelope.plan.coreDashboardReleaseDigest ?? null,
+      expectedOverlayConfigVersion: envelope.plan.expectedOverlayConfigVersion ?? null,
+      expectedInstanceBinding: envelope.plan.expectedInstanceBinding
+        ? {
+            instanceId: envelope.plan.expectedInstanceBinding.instanceId,
+            domainMode: envelope.plan.expectedInstanceBinding.domainMode ?? null,
+            adminOrigin: envelope.plan.expectedInstanceBinding.adminOrigin ?? null,
+            apiOrigin: envelope.plan.expectedInstanceBinding.apiOrigin ?? null,
+            apiBaseUrl: envelope.plan.expectedInstanceBinding.apiBaseUrl ?? null,
+          }
+        : null,
+      planExpiresAt: envelope.plan.expiresAt,
+      approval: {
+        expectedPlanHash: envelope.approval.expectedPlanHash,
+        approvedBySub: envelope.approval.approvedBySub,
+        approvedAt: envelope.approval.approvedAt,
+        approvalExpiresAt: envelope.approval.approvalExpiresAt,
+      },
+      approvalHash: envelope.approvalHash ?? null,
+    },
+  };
+}
+
+export interface AppProvisioningPolicyEntry {
+  targetOriginHost: string;
+  resourceRefs: Array<{ logicalName: string; resourceType: 'd1' | 'r2' | 'kv'; physicalRef: string }>;
+}
+
+/**
+ * Parse env-bound `APP_PROVISIONING_POLICY_JSON` mapping allowlisted app slugs to fixed
+ * `targetOriginHost` and pre-provisioned `resourceRefs` so browsers never pass arbitrary hosts
+ * or physical Cloudflare D1/R2/KV resource IDs during `from-catalog` plan creation.
+ */
+export function parseAppProvisioningPolicyJson(
+  raw: string | undefined
+):
+  | { ok: true; apps: Map<string, AppProvisioningPolicyEntry> }
+  | { ok: false; code: string; error: string } {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) {
+    return {
+      ok: false,
+      code: 'APP_PROVISIONING_POLICY_UNCONFIGURED',
+      error: 'APP_PROVISIONING_POLICY_JSON is not configured for server-side catalog app planning.',
+    };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return {
+      ok: false,
+      code: 'APP_PROVISIONING_POLICY_INVALID',
+      error: 'APP_PROVISIONING_POLICY_JSON is not valid JSON.',
+    };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false, code: 'APP_PROVISIONING_POLICY_INVALID', error: 'APP_PROVISIONING_POLICY_JSON must be a JSON object.' };
+  }
+  const root = parsed as Record<string, unknown>;
+  for (const key of Object.keys(root)) {
+    if (key !== 'schemaVersion' && key !== 'apps') {
+      return { ok: false, code: 'APP_PROVISIONING_POLICY_INVALID', error: `Unsupported key "${key}" in APP_PROVISIONING_POLICY_JSON.` };
+    }
+  }
+  if (root.schemaVersion !== '1.0.0' || !root.apps || typeof root.apps !== 'object' || Array.isArray(root.apps)) {
+    return {
+      ok: false,
+      code: 'APP_PROVISIONING_POLICY_INVALID',
+      error: 'APP_PROVISIONING_POLICY_JSON requires schemaVersion "1.0.0" and an apps object map.',
+    };
+  }
+  const appEntries = Object.entries(root.apps as Record<string, unknown>);
+  if (appEntries.length === 0 || appEntries.length > 32) {
+    return { ok: false, code: 'APP_PROVISIONING_POLICY_INVALID', error: 'APP_PROVISIONING_POLICY_JSON must declare between 1 and 32 apps.' };
+  }
+  const apps = new Map<string, AppProvisioningPolicyEntry>();
+  const globalPhysical = new Set<string>();
+  const globalHosts = new Set<string>();
+  for (const [slug, val] of appEntries) {
+    if (!SLUG_RE.test(slug) || !val || typeof val !== 'object' || Array.isArray(val)) {
+      return { ok: false, code: 'APP_PROVISIONING_POLICY_INVALID', error: `Invalid app policy entry for "${slug}".` };
+    }
+    const rec = val as Record<string, unknown>;
+    for (const key of Object.keys(rec)) {
+      if (key !== 'targetOriginHost' && key !== 'resourceRefs') {
+        return { ok: false, code: 'APP_PROVISIONING_POLICY_INVALID', error: `Unsupported field "${key}" in app policy for "${slug}".` };
+      }
+    }
+    const targetOriginHost = typeof rec.targetOriginHost === 'string' ? rec.targetOriginHost.trim().toLowerCase() : '';
+    if (!targetOriginHost || globalHosts.has(targetOriginHost)) {
+      return { ok: false, code: 'APP_PROVISIONING_POLICY_INVALID', error: `Missing or duplicate targetOriginHost for "${slug}".` };
+    }
+    globalHosts.add(targetOriginHost);
+    if (!Array.isArray(rec.resourceRefs) || rec.resourceRefs.length > 16) {
+      return { ok: false, code: 'APP_PROVISIONING_POLICY_INVALID', error: `resourceRefs for "${slug}" must be an array of at most 16 entries.` };
+    }
+    const refs: AppProvisioningPolicyEntry['resourceRefs'] = [];
+    const seenLogical = new Set<string>();
+    for (const item of rec.resourceRefs) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        return { ok: false, code: 'APP_PROVISIONING_POLICY_INVALID', error: `Malformed resourceRef for "${slug}".` };
+      }
+      const r = item as Record<string, unknown>;
+      const logicalName = typeof r.logicalName === 'string' ? r.logicalName.trim() : '';
+      const physicalRef = typeof r.physicalRef === 'string' ? r.physicalRef.trim() : '';
+      const resourceType = r.resourceType;
+      if (
+        !SAFE_ID_RE.test(logicalName) ||
+        !SAFE_ID_RE.test(physicalRef) ||
+        (resourceType !== 'd1' && resourceType !== 'r2' && resourceType !== 'kv')
+      ) {
+        return { ok: false, code: 'APP_PROVISIONING_POLICY_INVALID', error: `Invalid resourceRef declaration for "${slug}".` };
+      }
+      const lKey = `${resourceType}:${logicalName}`;
+      const pKey = `${resourceType}:${physicalRef}`;
+      if (seenLogical.has(lKey) || globalPhysical.has(pKey)) {
+        return { ok: false, code: 'APP_PROVISIONING_POLICY_INVALID', error: `Duplicate logical or physical resourceRef in policy for "${slug}".` };
+      }
+      seenLogical.add(lKey);
+      globalPhysical.add(pKey);
+      refs.push({ logicalName, resourceType, physicalRef });
+    }
+    apps.set(slug, { targetOriginHost, resourceRefs: refs });
+  }
+  return { ok: true, apps };
+}
+
+/**
+ * Strict same-origin CSRF verification for state-changing Admin lifecycle routes.
+ * When an `Origin` header is present (sent by browsers on POST/DELETE), it must strictly match the
+ * configured `CORE_ADMIN_ORIGIN` (or the request URL origin if `CORE_ADMIN_ORIGIN` is unset).
+ */
+export function verifyAdminMutationOrigin(
+  originHeader: string | undefined,
+  coreAdminOrigin: string | undefined,
+  requestUrl?: string
+): { ok: true } | { ok: false; status: 403; code: string; error: string } {
+  if (originHeader === undefined) return { ok: true };
+  const rawOrigin = originHeader.trim();
+  if (!rawOrigin || rawOrigin.toLowerCase() === 'null') {
+    return {
+      ok: false,
+      status: 403,
+      code: 'CSRF_ORIGIN_MISMATCH',
+      error: 'Missing or null Origin header rejected on admin lifecycle mutation.',
+    };
+  }
+  let parsedOrigin: URL;
+  try {
+    parsedOrigin = new URL(rawOrigin);
+  } catch {
+    return {
+      ok: false,
+      status: 403,
+      code: 'CSRF_ORIGIN_MISMATCH',
+      error: 'Malformed Origin header rejected on admin lifecycle mutation.',
+    };
+  }
+  if (parsedOrigin.origin.toLowerCase() !== rawOrigin.toLowerCase()) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'CSRF_ORIGIN_MISMATCH',
+      error: 'Non-canonical Origin header rejected on admin lifecycle mutation.',
+    };
+  }
+  const configured = (coreAdminOrigin || '').trim();
+  const expectedBase = configured || (requestUrl || '').trim();
+  if (!expectedBase) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'CSRF_ORIGIN_MISMATCH',
+      error: 'Admin origin boundary is not configured to validate browser Origin header.',
+    };
+  }
+  let expectedOrigin: string;
+  try {
+    expectedOrigin = new URL(expectedBase).origin.toLowerCase();
+  } catch {
+    return {
+      ok: false,
+      status: 403,
+      code: 'CSRF_ORIGIN_MISMATCH',
+      error: 'Configured CORE_ADMIN_ORIGIN is invalid.',
+    };
+  }
+  if (parsedOrigin.origin.toLowerCase() !== expectedOrigin) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'CSRF_ORIGIN_MISMATCH',
+      error: 'Cross-origin Origin header rejected on admin lifecycle mutation.',
+    };
+  }
+  return { ok: true };
 }
 
 export async function markOperationVerifying(
@@ -7068,6 +7664,344 @@ export async function reconcileOperationRecovery(
   return { ok: true, row: updated };
 }
 
+export function buildCoreMaterialMetadata(params: {
+  descriptor: ReleaseDescriptorPayload;
+  coreApiReleaseDigest: string;
+  coreDashboardReleaseDigest: string;
+  expectedOverlayConfigVersion: number | null;
+  prevOverlayConfigVersion: number | null;
+  appCompatibility: ReadonlyArray<{
+    slug: string;
+    status: string;
+    requiredCoreRange: string | null;
+    compatible: boolean;
+  }>;
+}): MaterialPlanMetadata {
+  const resourceDiff: MaterialResourceEffect[] = [
+    { logicalName: 'core-api-worker', resourceType: 'worker', action: 'update' },
+    { logicalName: 'admin-dashboard-pages', resourceType: 'pages', action: 'update' },
+  ];
+  if (
+    params.expectedOverlayConfigVersion !== null &&
+    params.prevOverlayConfigVersion !== params.expectedOverlayConfigVersion
+  ) {
+    resourceDiff.push({ logicalName: 'runtime-config-overlay', resourceType: 'pages', action: 'update' });
+  }
+  const migrations: MaterialMigrationItem[] = Array.isArray(params.descriptor.migrationsDigests)
+    ? params.descriptor.migrationsDigests.map((m) => ({ id: m.id, sha256: m.sha256 }))
+    : [];
+  const checks: MaterialCompatibilityItem[] = params.appCompatibility.map((a) => ({
+    slug: a.slug,
+    status: a.status,
+    requiredRange: a.requiredCoreRange,
+    compatible: a.compatible,
+  }));
+  return {
+    schemaVersion: '1.0.0',
+    targetReleaseId: params.descriptor.releaseId,
+    targetDigest: params.descriptor.bundleSha256,
+    manifestSha256: null,
+    coreApiReleaseDigest: params.coreApiReleaseDigest,
+    coreDashboardReleaseDigest: params.coreDashboardReleaseDigest,
+    expectedOverlayConfigVersion: params.expectedOverlayConfigVersion,
+    targetOriginHost: null,
+    compatibilityReport: {
+      allCompatible: checks.every((c) => c.compatible),
+      checks,
+    },
+    resourceDiff,
+    migrations,
+  };
+}
+
+export function buildAppMaterialMetadata(params: {
+  operationType: 'install' | 'update' | 'reinstall';
+  descriptor: ReleaseDescriptorPayload;
+  manifestSha256: string;
+  requiredCoreRange: string | null;
+  activeCoreVersion: string | null;
+  coreCompatible: boolean;
+  targetOriginHost: string | null;
+  resourceRefs: ReadonlyArray<{ logicalName: string; resourceType: 'd1' | 'r2' | 'kv' }>;
+  existingLocalResources: ReadonlyArray<{ logical_name: string; resource_type: string; status: string }>;
+  dependencyChecks: ReadonlyArray<MaterialCompatibilityItem>;
+}): MaterialPlanMetadata {
+  const resourceDiff: MaterialResourceEffect[] = [
+    {
+      logicalName: `${params.descriptor.slug}-worker`,
+      resourceType: 'worker',
+      action: params.operationType === 'install' ? 'create' : 'update',
+    },
+  ];
+  if (params.targetOriginHost) {
+    resourceDiff.push({
+      logicalName: params.targetOriginHost,
+      resourceType: 'custom_domain',
+      action: params.operationType === 'install' ? 'create' : 'update',
+    });
+  }
+  for (const ref of params.resourceRefs) {
+    const existing = params.existingLocalResources.find(
+      (r) => r.logical_name === ref.logicalName && r.resource_type === ref.resourceType
+    );
+    const action: MaterialResourceEffect['action'] = existing
+      ? existing.status === 'retained'
+        ? 'retain'
+        : 'reuse'
+      : 'create';
+    resourceDiff.push({
+      logicalName: ref.logicalName,
+      resourceType: ref.resourceType,
+      action,
+    });
+  }
+  const migrations: MaterialMigrationItem[] = Array.isArray(params.descriptor.migrationsDigests)
+    ? params.descriptor.migrationsDigests.map((m) => ({ id: m.id, sha256: m.sha256 }))
+    : [];
+  const checks = params.dependencyChecks.map((d) => ({ ...d }));
+  return {
+    schemaVersion: '1.0.0',
+    targetReleaseId: params.descriptor.releaseId,
+    targetDigest: params.descriptor.bundleSha256,
+    manifestSha256: params.manifestSha256,
+    coreApiReleaseDigest: null,
+    coreDashboardReleaseDigest: null,
+    expectedOverlayConfigVersion: null,
+    targetOriginHost: params.targetOriginHost,
+    compatibilityReport: {
+      allCompatible: params.coreCompatible && checks.every((c) => c.compatible),
+      requiredCoreRange: params.requiredCoreRange,
+      activeCoreVersion: params.activeCoreVersion,
+      checks,
+    },
+    resourceDiff,
+    migrations,
+  };
+}
+
+export async function buildVerifiedAppMaterialPreview(params: {
+  db: D1Database;
+  env: {
+    CORE_VERSION?: string;
+    CORE_RELEASE_VERSION?: string;
+    CORE_API_VERSION?: string;
+    CORE_DASHBOARD_VERSION?: string;
+    CORE_API_RELEASE_DIGEST?: string;
+    CORE_DASHBOARD_RELEASE_DIGEST?: string;
+    CORE_OVERLAY_CONFIG_VERSION?: string;
+    CORE_OVERLAY_DIGEST?: string;
+    APP_PROVISIONING_POLICY_JSON?: string;
+    GATEWAY_ALLOWED_ZONE_SUFFIX?: string;
+  };
+  publisherKeys: Map<string, Es256PublicJwk> | null;
+  slug: string;
+  targetVersion: string;
+  operationType: 'install' | 'update' | 'reinstall';
+  descriptorJwt: string;
+  manifestJson: string | null;
+}): Promise<SanitizedMaterialSummary> {
+  const incomplete = (reason: string, partial?: Partial<SanitizedMaterialSummary>): SanitizedMaterialSummary => ({
+    complete: false,
+    reason,
+    targetReleaseId: partial?.targetReleaseId ?? null,
+    targetDigest: partial?.targetDigest ?? null,
+    manifestSha256: partial?.manifestSha256 ?? null,
+    coreApiReleaseDigest: null,
+    coreDashboardReleaseDigest: null,
+    expectedOverlayConfigVersion: null,
+    targetOriginHost: partial?.targetOriginHost ?? null,
+    compatibilityReport: null,
+    resourceDiff: null,
+    migrations: null,
+  });
+
+  if (!params.publisherKeys) return incomplete('PUBLISHER_JWKS_UNCONFIGURED');
+  if (!params.descriptorJwt || !params.manifestJson) return incomplete('CATALOG_MISSING_SIGNED_METADATA');
+
+  const descRes = await verifySignedReleaseDescriptor({
+    descriptorJwt: params.descriptorJwt,
+    resolvePublisherKey: async (kid) => params.publisherKeys!.get(kid) ?? null,
+  });
+  if (!descRes.ok) return incomplete((descRes as { ok: false; code: string }).code || 'INVALID_DESCRIPTOR');
+  const { descriptor } = descRes;
+  if (
+    descriptor.artifactType !== 'app' ||
+    descriptor.slug !== params.slug ||
+    descriptor.version !== params.targetVersion
+  ) {
+    return incomplete('DESCRIPTOR_CATALOG_MISMATCH');
+  }
+
+  const manifestRes = await verifySignedAppManifestSource({
+    manifestSource: params.manifestJson,
+    descriptor,
+  });
+  if (!manifestRes.ok) {
+    return incomplete((manifestRes as { ok: false; code: string }).code || 'INVALID_MANIFEST', {
+      targetReleaseId: descriptor.releaseId,
+      targetDigest: descriptor.bundleSha256,
+    });
+  }
+  const { manifest, manifestSha256 } = manifestRes;
+
+  const policyRes = parseAppProvisioningPolicyJson(params.env.APP_PROVISIONING_POLICY_JSON);
+  if (!policyRes.ok) {
+    const policyErr = policyRes as { ok: false; code: string; error: string };
+    return incomplete(policyErr.code || 'APP_PROVISIONING_POLICY_UNCONFIGURED', {
+      targetReleaseId: descriptor.releaseId,
+      targetDigest: descriptor.bundleSha256,
+      manifestSha256,
+    });
+  }
+  const appPolicy = policyRes.apps.get(params.slug);
+  if (!appPolicy) {
+    return incomplete('APP_PROVISIONING_POLICY_MISSING', {
+      targetReleaseId: descriptor.releaseId,
+      targetDigest: descriptor.bundleSha256,
+      manifestSha256,
+    });
+  }
+  const hostRes = isValidProvisionedOriginHost(appPolicy.targetOriginHost, params.env.GATEWAY_ALLOWED_ZONE_SUFFIX, {
+    requireZoneSuffix: true,
+  });
+  if (!hostRes.ok) {
+    return incomplete('INVALID_TARGET_ORIGIN_HOST', {
+      targetReleaseId: descriptor.releaseId,
+      targetDigest: descriptor.bundleSha256,
+      manifestSha256,
+    });
+  }
+  const resDecl = validateAppResourceRefsAgainstManifest({
+    manifest,
+    resourceRefs: appPolicy.resourceRefs,
+    sourceLabel: 'plan',
+  });
+  if (!resDecl.ok) {
+    return incomplete((resDecl as { ok: false; code: string }).code || 'INVALID_RESOURCE_REFS', {
+      targetReleaseId: descriptor.releaseId,
+      targetDigest: descriptor.bundleSha256,
+      manifestSha256,
+      targetOriginHost: hostRes.normalizedHost,
+    });
+  }
+
+  const observedCore = await getObservedCoreState(params.db, params.env);
+  const activeCoreVersion = observedCore.coreReleaseVersion || observedCore.apiVersion;
+  const requiredCoreRange = manifest.compatibility.core ?? null;
+  let coreCompatible = false;
+  if (activeCoreVersion && requiredCoreRange) {
+    try {
+      coreCompatible = satisfiesSemVerRange(activeCoreVersion, requiredCoreRange);
+    } catch {
+      coreCompatible = false;
+    }
+  } else if (!requiredCoreRange) {
+    coreCompatible = true;
+  }
+
+  const depCheck = await checkRequiredDependencies(params.db, manifest.dependencies.required);
+  const missingList = !depCheck.ok ? (depCheck as { ok: false; missing: Array<{ slug: string }> }).missing : [];
+  const missingDepSlugs = new Set(Array.isArray(missingList) ? missingList.map((m) => m.slug) : []);
+  const depChecks: MaterialCompatibilityItem[] = [];
+  for (const dep of manifest.dependencies.required) {
+    if (dep.slug === 'core') {
+      depChecks.push({
+        slug: 'core',
+        status: activeCoreVersion ? 'active' : 'unverified',
+        requiredRange: dep.versionRange ?? requiredCoreRange,
+        compatible: coreCompatible,
+      });
+      continue;
+    }
+    const missing = missingDepSlugs.has(dep.slug);
+    depChecks.push({
+      slug: dep.slug,
+      status: missing ? 'missing_or_incompatible' : 'active',
+      requiredRange: dep.versionRange ?? null,
+      compatible: !missing,
+    });
+  }
+
+  const existingLocalResources = await listLocalResources(params.db, params.slug);
+  const meta = buildAppMaterialMetadata({
+    operationType: params.operationType,
+    descriptor,
+    manifestSha256,
+    requiredCoreRange,
+    activeCoreVersion,
+    coreCompatible,
+    targetOriginHost: hostRes.normalizedHost,
+    resourceRefs: resDecl.normalized,
+    existingLocalResources,
+    dependencyChecks: depChecks,
+  });
+
+  return toSanitizedMaterialSummary(meta);
+}
+
+export function toSanitizedMaterialSummary(m: MaterialPlanMetadata): SanitizedMaterialSummary {
+  return {
+    complete: true,
+    targetReleaseId: m.targetReleaseId,
+    targetDigest: m.targetDigest,
+    manifestSha256: m.manifestSha256,
+    coreApiReleaseDigest: m.coreApiReleaseDigest,
+    coreDashboardReleaseDigest: m.coreDashboardReleaseDigest,
+    expectedOverlayConfigVersion: m.expectedOverlayConfigVersion,
+    targetOriginHost: m.targetOriginHost,
+    compatibilityReport: {
+      allCompatible: Boolean(m.compatibilityReport.allCompatible),
+      ...(m.compatibilityReport.requiredCoreRange !== undefined
+        ? { requiredCoreRange: m.compatibilityReport.requiredCoreRange }
+        : {}),
+      ...(m.compatibilityReport.activeCoreVersion !== undefined
+        ? { activeCoreVersion: m.compatibilityReport.activeCoreVersion }
+        : {}),
+      checks: m.compatibilityReport.checks.map((c) => ({
+        slug: c.slug,
+        status: c.status,
+        requiredRange: c.requiredRange,
+        compatible: Boolean(c.compatible),
+      })),
+    },
+    resourceDiff: m.resourceDiff.map((r) => ({
+      logicalName: r.logicalName,
+      resourceType: r.resourceType,
+      action: r.action,
+    })),
+    migrations: m.migrations.map((mig) => ({ id: mig.id, sha256: mig.sha256 })),
+  };
+}
+
+function buildSanitizedMaterialSummaryFromPlan(plan: ImmutableOperationPlanPayload | undefined): SanitizedMaterialSummary {
+  if (
+    plan?.materialMetadata &&
+    plan.materialMetadata.schemaVersion === '1.0.0' &&
+    typeof plan.materialMetadata.targetDigest === 'string' &&
+    plan.materialMetadata.targetDigest.length > 0 &&
+    Array.isArray(plan.materialMetadata.migrations) &&
+    Array.isArray(plan.materialMetadata.resourceDiff) &&
+    plan.materialMetadata.compatibilityReport &&
+    Array.isArray(plan.materialMetadata.compatibilityReport.checks)
+  ) {
+    return toSanitizedMaterialSummary(plan.materialMetadata);
+  }
+  return {
+    complete: false,
+    reason: 'LEGACY_PLAN_MATERIAL_UNAVAILABLE',
+    targetReleaseId: plan?.targetReleaseId ?? null,
+    targetDigest: plan?.targetDigest ?? null,
+    manifestSha256: plan?.manifestSha256 ?? null,
+    coreApiReleaseDigest: plan?.coreApiReleaseDigest ?? null,
+    coreDashboardReleaseDigest: plan?.coreDashboardReleaseDigest ?? null,
+    expectedOverlayConfigVersion: plan?.expectedOverlayConfigVersion ?? null,
+    targetOriginHost: plan?.targetOriginHost ?? null,
+    compatibilityReport: null,
+    resourceDiff: null,
+    migrations: null,
+  };
+}
+
 export function sanitizeOperationForAdmin(row: OperationJournalRow) {
   const envelope = parseOperationEnvelope(row.steps_json);
   return {
@@ -7081,6 +8015,7 @@ export function sanitizeOperationForAdmin(row: OperationJournalRow) {
     targetVersion: envelope?.plan.targetVersion ?? null,
     targetDigest: envelope?.plan.targetDigest ?? null,
     targetOriginHost: envelope?.plan.targetOriginHost ?? null,
+    materialSummary: buildSanitizedMaterialSummaryFromPlan(envelope?.plan),
     createdBySub: envelope?.plan.createdBySub ?? null,
     expiresAt: envelope?.plan.expiresAt ?? null,
     approvedBySub: envelope?.approval?.approvedBySub ?? null,
