@@ -1,0 +1,134 @@
+export type ReleaseNotesLocale = 'vi' | 'en';
+
+export interface LocalizedReleaseNoteContent {
+  summary: string;
+  highlights: readonly string[];
+}
+
+export interface VersionedReleaseNoteEntry {
+  productSlug: string;
+  version: string;
+  locales: Record<ReleaseNotesLocale, LocalizedReleaseNoteContent>;
+}
+
+/**
+ * Temporary static, version-keyed VI/EN release notes source.
+ * Decoupled behind `getTemporaryReleaseNotes()` so future canonical Changelog
+ * infrastructure can replace this provider without modifying UI components.
+ *
+ * Strictly public-safe: describes verified product changes only; never fabricates
+ * notes for unknown versions and never includes pilot/private/infrastructure details.
+ */
+const TEMPORARY_RELEASE_NOTES_INDEX: Readonly<Record<string, VersionedReleaseNoteEntry>> = {
+  'webbios-core@1.0.0-rc.3': {
+    productSlug: 'webbios-core',
+    version: '1.0.0-rc.3',
+    locales: {
+      vi: {
+        summary: 'Đơn giản hóa trải nghiệm Cập nhật hệ thống và Quản lý ứng dụng với thao tác 1 chạm và đa ngôn ngữ VI/EN.',
+        highlights: [
+          'Gọn hóa trang Cập nhật hệ thống và Quản lý ứng dụng, ẩn thông số kỹ thuật vào mục Chẩn đoán đóng mở.',
+          'Hỗ trợ cập nhật/cài đặt 1 chạm trên đúng quy trình kế hoạch có chữ ký và xác nhận rõ ràng cho thao tác rủi ro cao.',
+          'Bổ sung thanh tiến trình thực theo trạng thái máy chủ, tự khôi phục khi tải lại trang và lịch sử cập nhật dễ đọc.',
+          'Bản địa hóa đầy đủ giao diện vòng đời sang Tiếng Việt và Tiếng Anh cùng ghi chú phát hành theo phiên bản.',
+        ],
+      },
+      en: {
+        summary: 'Streamlined System Updates and App Manager experience with one-click lifecycle actions and full VI/EN localization.',
+        highlights: [
+          'Simplified System Updates, Installed Apps, and App Store layouts with collapsible technical diagnostics.',
+          'Added one-click install and update flow over existing signed plans while keeping explicit confirmation for high-risk actions.',
+          'Added backend-driven real progress indicators with reload continuity and a readable Operation Journal.',
+          'Localized lifecycle UI labels, statuses, dates, and version-specific release notes in Vietnamese and English.',
+        ],
+      },
+    },
+  },
+  'webbios-core@1.0.0-rc.2': {
+    productSlug: 'webbios-core',
+    version: '1.0.0-rc.2',
+    locales: {
+      vi: {
+        summary: 'Bổ sung khởi tạo menu hệ thống tiêu chuẩn cho bảng điều khiển quản trị.',
+        highlights: [
+          'Tự động bổ sung bộ 24 mục menu hệ thống chuẩn cho tài khoản chủ sở hữu khi chưa khởi tạo.',
+          'Bảo toàn toàn bộ dữ liệu người dùng, phân quyền, cài đặt và ứng dụng đã cài đặt.',
+        ],
+      },
+      en: {
+        summary: 'Added standard system menu bootstrapping for the admin dashboard.',
+        highlights: [
+          'Safely bootstraps the 24 standard system navigation items for authorized owner sessions when uninitialized.',
+          'Preserves existing users, roles, settings, and installed application data.',
+        ],
+      },
+    },
+  },
+  'crm@1.0.0-rc.3': {
+    productSlug: 'crm',
+    version: '1.0.0-rc.3',
+    locales: {
+      vi: {
+        summary: 'Cập nhật siêu dữ liệu phát hành phiên bản 1.0.0-rc.3 tương thích với quy trình cập nhật mới.',
+        highlights: [
+          'Đồng bộ phiên bản và siêu dữ liệu gói ứng dụng WebbiOS AI CRM lên 1.0.0-rc.3.',
+          'Giữ nguyên lược đồ cơ sở dữ liệu, quyền truy cập và toàn bộ dữ liệu khách hàng hiện có.',
+        ],
+      },
+      en: {
+        summary: 'Release metadata update to 1.0.0-rc.3 aligned with the streamlined lifecycle flow.',
+        highlights: [
+          'Updated WebbiOS AI CRM package version and release metadata to 1.0.0-rc.3.',
+          'Preserves existing database schema, permissions, and customer data without migration changes.',
+        ],
+      },
+    },
+  },
+  'crm@1.0.0-rc.2': {
+    productSlug: 'crm',
+    version: '1.0.0-rc.2',
+    locales: {
+      vi: {
+        summary: 'Cập nhật nhận diện tên hiển thị WebbiOS AI CRM và siêu dữ liệu phiên bản 1.0.0-rc.2.',
+        highlights: [
+          'Chuẩn hóa tên hiển thị ứng dụng thành WebbiOS AI CRM.',
+          'Bảo toàn toàn bộ dữ liệu và cấu trúc cơ sở dữ liệu hiện có.',
+        ],
+      },
+      en: {
+        summary: 'Updated display identity to WebbiOS AI CRM and version metadata to 1.0.0-rc.2.',
+        highlights: [
+          'Standardized application display name to WebbiOS AI CRM.',
+          'Preserved all existing customer records and database schema.',
+        ],
+      },
+    },
+  },
+};
+
+export function normalizeReleaseNotesLocale(rawLocale: string | undefined): ReleaseNotesLocale {
+  return (rawLocale || 'vi').toLowerCase().startsWith('vi') ? 'vi' : 'en';
+}
+
+export function getTemporaryReleaseNotes(
+  productSlug: string,
+  version: string | null | undefined,
+  locale: string | undefined
+): { productSlug: string; version: string; summary: string; highlights: readonly string[] } | null {
+  const cleanSlug = (productSlug || '').trim().toLowerCase();
+  const cleanVer = (version || '').trim();
+  if (!cleanSlug || !cleanVer) return null;
+
+  const key = `${cleanSlug}@${cleanVer}`;
+  const entry = TEMPORARY_RELEASE_NOTES_INDEX[key];
+  if (!entry) return null;
+
+  const lang = normalizeReleaseNotesLocale(locale);
+  const content = entry.locales[lang];
+  return {
+    productSlug: entry.productSlug,
+    version: entry.version,
+    summary: content.summary,
+    highlights: content.highlights,
+  };
+}

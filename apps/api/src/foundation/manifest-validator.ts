@@ -979,8 +979,8 @@ export async function verifySignedReleaseDescriptor(params: {
   if (payload.artifactType !== 'core' && payload.artifactType !== 'app' && payload.artifactType !== 'theme') {
     return { ok: false, code: 'INVALID_ARTIFACT_TYPE', error: 'Invalid artifactType' };
   }
-  if (typeof payload.slug !== 'string' || !SLUG_RE.test(payload.slug)) {
-    return { ok: false, code: 'INVALID_SLUG', error: 'Invalid slug in release descriptor' };
+  if (typeof payload.slug !== 'string' || !SLUG_RE.test(payload.slug) || RESERVED_APP_SLUGS.has(payload.slug)) {
+    return { ok: false, code: 'INVALID_SLUG', error: 'Invalid or reserved slug in release descriptor' };
   }
   if (typeof payload.version !== 'string' || !SEMVER_RE.test(payload.version)) {
     return { ok: false, code: 'INVALID_VERSION', error: 'Invalid SemVer version in release descriptor' };
@@ -1012,4 +1012,156 @@ export async function verifySignedReleaseDescriptor(params: {
     kid: header.kid,
     descriptor: payload as unknown as ReleaseDescriptorPayload,
   };
+}
+
+export function isValidCanonicalReleaseSlug(slug: unknown): slug is string {
+  return typeof slug === 'string' && SLUG_RE.test(slug) && !RESERVED_APP_SLUGS.has(slug);
+}
+
+interface ParsedSemVer {
+  major: number;
+  minor: number;
+  patch: number;
+  prerelease: string[];
+}
+
+const STRICT_SEMVER_PARSE_RE =
+  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
+const NUMERIC_IDENT_RE = /^(0|[1-9]\d*)$/;
+
+function parseStrictSemVer(raw: string): ParsedSemVer | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 64) return null;
+  const m = STRICT_SEMVER_PARSE_RE.exec(trimmed);
+  if (!m) return null;
+  const prerelease = m[4] ? m[4].split('.') : [];
+  for (const id of prerelease) {
+    if (!id) return null;
+    if (/^\d+$/.test(id) && !NUMERIC_IDENT_RE.test(id)) return null;
+  }
+  return {
+    major: Number.parseInt(m[1], 10),
+    minor: Number.parseInt(m[2], 10),
+    patch: Number.parseInt(m[3], 10),
+    prerelease,
+  };
+}
+
+function compareParsedSemVer(a: ParsedSemVer, b: ParsedSemVer): -1 | 0 | 1 {
+  if (a.major !== b.major) return a.major < b.major ? -1 : 1;
+  if (a.minor !== b.minor) return a.minor < b.minor ? -1 : 1;
+  if (a.patch !== b.patch) return a.patch < b.patch ? -1 : 1;
+  const pa = a.prerelease;
+  const pb = b.prerelease;
+  if (pa.length === 0 && pb.length === 0) return 0;
+  if (pa.length === 0) return 1;
+  if (pb.length === 0) return -1;
+  const len = Math.min(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    if (pa[i] === pb[i]) continue;
+    const aNum = NUMERIC_IDENT_RE.test(pa[i]);
+    const bNum = NUMERIC_IDENT_RE.test(pb[i]);
+    if (aNum && bNum) {
+      const na = Number.parseInt(pa[i], 10);
+      const nb = Number.parseInt(pb[i], 10);
+      return na < nb ? -1 : 1;
+    }
+    if (aNum && !bNum) return -1;
+    if (!aNum && bNum) return 1;
+    return pa[i] < pb[i] ? -1 : 1;
+  }
+  if (pa.length === pb.length) return 0;
+  return pa.length < pb.length ? -1 : 1;
+}
+
+/**
+ * Full SemVer 2.0.0 section 10/11 precedence comparator.
+ * Returns -1 if a < b, 0 if equal precedence, 1 if a > b. Throws on invalid SemVer.
+ */
+export function compareSemVer(a: string, b: string): -1 | 0 | 1 {
+  const pa = parseStrictSemVer(a);
+  const pb = parseStrictSemVer(b);
+  if (!pa || !pb) {
+    throw new Error('Invalid SemVer 2.0.0 version string');
+  }
+  return compareParsedSemVer(pa, pb);
+}
+
+/**
+ * Fail-closed SemVer 2.0.0 range matcher supporting `||` unions, whitespace-separated intersections,
+ * and operators `>=`, `<=`, `>`, `<`, `=`, `^`, `~` (no wildcards `*`).
+ * Prerelease versions only match a comparator set when at least one comparator explicitly carries
+ * a prerelease tag (preventing accidental prerelease satisfaction of stable-only ranges like `>=2.0.0`).
+ */
+export function satisfiesSemVerRange(version: string, range: string): boolean {
+  const target = parseStrictSemVer(version);
+  if (!target || typeof range !== 'string') return false;
+  const trimmedRange = range.trim();
+  if (!trimmedRange || trimmedRange.length > 128) return false;
+
+  const unionGroups = trimmedRange.split('||').map((g) => g.trim());
+  if (unionGroups.some((g) => !g)) return false;
+
+  let anyGroupMatched = false;
+
+  for (const group of unionGroups) {
+    const tokens = group.split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) return false;
+
+    let groupValid = true;
+    let groupMatches = true;
+    let groupAllowsPrerelease = false;
+
+    for (const token of tokens) {
+      const match = /^(>=|<=|>|<|=|\^|~)?(.+)$/.exec(token);
+      if (!match) {
+        groupValid = false;
+        break;
+      }
+      const op = match[1] || '=';
+      const base = parseStrictSemVer(match[2]);
+      if (!base) {
+        groupValid = false;
+        break;
+      }
+      if (base.prerelease.length > 0) {
+        groupAllowsPrerelease = true;
+      }
+
+      const cmp = compareParsedSemVer(target, base);
+      if (op === '=' && cmp !== 0) groupMatches = false;
+      else if (op === '>=' && cmp < 0) groupMatches = false;
+      else if (op === '<=' && cmp > 0) groupMatches = false;
+      else if (op === '>' && cmp <= 0) groupMatches = false;
+      else if (op === '<' && cmp >= 0) groupMatches = false;
+      else if (op === '^') {
+        const upper: ParsedSemVer =
+          base.major > 0
+            ? { major: base.major + 1, minor: 0, patch: 0, prerelease: [] }
+            : base.minor > 0
+              ? { major: 0, minor: base.minor + 1, patch: 0, prerelease: [] }
+              : { major: 0, minor: 0, patch: base.patch + 1, prerelease: [] };
+        if (cmp < 0 || compareParsedSemVer(target, upper) >= 0) groupMatches = false;
+      } else if (op === '~') {
+        const upper: ParsedSemVer = {
+          major: base.major,
+          minor: base.minor + 1,
+          patch: 0,
+          prerelease: [],
+        };
+        if (cmp < 0 || compareParsedSemVer(target, upper) >= 0) groupMatches = false;
+      }
+    }
+
+    if (!groupValid) return false;
+    if (target.prerelease.length > 0 && !groupAllowsPrerelease) {
+      continue;
+    }
+    if (groupMatches) {
+      anyGroupMatched = true;
+    }
+  }
+
+  return anyGroupMatched;
 }

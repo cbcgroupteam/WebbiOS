@@ -4,9 +4,15 @@
 export interface WebbiSDKOptions {
   /**
    * The base URL for the WebbiOS API.
-   * Defaults to 'http://127.0.0.1:8787/v1/admin' in development.
+   * Defaults to 'http://127.0.0.1:8787/v1/admin' strictly in Node or localhost development when omitted.
+   * Outside localhost browsers (or when `requireExplicitEndpoint` is true), an explicit endpoint is required.
    */
   endpoint?: string;
+  /**
+   * Fail closed when `endpoint` is omitted or blank (recommended for production browser apps
+   * bootstrapped from verified instance runtime configuration).
+   */
+  requireExplicitEndpoint?: boolean;
   /**
    * Optional initial authentication token (JWT).
    */
@@ -384,8 +390,17 @@ export class ApiClient {
   private endpoint: string;
   private token?: string;
   private refreshToken?: string;
+  private authGeneration = 0;
+  private authCleared = false;
   private refreshTimeoutMs: number;
   private refreshPromise?: Promise<boolean>;
+  private refreshTokensPromise?: Promise<{
+    ok: boolean;
+    accessToken?: string;
+    refreshToken?: string;
+    startGeneration: number;
+  }>;
+  private activeRefreshController?: AbortController;
   private onTokenRefreshed?: (accessToken: string, refreshToken: string) => void;
   private refreshCallback?: () => void;
 
@@ -394,7 +409,26 @@ export class ApiClient {
    * @param options - Initialization configuration.
    */
   constructor(options: WebbiSDKOptions = {}) {
-    this.endpoint = options.endpoint || 'http://127.0.0.1:8787/v1/admin';
+    const rawEndpoint = options.endpoint;
+    const trimmedEndpoint = typeof rawEndpoint === 'string' ? rawEndpoint.trim() : '';
+    if (rawEndpoint !== undefined && !trimmedEndpoint) {
+      throw new Error('WebbiSDK endpoint must be a non-empty URL');
+    }
+    if (!trimmedEndpoint) {
+      const browserHost =
+        typeof globalThis !== 'undefined' &&
+        typeof (globalThis as { window?: { location?: { hostname?: string } } }).window?.location?.hostname === 'string'
+          ? (globalThis as { window: { location: { hostname: string } } }).window.location.hostname
+          : null;
+      const isNonLocalBrowser =
+        browserHost !== null && browserHost !== '' && browserHost !== 'localhost' && browserHost !== '127.0.0.1';
+      if (options.requireExplicitEndpoint || isNonLocalBrowser) {
+        throw new Error('WebbiSDK requires an explicit trusted runtime endpoint URL');
+      }
+      this.endpoint = 'http://127.0.0.1:8787/v1/admin';
+    } else {
+      this.endpoint = trimmedEndpoint;
+    }
     this.token = options.token;
     this.refreshTimeoutMs = normalizePositiveTimeoutMs(
       options.refreshTimeoutMs,
@@ -410,19 +444,82 @@ export class ApiClient {
   }
 
   /**
+   * Returns the current monotonic authentication generation counter.
+   * Incremented on every external token change, account switch, or logout clear.
+   */
+  getAuthGeneration(): number {
+    return this.authGeneration;
+  }
+
+  /**
    * Sets or updates the JWT access token for subsequent requests.
-   * @param token - The JWT string.
+   * Increments auth generation so any in-flight refresh from an earlier session cannot resurrect stale credentials.
+   * @param token - The JWT string (or empty string to clear).
    */
   setToken(token: string) {
-    this.token = token;
+    const normalized = typeof token === 'string' && token.length > 0 ? token : undefined;
+    if (normalized === this.token && (!this.authCleared || normalized === undefined)) {
+      if (normalized === undefined) {
+        this.authCleared = true;
+      }
+      return;
+    }
+    this.authGeneration += 1;
+    this.token = normalized;
+    this.authCleared = normalized === undefined;
+    if (normalized === undefined) {
+      this.refreshPromise = undefined;
+      this.refreshTokensPromise = undefined;
+    }
   }
 
   /**
    * Sets or updates the Refresh token for automatic rotation.
-   * @param token - The Refresh token string.
+   * Increments auth generation so any in-flight refresh from an earlier session cannot resurrect stale credentials.
+   * @param token - The Refresh token string (or empty string to clear).
    */
   setRefreshToken(token: string) {
-    this.refreshToken = token;
+    const normalized = typeof token === 'string' && token.length > 0 ? token : undefined;
+    if (normalized === this.refreshToken) {
+      return;
+    }
+    this.authGeneration += 1;
+    this.refreshToken = normalized;
+    if (normalized === undefined) {
+      this.refreshPromise = undefined;
+      this.refreshTokensPromise = undefined;
+    }
+  }
+
+  /**
+   * Atomically replaces both access and refresh tokens for a newly authenticated session or account switch.
+   * Advances auth generation and aborts any prior session's in-flight refresh to prevent cross-account resurrection.
+   */
+  setSessionTokens(accessToken: string, refreshToken: string) {
+    this.authGeneration += 1;
+    this.activeRefreshController?.abort();
+    this.activeRefreshController = undefined;
+    this.refreshPromise = undefined;
+    this.refreshTokensPromise = undefined;
+    this.token = typeof accessToken === 'string' && accessToken.length > 0 ? accessToken : undefined;
+    this.refreshToken = typeof refreshToken === 'string' && refreshToken.length > 0 ? refreshToken : undefined;
+    this.authCleared = this.token === undefined;
+  }
+
+  /**
+   * Synchronously fences and clears all local SDK credentials without network side effects.
+   */
+  clearAuth(options: { abortInFlightRefresh?: boolean } = {}) {
+    this.authGeneration += 1;
+    this.authCleared = true;
+    this.token = undefined;
+    this.refreshToken = undefined;
+    this.refreshPromise = undefined;
+    this.refreshTokensPromise = undefined;
+    if (options.abortInFlightRefresh !== false) {
+      this.activeRefreshController?.abort();
+      this.activeRefreshController = undefined;
+    }
   }
 
   /**
@@ -443,12 +540,132 @@ export class ApiClient {
   }
 
   private resolveAuthToken(): string | undefined {
-    return (
-      this.token ||
-      (typeof localStorage !== 'undefined'
-        ? localStorage.getItem('webbios_token') || localStorage.getItem('token') || undefined
-        : undefined)
-    );
+    if (this.token) {
+      return this.token;
+    }
+    if (this.authCleared) {
+      return undefined;
+    }
+    return typeof localStorage !== 'undefined'
+      ? localStorage.getItem('webbios_token') || localStorage.getItem('token') || undefined
+      : undefined;
+  }
+
+  /**
+   * Generation-fenced session logout with exact-session server revocation coordination.
+   *
+   * - Synchronously advances authGeneration and clears local SDK credentials so no in-flight
+   *   refresh can restore tokens or invoke onTokenRefreshed after logout starts.
+   * - If a token refresh was already in flight on the server when logout began, awaits its
+   *   bounded completion (without applying rotated tokens locally) and revokes the exact
+   *   rotated session token when server rotation won the race, or the original session token otherwise.
+   * - Never invokes auto-refresh on logout failure and never masks server revocation errors.
+   */
+  async logoutSession(options: { skipServerRevoke?: boolean } = {}): Promise<any> {
+    const prevToken = this.resolveAuthToken();
+    const inFlightRefresh = this.refreshTokensPromise;
+    const preLogoutGeneration = this.authGeneration;
+
+    this.authGeneration += 1;
+    this.authCleared = true;
+    this.token = undefined;
+    this.refreshToken = undefined;
+    this.refreshPromise = undefined;
+    this.refreshTokensPromise = undefined;
+
+    if (options.skipServerRevoke) {
+      this.activeRefreshController?.abort();
+      this.activeRefreshController = undefined;
+      return { success: true, revoked: false, skipped: true };
+    }
+
+    let rotatedAccessToken: string | undefined;
+    if (inFlightRefresh) {
+      try {
+        const refreshResult = await inFlightRefresh;
+        if (
+          refreshResult &&
+          refreshResult.startGeneration === preLogoutGeneration &&
+          isValidOpaqueTokenString(refreshResult.accessToken)
+        ) {
+          rotatedAccessToken = refreshResult.accessToken;
+        }
+      } catch {
+        // Proceed with revoking original session token if in-flight refresh failed
+      }
+    }
+
+    const tokenToRevoke = rotatedAccessToken || prevToken;
+    if (!isValidOpaqueTokenString(tokenToRevoke)) {
+      return { success: false, revoked: false, error_code: 'NO_ACTIVE_SESSION_TOKEN' };
+    }
+
+    const logoutUrl = resolveTrustedCoreRequestUrl(this.endpoint, '/auth/logout');
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.refreshTimeoutMs);
+    unrefTimer(timer);
+
+    try {
+      const response = await fetch(logoutUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenToRevoke}`,
+        },
+        body: '{}',
+        redirect: 'manual',
+        credentials: 'omit',
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+
+      if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+        await cancelSafely(response.body);
+        throw new ApiHttpError('Redirect blocked on authenticated Core API request', 502, 'API_REDIRECT_BLOCKED');
+      }
+
+      const bytes = await readBoundedResponseBody(response, 8 * 1024, controller.signal);
+      let parsed: Record<string, unknown> | null = null;
+      if (bytes.byteLength > 0) {
+        try {
+          const decoded = JSON.parse(new TextDecoder().decode(bytes)) as unknown;
+          if (decoded && typeof decoded === 'object' && !Array.isArray(decoded)) {
+            parsed = decoded as Record<string, unknown>;
+          }
+        } catch {
+          parsed = null;
+        }
+      }
+
+      if (!response.ok) {
+        const errMsg =
+          (typeof parsed?.error === 'string' && parsed.error) ||
+          (typeof parsed?.message === 'string' && parsed.message) ||
+          `HTTP error! status: ${response.status}`;
+        const errCode = typeof parsed?.error_code === 'string' ? parsed.error_code : undefined;
+        throw new ApiHttpError(errMsg, response.status, errCode, parsed ?? undefined);
+      }
+
+      if (parsed && (parsed.revoked === false || parsed.success === false)) {
+        const errCode =
+          typeof parsed.error_code === 'string' ? parsed.error_code : 'SESSION_NOT_REVOKED';
+        throw new ApiHttpError(
+          typeof parsed.error === 'string' ? parsed.error : 'Server did not confirm session revocation',
+          409,
+          errCode,
+          parsed
+        );
+      }
+
+      return parsed ?? { success: true };
+    } catch (err) {
+      if (controller.signal.aborted) {
+        throw new ApiHttpError('Request aborted or timed out', 408, 'REQUEST_ABORTED');
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   private triggerLogout(): void {
@@ -475,6 +692,7 @@ export class ApiClient {
       throw new ApiHttpError('Request aborted or timed out', 408, 'REQUEST_ABORTED');
     }
 
+    const reqGeneration = this.authGeneration;
     const headers = new Headers(options.headers || {});
     const authToken = this.resolveAuthToken();
 
@@ -492,11 +710,23 @@ export class ApiClient {
     });
 
     if (response.status === 401) {
-      if (!_retried && this.refreshToken && !path.includes('/refresh-token')) {
+      if (this.authGeneration !== reqGeneration) {
         await cancelSafely(response.body);
-        const refreshOutcome = await this.awaitRefreshForCaller(callerSignal);
+        throw new ApiHttpError('Unauthorized', 401, 'UNAUTHORIZED');
+      }
+      if (
+        !_retried &&
+        this.refreshToken &&
+        !path.includes('/refresh-token') &&
+        !path.includes('/auth/logout')
+      ) {
+        await cancelSafely(response.body);
+        const refreshOutcome = await this.awaitRefreshForCaller(callerSignal, reqGeneration);
         if (refreshOutcome === 'aborted') {
           throw new ApiHttpError('Request aborted or timed out', 408, 'REQUEST_ABORTED');
+        }
+        if (this.authGeneration !== reqGeneration) {
+          throw new ApiHttpError('Unauthorized', 401, 'UNAUTHORIZED');
         }
         if (refreshOutcome === 'refreshed') {
           if (callerSignal?.aborted) {
@@ -504,13 +734,19 @@ export class ApiClient {
           }
           return this.fetch(path, options, true);
         }
+        if (this.authGeneration === reqGeneration) {
+          this.triggerLogout();
+        }
+        throw new ApiHttpError('Unauthorized', 401, 'UNAUTHORIZED');
       }
 
       if (callerSignal?.aborted) {
         await cancelSafely(response.body);
         throw new ApiHttpError('Request aborted or timed out', 408, 'REQUEST_ABORTED');
       }
-      this.triggerLogout();
+      if (this.authGeneration === reqGeneration) {
+        this.triggerLogout();
+      }
     }
 
     const data = await response.json().catch(() => ({}));
@@ -555,11 +791,15 @@ export class ApiClient {
     unrefTimer(timer);
 
     const { maxBytes: _mb, timeoutMs: _tm, signal: _sig, headers: rawHeaders, ...fetchInit } = options;
+    const reqGeneration = this.authGeneration;
 
     try {
       for (let attempt = 0; attempt < 2; attempt++) {
         if (controller.signal.aborted || externalSignal?.aborted) {
           throw new ApiHttpError('Request aborted or timed out', 408, 'REQUEST_ABORTED');
+        }
+        if (attempt > 0 && this.authGeneration !== reqGeneration) {
+          throw new ApiHttpError('Unauthorized', 401, 'UNAUTHORIZED');
         }
 
         const headers = new Headers(rawHeaders || {});
@@ -605,16 +845,31 @@ export class ApiClient {
           if (controller.signal.aborted || externalSignal?.aborted) {
             throw new ApiHttpError('Request aborted or timed out', 408, 'REQUEST_ABORTED');
           }
-          if (attempt === 0 && this.refreshToken && !path.includes('/refresh-token')) {
-            const refreshOutcome = await this.awaitRefreshForCaller(controller.signal);
+          if (this.authGeneration !== reqGeneration) {
+            // Session was cleared or switched to another account while this request was in flight;
+            // never trigger refresh or force-logout against the newer session.
+            throw new ApiHttpError('Unauthorized', 401, 'UNAUTHORIZED');
+          }
+          if (
+            attempt === 0 &&
+            this.refreshToken &&
+            !path.includes('/refresh-token') &&
+            !path.includes('/auth/logout')
+          ) {
+            const refreshOutcome = await this.awaitRefreshForCaller(controller.signal, reqGeneration);
             if (refreshOutcome === 'aborted' || controller.signal.aborted || externalSignal?.aborted) {
               throw new ApiHttpError('Request aborted or timed out', 408, 'REQUEST_ABORTED');
+            }
+            if (this.authGeneration !== reqGeneration) {
+              throw new ApiHttpError('Unauthorized', 401, 'UNAUTHORIZED');
             }
             if (refreshOutcome === 'refreshed') {
               continue;
             }
           }
-          this.triggerLogout();
+          if (this.authGeneration === reqGeneration) {
+            this.triggerLogout();
+          }
           throw new ApiHttpError('Unauthorized', 401, 'UNAUTHORIZED');
         }
 
@@ -722,13 +977,17 @@ export class ApiClient {
    * other active waiters, and must never retry or receive stale success.
    */
   private async awaitRefreshForCaller(
-    callerSignal?: AbortSignal
+    callerSignal?: AbortSignal,
+    expectedGeneration?: number
   ): Promise<'refreshed' | 'failed' | 'aborted'> {
     if (callerSignal?.aborted) {
       return 'aborted';
     }
+    if (expectedGeneration !== undefined && this.authGeneration !== expectedGeneration) {
+      return 'failed';
+    }
 
-    const sharedPromise = this.tryRefresh();
+    const sharedPromise = this.tryRefresh(expectedGeneration);
     if (!callerSignal) {
       return (await sharedPromise) ? 'refreshed' : 'failed';
     }
@@ -760,15 +1019,19 @@ export class ApiClient {
   }
 
   /**
-   * Executes a single-flight token refresh strictly against the trusted Core endpoint with its
-   * own bounded lifetime, redirect blocking (including opaque redirects), bounded response size,
-   * strict token validation, and zero credential forwarding or token logging.
+   * Executes a generation-fenced single-flight token refresh strictly against the trusted Core endpoint
+   * with bounded lifetime, redirect blocking, bounded response size, strict token validation, and zero
+   * credential resurrection if logout or account switch advances authGeneration while in flight.
    */
-  private tryRefresh(): Promise<boolean> {
+  private tryRefresh(expectedGeneration?: number): Promise<boolean> {
+    if (expectedGeneration !== undefined && this.authGeneration !== expectedGeneration) {
+      return Promise.resolve(false);
+    }
     if (this.refreshPromise) {
       return this.refreshPromise;
     }
 
+    const startGeneration = this.authGeneration;
     const currentRefreshToken = this.refreshToken;
     if (!isValidOpaqueTokenString(currentRefreshToken)) {
       return Promise.resolve(false);
@@ -782,9 +1045,17 @@ export class ApiClient {
     }
 
     const refreshTimeoutMs = this.refreshTimeoutMs;
-    let sharedRun!: Promise<boolean>;
-    sharedRun = (async (): Promise<boolean> => {
-      const refreshController = new AbortController();
+    const refreshController = new AbortController();
+    this.activeRefreshController = refreshController;
+
+    let tokenRun!: Promise<{
+      ok: boolean;
+      accessToken?: string;
+      refreshToken?: string;
+      startGeneration: number;
+    }>;
+
+    tokenRun = (async () => {
       const timer = setTimeout(() => refreshController.abort(), refreshTimeoutMs);
       unrefTimer(timer);
 
@@ -804,18 +1075,18 @@ export class ApiClient {
           (res.status >= 300 && res.status < 400)
         ) {
           await cancelSafely(res.body);
-          return false;
+          return { ok: false, startGeneration };
         }
 
         if (!res.ok) {
           await cancelSafely(res.body);
-          return false;
+          return { ok: false, startGeneration };
         }
 
         const contentType = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
         if (contentType !== 'application/json' && !contentType.endsWith('+json')) {
           await cancelSafely(res.body);
-          return false;
+          return { ok: false, startGeneration };
         }
 
         const bytes = await readBoundedResponseBody(
@@ -824,13 +1095,13 @@ export class ApiClient {
           refreshController.signal
         );
         if (refreshController.signal.aborted) {
-          return false;
+          return { ok: false, startGeneration };
         }
 
         const decoded = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
         const parsed: unknown = JSON.parse(decoded);
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-          return false;
+          return { ok: false, startGeneration };
         }
 
         const record = parsed as Record<string, unknown>;
@@ -838,26 +1109,57 @@ export class ApiClient {
           !isValidOpaqueTokenString(record.accessToken) ||
           !isValidOpaqueTokenString(record.refreshToken)
         ) {
-          return false;
+          return { ok: false, startGeneration };
+        }
+
+        // Generation fence: if logout or account switch occurred while refresh was in flight,
+        // NEVER overwrite local tokens or invoke onTokenRefreshed. Expose rotated accessToken
+        // strictly to logoutSession() so the server-side rotated session can still be revoked.
+        if (this.authGeneration !== startGeneration) {
+          return {
+            ok: false,
+            accessToken: record.accessToken,
+            refreshToken: record.refreshToken,
+            startGeneration,
+          };
         }
 
         this.token = record.accessToken;
         this.refreshToken = record.refreshToken;
+        this.authCleared = false;
 
         if (this.onTokenRefreshed) {
           this.onTokenRefreshed(record.accessToken, record.refreshToken);
         }
-        return true;
+        return {
+          ok: true,
+          accessToken: record.accessToken,
+          refreshToken: record.refreshToken,
+          startGeneration,
+        };
       } catch {
-        return false;
+        return { ok: false, startGeneration };
       } finally {
         clearTimeout(timer);
-        if (this.refreshPromise === sharedRun) {
-          this.refreshPromise = undefined;
+        if (this.activeRefreshController === refreshController) {
+          this.activeRefreshController = undefined;
+        }
+        if (this.refreshTokensPromise === tokenRun) {
+          this.refreshTokensPromise = undefined;
         }
       }
     })();
 
+    let sharedRun!: Promise<boolean>;
+    sharedRun = tokenRun
+      .then((res) => res.ok && this.authGeneration === startGeneration)
+      .finally(() => {
+        if (this.refreshPromise === sharedRun) {
+          this.refreshPromise = undefined;
+        }
+      });
+
+    this.refreshTokensPromise = tokenRun;
     this.refreshPromise = sharedRun;
     return sharedRun;
   }

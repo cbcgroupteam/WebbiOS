@@ -2,44 +2,206 @@ import { Hono } from 'hono';
 import { Env } from '../../bindings';
 import { authMiddleware } from '../../middlewares/auth';
 import { checkPermission } from '../../middlewares/rbac';
+import {
+  buildVerifiedAppMaterialPreview,
+  fetchBoundedControlPlaneJson,
+  parseTrustedJwksJson,
+  resolveNormalizedHttpsBaseUrl,
+} from '../../foundation/registry-repo';
+
+const NO_STORE_HEADERS = {
+  'Cache-Control': 'private, no-store',
+  Pragma: 'no-cache',
+  'X-Content-Type-Options': 'nosniff',
+  'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'",
+} as const;
+
+const ALLOWED_DISCOVERY_CHANNELS = new Set(['dev', 'preview']);
 
 const app = new Hono<{ Bindings: Env }>();
 
 app.use('*', authMiddleware, checkPermission('apps:view'));
 
-const PLATFORM_API_URL = 'https://platform.webbios.dev';
-
-// Helper: Scan R2 removed. Platform API now returns latestVersion and version.
-
-// Get apps from marketplace (enriched with latestVersion from R2)
+/**
+ * Authenticated read-only app catalog discovery via the configured Control Plane
+ * (`/api/v1/control-plane/catalog`). Fails closed when unconfigured or offline without
+ * impacting active instance apps. Stable channel remains explicitly deferred (503).
+ */
 app.get('/apps', async (c) => {
-  try {
-    const res = await fetch(`${PLATFORM_API_URL}/api/v1/platform/marketplace/apps`, {
-      method: 'GET',
-      headers: { 'Content-Type': 'application/json' }
-    });
-
-    if (!res.ok) {
-      throw new Error(`Platform API responded with status ${res.status}`);
-    }
-
-    const data: any = await res.json();
-    const apps: any[] = data.success && data.data ? data.data : [];
-
-    // Platform API now directly returns latestVersion via JOIN
-    const enriched = apps.map((storeApp) => {
-      return {
-        ...storeApp,
-        // Ensure version aliases exist
-        latestVersion: storeApp.latestVersion || storeApp.version || null,
-        version: storeApp.latestVersion || storeApp.version || null,
-      };
-    });
-
-    return c.json({ success: true, data: enriched });
-  } catch (err: any) {
-    return c.json({ success: false, error: err.message }, 500);
+  const rawChannel = (c.req.query('channel') || 'preview').trim().toLowerCase();
+  if (rawChannel === 'stable') {
+    return c.json(
+      {
+        success: false,
+        deferred: true,
+        error_code: 'STABLE_CHANNEL_DEFERRED',
+        error: 'Stable release channel discovery is deferred until formal channel promotion approval.',
+        data: [],
+      },
+      503,
+      NO_STORE_HEADERS
+    );
   }
+  if (!ALLOWED_DISCOVERY_CHANNELS.has(rawChannel)) {
+    return c.json(
+      {
+        success: false,
+        error_code: 'INVALID_CHANNEL',
+        error: 'Channel must be one of: dev, preview',
+        data: [],
+      },
+      400,
+      NO_STORE_HEADERS
+    );
+  }
+
+  const baseUrl = resolveNormalizedHttpsBaseUrl(c.env?.PLATFORM_CONTROL_PLANE_URL);
+  const readToken = (c.env?.PLATFORM_RELEASE_READ_TOKEN || '').trim();
+  if (!baseUrl || !readToken) {
+    return c.json(
+      {
+        success: false,
+        deferred: true,
+        error_code: 'CONTROL_PLANE_UNCONFIGURED',
+        error: 'Authenticated Control Plane URL or release:read token is not configured for this instance.',
+        channel: rawChannel,
+        data: [],
+      },
+      503,
+      NO_STORE_HEADERS
+    );
+  }
+
+  const rawLimit = Number.parseInt(c.req.query('limit') || '20', 10);
+  const limit = Number.isInteger(rawLimit) && rawLimit >= 1 && rawLimit <= 50 ? rawLimit : 20;
+
+  const res = await fetchBoundedControlPlaneJson({
+    baseUrl,
+    pathWithQuery: `/api/v1/control-plane/catalog?artifactType=app&channel=${encodeURIComponent(rawChannel)}&limit=${limit}`,
+    bearerToken: readToken,
+  });
+
+  if (!res.ok) {
+    const errRes = res as { ok: false; status: number; code: string; error: string };
+    const status = (errRes.status === 404 || errRes.status === 410 || errRes.status === 502 || errRes.status === 503 || errRes.status === 504
+      ? errRes.status
+      : 502) as 404 | 410 | 502 | 503 | 504;
+    return c.json(
+      {
+        success: false,
+        error_code: errRes.code,
+        error: errRes.error,
+        channel: rawChannel,
+        data: [],
+      },
+      status,
+      NO_STORE_HEADERS
+    );
+  }
+
+  const rawItems = Array.isArray(res.data.items)
+    ? res.data.items
+    : Array.isArray(res.data.data)
+      ? res.data.data
+      : [];
+
+  const publisherKeys = parseTrustedJwksJson(c.env.RELEASE_PUBLISHER_JWKS_JSON);
+  const installedRows = await c.env.DB.prepare(`SELECT slug, status FROM wb_local_installations`).all().catch(() => ({ results: [] }));
+  const installedStatusBySlug = new Map<string, string>();
+  for (const r of (installedRows.results ?? []) as Array<{ slug?: string; status?: string }>) {
+    if (typeof r?.slug === 'string' && typeof r?.status === 'string') {
+      installedStatusBySlug.set(r.slug, r.status);
+    }
+  }
+
+  // Return strictly sanitized catalog display fields (strip raw descriptorJwt, manifestJson, URLs, credentials)
+  const items: Array<Record<string, unknown>> = [];
+  for (const entry of rawItems) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const rec = entry as Record<string, unknown>;
+    const slug = typeof rec.slug === 'string' ? rec.slug.trim() : '';
+    if (!slug) continue;
+    const version = typeof rec.version === 'string' ? rec.version.trim() : undefined;
+    const latestVersion = typeof rec.latestVersion === 'string' ? rec.latestVersion.trim() : undefined;
+    const nested = Array.isArray(rec.availableReleases)
+      ? rec.availableReleases
+      : Array.isArray(rec.releases)
+        ? rec.releases
+        : [];
+    const versionSet = new Set<string>();
+    let hasSignedNested = false;
+    const releasePool: Array<Record<string, unknown>> = [];
+    for (const rel of nested.slice(0, 25)) {
+      if (!rel || typeof rel !== 'object' || Array.isArray(rel)) continue;
+      const r = rel as Record<string, unknown>;
+      if (r.status === 'revoked') continue;
+      releasePool.push(r);
+      const v = typeof r.version === 'string' ? r.version.trim() : '';
+      if (v) versionSet.add(v);
+      if (typeof r.descriptorJwt === 'string' && r.descriptorJwt.trim() && typeof r.manifestJson === 'string' && r.manifestJson) {
+        hasSignedNested = true;
+      }
+    }
+    releasePool.push(rec);
+    if (latestVersion) versionSet.add(latestVersion);
+    if (version) versionSet.add(version);
+    const hasSignedTop =
+      typeof rec.descriptorJwt === 'string' &&
+      rec.descriptorJwt.trim().length > 0 &&
+      typeof rec.manifestJson === 'string' &&
+      rec.manifestJson.length > 0;
+    const candidateVer = latestVersion || version || '';
+    const existingStatus = installedStatusBySlug.get(slug);
+    const opType: 'install' | 'update' | 'reinstall' = !existingStatus
+      ? 'install'
+      : existingStatus === 'uninstalled'
+        ? 'reinstall'
+        : 'update';
+    const matchedRel = candidateVer
+      ? releasePool.find((r) => {
+          const rv = typeof r.version === 'string' ? r.version.trim() : typeof r.latestVersion === 'string' ? r.latestVersion.trim() : '';
+          return rv === candidateVer && r.status !== 'revoked';
+        })
+      : undefined;
+    const materialPreview =
+      candidateVer && rec.status !== 'revoked'
+        ? await buildVerifiedAppMaterialPreview({
+            db: c.env.DB,
+            env: c.env,
+            publisherKeys,
+            slug,
+            targetVersion: candidateVer,
+            operationType: opType,
+            descriptorJwt: typeof matchedRel?.descriptorJwt === 'string' ? matchedRel.descriptorJwt.trim() : '',
+            manifestJson: typeof matchedRel?.manifestJson === 'string' ? matchedRel.manifestJson : null,
+          })
+        : null;
+
+    items.push({
+      slug,
+      ...(typeof rec.name === 'string' ? { name: rec.name } : {}),
+      ...(version ? { version } : {}),
+      ...(latestVersion ? { latestVersion } : {}),
+      ...(typeof rec.publisher === 'string' ? { publisher: rec.publisher } : {}),
+      ...(typeof rec.description === 'string' ? { description: rec.description } : {}),
+      ...(typeof rec.status === 'string' ? { status: rec.status } : {}),
+      ...(typeof rec.releaseId === 'string' ? { releaseId: rec.releaseId } : {}),
+      ...(typeof rec.bundleSha256 === 'string' ? { bundleSha256: rec.bundleSha256 } : {}),
+      availableVersions: Array.from(versionSet),
+      planReady: rec.status !== 'revoked' && (hasSignedTop || hasSignedNested),
+      ...(materialPreview ? { materialPreview } : {}),
+    });
+  }
+
+  return c.json(
+    {
+      success: true,
+      channel: rawChannel,
+      data: items,
+    },
+    200,
+    NO_STORE_HEADERS
+  );
 });
 
 export default app;

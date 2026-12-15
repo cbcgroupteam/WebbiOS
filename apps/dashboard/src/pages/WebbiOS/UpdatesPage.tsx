@@ -1,93 +1,558 @@
-import { useState, useEffect } from 'react';
-import { DownloadCloud, RefreshCw, AlertTriangle, HelpCircle } from 'lucide-react';
-import { useUpdateChecker } from '../../hooks/useUpdateChecker';
+import { useState, useEffect, useCallback } from 'react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  DownloadCloud,
+  HelpCircle,
+  RefreshCw,
+  ShieldCheck,
+} from 'lucide-react';
+import { Badge, Button } from '@webbios/ui';
 import { useTranslation } from 'react-i18next';
-import { clearLegacyUpdateCachesAndDefer } from '../../utils/security';
+import { useUpdateChecker } from '../../hooks/useUpdateChecker';
+import { webbios } from '../../api';
+import {
+  ACTIVE_LIFECYCLE_POLL_STATES,
+  TERMINAL_ERROR_STATES,
+  executeCoreOneClickFlow,
+  resolveSelectedCoreUpdateCandidate,
+  type ClientLifecycleStage,
+  type LifecycleOperationRecord,
+} from '../../utils/lifecycle-policy';
+import { ReleaseNotesCard } from '../../components/lifecycle/ReleaseNotesCard';
+import { OperationProgressBanner } from '../../components/lifecycle/OperationProgressBanner';
+import { OperationHistoryList } from '../../components/lifecycle/OperationHistoryList';
+import { PlanReviewModal } from '../../components/lifecycle/PlanReviewModal';
+import { MaterialEffectsSummary } from '../../components/lifecycle/MaterialEffectsSummary';
+
+const MAX_POLL_TICKS = 60;
+const POLL_INTERVAL_MS = 3500;
 
 export const UpdatesPage = () => {
   const { t } = useTranslation();
-  const { deferredMessage, loadingCheck, checkUpdate } = useUpdateChecker(true);
-  const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const {
+    channel,
+    status,
+    checkResult,
+    errorCode,
+    deferredMessage,
+    loadingStatus,
+    loadingCheck,
+    creatingPlan,
+    loadStatus,
+    checkUpdate,
+    createPlanFromCatalog,
+  } = useUpdateChecker(true);
 
-  const currentVersion = import.meta.env.VITE_APP_VERSION || '1.0.0';
+  const [operations, setOperations] = useState<LifecycleOperationRecord[]>([]);
+  const [actionNotice, setActionNotice] = useState<{ kind: 'info' | 'error'; text: string } | null>(null);
+  const [clientStage, setClientStage] = useState<ClientLifecycleStage>('idle');
+  const [busyOpId, setBusyOpId] = useState<string | null>(null);
+  const [showDiagnostics, setShowDiagnostics] = useState(false);
+  const [pollingExhausted, setPollingExhausted] = useState(false);
+  const [trackedOpId, setTrackedOpId] = useState<string | null>(null);
+  const [reviewingPlan, setReviewingPlan] = useState<LifecycleOperationRecord | null>(null);
 
-  useEffect(() => {
-    // Always clear any stale legacy job/update caches and never poll legacy Platform endpoints
-    const deferred = clearLegacyUpdateCachesAndDefer(
-      typeof window !== 'undefined' ? window.localStorage : null
-    );
-    setStatusNotice(deferred.message);
+  const loadOperations = useCallback(async () => {
+    try {
+      const res = (await webbios.client.get('/updates/operations')) as {
+        success?: boolean;
+        data?: LifecycleOperationRecord[];
+      };
+      if (res?.success && Array.isArray(res.data)) {
+        setOperations(res.data);
+      }
+    } catch {
+      // Preserve last observed operation history on transient connectivity drop
+    }
   }, []);
 
+  useEffect(() => {
+    void loadOperations();
+    void checkUpdate(channel);
+  }, [loadOperations, checkUpdate, channel]);
+
+  const activeOperation =
+    operations.find((op) => ACTIVE_LIFECYCLE_POLL_STATES.has(op.state)) ||
+    (trackedOpId ? operations.find((op) => op.opId === trackedOpId) ?? null : null) ||
+    (operations[0] && (operations[0].state === 'planned' || TERMINAL_ERROR_STATES.has(operations[0].state))
+      ? operations[0]
+      : null);
+
+  const hasActiveOperation = operations.some((op) => ACTIVE_LIFECYCLE_POLL_STATES.has(op.state));
+
+  useEffect(() => {
+    if (!hasActiveOperation) {
+      setPollingExhausted(false);
+      return;
+    }
+    let ticks = 0;
+    setPollingExhausted(false);
+    const timer = window.setInterval(() => {
+      ticks += 1;
+      void loadOperations();
+      void loadStatus();
+      if (ticks >= MAX_POLL_TICKS) {
+        window.clearInterval(timer);
+        setPollingExhausted(true);
+      }
+    }, POLL_INTERVAL_MS);
+    return () => window.clearInterval(timer);
+  }, [hasActiveOperation, loadOperations, loadStatus]);
+
   const handleManualCheck = async () => {
-    const state = await checkUpdate(true);
-    setStatusNotice(state.message);
+    setActionNotice(null);
+    await loadStatus();
+    await loadOperations();
+    const res = await checkUpdate(channel);
+    if (!res.ok) {
+      setActionNotice({ kind: 'error', text: `${res.code}: ${res.message}` });
+    }
   };
+
+  const approvePlanByHash = async (opId: string, expectedPlanHash: string, targetVersion: string | null) => {
+    setBusyOpId(opId);
+    setClientStage('approving');
+    try {
+      const res = (await webbios.client.post(`/updates/plans/${encodeURIComponent(opId)}/approve`, {
+        expectedPlanHash,
+      })) as { success?: boolean; dispatch?: { accepted?: boolean; note?: string | null }; error?: string };
+      if (res?.success) {
+        setTrackedOpId(opId);
+        setActionNotice({
+          kind: res.dispatch?.accepted === false ? 'error' : 'info',
+          text:
+            res.dispatch?.accepted === false
+              ? t('lifecycle.updates.redispatchPending')
+              : t('lifecycle.updates.approvedQueued', { version: targetVersion ?? '' }),
+        });
+        await loadOperations();
+        await loadStatus();
+      } else {
+        setActionNotice({ kind: 'error', text: res?.error || t('lifecycle.progress.failed') });
+      }
+    } catch (err: unknown) {
+      setActionNotice({ kind: 'error', text: err instanceof Error ? err.message : t('lifecycle.progress.failed') });
+    } finally {
+      setBusyOpId(null);
+      setClientStage('idle');
+    }
+  };
+
+  const handleOneClickUpdate = async () => {
+    if (!checkResult || status?.activeBlockingOperation) return;
+    const candidate = resolveSelectedCoreUpdateCandidate(checkResult);
+    if (!candidate.canStartOneClick || !candidate.selectedVersion) return;
+    const targetVersion = candidate.selectedVersion;
+    const reviewed = {
+      version: targetVersion,
+      bundleSha256: candidate.bundleSha256,
+      signatureVerified: candidate.signatureVerified,
+      planEligible: candidate.planEligible,
+      allAppsCompatible: candidate.allAppsCompatible,
+      isDowngrade: candidate.isDowngrade,
+      materialPreview: candidate.materialPreview,
+    };
+
+    setActionNotice(null);
+    setClientStage('creating_plan');
+    const flow = await executeCoreOneClickFlow({
+      reviewed,
+      channel: checkResult.channel,
+      createPlan: async (ver, ch) => {
+        const res = await createPlanFromCatalog(ver, ch);
+        if (!res.ok) return res;
+        return {
+          ok: true as const,
+          data: {
+            opId: res.data.opId,
+            operationType: res.data.operationType ?? 'core_update',
+            targetSlug: res.data.targetSlug ?? 'webbios-core',
+            targetVersion: res.data.targetVersion ?? null,
+            targetDigest: res.data.targetDigest ?? null,
+            targetOriginHost: res.data.targetOriginHost ?? null,
+            expiresAt: res.data.expiresAt ?? null,
+            materialSummary: res.data.materialSummary ?? null,
+            planHash: res.data.planHash,
+            state: res.data.state,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          },
+        };
+      },
+      approvePlan: async (opId, expectedPlanHash) => {
+        setBusyOpId(opId);
+        setClientStage('approving');
+        return (await webbios.client.post(`/updates/plans/${encodeURIComponent(opId)}/approve`, {
+          expectedPlanHash,
+        })) as { success?: boolean; dispatch?: { accepted?: boolean; note?: string | null }; error?: string };
+      },
+    });
+    setBusyOpId(null);
+    setClientStage('idle');
+
+    if (flow.status === 'queued') {
+      if (flow.opId) setTrackedOpId(flow.opId);
+      setActionNotice({
+        kind: 'info',
+        text: t('lifecycle.updates.approvedQueued', { version: targetVersion }),
+      });
+      await loadOperations();
+      await loadStatus();
+    } else if (flow.status === 'dispatch_pending') {
+      if (flow.opId) setTrackedOpId(flow.opId);
+      setActionNotice({ kind: 'error', text: t('lifecycle.updates.redispatchPending') });
+      await loadOperations();
+    } else if (flow.status === 'requires_explicit_review' && flow.plan) {
+      setTrackedOpId(flow.plan.opId);
+      setReviewingPlan(flow.plan);
+      setActionNotice({
+        kind: 'error',
+        text: `${t('lifecycle.common.planBindingMismatch')} (${flow.reason ?? 'REVIEW_REQUIRED'})`,
+      });
+      await loadOperations();
+    } else {
+      setActionNotice({
+        kind: 'error',
+        text: `${flow.reason ? `${flow.reason}: ` : ''}${flow.message || t('lifecycle.progress.failed')}`,
+      });
+    }
+  };
+
+  const handleRequestApprovePending = (op: LifecycleOperationRecord) => {
+    setReviewingPlan(op);
+  };
+
+  const handleConfirmPendingPlan = async (op: LifecycleOperationRecord) => {
+    setReviewingPlan(null);
+    setActionNotice(null);
+    await approvePlanByHash(op.opId, op.planHash, op.targetVersion);
+  };
+
+  const handleRedispatchPlan = async (op: LifecycleOperationRecord) => {
+    setBusyOpId(op.opId);
+    setActionNotice(null);
+    try {
+      const res = (await webbios.client.post(`/updates/plans/${encodeURIComponent(op.opId)}/redispatch`, {})) as {
+        success?: boolean;
+        dispatch?: { accepted?: boolean; note?: string | null };
+        error?: string;
+        error_code?: string;
+      };
+      if (res?.success) {
+        setTrackedOpId(op.opId);
+        setActionNotice({
+          kind: res.dispatch?.accepted ? 'info' : 'error',
+          text: res.dispatch?.accepted
+            ? t('lifecycle.updates.redispatchSent')
+            : t('lifecycle.updates.redispatchPending'),
+        });
+        await loadOperations();
+      } else {
+        setActionNotice({
+          kind: 'error',
+          text: `${res?.error_code ? `${res.error_code}: ` : ''}${res?.error || t('lifecycle.progress.failed')}`,
+        });
+      }
+    } catch (err: unknown) {
+      setActionNotice({ kind: 'error', text: err instanceof Error ? err.message : t('lifecycle.progress.failed') });
+    } finally {
+      setBusyOpId(null);
+    }
+  };
+
+  const observedVersion = status?.coreReleaseVersion || status?.apiVersion || null;
+  const selectedCandidate = resolveSelectedCoreUpdateCandidate(checkResult);
+  const activeMaterialPreview = selectedCandidate.materialPreview;
+  const eligibleVersion = selectedCandidate.selectedVersion;
+  const canStartOneClickUpdate = Boolean(
+    checkResult &&
+      selectedCandidate.canStartOneClick &&
+      !status?.activeBlockingOperation &&
+      !hasActiveOperation &&
+      clientStage === 'idle' &&
+      !creatingPlan
+  );
+
+  const stateBadge =
+    status?.versionState === 'aligned'
+      ? { variant: 'success' as const, text: t('lifecycle.updates.aligned') }
+      : status?.versionState === 'intermediate_mismatch'
+        ? { variant: 'error' as const, text: t('lifecycle.updates.mismatch') }
+        : { variant: 'warning' as const, text: t('lifecycle.updates.unverifiedRuntime') };
+
+  const notesVersion = eligibleVersion || observedVersion;
 
   return (
     <div className="p-6 max-w-4xl mx-auto space-y-6">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <div className="flex items-center gap-2">
-            <h1 className="text-2xl font-semibold text-cf-text dark:text-slate-100">{t('webbios.updates.title')}</h1>
+            <h1 className="text-2xl font-semibold text-cf-text dark:text-slate-100">
+              {t('lifecycle.updates.title')}
+            </h1>
             <button
-              onClick={() => window.dispatchEvent(new CustomEvent('webbios:open-support', { detail: { docId: t('webbios.updatesGuideDocId') } }))}
+              type="button"
+              onClick={() =>
+                window.dispatchEvent(
+                  new CustomEvent('webbios:open-support', { detail: { docId: t('webbios.updatesGuideDocId') } })
+                )
+              }
               className="text-cf-gray-text hover:text-blue-600 dark:hover:text-blue-400 transition-colors focus:outline-none mt-1"
               title={t('common.viewGuide', 'View user guide')}
             >
               <HelpCircle size={18} strokeWidth={1.5} />
             </button>
           </div>
-          <p className="text-cf-gray-text dark:text-slate-400 mt-1">{t('webbios.updates.subtitle')}</p>
+          <p className="text-cf-gray-text dark:text-slate-400 mt-1 text-sm">
+            {t('lifecycle.updates.subtitle')}
+          </p>
         </div>
 
-        <button
+        <Button
+          type="button"
+          variant="outline"
           onClick={() => void handleManualCheck()}
-          disabled={loadingCheck}
-          className="border border-cf-border hover:bg-gray-50 dark:hover:bg-slate-800 text-cf-text dark:text-slate-200 px-3.5 py-2 rounded-md font-medium text-sm transition-colors flex items-center space-x-2 shadow-xs"
+          disabled={loadingCheck || loadingStatus}
+          className="flex items-center gap-2"
         >
           <RefreshCw className={loadingCheck ? 'animate-spin' : ''} size={15} />
-          <span>{loadingCheck ? 'Đang kiểm tra...' : 'Kiểm tra bản mới'}</span>
-        </button>
+          <span>{loadingCheck ? t('lifecycle.common.checking') : t('lifecycle.common.checkUpdates')}</span>
+        </Button>
       </div>
 
+      {status?.activeBlockingOperation && (
+        <div
+          role="alert"
+          className="rounded-lg border border-red-200 bg-red-50 dark:border-red-900/50 dark:bg-red-950/30 p-4 text-sm text-red-800 dark:text-red-300 flex items-start gap-3"
+        >
+          <AlertTriangle size={18} className="mt-0.5 flex-shrink-0" />
+          <div>
+            <p className="font-semibold">{t('lifecycle.common.blockingOperationTitle')}</p>
+            <p className="text-xs mt-0.5">{t('lifecycle.common.blockingOperationDesc')}</p>
+          </div>
+        </div>
+      )}
+
+      <OperationProgressBanner
+        operation={activeOperation}
+        clientStage={clientStage}
+        targetLabel={
+          activeOperation?.targetVersion
+            ? `WebbiOS Core v${activeOperation.targetVersion}`
+            : eligibleVersion && clientStage !== 'idle'
+              ? `WebbiOS Core v${eligibleVersion}`
+              : 'WebbiOS Core'
+        }
+        showReloadAction
+        pollingExhausted={pollingExhausted}
+        onRefresh={() => {
+          void loadOperations();
+          void loadStatus();
+        }}
+        onApprovePending={(op) => handleRequestApprovePending(op)}
+        onRetryDispatch={(op) => void handleRedispatchPlan(op)}
+        actionBusy={Boolean(busyOpId) || clientStage !== 'idle'}
+      />
+
       <div className="bg-surface dark:bg-slate-900 border border-cf-border dark:border-slate-800 rounded-lg shadow-sm overflow-hidden">
-        <div className="p-6 border-b border-cf-border dark:border-slate-800">
-          <div className="flex items-center justify-between">
+        <div className="p-6 space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-4">
             <div className="flex items-center space-x-4">
-              <div className="bg-gray-100 dark:bg-slate-800 p-3 rounded-full text-cf-gray-text dark:text-slate-400">
-                <DownloadCloud size={28} />
+              <div className="bg-blue-50 dark:bg-slate-800 p-3 rounded-full text-blue-600 dark:text-blue-400">
+                {eligibleVersion ? <DownloadCloud size={26} /> : <CheckCircle2 size={26} className="text-green-600 dark:text-green-400" />}
               </div>
               <div>
-                <h2 className="text-lg font-medium text-cf-text dark:text-slate-100">{t('webbios.updates.versionStatus')}</h2>
-                <div className="flex items-center mt-1 space-x-2">
-                  <span className="text-sm text-cf-gray-text dark:text-slate-400">
-                    {t('webbios.updates.current')} <span className="font-medium text-cf-text dark:text-slate-100">v{currentVersion}</span>
+                <h2 className="text-lg font-medium text-cf-text dark:text-slate-100">
+                  {t('lifecycle.updates.cardTitle')}
+                </h2>
+                <p className="text-sm text-cf-gray-text dark:text-slate-400 mt-0.5">
+                  {t('lifecycle.common.currentVersion')}:{' '}
+                  <span className="font-semibold text-cf-text dark:text-slate-100">
+                    {observedVersion ? `v${observedVersion}` : t('lifecycle.common.unverified')}
                   </span>
-                </div>
+                </p>
               </div>
             </div>
 
-            <div className="bg-amber-50 dark:bg-amber-900/20 text-amber-800 dark:text-amber-300 px-3 py-1.5 rounded-md flex items-center space-x-1.5 border border-amber-200 dark:border-amber-800/40">
-              <AlertTriangle size={16} />
-              <span className="text-sm font-medium">503 Deferred</span>
-            </div>
+            <Badge variant={stateBadge.variant}>{stateBadge.text}</Badge>
           </div>
 
-          <div
-            role="status"
-            className="mt-6 p-4 rounded border bg-amber-50 dark:bg-amber-950/20 border-amber-200 dark:border-amber-800/50"
-          >
-            <div className="flex items-start space-x-3 text-sm text-amber-900 dark:text-amber-300">
-              <AlertTriangle size={16} className="text-amber-600 dark:text-amber-400 mt-0.5 flex-shrink-0" />
-              <div className="space-y-1">
-                <p className="font-medium">Remote Core Update &amp; Dispatch Deferred</p>
-                <p>{statusNotice || deferredMessage}</p>
+          {checkResult && (
+            <div className="rounded-lg border border-cf-border dark:border-slate-800 bg-background/50 dark:bg-slate-950/40 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="space-y-0.5">
+                  <p className="text-sm font-medium text-cf-text dark:text-slate-100">
+                    {eligibleVersion
+                      ? `${t('lifecycle.common.updateAvailable')}: ${observedVersion ? `v${observedVersion} → ` : ''}v${eligibleVersion}`
+                      : t('lifecycle.common.upToDate')}
+                  </p>
+                  {selectedCandidate.isDowngrade && (
+                    <p className="text-xs text-amber-700 dark:text-amber-300">
+                      {t('lifecycle.common.downgradeBlocked')}
+                    </p>
+                  )}
+                  {!selectedCandidate.allAppsCompatible && (
+                    <p className="text-xs text-red-600 dark:text-red-400">
+                      {t('lifecycle.common.incompatibleApps')}
+                    </p>
+                  )}
+                  {!selectedCandidate.signatureVerified && (
+                    <p className="text-xs text-amber-700 dark:text-amber-300">
+                      {t('lifecycle.common.signatureUnverified')}
+                    </p>
+                  )}
+                </div>
+
+                {eligibleVersion && (
+                  <Button
+                    type="button"
+                    disabled={!canStartOneClickUpdate}
+                    onClick={() => void handleOneClickUpdate()}
+                  >
+                    {clientStage !== 'idle' || creatingPlan
+                      ? t('lifecycle.updates.updatingNow')
+                      : t('lifecycle.updates.updateNow', { version: eligibleVersion })}
+                  </Button>
+                )}
               </div>
+
+              {eligibleVersion && <MaterialEffectsSummary material={activeMaterialPreview} />}
+
+              <ReleaseNotesCard productSlug="webbios-core" version={notesVersion} />
             </div>
+          )}
+
+          {!checkResult && observedVersion && (
+            <ReleaseNotesCard productSlug="webbios-core" version={observedVersion} />
+          )}
+
+          {(actionNotice || deferredMessage) && (
+            <div
+              role="status"
+              className={`p-3.5 rounded-lg border text-xs ${
+                actionNotice?.kind === 'info'
+                  ? 'bg-blue-50 border-blue-200 text-blue-900 dark:bg-blue-950/20 dark:border-blue-800/60 dark:text-blue-200'
+                  : 'bg-amber-50 border-amber-200 text-amber-900 dark:bg-amber-950/20 dark:border-amber-800/50 dark:text-amber-300'
+              }`}
+            >
+              {actionNotice ? actionNotice.text : `${errorCode ? `${errorCode}: ` : ''}${deferredMessage}`}
+            </div>
+          )}
+
+          <div className="pt-2 border-t border-cf-border dark:border-slate-800">
+            <button
+              type="button"
+              onClick={() => setShowDiagnostics((prev) => !prev)}
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-cf-gray-text hover:text-cf-text dark:text-slate-400 dark:hover:text-slate-200 transition-colors"
+            >
+              <ShieldCheck size={14} />
+              <span>{t('lifecycle.diagnostics.toggle')}</span>
+              {showDiagnostics ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+            </button>
+
+            {showDiagnostics && (
+              <div className="mt-4 space-y-4">
+                <dl className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+                  <div className="rounded-lg border border-cf-border dark:border-slate-800 p-3">
+                    <dt className="text-cf-gray-text dark:text-slate-400">{t('lifecycle.diagnostics.coreApi')}</dt>
+                    <dd className="mt-1 font-mono text-cf-text dark:text-slate-100">{status?.apiVersion ?? 'unverified'}</dd>
+                    <dd className="mt-0.5 font-mono text-[11px] text-cf-gray-text truncate" title={status?.apiReleaseDigest ?? ''}>
+                      {status?.apiReleaseDigest ? `sha256:${status.apiReleaseDigest.slice(0, 16)}...` : 'digest: unverified'}
+                    </dd>
+                  </div>
+                  <div className="rounded-lg border border-cf-border dark:border-slate-800 p-3">
+                    <dt className="text-cf-gray-text dark:text-slate-400">{t('lifecycle.diagnostics.adminDashboard')}</dt>
+                    <dd className="mt-1 font-mono text-cf-text dark:text-slate-100">{status?.dashboardVersion ?? 'unverified'}</dd>
+                    <dd className="mt-0.5 font-mono text-[11px] text-cf-gray-text truncate" title={status?.dashboardReleaseDigest ?? ''}>
+                      {status?.dashboardReleaseDigest
+                        ? `sha256:${status.dashboardReleaseDigest.slice(0, 16)}...`
+                        : 'digest: unverified'}
+                    </dd>
+                  </div>
+                  <div className="rounded-lg border border-cf-border dark:border-slate-800 p-3">
+                    <dt className="text-cf-gray-text dark:text-slate-400">{t('lifecycle.diagnostics.coreSchema')}</dt>
+                    <dd className="mt-1 font-mono text-cf-text dark:text-slate-100">
+                      {status?.schemaObserved ? status.schemaVersion ?? 'empty' : 'unverified'}
+                    </dd>
+                    <dd className="mt-0.5 text-[11px] text-cf-gray-text">
+                      {status?.schemaObserved
+                        ? t('lifecycle.diagnostics.migrationsApplied', { count: status.appliedCount })
+                        : 'unverified'}
+                    </dd>
+                  </div>
+                </dl>
+
+                <div className="rounded-lg border border-cf-border dark:border-slate-800 p-3 text-xs font-mono text-cf-gray-text dark:text-slate-400 space-y-1">
+                  <div>
+                    {t('lifecycle.diagnostics.channelPolicy')}: {checkResult?.channel ?? channel} •{' '}
+                    {checkResult?.signatureVerified ? 'ES256 verified' : 'unverified'} • source:{' '}
+                    {status?.source ?? 'unverified'}
+                  </div>
+                  <div>
+                    {t('lifecycle.diagnostics.dispatchStatus')}:{' '}
+                    {status?.executorDispatchConfigured
+                      ? t('lifecycle.diagnostics.dispatchConfigured')
+                      : t('lifecycle.diagnostics.dispatchDisabled')}
+                  </div>
+                  {checkResult && (() => {
+                    const selectedChecks = selectedCandidate.materialPreview?.compatibilityReport?.checks;
+                    const diagCompat =
+                      Array.isArray(selectedChecks) && selectedChecks.length > 0
+                        ? selectedChecks.map((item) => ({
+                            slug: item.slug,
+                            status: item.status,
+                            requiredRange: item.requiredRange,
+                            compatible: item.compatible,
+                          }))
+                        : checkResult.appCompatibility.map((item) => ({
+                            slug: item.slug,
+                            status: item.status,
+                            requiredRange: item.requiredCoreRange,
+                            compatible: item.compatible,
+                          }));
+                    if (diagCompat.length === 0) return null;
+                    return (
+                      <div className="pt-1">
+                        <div className="font-sans font-medium text-cf-text dark:text-slate-200 mb-1">
+                          {t('lifecycle.diagnostics.compatibilityHeading')}
+                        </div>
+                        <ul className="space-y-0.5">
+                          {diagCompat.map((item) => (
+                            <li key={item.slug}>
+                              {item.slug} ({item.status}) requires {item.requiredRange ?? 'none'} —{' '}
+                              {item.compatible ? 'COMPATIBLE' : 'INCOMPATIBLE'}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    );
+                  })()}
+                </div>
+              </div>
+            )}
           </div>
         </div>
       </div>
+
+      <OperationHistoryList
+        title={t('lifecycle.updates.journalTitle')}
+        operations={operations}
+        busyOpId={busyOpId}
+        onApprove={(op) => handleRequestApprovePending(op)}
+        onRetryDispatch={(op) => void handleRedispatchPlan(op)}
+      />
+
+      <PlanReviewModal
+        plan={reviewingPlan}
+        displayName="WebbiOS Core"
+        scopeKind="core"
+        loading={Boolean(busyOpId) || clientStage !== 'idle'}
+        onClose={() => setReviewingPlan(null)}
+        onConfirm={(op) => void handleConfirmPendingPlan(op)}
+      />
     </div>
   );
 };

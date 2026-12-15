@@ -441,7 +441,7 @@ test('deploy-guard credential isolation, OAuth fallback blocking, and guaranteed
       CI: 'true',
     };
 
-    // 1. dashboard-build: explicit 4-key public allowlist only, zero Cloudflare credentials, zero caller PATH/HOME/SYSTEMROOT/WINDIR/npm_execpath
+    // 1. dashboard-build: explicit 3-key public allowlist only (VITE_API_URL intentionally excluded for runtime config), zero Cloudflare credentials, zero caller PATH/HOME/SYSTEMROOT/WINDIR/npm_execpath
     const buildEnvRes = buildIsolatedChildEnv({
       env: hostileCallerEnv,
       mode: 'dashboard-build',
@@ -458,7 +458,7 @@ test('deploy-guard credential isolation, OAuth fallback blocking, and guaranteed
     assert.equal(buildEnvRes.env.CLOUDFLARE_ACCOUNT_ID, undefined);
     assert.equal(buildEnvRes.env.VITE_SECRET_KEY, undefined);
     assert.equal(buildEnvRes.env.VITE_UNALLOWLISTED_EXTRA, undefined);
-    assert.equal(buildEnvRes.env.VITE_API_URL, 'https://api.dev.webbios.dev');
+    assert.equal(buildEnvRes.env.VITE_API_URL, undefined, 'VITE_API_URL must be stripped from production dashboard builds');
     assert.equal(buildEnvRes.env.VITE_APP_VERSION, '2.1.0-rc.1');
     assert.equal(buildEnvRes.env.HOME, isoDir);
     assert.equal(buildEnvRes.env.USERPROFILE, isoDir);
@@ -469,7 +469,7 @@ test('deploy-guard credential isolation, OAuth fallback blocking, and guaranteed
     const leakedPublicVar = buildIsolatedChildEnv({
       env: {
         ...hostileCallerEnv,
-        VITE_API_URL: `https://api.dev.webbios.dev/?leak=${dummyToken}`,
+        VITE_APP_VERSION: `2.1.0-${dummyToken}`,
       },
       mode: 'dashboard-build',
       isolatedDir: isoDir,
@@ -477,7 +477,7 @@ test('deploy-guard credential isolation, OAuth fallback blocking, and guaranteed
     assert.equal(leakedPublicVar.ok, false, 'Public build var containing deploy token value must fail closed');
     assert.equal(leakedPublicVar.error.includes(dummyToken), false, 'Error must never print leaked token');
 
-    // DG-06 fail-closed public dotenv input contract: deny-by-default keys, blocks export/expansion/quotes/leaks without printing secrets
+    // DG-06 fail-closed public dotenv input contract: deny-by-default keys (including VITE_API_URL), blocks export/expansion/quotes/leaks without printing secrets
     const checkDotenvCase = (name: string, fileName: string, content: string, expectedOk: boolean) => {
       const dir = path.join(tmpBase, name);
       fs.mkdirSync(dir, { recursive: true });
@@ -490,21 +490,22 @@ test('deploy-guard credential isolation, OAuth fallback blocking, and guaranteed
     };
 
     checkDotenvCase('dotenv-cred-key', '.env', `CLOUDFLARE_API_TOKEN=${dummyToken}\n`, false);
-    checkDotenvCase('dotenv-vite-leak', '.env.production', `VITE_API_URL=${dummyToken}\n`, false);
+    checkDotenvCase('dotenv-forbidden-vite-api-url', '.env.production', 'VITE_API_URL=https://api.example.org\n', false);
+    checkDotenvCase('dotenv-vite-leak', '.env.production', `VITE_APP_VERSION=${dummyToken}\n`, false);
     checkDotenvCase('dotenv-extra-vite', '.env.production', 'VITE_UNKNOWN_KEY=abc\n', false);
     checkDotenvCase('dotenv-unallowlisted-nonvite', '.env', 'HELPER_SECRET=abc\n', false);
-    checkDotenvCase('dotenv-export-vite', '.env.production', 'export VITE_API_URL=https://api.dev.webbios.dev\n', false);
+    checkDotenvCase('dotenv-export-vite', '.env.production', 'export VITE_APP_VERSION=2.1.0-rc.1\n', false);
     checkDotenvCase('dotenv-export-cred', '.env', `export CLOUDFLARE_API_TOKEN=${dummyToken}\n`, false);
-    checkDotenvCase('dotenv-expand-dollar', '.env.production', 'VITE_API_URL=$CLOUDFLARE_API_TOKEN\n', false);
-    checkDotenvCase('dotenv-expand-brace', '.env.production', 'VITE_API_URL=https://api.dev.webbios.dev/${CLOUDFLARE_API_TOKEN}\n', false);
-    checkDotenvCase('dotenv-expand-crosskey', '.env', `SRC_TOK=${dummyToken}\nVITE_API_URL=$SRC_TOK\n`, false);
-    checkDotenvCase('dotenv-backtick', '.env.production', 'VITE_API_URL=`https://api.dev.webbios.dev`\n', false);
-    checkDotenvCase('dotenv-multiline-quote', '.env.production', 'VITE_API_URL="https://api.dev.webbios.dev\nsecond-line"\n', false);
-    checkDotenvCase('dotenv-unquoted-comment', '.env.production', 'VITE_API_URL=https://api.dev.webbios.dev # trailing\n', false);
+    checkDotenvCase('dotenv-expand-dollar', '.env.production', 'VITE_APP_VERSION=$CLOUDFLARE_API_TOKEN\n', false);
+    checkDotenvCase('dotenv-expand-brace', '.env.production', 'VITE_APP_VERSION=2.1.0-${CLOUDFLARE_API_TOKEN}\n', false);
+    checkDotenvCase('dotenv-expand-crosskey', '.env', `SRC_TOK=${dummyToken}\nVITE_APP_VERSION=$SRC_TOK\n`, false);
+    checkDotenvCase('dotenv-backtick', '.env.production', 'VITE_APP_VERSION=`2.1.0-rc.1`\n', false);
+    checkDotenvCase('dotenv-multiline-quote', '.env.production', 'VITE_APP_VERSION="2.1.0-rc.1\nsecond-line"\n', false);
+    checkDotenvCase('dotenv-unquoted-comment', '.env.production', 'VITE_APP_VERSION=2.1.0-rc.1 # trailing\n', false);
     checkDotenvCase(
       'dotenv-clean-valid',
       '.env.production',
-      '# public config\nVITE_API_URL=https://api.dev.webbios.dev\nVITE_APP_VERSION="2.1.0-rc.1"\n',
+      '# public config\nVITE_APP_VERSION="2.1.0-rc.1"\n',
       true
     );
 
@@ -881,7 +882,7 @@ test('deploy-guard offline API & Dashboard execution: blocks wrong target/accoun
       fs.writeFileSync(path.join(pDir, 'package.json'), JSON.stringify({ name: pkgName, bin: { [binKey]: binRel } }), 'utf8');
       fs.writeFileSync(path.join(pDir, binRel), binSrc, 'utf8');
     }
-    fs.writeFileSync(path.join(syntheticDashDir, '.env.production'), 'VITE_API_URL=https://api.dev.webbios.dev\n', 'utf8');
+    fs.writeFileSync(path.join(syntheticDashDir, '.env.production'), 'VITE_APP_VERSION=2.1.0-rc.1\n', 'utf8');
 
     const synPlan = buildDashboardDeployPlan({
       env: makeChildEnv({ WEBBIOS_DASHBOARD_PAGES_PROJECT: 'wb-dev-core-dashboard' }) as NodeJS.ProcessEnv,
@@ -928,8 +929,17 @@ test('deploy-guard offline API & Dashboard execution: blocks wrong target/accoun
     );
     assert.equal(countLeftoverIsoDirs(), 0);
 
-    // Inject export / expansion into synthetic buildCwd -> actual buildDashboardDeployPlan MUST fail closed
-    fs.writeFileSync(path.join(syntheticDashDir, '.env.production'), 'export VITE_API_URL=https://api.dev.webbios.dev\n', 'utf8');
+    // Inject export / expansion / forbidden VITE_API_URL into synthetic buildCwd -> actual buildDashboardDeployPlan MUST fail closed
+    fs.writeFileSync(path.join(syntheticDashDir, '.env.production'), 'VITE_API_URL=https://api.example.org\n', 'utf8');
+    assert.equal(
+      buildDashboardDeployPlan({
+        env: makeChildEnv({ WEBBIOS_DASHBOARD_PAGES_PROJECT: 'wb-dev-core-dashboard' }) as NodeJS.ProcessEnv,
+        repoRoot: syntheticRepo,
+      }).ok,
+      false,
+      'buildDashboardDeployPlan must reject VITE_API_URL inside actual buildCwd'
+    );
+    fs.writeFileSync(path.join(syntheticDashDir, '.env.production'), 'export VITE_APP_VERSION=2.1.0-rc.1\n', 'utf8');
     assert.equal(
       buildDashboardDeployPlan({
         env: makeChildEnv({ WEBBIOS_DASHBOARD_PAGES_PROJECT: 'wb-dev-core-dashboard' }) as NodeJS.ProcessEnv,
@@ -938,7 +948,7 @@ test('deploy-guard offline API & Dashboard execution: blocks wrong target/accoun
       false,
       'buildDashboardDeployPlan must reject export syntax inside actual buildCwd'
     );
-    fs.writeFileSync(path.join(syntheticDashDir, '.env.production'), 'VITE_API_URL=${CLOUDFLARE_API_TOKEN}\n', 'utf8');
+    fs.writeFileSync(path.join(syntheticDashDir, '.env.production'), 'VITE_APP_VERSION=${CLOUDFLARE_API_TOKEN}\n', 'utf8');
     assert.equal(
       buildDashboardDeployPlan({
         env: makeChildEnv({ WEBBIOS_DASHBOARD_PAGES_PROJECT: 'wb-dev-core-dashboard' }) as NodeJS.ProcessEnv,

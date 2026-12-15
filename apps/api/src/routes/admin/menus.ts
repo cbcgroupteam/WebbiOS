@@ -1,6 +1,7 @@
 import { Hono } from 'hono'
 import { getDb } from '../../db'
-import { wbMenus, wbRolePermissions, wbUsers, wbPermissions } from '@webbios/db/src/schema'
+import { wbMenus, wbRolePermissions, wbRoles, wbUsers, wbPermissions } from '@webbios/db/src/schema'
+import { ensureCoreSystemMenus } from '../../foundation/system-menus'
 import { authMiddleware } from '../../middlewares/auth'
 import { checkPermission } from '../../middlewares/rbac'
 import { eq, asc } from 'drizzle-orm'
@@ -29,15 +30,40 @@ menusApp.get('/', async (c) => {
     }
   }
 
-  // 1. Fetch user's roleId from the database
-  const dbUserRecords = await db.select({ roleId: wbUsers.roleId })
+  // 1. Fetch user's current role & status from the database (authoritative principal check)
+  const dbUserRecords = await db.select({
+    roleId: wbUsers.roleId,
+    status: wbUsers.status,
+    roleSlug: wbRoles.slug,
+  })
     .from(wbUsers)
+    .leftJoin(wbRoles, eq(wbUsers.roleId, wbRoles.id))
     .where(eq(wbUsers.id, user.sub as string))
     .limit(1)
 
   const dbUser = dbUserRecords[0]
   if (!dbUser) {
     return c.json({ error: 'Unauthorized' }, 401)
+  }
+
+  // 1b. Narrow additive Core system-menu bootstrap: strictly gated to authenticated genuine human Owner
+  //     with active DB principal & current DB owner role (never triggered by staff/admin/API keys).
+  const isGenuineHumanOwner =
+    user.authType !== 'api_key' &&
+    user.role === 'owner' &&
+    dbUser.roleSlug === 'owner' &&
+    dbUser.status === 'active'
+
+  if (isGenuineHumanOwner) {
+    try {
+      const bootstrapResult = await ensureCoreSystemMenus(c.env.DB, String(user.sub))
+      if (bootstrapResult.action === 'fail_closed') {
+        console.warn('[menus] core system-menu bootstrap failed closed:', bootstrapResult.reason)
+      }
+    } catch (err) {
+      // Never mask failure in cache; proceed safely with existing read-only menu query
+      console.warn('[menus] core system-menu bootstrap error:', err instanceof Error ? err.message : 'unknown')
+    }
   }
 
   // 2. Get all visible Menus

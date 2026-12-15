@@ -154,6 +154,7 @@ test('R2-B / R2-B1 public-boundary, static MFE, SeoCard, xlsx removal & deploy-g
 
   const apiIdx = readFileSync(resolve('apps/dashboard/src/api/index.ts'), 'utf8');
   assert.equal(/\.workers\.dev/i.test(apiIdx), false);
+  assert.equal(/VITE_API_URL/.test(apiIdx), false, 'Production Dashboard API adapter must not read VITE_API_URL directly');
 
   const themesSrc = readFileSync(resolve('apps/dashboard/src/pages/themes/ThemesPage.tsx'), 'utf8');
   assert.equal(themesSrc.includes('127.0.0.1:8787'), false);

@@ -2271,7 +2271,7 @@ test('Broker transport hardening: canonical binding, safe-read body reject, 256K
 // ============================================================================
 // Suite 8: Full Worker Mount Regression — CORS Isolation, Legacy Routes, JWKS & Gateway
 // ============================================================================
-test('Broker full worker mount: browser CORS never exposes broker headers; Wiki/Settings/CRM/JWKS/Gateway/Bootstrap remain intact', async () => {
+test('Broker full worker mount: browser CORS never exposes broker headers; Wiki/Settings/JWKS/Gateway/Bootstrap remain intact & legacy CRM proxy fails closed 503', async () => {
   const fix = await setupBrokerFixture();
   const mockCtx = { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext;
 
@@ -2340,7 +2340,18 @@ test('Broker full worker mount: browser CORS never exposes broker headers; Wiki/
   assert.equal(wikiRes.status, 400);
   assert.equal(((await wikiRes.json()) as any).error, 'Missing document ID');
 
-  // 5. Existing CRM route remains auth-protected (401 unauth, 404 unbound when auth)
+  // 5. Legacy CRM proxy route preserves 401/403 auth/RBAC and fails closed 503 regardless of CRM_API binding
+  let crmBindingCalls = 0;
+  const envWithCrmBinding: any = {
+    ...fix.env,
+    CRM_API: {
+      fetch: async () => {
+        crmBindingCalls += 1;
+        return new Response(JSON.stringify({ unexpected: true }), { status: 200 });
+      },
+    },
+  };
+
   const crmUnauth = await workerDefault.fetch(
     new Request('https://api.webbios.dev/v1/admin/crm/leads', { method: 'GET' }),
     fix.env,
@@ -2348,8 +2359,28 @@ test('Broker full worker mount: browser CORS never exposes broker headers; Wiki/
   );
   assert.equal(crmUnauth.status, 401);
 
+  const crmUnauthBound = await workerDefault.fetch(
+    new Request('https://api.webbios.dev/v1/admin/crm/leads', { method: 'GET' }),
+    envWithCrmBinding,
+    mockCtx
+  );
+  assert.equal(crmUnauthBound.status, 401);
+  assert.equal(crmBindingCalls, 0);
+
+  const editorJwt = await fix.makeSessionJwt('usr-editor', 'sid-editor', 'editor');
+  const crmForbidden = await workerDefault.fetch(
+    new Request('https://api.webbios.dev/v1/admin/crm/leads', {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${editorJwt}` },
+    }),
+    envWithCrmBinding,
+    mockCtx
+  );
+  assert.equal(crmForbidden.status, 403);
+  assert.equal(crmBindingCalls, 0);
+
   const ownerJwt = await fix.makeSessionJwt('usr-owner', 'sid-owner', 'owner');
-  const crmAuth = await workerDefault.fetch(
+  const crmAuthUnbound = await workerDefault.fetch(
     new Request('https://api.webbios.dev/v1/admin/crm/leads', {
       method: 'GET',
       headers: { Authorization: `Bearer ${ownerJwt}` },
@@ -2357,7 +2388,26 @@ test('Broker full worker mount: browser CORS never exposes broker headers; Wiki/
     fix.env,
     mockCtx
   );
-  assert.equal(crmAuth.status, 404);
+  assert.equal(crmAuthUnbound.status, 503);
+  assert.equal(((await crmAuthUnbound.json()) as any).error_code, 'LEGACY_CRM_PROXY_DISABLED');
+  assert.equal(crmAuthUnbound.headers.get('cache-control'), 'no-store');
+
+  const crmAuthBoundLarge = await workerDefault.fetch(
+    new Request('https://api.webbios.dev/v1/admin/crm/leads', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${ownerJwt}`,
+        Cookie: 'session=secret',
+        'Content-Type': 'text/plain',
+      },
+      body: 'y'.repeat(300 * 1024),
+    }),
+    envWithCrmBinding,
+    mockCtx
+  );
+  assert.equal(crmAuthBoundLarge.status, 503);
+  assert.equal(((await crmAuthBoundLarge.json()) as any).error_code, 'LEGACY_CRM_PROXY_DISABLED');
+  assert.equal(crmBindingCalls, 0);
 
   // 6. Runtime bootstrap endpoints remain disabled 403
   const seedRes = await workerDefault.fetch(
