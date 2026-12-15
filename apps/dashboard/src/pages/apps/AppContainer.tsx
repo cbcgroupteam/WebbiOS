@@ -5,6 +5,7 @@ import { getRuntimeConfig, webbios } from '../../api';
 import RemoteAppLoader from '../../components/RemoteAppLoader';
 import { RemoteErrorBoundary } from '../../components/RemoteErrorBoundary';
 import { type MfeRuntimeDescriptor, isActiveAppStatus, validateMfeRuntimeDescriptor } from '../../utils/security';
+import { MFE_DEFAULT_CHECK_TIMEOUT_MS, runWithBoundedAbortTimeout } from '../../utils/mfe-host-bridge';
 
 export default function AppContainer() {
   const { t } = useTranslation();
@@ -73,7 +74,11 @@ export default function AppContainer() {
       }
 
       try {
-        const res = await webbios.client.get(`/apps/${appSlug}/runtime`, { signal: controller.signal });
+        const res = await runWithBoundedAbortTimeout(
+          (boundedSignal) => webbios.client.get(`/apps/${appSlug}/runtime`, { signal: boundedSignal }),
+          MFE_DEFAULT_CHECK_TIMEOUT_MS,
+          controller.signal
+        );
         if (generation !== generationRef.current || controller.signal.aborted) return;
 
         const validated = validateMfeRuntimeDescriptor(res?.data, {
@@ -94,7 +99,12 @@ export default function AppContainer() {
       } catch (err: any) {
         if (generation !== generationRef.current || controller.signal.aborted) return;
         const status = Number(err?.status ?? 0);
-        const code = typeof err?.errorCode === 'string' ? err.errorCode : undefined;
+        const code =
+          typeof err?.errorCode === 'string'
+            ? err.errorCode
+            : typeof err?.code === 'string'
+              ? err.code
+              : undefined;
         setErrorCode(code ?? (status ? `HTTP_${status}` : 'RUNTIME_FETCH_ERROR'));
         if (status === 403) {
           setError(t('apps.container.accessDenied', 'You do not have permission to access this application.'));

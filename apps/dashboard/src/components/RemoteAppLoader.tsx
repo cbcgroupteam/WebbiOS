@@ -12,8 +12,12 @@ import {
 } from '../utils/security';
 import {
   type MfeModuleExportsV1,
+  MFE_DEFAULT_CHECK_TIMEOUT_MS,
   createMfeHostBridge,
+  executeBoundedMfeCleanup,
+  executeBoundedMfeMount,
   loadSingleBundleMfeScript,
+  runWithBoundedAbortTimeout,
   startMfeLifecycleMonitor,
 } from '../utils/mfe-host-bridge';
 
@@ -134,11 +138,25 @@ export default function RemoteAppLoader({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const generationRef = useRef(0);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const retryAbortControllerRef = useRef<AbortController | null>(null);
   const mountSignalControllerRef = useRef<AbortController | null>(null);
   const activeUnmountRef = useRef<(() => void | Promise<void>) | null>(null);
   const monitorStopRef = useRef<(() => void) | null>(null);
+  const descriptorNeedsRefreshRef = useRef(false);
+  const activeDescriptorRef = useRef<MfeRuntimeDescriptor | null>(runtimeDescriptor ?? null);
+  const isUnmountedRef = useRef(false);
 
   useEffect(() => {
+    isUnmountedRef.current = false;
+    return () => {
+      isUnmountedRef.current = true;
+      retryAbortControllerRef.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    descriptorNeedsRefreshRef.current = false;
+    activeDescriptorRef.current = runtimeDescriptor ?? null;
     setActiveDescriptor(runtimeDescriptor ?? null);
   }, [runtimeDescriptor]);
 
@@ -150,11 +168,7 @@ export default function RemoteAppLoader({
     const unmountFn = activeUnmountRef.current;
     activeUnmountRef.current = null;
     if (unmountFn) {
-      try {
-        void unmountFn();
-      } catch {
-        // ignore cleanup errors from unmounting module
-      }
+      void executeBoundedMfeCleanup(unmountFn);
     }
     if (containerRef.current) {
       containerRef.current.replaceChildren();
@@ -175,9 +189,53 @@ export default function RemoteAppLoader({
       setErrorCode(null);
       setErrorType('unknown');
 
-      const effectiveDescriptor = overrideDescriptor !== undefined ? overrideDescriptor : activeDescriptor;
+      let effectiveDescriptor =
+        overrideDescriptor !== undefined ? overrideDescriptor : activeDescriptorRef.current;
 
       try {
+        // Never reuse a revoked/stale descriptor on subsequent remounts (e.g., locale or subPath changes):
+        // require a fresh bounded authoritative runtime check and fail closed if unavailable or timed out.
+        if (overrideDescriptor === undefined && descriptorNeedsRefreshRef.current && onRefreshRuntime) {
+          try {
+            const refreshed = await runWithBoundedAbortTimeout(
+              onRefreshRuntime,
+              MFE_DEFAULT_CHECK_TIMEOUT_MS,
+              controller.signal
+            );
+            if (generation !== generationRef.current || controller.signal.aborted) return;
+            if (!refreshed) {
+              setErrorType('status');
+              setErrorCode('MFE_RUNTIME_UNAVAILABLE');
+              setError(
+                t(
+                  'common.appLoader.revokedMessage',
+                  'This application was disabled, updated, or your access changed. Reload to continue.'
+                )
+              );
+              return;
+            }
+            descriptorNeedsRefreshRef.current = false;
+            activeDescriptorRef.current = refreshed;
+            setActiveDescriptor(refreshed);
+            effectiveDescriptor = refreshed;
+          } catch (refreshErr: unknown) {
+            if (generation !== generationRef.current || controller.signal.aborted) return;
+            const refreshCode =
+              refreshErr && typeof refreshErr === 'object' && 'code' in refreshErr
+                ? String((refreshErr as { code?: unknown }).code)
+                : 'MFE_RUNTIME_CHECK_FAILED';
+            setErrorType('status');
+            setErrorCode(refreshCode);
+            setError(
+              t(
+                'common.appLoader.revokedMessage',
+                'This application was disabled, updated, or your access changed. Reload to continue.'
+              )
+            );
+            return;
+          }
+        }
+
         // Legacy fallback path (no verified runtimeDescriptor): preserve strict fail-closed deferral
         // (`verifyRemoteMfeEntryFailClosed` enforces bounded GET with `redirect: 'manual'`, `credentials: 'omit'`, and SHA-256)
         if (!effectiveDescriptor || !apiOrigin) {
@@ -249,12 +307,18 @@ export default function RemoteAppLoader({
                 : 'MFE_SCRIPT_LOAD_FAILED';
             // Upgrade race recovery: refresh runtime descriptor at most 1 time on SRI/load error
             if (allowRaceRetry && onRefreshRuntime && code === 'MFE_SCRIPT_INTEGRITY_OR_NETWORK_ERROR') {
-              const refreshed = await onRefreshRuntime(controller.signal).catch(() => null);
+              const refreshed = await runWithBoundedAbortTimeout(
+                onRefreshRuntime,
+                MFE_DEFAULT_CHECK_TIMEOUT_MS,
+                controller.signal
+              ).catch(() => null);
               if (generation !== generationRef.current || controller.signal.aborted) return;
               if (
                 refreshed &&
                 refreshed.mfe?.integritySha256 !== validated.descriptor.mfe.integritySha256
               ) {
+                descriptorNeedsRefreshRef.current = false;
+                activeDescriptorRef.current = refreshed;
                 setActiveDescriptor(refreshed);
                 await attemptMount(refreshed, false);
                 return;
@@ -282,6 +346,7 @@ export default function RemoteAppLoader({
 
           const handleRevoked = (reasonCode: string) => {
             if (generation !== generationRef.current) return;
+            descriptorNeedsRefreshRef.current = true;
             teardownMountedApp();
             setErrorType('revoked');
             setErrorCode(reasonCode);
@@ -314,17 +379,30 @@ export default function RemoteAppLoader({
             onLifecycleRevoked: handleRevoked,
           });
 
+          // Per-generation isolated mount scope prevents delayed/stale async mounts from clobbering newer DOM
           hostEl.replaceChildren();
-          let cleanupFn: void | (() => void);
+          const mountScopeEl = document.createElement('div');
+          mountScopeEl.className = 'h-full w-full';
+          mountScopeEl.dataset.mfeMountGeneration = String(generation);
+          hostEl.appendChild(mountScopeEl);
+
+          let mountedHandle: { cleanup: () => Promise<unknown> };
           try {
-            cleanupFn = await mod.mount(hostEl, bridge);
+            mountedHandle = await executeBoundedMfeMount({
+              mod,
+              mountContainer: mountScopeEl,
+              host: bridge,
+              mountController,
+              isStale: () => generation !== generationRef.current || controller.signal.aborted,
+            });
           } catch (mountErr: unknown) {
-            // Ensure failed mounts are cleaned safely with zero stale DOM or lingering signal
-            mountController.abort();
-            hostEl.replaceChildren();
             if (generation !== generationRef.current || controller.signal.aborted) return;
+            const mountCode =
+              mountErr && typeof mountErr === 'object' && 'code' in mountErr
+                ? String((mountErr as { code?: unknown }).code)
+                : 'MFE_MOUNT_ERROR';
             setErrorType('unknown');
-            setErrorCode('MFE_MOUNT_ERROR');
+            setErrorCode(mountCode);
             setError(
               mountErr instanceof Error
                 ? mountErr.message
@@ -334,28 +412,12 @@ export default function RemoteAppLoader({
           }
 
           if (generation !== generationRef.current || controller.signal.aborted) {
-            mountController.abort();
-            try {
-              if (typeof cleanupFn === 'function') {
-                void cleanupFn();
-              } else if (typeof mod.unmount === 'function') {
-                void mod.unmount(hostEl);
-              }
-            } catch {
-              // ignore cleanup errors on superseded mount
-            }
-            hostEl.replaceChildren();
+            void mountedHandle.cleanup();
             return;
           }
 
           activeUnmountRef.current = () => {
-            if (typeof cleanupFn === 'function') {
-              return cleanupFn();
-            }
-            if (typeof mod.unmount === 'function') {
-              return mod.unmount(hostEl);
-            }
-            return undefined;
+            void mountedHandle.cleanup();
           };
           setIsMounted(true);
 
@@ -390,7 +452,7 @@ export default function RemoteAppLoader({
       appStatus,
       releaseMetadata,
       instanceId,
-      activeDescriptor,
+      runtimeDescriptor,
       apiOrigin,
       subPath,
       onRefreshRuntime,
@@ -415,17 +477,38 @@ export default function RemoteAppLoader({
   const handleRetry = async () => {
     setRetrying(true);
     setRetryCount((prev) => prev + 1);
+    retryAbortControllerRef.current?.abort();
+    const retryController = new AbortController();
+    retryAbortControllerRef.current = retryController;
     try {
       if (onRefreshRuntime) {
-        const controller = new AbortController();
-        const latest = await onRefreshRuntime(controller.signal).catch(() => null);
+        let latest: MfeRuntimeDescriptor | null = null;
+        let retryFailureCode = 'MFE_RUNTIME_UNAVAILABLE';
+        try {
+          latest = await runWithBoundedAbortTimeout(
+            onRefreshRuntime,
+            MFE_DEFAULT_CHECK_TIMEOUT_MS,
+            retryController.signal
+          );
+        } catch (refreshErr: unknown) {
+          if (retryController.signal.aborted) return;
+          retryFailureCode =
+            refreshErr && typeof refreshErr === 'object' && 'code' in refreshErr
+              ? String((refreshErr as { code?: unknown }).code)
+              : 'MFE_RUNTIME_CHECK_FAILED';
+        }
+        if (retryController.signal.aborted) return;
         if (latest) {
+          descriptorNeedsRefreshRef.current = false;
+          activeDescriptorRef.current = latest;
           setActiveDescriptor(latest);
           await loadRemote(latest);
           return;
         }
+        descriptorNeedsRefreshRef.current = true;
+        teardownMountedApp();
         setErrorType('status');
-        setErrorCode('MFE_RUNTIME_UNAVAILABLE');
+        setErrorCode(retryFailureCode);
         setError(
           t(
             'common.appLoader.revokedMessage',
@@ -436,7 +519,12 @@ export default function RemoteAppLoader({
       }
       await loadRemote();
     } finally {
-      setRetrying(false);
+      if (retryAbortControllerRef.current === retryController) {
+        retryAbortControllerRef.current = null;
+      }
+      if (!isUnmountedRef.current) {
+        setRetrying(false);
+      }
     }
   };
 

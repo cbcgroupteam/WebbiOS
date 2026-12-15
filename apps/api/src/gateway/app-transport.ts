@@ -437,72 +437,519 @@ const ALLOWED_MFE_JS_MIME_TYPES = new Set([
   'text/javascript',
 ]);
 
+const REGEX_PRECEDING_KEYWORDS = new Set([
+  'return',
+  'case',
+  'throw',
+  'in',
+  'of',
+  'typeof',
+  'void',
+  'delete',
+  'new',
+  'yield',
+  'await',
+  'else',
+  'do',
+]);
+
+const CONTROL_PAREN_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
+
+const OBJECT_BRACE_KEYWORDS = new Set([
+  'return',
+  'throw',
+  'yield',
+  'await',
+  'typeof',
+  'void',
+  'delete',
+  'in',
+  'of',
+  'case',
+]);
+
+function isJsLineTerminator(code: number): boolean {
+  return code === 0x0a || code === 0x0d || code === 0x2028 || code === 0x2029;
+}
+
+function isJsWhitespace(code: number): boolean {
+  return (
+    code === 0x20 ||
+    code === 0x09 ||
+    code === 0x0b ||
+    code === 0x0c ||
+    code === 0xa0 ||
+    code === 0xfeff ||
+    isJsLineTerminator(code)
+  );
+}
+
+function isAsciiIdentStart(code: number): boolean {
+  return (
+    (code >= 0x41 && code <= 0x5a) ||
+    (code >= 0x61 && code <= 0x7a) ||
+    code === 0x5f ||
+    code === 0x24
+  );
+}
+
+function isAsciiIdentPart(code: number): boolean {
+  return isAsciiIdentStart(code) || (code >= 0x30 && code <= 0x39);
+}
+
 /**
- * Strip JS comments and string/template literal contents so single-bundle import-closure
- * detection checks actual module syntax without false positives on UI text.
+ * Conservative fail-closed single-bundle JS profile validator (`checkSingleBundleMfeClosure`).
+ *
+ * Supported single-bundle MFE profile:
+ * - Valid UTF-8 with zero UTF-8 BOM, zero NUL bytes, and bounded size (`<= 2 MiB`).
+ * - Complete lexical scan covering line/block comments, single/double strings, recursive
+ *   template literals with `${...}` expression stacks, and context-disambiguated regex literals.
+ * - Rejects fail-closed (`MFE_SINGLE_BUNDLE_CLOSURE_VIOLATION` / `MFE_UNVERIFIABLE_BUNDLE_SYNTAX`):
+ *   - Any standalone `import` or `export` keyword token outside property access (`.import`/`.export`),
+ *     blocking static `import`, static `export`, `export ... from`, dynamic `import(...)`, and `import.meta`.
+ *   - Any `\u` Unicode escape or non-ASCII identifier character in code (blocks `\u0069mport`).
+ *   - HTML comment delimiters (`<!--`, `-->`) outside literals.
+ *   - Unterminated strings, comments, template literals, regex literals, or unbalanced braces/parens.
+ *   - ASI-ambiguous newline-leading `/` after expression-ending tokens.
+ * - Requires `__WEBBIOS_MFE_REGISTRY__` identifier token in code.
  */
-function stripJsStringsAndComments(source: string): string {
-  let out = '';
-  let i = 0;
+export function checkSingleBundleMfeClosure(
+  bytes: Uint8Array
+): { ok: true } | { ok: false; code: string; message: string } {
+  if (bytes.byteLength === 0 || bytes.byteLength > MAX_GATEWAY_RESPONSE_BYTES) {
+    return {
+      ok: false,
+      code: 'MFE_BUNDLE_SIZE_INVALID',
+      message: 'MFE bundle size is empty or exceeds maximum allowed byte budget',
+    };
+  }
+  if (bytes.byteLength >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    return {
+      ok: false,
+      code: 'MFE_UNVERIFIABLE_BUNDLE_SYNTAX',
+      message: 'MFE bundle must not include a UTF-8 BOM',
+    };
+  }
+  for (let b = 0; b < bytes.byteLength; b += 1) {
+    if (bytes[b] === 0x00) {
+      return {
+        ok: false,
+        code: 'MFE_UNVERIFIABLE_BUNDLE_SYNTAX',
+        message: 'MFE bundle contains disallowed NUL byte',
+      };
+    }
+  }
+
+  let source: string;
+  try {
+    source = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(bytes);
+  } catch {
+    return { ok: false, code: 'MFE_INVALID_UTF8', message: 'MFE bundle is not valid UTF-8 JavaScript' };
+  }
+
   const n = source.length;
+  let i = 0;
+  type PrevKind =
+    | 'start'
+    | 'punct_expr'
+    | 'punct_semi'
+    | 'punct_arrow'
+    | 'punct_val'
+    | 'dot'
+    | 'ident'
+    | 'keyword_expr'
+    | 'control_kw'
+    | 'value'
+    | 'paren_close_ctrl'
+    | 'paren_close_expr'
+    | 'brace_close_block'
+    | 'brace_close_obj';
+
+  let prevKind: PrevKind = 'start';
+  let prevIdent = '';
+  let sawNewline = false;
+  let sawRegistryHook = false;
+  const parenStack: Array<'ctrl' | 'expr'> = [];
+  const braceStack: Array<'template' | 'block' | 'obj'> = [];
+
+  const failSyntax = (reason: string): { ok: false; code: string; message: string } => ({
+    ok: false,
+    code: 'MFE_UNVERIFIABLE_BUNDLE_SYNTAX',
+    message: `MFE bundle rejected fail-closed by conservative single-bundle validator: ${reason}`,
+  });
+
+  const scanTemplateChunk = (): { ok: true } | { ok: false; code: string; message: string } => {
+    while (i < n) {
+      const ch = source[i];
+      if (ch === '\\') {
+        if (i + 1 >= n) return failSyntax('unterminated escape in template literal');
+        i += 2;
+        continue;
+      }
+      if (ch === '`') {
+        i += 1;
+        prevKind = 'value';
+        prevIdent = '';
+        sawNewline = false;
+        return { ok: true };
+      }
+      if (ch === '$' && i + 1 < n && source[i + 1] === '{') {
+        i += 2;
+        braceStack.push('template');
+        prevKind = 'punct_expr';
+        prevIdent = '';
+        sawNewline = false;
+        return { ok: true };
+      }
+      i += 1;
+    }
+    return failSyntax('unterminated template literal');
+  };
+
   while (i < n) {
+    const code = source.charCodeAt(i);
+
+    // Whitespace & line terminators
+    if (isJsWhitespace(code)) {
+      if (isJsLineTerminator(code)) sawNewline = true;
+      i += 1;
+      continue;
+    }
+
     const ch = source[i];
     const next = i + 1 < n ? source[i + 1] : '';
+
+    // Reject HTML comment delimiters outside literals fail-closed
+    if (
+      (ch === '<' && source.startsWith('<!--', i)) ||
+      (ch === '-' && source.startsWith('-->', i))
+    ) {
+      return failSyntax('HTML comment delimiters are disallowed in single-bundle MFE scripts');
+    }
+
+    // Line comment
     if (ch === '/' && next === '/') {
       i += 2;
-      while (i < n && source[i] !== '\n') i += 1;
-      out += ' ';
+      while (i < n && !isJsLineTerminator(source.charCodeAt(i))) i += 1;
       continue;
     }
+
+    // Block comment
     if (ch === '/' && next === '*') {
       i += 2;
-      while (i + 1 < n && !(source[i] === '*' && source[i + 1] === '/')) i += 1;
-      i += 2;
-      out += ' ';
-      continue;
-    }
-    if (ch === '"' || ch === "'" || ch === '`') {
-      const quote = ch;
-      out += quote;
-      i += 1;
-      while (i < n) {
-        if (source[i] === '\\') {
+      let closed = false;
+      while (i + 1 < n) {
+        if (isJsLineTerminator(source.charCodeAt(i))) sawNewline = true;
+        if (source[i] === '*' && source[i + 1] === '/') {
           i += 2;
-          continue;
-        }
-        if (source[i] === quote) {
-          out += quote;
-          i += 1;
+          closed = true;
           break;
         }
         i += 1;
       }
+      if (!closed) return failSyntax('unterminated block comment');
       continue;
     }
-    out += ch;
-    i += 1;
-  }
-  return out;
-}
 
-export function checkSingleBundleMfeClosure(bytes: Uint8Array): { ok: true } | { ok: false; code: string; message: string } {
-  let text: string;
-  try {
-    text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(bytes);
-  } catch {
-    return { ok: false, code: 'MFE_INVALID_UTF8', message: 'MFE bundle is not valid UTF-8 JavaScript' };
+    // Single or double quoted string
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      i += 1;
+      let closed = false;
+      while (i < n) {
+        const sc = source[i];
+        const sCode = source.charCodeAt(i);
+        if (sc === '\\') {
+          if (i + 1 >= n) return failSyntax('unterminated escape in string literal');
+          if (source[i + 1] === '\r' && i + 2 < n && source[i + 2] === '\n') {
+            i += 3;
+          } else {
+            i += 2;
+          }
+          continue;
+        }
+        if (sc === quote) {
+          i += 1;
+          closed = true;
+          break;
+        }
+        if (sCode === 0x0a || sCode === 0x0d) {
+          return failSyntax('unescaped newline in string literal');
+        }
+        i += 1;
+      }
+      if (!closed) return failSyntax('unterminated string literal');
+      prevKind = 'value';
+      prevIdent = '';
+      sawNewline = false;
+      continue;
+    }
+
+    // Template literal
+    if (ch === '`') {
+      i += 1;
+      const tpl = scanTemplateChunk();
+      if (!tpl.ok) return tpl;
+      continue;
+    }
+
+    // Slash: regex literal vs division
+    if (ch === '/') {
+      const isRegexContext =
+        prevKind === 'start' ||
+        prevKind === 'punct_expr' ||
+        prevKind === 'punct_semi' ||
+        prevKind === 'punct_arrow' ||
+        prevKind === 'keyword_expr' ||
+        prevKind === 'paren_close_ctrl' ||
+        prevKind === 'brace_close_block';
+
+      if (isRegexContext) {
+        i += 1;
+        let inClass = false;
+        let closed = false;
+        while (i < n) {
+          const rc = source[i];
+          const rCode = source.charCodeAt(i);
+          if (isJsLineTerminator(rCode)) {
+            return failSyntax('unescaped line terminator inside regex literal');
+          }
+          if (rc === '\\') {
+            if (i + 1 >= n || isJsLineTerminator(source.charCodeAt(i + 1))) {
+              return failSyntax('unterminated escape inside regex literal');
+            }
+            i += 2;
+            continue;
+          }
+          if (rc === '[') {
+            inClass = true;
+            i += 1;
+            continue;
+          }
+          if (rc === ']') {
+            inClass = false;
+            i += 1;
+            continue;
+          }
+          if (rc === '/' && !inClass) {
+            i += 1;
+            closed = true;
+            break;
+          }
+          i += 1;
+        }
+        if (!closed) return failSyntax('unterminated regex literal');
+        while (i < n && isAsciiIdentPart(source.charCodeAt(i))) i += 1;
+        prevKind = 'value';
+        prevIdent = '';
+        sawNewline = false;
+        continue;
+      }
+
+      if (sawNewline) {
+        return failSyntax('ASI-ambiguous leading slash after line terminator');
+      }
+
+      i += next === '=' ? 2 : 1;
+      prevKind = 'punct_expr';
+      prevIdent = '';
+      sawNewline = false;
+      continue;
+    }
+
+    // Disallow backslash / Unicode escapes in code (blocks \u0069mport, etc.)
+    if (ch === '\\') {
+      return failSyntax('Unicode identifier escapes in code are disallowed in single-bundle MFE scripts');
+    }
+
+    // Identifiers and keywords (strict ASCII outside literals)
+    if (isAsciiIdentStart(code)) {
+      const start = i;
+      i += 1;
+      while (i < n && isAsciiIdentPart(source.charCodeAt(i))) i += 1;
+      const ident = source.slice(start, i);
+      if (i < n && source[i] === '\\') {
+        return failSyntax('Unicode escape inside identifier is disallowed');
+      }
+      if (ident === '__WEBBIOS_MFE_REGISTRY__') {
+        sawRegistryHook = true;
+      }
+      if ((ident === 'import' || ident === 'export') && prevKind !== 'dot') {
+        return {
+          ok: false,
+          code: 'MFE_SINGLE_BUNDLE_CLOSURE_VIOLATION',
+          message: `MFE bundle violates single-bundle closure: standalone "${ident}" keyword is forbidden`,
+        };
+      }
+      if (prevKind === 'dot') {
+        prevKind = 'ident';
+      } else if (CONTROL_PAREN_KEYWORDS.has(ident)) {
+        prevKind = 'control_kw';
+      } else if (REGEX_PRECEDING_KEYWORDS.has(ident)) {
+        prevKind = 'keyword_expr';
+      } else {
+        prevKind = 'ident';
+      }
+      prevIdent = ident;
+      sawNewline = false;
+      continue;
+    }
+
+    // Non-ASCII character outside strings/comments/templates/regexes -> fail closed
+    if (code >= 0x80) {
+      return failSyntax('non-ASCII token outside literal/comment is disallowed in single-bundle MFE scripts');
+    }
+
+    // Numbers
+    if (code >= 0x30 && code <= 0x39) {
+      i += 1;
+      while (i < n && (isAsciiIdentPart(source.charCodeAt(i)) || source[i] === '.')) {
+        if ((source[i] === 'e' || source[i] === 'E') && i + 1 < n && (source[i + 1] === '+' || source[i + 1] === '-')) {
+          i += 2;
+        } else {
+          i += 1;
+        }
+      }
+      prevKind = 'value';
+      prevIdent = '';
+      sawNewline = false;
+      continue;
+    }
+
+    // Parentheses
+    if (ch === '(') {
+      parenStack.push(prevKind === 'control_kw' ? 'ctrl' : 'expr');
+      i += 1;
+      prevKind = 'punct_expr';
+      prevIdent = '';
+      sawNewline = false;
+      continue;
+    }
+    if (ch === ')') {
+      if (parenStack.length === 0) return failSyntax('unmatched closing parenthesis');
+      const popped = parenStack.pop();
+      i += 1;
+      prevKind = popped === 'ctrl' ? 'paren_close_ctrl' : 'paren_close_expr';
+      prevIdent = '';
+      sawNewline = false;
+      continue;
+    }
+
+    // Braces (disambiguate template expression vs object literal vs block)
+    if (ch === '{') {
+      const isObj =
+        prevKind === 'punct_expr' ||
+        (prevKind === 'keyword_expr' && OBJECT_BRACE_KEYWORDS.has(prevIdent));
+      braceStack.push(isObj ? 'obj' : 'block');
+      i += 1;
+      prevKind = 'punct_expr';
+      prevIdent = '';
+      sawNewline = false;
+      continue;
+    }
+    if (ch === '}') {
+      if (braceStack.length === 0) return failSyntax('unmatched closing brace');
+      const popped = braceStack.pop();
+      i += 1;
+      if (popped === 'template') {
+        const tpl = scanTemplateChunk();
+        if (!tpl.ok) return tpl;
+        continue;
+      }
+      prevKind = popped === 'block' ? 'brace_close_block' : 'brace_close_obj';
+      prevIdent = '';
+      sawNewline = false;
+      continue;
+    }
+
+    // Brackets
+    if (ch === '[') {
+      i += 1;
+      prevKind = 'punct_expr';
+      prevIdent = '';
+      sawNewline = false;
+      continue;
+    }
+    if (ch === ']') {
+      i += 1;
+      prevKind = 'value';
+      prevIdent = '';
+      sawNewline = false;
+      continue;
+    }
+
+    // Arrow `=>`
+    if (ch === '=' && next === '>') {
+      i += 2;
+      prevKind = 'punct_arrow';
+      prevIdent = '';
+      sawNewline = false;
+      continue;
+    }
+
+    // Optional chaining `?.` (when not followed by digit)
+    if (ch === '?' && next === '.' && !(i + 2 < n && source.charCodeAt(i + 2) >= 0x30 && source.charCodeAt(i + 2) <= 0x39)) {
+      i += 2;
+      prevKind = 'dot';
+      prevIdent = '';
+      sawNewline = false;
+      continue;
+    }
+
+    // Dot vs spread `...`
+    if (ch === '.') {
+      if (source.startsWith('...', i)) {
+        i += 3;
+        prevKind = 'punct_expr';
+      } else {
+        i += 1;
+        prevKind = 'dot';
+      }
+      prevIdent = '';
+      sawNewline = false;
+      continue;
+    }
+
+    // Increment / decrement `++`, `--`
+    if ((ch === '+' && next === '+') || (ch === '-' && next === '-')) {
+      i += 2;
+      const isPostfix =
+        prevKind === 'ident' || prevKind === 'value' || prevKind === 'paren_close_expr' || prevKind === 'punct_val';
+      prevKind = isPostfix ? 'punct_val' : 'punct_expr';
+      prevIdent = '';
+      sawNewline = false;
+      continue;
+    }
+
+    // Semicolon
+    if (ch === ';') {
+      i += 1;
+      prevKind = 'punct_semi';
+      prevIdent = '';
+      sawNewline = false;
+      continue;
+    }
+
+    // Other ASCII punctuators/operators
+    if (',:?~!+-*%^&|=<>#'.includes(ch)) {
+      i += 1;
+      prevKind = 'punct_expr';
+      prevIdent = '';
+      sawNewline = false;
+      continue;
+    }
+
+    return failSyntax(`unsupported character code 0x${code.toString(16)}`);
   }
-  const stripped = stripJsStringsAndComments(text);
-  // Reject static ES imports, re-exports from external/secondary modules, and dynamic import()
-  if (
-    /(?:^|[;{}\n])\s*import\s+(?:[\s\S]*?\s+from\s+)?["'`]/.test(stripped) ||
-    /(?:^|[;{}\n])\s*export\s+(?:\*|\{[^}]*\})\s+from\s+["'`]/.test(stripped) ||
-    /\bimport\s*\(/.test(stripped)
-  ) {
+
+  if (parenStack.length !== 0 || braceStack.length !== 0) {
+    return failSyntax('unbalanced parentheses or braces at EOF');
+  }
+  if (!sawRegistryHook) {
     return {
       ok: false,
-      code: 'MFE_SINGLE_BUNDLE_CLOSURE_VIOLATION',
-      message: 'MFE bundle violates single-bundle closure (static/dynamic external or secondary chunk imports are forbidden)',
+      code: 'MFE_REGISTRATION_HOOK_MISSING',
+      message: 'MFE bundle must reference window.__WEBBIOS_MFE_REGISTRY__ in code',
     };
   }
   return { ok: true };

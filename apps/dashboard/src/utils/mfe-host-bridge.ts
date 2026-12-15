@@ -21,6 +21,8 @@ export const MFE_HOST_CONTRACT_VERSION = '1.0.0' as const;
 export const MFE_DEFAULT_HEARTBEAT_MS = 30_000;
 export const MFE_DEFAULT_CHECK_TIMEOUT_MS = 8_000;
 export const MFE_SCRIPT_LOAD_TIMEOUT_MS = 10_000;
+export const MFE_MOUNT_TIMEOUT_MS = 10_000;
+export const MFE_CLEANUP_TIMEOUT_MS = 2_000;
 const MAX_VERIFIED_MODULE_CACHE_ENTRIES = 16;
 
 export type MfeLocale = 'vi' | 'en';
@@ -449,6 +451,239 @@ export function loadSingleBundleMfeScript(params: {
   });
 
   return raceWithAbort(scriptPromise, signal);
+}
+
+export interface BoundedCleanupResult {
+  completed: boolean;
+  timedOut: boolean;
+}
+
+/**
+ * Runs a runtime check or refresh with a strict bounded deadline and parent AbortSignal linkage.
+ * Rejects with `MFE_RUNTIME_CHECK_TIMEOUT` on deadline expiration or `MFE_LOAD_ABORTED` on parent abort.
+ */
+export async function runWithBoundedAbortTimeout<T>(
+  fn: (signal: AbortSignal) => Promise<T>,
+  timeoutMs: number = MFE_DEFAULT_CHECK_TIMEOUT_MS,
+  parentSignal?: AbortSignal
+): Promise<T> {
+  if (parentSignal?.aborted) {
+    throw Object.assign(new Error('Operation canceled'), { code: 'MFE_LOAD_ABORTED' });
+  }
+  const boundedMs = Math.max(50, Math.floor(timeoutMs));
+  const controller = new AbortController();
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const onParentAbort = () => controller.abort();
+
+  if (parentSignal) {
+    parentSignal.addEventListener('abort', onParentAbort, { once: true });
+  }
+
+  let abortReject: ((err: Error) => void) | null = null;
+  const abortPromise = new Promise<never>((_, reject) => {
+    abortReject = reject;
+  });
+
+  const onCtrlAbort = () => {
+    abortReject?.(
+      Object.assign(
+        new Error(timedOut ? 'Runtime status check timed out' : 'Operation canceled'),
+        { code: timedOut ? 'MFE_RUNTIME_CHECK_TIMEOUT' : 'MFE_LOAD_ABORTED' }
+      )
+    );
+  };
+  controller.signal.addEventListener('abort', onCtrlAbort, { once: true });
+
+  timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, boundedMs);
+
+  const workPromise = Promise.resolve().then(() => fn(controller.signal));
+  void workPromise.catch(() => {});
+
+  try {
+    return await Promise.race([workPromise, abortPromise]);
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    controller.signal.removeEventListener('abort', onCtrlAbort);
+    if (parentSignal) {
+      parentSignal.removeEventListener('abort', onParentAbort);
+    }
+  }
+}
+
+/**
+ * Bounded best-effort MFE cleanup: absorbs synchronous throws and asynchronous rejections
+ * (zero unhandledRejection) and bounds hanging async unmount promises to `timeoutMs`.
+ */
+export async function executeBoundedMfeCleanup(
+  cleanupFn: (() => void | Promise<void>) | null | undefined,
+  timeoutMs: number = MFE_CLEANUP_TIMEOUT_MS
+): Promise<BoundedCleanupResult> {
+  if (!cleanupFn) {
+    return { completed: true, timedOut: false };
+  }
+  const boundedMs = Math.max(25, Math.floor(timeoutMs));
+  let cleanupPromise: Promise<unknown>;
+  try {
+    cleanupPromise = Promise.resolve(cleanupFn());
+  } catch {
+    return { completed: true, timedOut: false };
+  }
+  const absorbed = cleanupPromise.then(
+    () => ({ completed: true, timedOut: false }),
+    () => ({ completed: true, timedOut: false })
+  );
+
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      absorbed,
+      new Promise<BoundedCleanupResult>((resolve) => {
+        timer = setTimeout(() => resolve({ completed: false, timedOut: true }), boundedMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+function clearAndDetachScope(scopeEl: HTMLElement): void {
+  try {
+    scopeEl.replaceChildren();
+  } catch {
+    // ignore DOM cleanup errors
+  }
+  try {
+    scopeEl.remove();
+  } catch {
+    // ignore DOM detach errors
+  }
+}
+
+/**
+ * Executes `mod.mount(mountContainer, host)` under a strict bounded deadline and stale-mount guard:
+ * - Enforces `mountTimeoutMs` (`MFE_MOUNT_TIMEOUT`) and aborts cleanly if `mountController.signal` aborts.
+ * - If `mod.mount()` resolves AFTER timeout, abort, or `isStale()`, automatically invokes bounded
+ *   cleanup on the late mount's own detached scope without affecting any newer active mount.
+ */
+export async function executeBoundedMfeMount(params: {
+  mod: MfeModuleExportsV1;
+  mountContainer: HTMLElement;
+  host: MfeHostBridgeV1;
+  mountController: AbortController;
+  isStale: () => boolean;
+  mountTimeoutMs?: number;
+  cleanupTimeoutMs?: number;
+}): Promise<{ cleanup: () => Promise<BoundedCleanupResult> }> {
+  const {
+    mod,
+    mountContainer,
+    host,
+    mountController,
+    isStale,
+    mountTimeoutMs = MFE_MOUNT_TIMEOUT_MS,
+    cleanupTimeoutMs = MFE_CLEANUP_TIMEOUT_MS,
+  } = params;
+
+  const boundedMountMs = Math.max(50, Math.floor(mountTimeoutMs));
+  let settled = false;
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const runLateTeardown = (cleanupFn: void | (() => void)) => {
+    mountController.abort();
+    const fn =
+      typeof cleanupFn === 'function'
+        ? cleanupFn
+        : typeof mod.unmount === 'function'
+          ? () => mod.unmount!(mountContainer)
+          : null;
+    void executeBoundedMfeCleanup(fn, cleanupTimeoutMs).finally(() => {
+      clearAndDetachScope(mountContainer);
+    });
+  };
+
+  let onAbort: (() => void) | null = null;
+  const raceGuard = new Promise<never>((_, reject) => {
+    if (mountController.signal.aborted || isStale()) {
+      reject(Object.assign(new Error('MFE mount canceled before start'), { code: 'MFE_MOUNT_ABORTED' }));
+      return;
+    }
+    onAbort = () => {
+      reject(
+        Object.assign(
+          new Error(timedOut ? 'MFE mount timed out' : 'MFE mount canceled'),
+          { code: timedOut ? 'MFE_MOUNT_TIMEOUT' : 'MFE_MOUNT_ABORTED' }
+        )
+      );
+    };
+    mountController.signal.addEventListener('abort', onAbort, { once: true });
+    timer = setTimeout(() => {
+      timedOut = true;
+      mountController.abort();
+    }, boundedMountMs);
+  });
+
+  const mountPromise = Promise.resolve().then(() => mod.mount(mountContainer, host));
+
+  // Late settlement isolation: if mount resolves AFTER timeout/abort/superseded navigation,
+  // clean up the late mount on its own isolated scope without touching any newer active mount.
+  mountPromise.then(
+    (lateCleanup) => {
+      if (settled && (mountController.signal.aborted || isStale())) {
+        runLateTeardown(lateCleanup);
+      }
+    },
+    () => {
+      if (settled && (mountController.signal.aborted || isStale())) {
+        clearAndDetachScope(mountContainer);
+      }
+    }
+  );
+
+  try {
+    const cleanupFn = await Promise.race([mountPromise, raceGuard]);
+    settled = true;
+    if (mountController.signal.aborted || isStale()) {
+      runLateTeardown(cleanupFn);
+      throw Object.assign(new Error('MFE mount superseded before completion'), { code: 'MFE_MOUNT_ABORTED' });
+    }
+    return {
+      cleanup: () => {
+        mountController.abort();
+        const fn =
+          typeof cleanupFn === 'function'
+            ? cleanupFn
+            : typeof mod.unmount === 'function'
+              ? () => mod.unmount!(mountContainer)
+              : null;
+        return executeBoundedMfeCleanup(fn, cleanupTimeoutMs).finally(() => {
+          clearAndDetachScope(mountContainer);
+        });
+      },
+    };
+  } catch (err: unknown) {
+    settled = true;
+    mountController.abort();
+    clearAndDetachScope(mountContainer);
+    throw err;
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (onAbort) {
+      mountController.signal.removeEventListener('abort', onAbort);
+    }
+  }
 }
 
 export interface BoundedLifecycleMonitorHandle {

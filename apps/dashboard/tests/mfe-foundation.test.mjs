@@ -12,7 +12,10 @@ import {
   clearMfeGlobalRegistryForTests,
   createMfeHostBridge,
   ensureMfeGlobalRegistry,
+  executeBoundedMfeCleanup,
+  executeBoundedMfeMount,
   loadSingleBundleMfeScript,
+  runWithBoundedAbortTimeout,
   startMfeLifecycleMonitor,
 } from '../src/utils/mfe-host-bridge.ts';
 
@@ -267,6 +270,174 @@ test('startMfeLifecycleMonitor triggers revocation on visibilitychange digest ch
   } finally {
     slowHandle.stop();
   }
+});
+
+test('executeBoundedMfeMount, executeBoundedMfeCleanup & runWithBoundedAbortTimeout enforce bounded deadlines, stale mount isolation, and error absorption', async () => {
+  const makeScope = () => {
+    const children = [];
+    let removed = false;
+    return {
+      get children() {
+        return children;
+      },
+      get removed() {
+        return removed;
+      },
+      append(node) {
+        children.push(node);
+      },
+      replaceChildren(...nodes) {
+        children.length = 0;
+        children.push(...nodes);
+      },
+      remove() {
+        removed = true;
+      },
+    };
+  };
+
+  // 1. Hanging async mount fails closed with MFE_MOUNT_TIMEOUT and runs late cleanup if it resolves later
+  let resolveHangingMount;
+  let lateCleanupCalled = false;
+  const hangCtrl = new AbortController();
+  const hangScope = makeScope();
+  const hangMod = {
+    contractVersion: '1.0.0',
+    mount(el) {
+      el.append('partial-node');
+      return new Promise((resolve) => {
+        resolveHangingMount = resolve;
+      });
+    },
+  };
+  await assert.rejects(
+    () =>
+      executeBoundedMfeMount({
+        mod: hangMod,
+        mountContainer: hangScope,
+        host: {},
+        mountController: hangCtrl,
+        isStale: () => false,
+        mountTimeoutMs: 60,
+        cleanupTimeoutMs: 50,
+      }),
+    (err) => err?.code === 'MFE_MOUNT_TIMEOUT'
+  );
+  assert.equal(hangCtrl.signal.aborted, true);
+  assert.equal(hangScope.children.length, 0);
+  assert.equal(hangScope.removed, true);
+  resolveHangingMount(() => {
+    lateCleanupCalled = true;
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(lateCleanupCalled, true, 'Late-resolving timed-out mount must invoke cleanup automatically');
+
+  // 2. Rejecting async mount aborts host.signal and clears/detaches its scope
+  const rejectCtrl = new AbortController();
+  const rejectScope = makeScope();
+  await assert.rejects(
+    () =>
+      executeBoundedMfeMount({
+        mod: {
+          contractVersion: '1.0.0',
+          async mount(el) {
+            el.append('bad-node');
+            throw new Error('Mount exploded');
+          },
+        },
+        mountContainer: rejectScope,
+        host: {},
+        mountController: rejectCtrl,
+        isStale: () => false,
+        mountTimeoutMs: 200,
+      }),
+    /Mount exploded/
+  );
+  assert.equal(rejectCtrl.signal.aborted, true);
+  assert.equal(rejectScope.children.length, 0);
+  assert.equal(rejectScope.removed, true);
+
+  // 3. Stale mount isolation: slow Mount #1 superseded by Mount #2 cleans up ONLY its own scope without touching Mount #2
+  let generation = 1;
+  let resolveSlow1;
+  let staleCleanupRan = false;
+  const scope1 = makeScope();
+  const scope2 = makeScope();
+  const ctrl1 = new AbortController();
+  const ctrl2 = new AbortController();
+
+  const p1 = executeBoundedMfeMount({
+    mod: {
+      contractVersion: '1.0.0',
+      mount(el) {
+        el.append('stale-v1');
+        return new Promise((resolve) => {
+          resolveSlow1 = resolve;
+        });
+      },
+    },
+    mountContainer: scope1,
+    host: {},
+    mountController: ctrl1,
+    isStale: () => generation !== 1,
+    mountTimeoutMs: 500,
+    cleanupTimeoutMs: 50,
+  });
+
+  // Supersede Mount #1 with Mount #2 before Mount #1 resolves
+  generation = 2;
+  ctrl1.abort();
+  await assert.rejects(() => p1, (err) => err?.code === 'MFE_MOUNT_ABORTED');
+
+  const active2 = await executeBoundedMfeMount({
+    mod: {
+      contractVersion: '1.0.0',
+      async mount(el) {
+        el.append('active-v2');
+      },
+    },
+    mountContainer: scope2,
+    host: {},
+    mountController: ctrl2,
+    isStale: () => generation !== 2,
+    mountTimeoutMs: 500,
+  });
+  assert.deepEqual(scope2.children, ['active-v2']);
+
+  // Now Mount #1 resolves late -> cleans up scope1 ONLY, leaves scope2 untouched!
+  resolveSlow1(() => {
+    staleCleanupRan = true;
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(staleCleanupRan, true);
+  assert.equal(scope1.children.length, 0);
+  assert.deepEqual(scope2.children, ['active-v2'], 'Active mount scope must remain 100% isolated from late stale mount');
+  await active2.cleanup();
+  assert.equal(scope2.children.length, 0);
+
+  // 4. Bounded cleanup absorbs sync throws, async rejections, and bounds hanging async unmount
+  const syncErr = await executeBoundedMfeCleanup(() => {
+    throw new Error('sync cleanup error');
+  }, 50);
+  assert.deepEqual(syncErr, { completed: true, timedOut: false });
+
+  const asyncErr = await executeBoundedMfeCleanup(async () => {
+    throw new Error('async cleanup error');
+  }, 50);
+  assert.deepEqual(asyncErr, { completed: true, timedOut: false });
+
+  const hangClean = await executeBoundedMfeCleanup(() => new Promise(() => {}), 50);
+  assert.deepEqual(hangClean, { completed: false, timedOut: true });
+
+  // 5. runWithBoundedAbortTimeout fails closed on timeout & parent abort
+  await assert.rejects(
+    () => runWithBoundedAbortTimeout(() => new Promise(() => {}), 60),
+    (err) => err?.code === 'MFE_RUNTIME_CHECK_TIMEOUT'
+  );
+  const parentCtrl = new AbortController();
+  const pendingCheck = runWithBoundedAbortTimeout(() => new Promise(() => {}), 500, parentCtrl.signal);
+  parentCtrl.abort();
+  await assert.rejects(() => pendingCheck, (err) => err?.code === 'MFE_LOAD_ABORTED');
 });
 
 test('App.tsx removes legacy vertical /orders and /customers placeholder routes while preserving /apps/:appSlug/*', () => {

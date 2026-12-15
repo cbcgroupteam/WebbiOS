@@ -13,7 +13,7 @@ import {
   signOperatorAdapterPlan,
 } from '../foundation/registry-repo';
 import { createGatewayApp } from '../routes/gateway';
-import { sanitizeUpstreamResponse } from '../gateway/app-transport';
+import { checkSingleBundleMfeClosure, sanitizeUpstreamResponse } from '../gateway/app-transport';
 import adminAppsRoute from '../routes/admin/apps';
 import updatesRoute from '../routes/admin/updates';
 import { sha256Hex as appSha256Hex } from '../utils/crypto';
@@ -619,6 +619,55 @@ test('[INTEGRATED-GATEWAY] Core Gateway enforces explicit frontend declaration, 
       }),
     /Upstream returned disallowed active document content type/
   );
+});
+
+test('[UNIT] Conservative fail-closed single-bundle closure validator rejects grammar bypasses and accepts valid self-registering bundles', () => {
+  const enc = (s: string) => new TextEncoder().encode(s);
+
+  // Positive: valid self-registering bundle with Vietnamese strings, templates, regexes, division & property access
+  const validBundle = `(() => {
+    const label = "Ứng dụng mẫu — import('./not-code.js') không chạy";
+    const re = /^\\/apps\\/[a-z0-9-]+$/i;
+    const ratio = (100 + 20) / 3;
+    const tpl = \`Tổng: \${ratio} — \${re.test("/apps/sample-app")}\`;
+    const helper = { import: "ok", export: "ok" };
+    void helper.import;
+    window.__WEBBIOS_MFE_REGISTRY__?.register("sample-app", {
+      contractVersion: "1.0.0",
+      mount(container) {
+        container.textContent = label + " | " + tpl;
+      },
+    });
+  })();\n`;
+  // Note: object key `{ import: ... }` is conservatively rejected; use quoted key `{"import":"ok"}`
+  assert.equal(checkSingleBundleMfeClosure(enc(validBundle)).ok, false);
+
+  const strictValidBundle = validBundle.replace('{ import: "ok", export: "ok" }', '{ "import": "ok", "export": "ok" }');
+  assert.deepEqual(checkSingleBundleMfeClosure(enc(strictValidBundle)), { ok: true });
+
+  // Negatives: nested template ${import(...)}, unicode escape, comment-split import, import.meta, export, regex trick, HTML comment, BOM, NUL, ASI slash, missing hook
+  const forbiddenCases: Array<[string, Uint8Array, string]> = [
+    ['nested template dynamic import', enc('const s = `a ${import("./chunk.js")}`; window.__WEBBIOS_MFE_REGISTRY__.register("a",{});'), 'MFE_SINGLE_BUNDLE_CLOSURE_VIOLATION'],
+    ['double-nested template dynamic import', enc('const s = `a ${`b ${import("./chunk.js")}`}`; window.__WEBBIOS_MFE_REGISTRY__.register("a",{});'), 'MFE_SINGLE_BUNDLE_CLOSURE_VIOLATION'],
+    ['unicode escaped import', enc('\\u0069mport("./chunk.js"); window.__WEBBIOS_MFE_REGISTRY__.register("a",{});'), 'MFE_UNVERIFIABLE_BUNDLE_SYNTAX'],
+    ['comment-split dynamic import', enc('import /* split */ ("./chunk.js"); window.__WEBBIOS_MFE_REGISTRY__.register("a",{});'), 'MFE_SINGLE_BUNDLE_CLOSURE_VIOLATION'],
+    ['import.meta access', enc('const u = import.meta.url; window.__WEBBIOS_MFE_REGISTRY__.register("a",{});'), 'MFE_SINGLE_BUNDLE_CLOSURE_VIOLATION'],
+    ['export default statement', enc('export default {}; window.__WEBBIOS_MFE_REGISTRY__.register("a",{});'), 'MFE_SINGLE_BUNDLE_CLOSURE_VIOLATION'],
+    ['regex containing quote before import', enc('const r = /foo"bar/; import("./chunk.js"); window.__WEBBIOS_MFE_REGISTRY__.register("a",{});'), 'MFE_SINGLE_BUNDLE_CLOSURE_VIOLATION'],
+    ['control-paren regex before import', enc('if (true) /foo"bar/; import("./chunk.js"); window.__WEBBIOS_MFE_REGISTRY__.register("a",{});'), 'MFE_SINGLE_BUNDLE_CLOSURE_VIOLATION'],
+    ['HTML comment delimiter', enc('<!-- comment\nwindow.__WEBBIOS_MFE_REGISTRY__.register("a",{});'), 'MFE_UNVERIFIABLE_BUNDLE_SYNTAX'],
+    ['ASI-ambiguous leading slash', enc('const a = 1\n/foo/g; window.__WEBBIOS_MFE_REGISTRY__.register("a",{});'), 'MFE_UNVERIFIABLE_BUNDLE_SYNTAX'],
+    ['unterminated block comment', enc('/* unterminated window.__WEBBIOS_MFE_REGISTRY__.register("a",{});'), 'MFE_UNVERIFIABLE_BUNDLE_SYNTAX'],
+    ['UTF-8 BOM', new Uint8Array([0xef, 0xbb, 0xbf, ...enc('window.__WEBBIOS_MFE_REGISTRY__.register("a",{});')]), 'MFE_UNVERIFIABLE_BUNDLE_SYNTAX'],
+    ['NUL byte', new Uint8Array([...enc('window.__WEBBIOS_MFE_REGISTRY__.register("a",{});'), 0x00]), 'MFE_UNVERIFIABLE_BUNDLE_SYNTAX'],
+    ['missing registry hook in code', enc('// window.__WEBBIOS_MFE_REGISTRY__\nconsole.log("hi");'), 'MFE_REGISTRATION_HOOK_MISSING'],
+  ];
+
+  for (const [label, payload, expectedCode] of forbiddenCases) {
+    const res = checkSingleBundleMfeClosure(payload);
+    assert.equal(res.ok, false, `Expected "${label}" to fail closed`);
+    assert.equal((res as { ok: false; code: string }).code, expectedCode, `Wrong error code for "${label}"`);
+  }
 });
 
 test('[INTEGRATED-LIFECYCLE] Real commitOperationReceipt syncs wb_menus.translations on install, deletes stale app menus on update (preserving system menus), and handles disable/enable/uninstall', async () => {

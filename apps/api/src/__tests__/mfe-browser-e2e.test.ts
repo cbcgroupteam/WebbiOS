@@ -23,6 +23,18 @@
  * 7. Concurrent navigation race away from a slow load cleans up without rendering stale MFE DOM.
  * 8. Version transition (`v1.0.0 -> v1.1.0`) triggers bounded lifecycle revocation (`MFE_RELEASE_OR_STATUS_CHANGED`),
  *    auto-unmounts `v1.0.0`, and Retry loads fresh SRI-verified `v1.1.0` bundle.
+ * Local Verification Disclosure (Honest Boundaries):
+ * - Runs locally against an ephemeral self-signed TLS certificate (`--ignore-certificate-errors`,
+ *   `--host-resolver-rules`) and a local fixture app worker `fetch()` transport. This is local AE
+ *   verification — NOT live Cloudflare TLS trust, NOT production deployment, and NOT independent audit.
+ *
+ * Linked Signed-Artifact Trace Proved End-to-End:
+ *   Signed ES256 Layer 2A `wb-release-descriptor+jwt` (`assetIntegrityManifest['frontend/remoteEntry.js']`)
+ *   -> Real Core HTTP lifecycle (`POST /plans` -> `/approve` -> `/claim` -> signed `OperationReceipt`
+ *      -> `commitOperationReceipt` persisting D1 `wb_local_installations`, `wb_provisioned_hosts`, `wb_menus`)
+ *   -> `GET /v1/admin/apps/sample-app/runtime` (`integritySha256`, `integritySri`)
+ *   -> Fixture App Worker `fetch('/_mfe/remoteEntry.js')` -> Core Gateway double SHA-256 + closure verification
+ *   -> Production Built `apps/dashboard/dist/` in Headless Chrome under strict CSP + native Chrome SRI.
  */
 
 import test from 'node:test';
@@ -37,9 +49,17 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { Hono } from 'hono';
 import { sign } from 'hono/jwt';
+import { signReleaseDescriptor } from '../foundation/manifest-validator';
+import {
+  APP_MANIFEST_ASSET_KEY,
+  signOperationReceipt,
+  signOperatorAdapterPlan,
+} from '../foundation/registry-repo';
 import adminAppsRoute from '../routes/admin/apps';
 import menusRoute from '../routes/admin/menus';
+import updatesRoute from '../routes/admin/updates';
 import { createGatewayApp } from '../routes/gateway';
+import { sha256Hex as appSha256Hex } from '../utils/crypto';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DASHBOARD_DIST = path.resolve(__dirname, '../../../dashboard/dist');
@@ -285,28 +305,49 @@ test('[REAL-BROWSER-E2E] Built Dashboard + Core API/Gateway + Strict CSP + Chrom
     CREATE TABLE wb_user_permissions (user_id TEXT NOT NULL, permission_id TEXT NOT NULL, PRIMARY KEY (user_id, permission_id));
     CREATE TABLE wb_menus (id TEXT PRIMARY KEY, label TEXT NOT NULL, icon TEXT, path TEXT, parent_id TEXT, permission_slug TEXT, app_slug TEXT, is_visible INTEGER NOT NULL DEFAULT 1, is_system INTEGER NOT NULL DEFAULT 0, is_category INTEGER NOT NULL DEFAULT 0, position INTEGER NOT NULL DEFAULT 0, translations TEXT DEFAULT '{}', created_at TEXT NOT NULL DEFAULT (datetime('now')));
     CREATE TABLE wb_media (id TEXT PRIMARY KEY);
+    CREATE TABLE wb_settings (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL, group_name TEXT NOT NULL DEFAULT 'general', created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')));
+    CREATE TABLE wb_audit_logs (id TEXT PRIMARY KEY NOT NULL, user_id TEXT, action TEXT NOT NULL, resource_type TEXT NOT NULL, resource_id TEXT, resource_title TEXT, changes TEXT, ip_address TEXT, user_agent TEXT, route TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')));
   `);
   raw.exec(fs.readFileSync(path.join(API_MIGRATIONS_DIR, '0017_foundation_registry.sql'), 'utf8'));
   raw.exec(fs.readFileSync(path.join(API_MIGRATIONS_DIR, '0018_keys_and_replay.sql'), 'utf8'));
   const db = createMockD1(raw);
 
-  // Staff user WITH sample-app.items.read and WITHOUT apps:view!
+  // Seed owner (for real signed install/update/disable lifecycle) AND staff user WITH sample-app.items.read and WITHOUT apps:view.
+  // ZERO manual INSERT into wb_local_installations, wb_provisioned_hosts, or wb_menus!
   raw.exec(`
+    INSERT INTO wb_roles (id, name, slug) VALUES ('role_owner', 'Owner', 'owner');
     INSERT INTO wb_roles (id, name, slug) VALUES ('role_staff', 'Staff', 'staff');
+    INSERT INTO wb_users (id, email, name, role_id, status) VALUES ('u_owner', 'owner@example.test', 'Owner', 'role_owner', 'active');
     INSERT INTO wb_users (id, email, name, role_id, status) VALUES ('u_staff', 'staff@example.test', 'Staff User', 'role_staff', 'active');
+    INSERT INTO wb_sessions (id, user_id, refresh_token, expires_at) VALUES ('sid_owner', 'u_owner', 'rt_owner', '2099-01-01T00:00:00Z');
     INSERT INTO wb_sessions (id, user_id, refresh_token, expires_at) VALUES ('sid_staff', 'u_staff', 'rt_staff', '2099-01-01T00:00:00Z');
     INSERT INTO wb_permissions (id, name, slug) VALUES ('p_read', 'Sample Read', 'sample-app.items.read');
     INSERT INTO wb_role_permissions (role_id, permission_id) VALUES ('role_staff', 'p_read');
-    INSERT INTO wb_menus (id, label, icon, path, permission_slug, app_slug, is_visible, is_system, position, translations)
-      VALUES ('sample-app:items', 'sample.items', 'Box', '/apps/sample-app', 'sample-app.items.read', 'sample-app', 1, 0, 1, '{"vi":"Danh sách mẫu","en":"Sample Items"}');
   `);
 
-  const signingKp = await crypto.webcrypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
-  const pubJwk = await crypto.webcrypto.subtle.exportKey('jwk', signingKp.publicKey);
-  const privJwk = await crypto.webcrypto.subtle.exportKey('jwk', signingKp.privateKey);
+  const genEs256 = async (kid: string) => {
+    const kp = await crypto.webcrypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+    const pubRaw = await crypto.webcrypto.subtle.exportKey('jwk', kp.publicKey);
+    const privJwk = await crypto.webcrypto.subtle.exportKey('jwk', kp.privateKey);
+    return {
+      kid,
+      privateKey: kp.privateKey,
+      privJwk,
+      publicJwk: { kty: 'EC' as const, crv: 'P-256' as const, x: String(pubRaw.x), y: String(pubRaw.y), kid, alg: 'ES256' as const, use: 'sig' as const },
+    };
+  };
+  const coreSigKp = await genEs256('kid_e2e_core');
+  const pubKp = await genEs256('kid_e2e_pub');
+  const adapterKp = await genEs256('kid_e2e_adp');
+  const execToken = 'wb_exec_e2e_token_0123456789abcdef';
+  const execTokenHash = await appSha256Hex(execToken);
+  const EXECUTOR_ISSUER = 'https://executor.example.test';
+  const nowSec = Math.floor(Date.now() / 1000);
+  const nowIso = new Date(nowSec * 1000).toISOString();
+
   raw
-    .prepare(`INSERT INTO wb_signing_keys (kid, alg, public_jwk_json, state) VALUES ('kid_e2e', 'ES256', ?, 'active')`)
-    .run(JSON.stringify({ ...pubJwk, kid: 'kid_e2e', alg: 'ES256', use: 'sig' }));
+    .prepare(`INSERT INTO wb_signing_keys (kid, alg, public_jwk_json, state) VALUES (?, 'ES256', ?, 'active')`)
+    .run(coreSigKp.kid, JSON.stringify(coreSigKp.publicJwk));
 
   const mfeV1 = buildGenericSampleMfe('1.0.0');
   const mfeV2 = buildGenericSampleMfe('1.1.0');
@@ -318,9 +359,32 @@ test('[REAL-BROWSER-E2E] Built Dashboard + Core API/Gateway + Strict CSP + Chrom
   const relDigestV2 = sha256Hex('sample-release-1.1.0');
   const relDigestV3 = sha256Hex('sample-release-1.2.0');
 
-  const manifest = {
+  // Local fixture app worker serving the exact embedded MFE bytes (simulates packaged first-party worker)
+  function createFixtureAppWorker(mfeSource: string) {
+    const embeddedB64 = Buffer.from(mfeSource, 'utf8').toString('base64');
+    return {
+      async fetch(req: Request): Promise<Response> {
+        const u = new URL(req.url);
+        if (req.method === 'GET' && u.pathname === '/_mfe/remoteEntry.js') {
+          return new Response(Buffer.from(embeddedB64, 'base64'), {
+            status: 200,
+            headers: { 'Content-Type': 'application/javascript; charset=utf-8' },
+          });
+        }
+        if (req.method === 'GET' && u.pathname === '/v2/items') {
+          return new Response(JSON.stringify({ ok: true, items: [{ id: 'it_1' }, { id: 'it_2' }] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response('Not Found', { status: 404 });
+      },
+    };
+  }
+
+  const makeManifest = (version: string) => ({
     schemaVersion: '2.0.0',
-    identity: { slug: 'sample-app', name: 'Sample App', version: '1.0.0', publisher: 'first-party', license: 'AGPL-3.0-only' },
+    identity: { slug: 'sample-app', name: 'Sample App', version, publisher: 'first-party', license: 'AGPL-3.0-only' },
     compatibility: { core: '>=1.0.0-rc.1 <2.0.0-0', sdk: '>=2.0.0-rc.1 <4.0.0', ui: '>=1.0.0-rc.1 <4.0.0', minInfraProfile: 'free' },
     dependencies: { required: [], optional: [] },
     frontend: { mode: 'single-bundle-sri', entryAssetPath: 'frontend/remoteEntry.js', publicEntryPath: '/_mfe/remoteEntry.js', contractVersion: '1.0.0' },
@@ -343,28 +407,184 @@ test('[REAL-BROWSER-E2E] Built Dashboard + Core API/Gateway + Strict CSP + Chrom
     migrations: { engine: 'd1-sqlite', ordered: [] },
     lifecycle: { readinessPath: '/_internal/ready', readinessTimeoutMs: 5000, disablePolicy: 'block-traffic', uninstallDataPolicy: 'retain' },
     exports: [],
-  };
+  });
 
-  raw
-    .prepare(
-      `INSERT INTO wb_local_installations
-       (slug, release_id, desired_version, observed_version, desired_digest, observed_digest, status, revocation_epoch, manifest_json, routes_allowlist_json, asset_integrity_json)
-       VALUES ('sample-app', 'rel_1', '1.0.0', '1.0.0', ?, ?, 'active', 1, ?, ?, ?)`
-    )
-    .run(relDigestV1, relDigestV1, JSON.stringify(manifest), JSON.stringify(manifest.backend.routes), JSON.stringify({ 'frontend/remoteEntry.js': shaV1 }));
-  raw
-    .prepare(
-      `INSERT INTO wb_provisioned_hosts (slug, origin_host, instance_id, worker_script_id, release_digest, descriptor_kid, adapter_plan_id, status)
-       VALUES ('sample-app', 'sample-app.apps.example.test', ?, 'wk_sample_1', ?, 'kid_e2e', 'ap_e2e_1', 'provisioned')`
-    )
-    .run(INSTANCE_ID, relDigestV1);
-
-  let activeUpstreamMfe = mfeV1;
+  let activeWorker = createFixtureAppWorker(mfeV1);
   let upstreamDelayMs = 0;
   let activeSiteLanguage = 'vi';
 
   let adminOrigin = '';
   let apiOrigin = '';
+
+  const DASHBOARD_DIGEST = '2'.repeat(64);
+  const API_DIGEST = '1'.repeat(64);
+  const OVERLAY_DIGEST = '9'.repeat(64);
+
+  const buildCoreEnv = () => ({
+    DB: db,
+    JWT_SECRET,
+    CORE_INSTANCE_ID: INSTANCE_ID,
+    CORE_ISSUER: apiOrigin,
+    CORE_DOMAIN_MODE: 'custom_domain',
+    CORE_DOMAIN_READINESS: 'verified',
+    CORE_ADMIN_ORIGIN: adminOrigin,
+    CORE_API_ORIGIN: apiOrigin,
+    CORE_RELEASE_VERSION: '1.0.0-rc.3',
+    CORE_API_VERSION: '1.0.0-rc.3',
+    CORE_API_RELEASE_DIGEST: API_DIGEST,
+    CORE_DASHBOARD_VERSION: '1.0.0-rc.3',
+    CORE_DASHBOARD_RELEASE_DIGEST: DASHBOARD_DIGEST,
+    CORE_OVERLAY_CONFIG_VERSION: '1',
+    CORE_OVERLAY_DIGEST: OVERLAY_DIGEST,
+    GATEWAY_ALLOWED_ZONE_SUFFIX: '.example.test',
+    RELEASE_PUBLISHER_JWKS_JSON: JSON.stringify({ keys: [pubKp.publicJwk] }),
+    ADAPTER_SIGNING_JWKS_JSON: JSON.stringify({ keys: [adapterKp.publicJwk] }),
+    EXECUTOR_ISSUER,
+    EXECUTOR_CLAIM_TOKEN_HASH: execTokenHash,
+    CORE_SIGNING_PRIVATE_KEY_JWK: JSON.stringify(coreSigKp.privJwk),
+    CORE_SIGNING_KEY_ID: coreSigKp.kid,
+  });
+
+  const ownerJwt = await sign(
+    { sub: 'u_owner', sid: 'sid_owner', role: 'owner', authType: 'jwt', exp: nowSec + 3600 },
+    JWT_SECRET,
+    'HS256'
+  );
+
+  async function commitSignedAppRelease(
+    opType: 'install' | 'update',
+    version: string,
+    bundleDigest: string,
+    mfeSource: string,
+    mfeSha: string,
+    suffix: string
+  ) {
+    const coreEnv = buildCoreEnv();
+    const manifestSource = JSON.stringify(makeManifest(version), null, 2);
+    const descJwt = await signReleaseDescriptor(
+      {
+        schemaVersion: '1.0.0',
+        releaseId: `rel_sample_${suffix}`,
+        artifactType: 'app',
+        slug: 'sample-app',
+        version,
+        bundleSha256: bundleDigest,
+        migrationsDigests: [],
+        assetIntegrityManifest: {
+          'api/dist/index.js': bundleDigest,
+          [APP_MANIFEST_ASSET_KEY]: await appSha256Hex(manifestSource),
+          'frontend/remoteEntry.js': mfeSha,
+        },
+        issuedAt: nowSec,
+        publisher: 'first-party',
+      },
+      pubKp.kid,
+      pubKp.privateKey
+    );
+
+    const planRes = await adminAppsRoute.fetch(
+      new Request(`${apiOrigin}/plans`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          operationType: opType,
+          signedDescriptorJwt: descJwt,
+          manifest: manifestSource,
+          targetOriginHost: 'sample-app.apps.example.test',
+          resourceRefs: [],
+        }),
+      }),
+      coreEnv as any
+    );
+    const planJson: any = await planRes.json();
+    assert.equal(planRes.status, 201, `plan ${suffix} failed: ${JSON.stringify(planJson)}`);
+    const opId = planJson.data.opId as string;
+    const planHash = planJson.data.planHash as string;
+
+    const appRes = await adminAppsRoute.fetch(
+      new Request(`${apiOrigin}/plans/${opId}/approve`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ expectedPlanHash: planHash }),
+      }),
+      coreEnv as any
+    );
+    assert.equal(appRes.status, 200, `approve ${suffix} failed`);
+
+    const claimRes = await updatesRoute.fetch(
+      new Request(`${apiOrigin}/operations/${opId}/claim`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${execToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ expectedPlanHash: planHash, claimId: `cl_${suffix}`, claimNonce: `cn_${suffix}` }),
+      }),
+      coreEnv as any
+    );
+    const claimJson: any = await claimRes.json();
+    assert.equal(claimRes.status, 200, `claim ${suffix} failed: ${JSON.stringify(claimJson)}`);
+    const effectiveEpoch = Number(claimJson.data?.effectiveInstallationEpoch ?? 1);
+
+    const adapterPlanJwt = await signOperatorAdapterPlan(
+      {
+        schemaVersion: '1.0.0',
+        planId: `ap_${suffix}`,
+        slug: 'sample-app',
+        instanceId: INSTANCE_ID,
+        originHost: 'sample-app.apps.example.test',
+        workerScriptId: 'wb-app-sample-app',
+        releaseDigest: bundleDigest,
+        installationEpoch: effectiveEpoch,
+        workersDevDisabled: true,
+        previewUrlsDisabled: true,
+        approvedBy: 'u_owner',
+        approvedAt: nowSec,
+      },
+      adapterKp.kid,
+      adapterKp.privateKey
+    );
+
+    const receiptJwt = await signOperationReceipt(
+      {
+        schemaVersion: '1.0.0',
+        iss: EXECUTOR_ISSUER,
+        aud: INSTANCE_ID,
+        opId,
+        planHash,
+        claimId: `cl_${suffix}`,
+        receiptNonce: `rcpt_${suffix}`,
+        outcome: 'succeeded',
+        sideEffectsStarted: true,
+        readinessVerified: true,
+        readinessCheckedAt: nowIso,
+        deploymentId: `dep_${suffix}`,
+        observedAppVersion: version,
+        observedAppDigest: bundleDigest,
+        signedAdapterPlanJwt: adapterPlanJwt,
+        iat: nowSec,
+        exp: nowSec + 600,
+      },
+      adapterKp.kid,
+      adapterKp.privateKey
+    );
+
+    const commitRes = await updatesRoute.fetch(
+      new Request(`${apiOrigin}/operations/${opId}/receipt`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${execToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ receiptJwt }),
+      }),
+      coreEnv as any
+    );
+    const commitJson: any = await commitRes.json();
+    assert.equal(commitRes.status, 200, `commit ${suffix} failed: ${JSON.stringify(commitJson)}`);
+    assert.equal(commitJson.finalState, 'succeeded');
+
+    // Verify exact signed asset digest propagated into D1 wb_local_installations by real commitOperationReceipt
+    const row = raw.prepare(`SELECT asset_integrity_json FROM wb_local_installations WHERE slug = 'sample-app'`).get() as any;
+    const integrityMap = JSON.parse(row.asset_integrity_json);
+    assert.equal(integrityMap['frontend/remoteEntry.js'], mfeSha);
+
+    activeWorker = createFixtureAppWorker(mfeSource);
+  }
 
   const gateway = createGatewayApp({
     transport: {
@@ -372,20 +592,7 @@ test('[REAL-BROWSER-E2E] Built Dashboard + Core API/Gateway + Strict CSP + Chrom
         if (upstreamDelayMs > 0) {
           await new Promise((r) => setTimeout(r, upstreamDelayMs));
         }
-        const u = new URL(req.url);
-        if (u.pathname === '/_mfe/remoteEntry.js') {
-          return new Response(activeUpstreamMfe, {
-            status: 200,
-            headers: { 'Content-Type': 'application/javascript; charset=utf-8' },
-          });
-        }
-        if (u.pathname === '/v2/items') {
-          return new Response(JSON.stringify({ ok: true, items: [{ id: 'it_1' }, { id: 'it_2' }] }), {
-            status: 200,
-            headers: { 'Content-Type': 'application/json' },
-          });
-        }
-        return new Response('Not Found', { status: 404 });
+        return activeWorker.fetch(req);
       },
     },
   });
@@ -409,9 +616,6 @@ test('[REAL-BROWSER-E2E] Built Dashboard + Core API/Gateway + Strict CSP + Chrom
     }
   });
   apiApp.get('/v1/public/settings', (c) => c.json({ data: { 'site.name': 'WebbiOS E2E', 'site.language': activeSiteLanguage } }));
-  const DASHBOARD_DIGEST = '2'.repeat(64);
-  const API_DIGEST = '1'.repeat(64);
-  const OVERLAY_DIGEST = '9'.repeat(64);
   apiApp.get('/v1/public/instance-metadata', (c) =>
     c.json({
       configured: true,
@@ -454,15 +658,7 @@ test('[REAL-BROWSER-E2E] Built Dashboard + Core API/Gateway + Strict CSP + Chrom
       for await (const ch of req) chunks.push(ch);
       const body = chunks.length > 0 && req.method !== 'GET' && req.method !== 'HEAD' ? Buffer.concat(chunks) : undefined;
       const webReq = new Request(url, { method: req.method, headers: req.headers, body });
-      const webRes = await apiApp.fetch(webReq, {
-        DB: db,
-        JWT_SECRET,
-        CORE_INSTANCE_ID: INSTANCE_ID,
-        CORE_ISSUER: apiOrigin,
-        CORE_ADMIN_ORIGIN: adminOrigin,
-        CORE_SIGNING_PRIVATE_KEY_JWK: JSON.stringify(privJwk),
-        CORE_SIGNING_KEY_ID: 'kid_e2e',
-      });
+      const webRes = await apiApp.fetch(webReq, buildCoreEnv() as any);
       res.statusCode = webRes.status;
       webRes.headers.forEach((v, k) => res.setHeader(k, v));
       const buf = Buffer.from(await webRes.arrayBuffer());
@@ -511,6 +707,9 @@ test('[REAL-BROWSER-E2E] Built Dashboard + Core API/Gateway + Strict CSP + Chrom
   await new Promise((r) => adminServer.listen(0, '127.0.0.1', r));
   apiOrigin = `https://api.example.test:${(apiServer.address() as any).port}`;
   adminOrigin = `https://admin.example.test:${(adminServer.address() as any).port}`;
+
+  // Install v1.0.0 through the REAL signed ES256 descriptor + Core HTTP lifecycle + commitOperationReceipt
+  await commitSignedAppRelease('install', '1.0.0', relDigestV1, mfeV1, shaV1, 'v1');
 
   const staffJwt = await sign(
     { sub: 'u_staff', sid: 'sid_staff', role: 'staff', authType: 'jwt', exp: Math.floor(Date.now() / 1000) + 3600 },
@@ -607,22 +806,15 @@ test('[REAL-BROWSER-E2E] Built Dashboard + Core API/Gateway + Strict CSP + Chrom
     assert.equal(enMenu, true);
 
     // 6. Tampered upstream MFE -> fail-closed 502 MFE_INTEGRITY_MISMATCH, then restore & click Retry -> recovers cleanly
-    activeUpstreamMfe = mfeV1 + '\n// tampered';
+    activeWorker = createFixtureAppWorker(mfeV1 + '\n// tampered');
     await cdp.send('Page.navigate', { url: `${adminOrigin}/apps/sample-app` });
     await cdp.waitFor('document.querySelector("[role=\\"alert\\"]")?.textContent?.includes("MFE_SCRIPT_INTEGRITY_OR_NETWORK_ERROR")');
-    activeUpstreamMfe = mfeV1;
+    activeWorker = createFixtureAppWorker(mfeV1);
     await cdp.evalExpr('document.querySelector("[role=\\"alert\\"] button").click(); true;');
     await cdp.waitFor('document.querySelector("[data-testid=\\"sample-mfe-title\\"]")?.textContent === "Sample App 1.0.0"');
 
-    // 7. Bounded lifecycle revocation on version transition (v1.0.0 -> v1.1.0 while mounted) + Retry recovery
-    const manifestV2 = { ...manifest, identity: { ...manifest.identity, version: '1.1.0' } };
-    raw
-      .prepare(
-        `UPDATE wb_local_installations SET desired_version = '1.1.0', observed_version = '1.1.0', desired_digest = ?, observed_digest = ?, asset_integrity_json = ?, manifest_json = ? WHERE slug = 'sample-app'`
-      )
-      .run(relDigestV2, relDigestV2, JSON.stringify({ 'frontend/remoteEntry.js': shaV2 }), JSON.stringify(manifestV2));
-    raw.prepare(`UPDATE wb_provisioned_hosts SET release_digest = ? WHERE slug = 'sample-app'`).run(relDigestV2);
-    activeUpstreamMfe = mfeV2;
+    // 7. Bounded lifecycle revocation on REAL signed version upgrade (v1.0.0 -> v1.1.0 while mounted) + Retry recovery
+    await commitSignedAppRelease('update', '1.1.0', relDigestV2, mfeV2, shaV2, 'v2');
 
     await cdp.evalExpr('document.dispatchEvent(new Event("visibilitychange")); true;');
     await cdp.waitFor(
@@ -633,18 +825,11 @@ test('[REAL-BROWSER-E2E] Built Dashboard + Core API/Gateway + Strict CSP + Chrom
     const v2Api = await cdp.evalExpr('document.querySelector("[data-testid=\\"sample-mfe-api\\"]")?.textContent');
     assert.equal(v2Api, 'items=2|hasTokenProp=false');
 
-    // 8. Concurrent navigation race: slow v1.2.0 load abandoned when navigating away to / -> zero stale DOM, then loads cleanly
+    // 8. Concurrent navigation race: slow REAL signed v1.2.0 load abandoned when navigating away to / -> zero stale DOM, then loads cleanly
     upstreamDelayMs = 600;
     await cdp.evalExpr('window.history.pushState({}, "", "/"); window.dispatchEvent(new PopStateEvent("popstate")); true;');
     await cdp.waitFor('location.pathname === "/"');
-    const manifestV3 = { ...manifest, identity: { ...manifest.identity, version: '1.2.0' } };
-    raw
-      .prepare(
-        `UPDATE wb_local_installations SET desired_version = '1.2.0', observed_version = '1.2.0', desired_digest = ?, observed_digest = ?, asset_integrity_json = ?, manifest_json = ? WHERE slug = 'sample-app'`
-      )
-      .run(relDigestV3, relDigestV3, JSON.stringify({ 'frontend/remoteEntry.js': shaV3 }), JSON.stringify(manifestV3));
-    raw.prepare(`UPDATE wb_provisioned_hosts SET release_digest = ? WHERE slug = 'sample-app'`).run(relDigestV3);
-    activeUpstreamMfe = mfeV3;
+    await commitSignedAppRelease('update', '1.2.0', relDigestV3, mfeV3, shaV3, 'v3');
 
     await cdp.evalExpr('window.history.pushState({}, "", "/apps/sample-app"); window.dispatchEvent(new PopStateEvent("popstate")); true;');
     await new Promise((r) => setTimeout(r, 120));
@@ -658,6 +843,24 @@ test('[REAL-BROWSER-E2E] Built Dashboard + Core API/Gateway + Strict CSP + Chrom
     await cdp.waitFor('document.querySelector("[data-testid=\\"sample-mfe-title\\"]")?.textContent === "Sample App 1.2.0"');
     const v3Api = await cdp.evalExpr('document.querySelector("[data-testid=\\"sample-mfe-api\\"]")?.textContent');
     assert.equal(v3Api, 'items=2|hasTokenProp=false');
+
+    // 9. Real disable + unavailable runtime check fails closed (never remounts stale descriptor)
+    const disableRes = await adminAppsRoute.fetch(
+      new Request(`${apiOrigin}/sample-app/disable`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ownerJwt}` },
+      }),
+      buildCoreEnv() as any
+    );
+    assert.equal(disableRes.status, 200);
+    await cdp.evalExpr('document.dispatchEvent(new Event("visibilitychange")); true;');
+    await cdp.waitFor(
+      '!document.querySelector("[data-testid=\\"sample-mfe-root\\"]") && document.querySelector("[role=\\"alert\\"]")?.textContent?.includes("MFE_RUNTIME_CHECK_FAILED") || document.querySelector("[role=\\"alert\\"]")?.textContent?.includes("MFE_RUNTIME_REVOKED")'
+    );
+    await cdp.evalExpr('document.querySelector("[role=\\"alert\\"] button").click(); true;');
+    await cdp.waitFor(
+      '!document.querySelector("[data-testid=\\"sample-mfe-root\\"]") && (document.querySelector("[role=\\"alert\\"]")?.textContent?.includes("MFE_RUNTIME_UNAVAILABLE") || document.querySelector("[role=\\"alert\\"]")?.textContent?.includes("MFE_RUNTIME_CHECK_FAILED"))'
+    );
   } finally {
     cdp?.close();
     chromeProc.kill();
