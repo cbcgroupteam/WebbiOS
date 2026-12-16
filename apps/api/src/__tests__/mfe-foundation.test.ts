@@ -933,3 +933,96 @@ test('[INTEGRATED-LIFECYCLE] Real commitOperationReceipt syncs wb_menus.translat
   assert.equal((raw.prepare(`SELECT COUNT(*) AS c FROM wb_menus WHERE app_slug = 'sample-app'`).get() as any).c, 0);
   assert.equal((raw.prepare(`SELECT COUNT(*) AS c FROM wb_menus WHERE id = 'sys_dashboard'`).get() as any).c, 1);
 });
+
+test('HttpsCustomDomainTransport allows JS MIME strictly for verified MFE routes and still blocks non-JS MFE & non-MFE JS', async () => {
+  const { HttpsCustomDomainTransport, GatewayTransportError, sanitizeUpstreamResponse } = await import(
+    '../gateway/app-transport'
+  );
+
+  const mfeSource = `(function(){'use strict';window.__WEBBIOS_MFE_REGISTRY__?.register('sample-app',{contractVersion:'1.0.0',mount(){}});})();\n`;
+  const mfeBytes = new TextEncoder().encode(mfeSource);
+  const hashBuf = await crypto.subtle.digest('SHA-256', mfeBytes);
+  const mfeSha = Array.from(new Uint8Array(hashBuf))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+
+  // 1. Real HttpsCustomDomainTransport with allowVerifiedMfeJsContentType: true passes JS to sanitizeUpstreamResponse
+  const jsTransport = new HttpsCustomDomainTransport({
+    fetchImpl: async () =>
+      new Response(mfeSource, {
+        status: 200,
+        headers: { 'Content-Type': 'application/javascript; charset=utf-8' },
+      }),
+  });
+  const upstreamMfe = await jsTransport.invoke(
+    {
+      appSlug: 'sample-app',
+      instanceId: 'inst_1',
+      releaseVersion: '1.0.0',
+      transportType: 'https-custom-domain',
+      endpoint: 'sample-app.example.test',
+      allowVerifiedMfeJsContentType: true,
+    },
+    new Request('https://sample-app.example.test/_mfe/remoteEntry.js', { method: 'GET' }),
+    5000
+  );
+  assert.equal(upstreamMfe.status, 200);
+  const sanitized = await sanitizeUpstreamResponse({
+    upstreamResponse: upstreamMfe,
+    method: 'GET',
+    isAuthenticated: false,
+    correlationId: 'corr-mfe-real-transport-1',
+    serverTiming: 'up;dur=1.0',
+    verifiedMfeScript: {
+      expectedSha256: mfeSha,
+      allowCorsOrigin: 'https://admin.example.test',
+    },
+  });
+  assert.equal(sanitized.status, 200);
+  assert.equal(sanitized.headers.get('access-control-allow-origin'), 'https://admin.example.test');
+  assert.equal(sanitized.headers.get('content-type'), 'application/javascript; charset=utf-8');
+  assert.equal(await sanitized.text(), mfeSource);
+
+  // 2. Verified MFE route returning text/html STILL fails closed (502 MFE_INVALID_CONTENT_TYPE)
+  const htmlTransport = new HttpsCustomDomainTransport({
+    fetchImpl: async () =>
+      new Response('<html><body>evil</body></html>', {
+        status: 200,
+        headers: { 'Content-Type': 'text/html; charset=utf-8' },
+      }),
+  });
+  await assert.rejects(
+    () =>
+      htmlTransport.invoke(
+        {
+          appSlug: 'sample-app',
+          instanceId: 'inst_1',
+          releaseVersion: '1.0.0',
+          transportType: 'https-custom-domain',
+          endpoint: 'sample-app.example.test',
+          allowVerifiedMfeJsContentType: true,
+        },
+        new Request('https://sample-app.example.test/_mfe/remoteEntry.js', { method: 'GET' }),
+        5000
+      ),
+    (err: unknown) => err instanceof GatewayTransportError && err.status === 502 && err.code === 'MFE_INVALID_CONTENT_TYPE'
+  );
+
+  // 3. Non-MFE route returning application/javascript STILL fails closed (502 UNSAFE_UPSTREAM_CONTENT_TYPE)
+  await assert.rejects(
+    () =>
+      jsTransport.invoke(
+        {
+          appSlug: 'sample-app',
+          instanceId: 'inst_1',
+          releaseVersion: '1.0.0',
+          transportType: 'https-custom-domain',
+          endpoint: 'sample-app.example.test',
+        },
+        new Request('https://sample-app.example.test/v2/customers', { method: 'GET' }),
+        5000
+      ),
+    (err: unknown) =>
+      err instanceof GatewayTransportError && err.status === 502 && err.code === 'UNSAFE_UPSTREAM_CONTENT_TYPE'
+  );
+});

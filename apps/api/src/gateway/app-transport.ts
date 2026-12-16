@@ -89,6 +89,12 @@ export interface AppTransportTarget {
   releaseVersion: string;
   transportType: 'https-custom-domain';
   endpoint: string; // Provisioned exact bare DNS hostname from wb_provisioned_hosts
+  /**
+   * Opt-in flag set strictly by Core Gateway for verified first-party single-bundle MFE
+   * GET /_mfe/remoteEntry.js requests so JavaScript MIME types pass transport into
+   * sanitizeUpstreamResponse (which enforces SHA-256, closure, and strict CORS).
+   */
+  allowVerifiedMfeJsContentType?: boolean;
 }
 
 export interface AppTransport {
@@ -1280,7 +1286,18 @@ export class HttpsCustomDomainTransport implements AppTransport {
         throw new GatewayTransportError(502, 'GATEWAY_REDIRECT_BLOCKED', 'Upstream redirect response blocked');
       }
 
-      if (isUnsafeExecutableContentType(upstreamResponse.headers.get('content-type'))) {
+      const upstreamContentType = upstreamResponse.headers.get('content-type');
+      if (target.allowVerifiedMfeJsContentType === true) {
+        const normalizedMime = (upstreamContentType || '').split(';')[0].trim().toLowerCase();
+        if (!ALLOWED_MFE_JS_MIME_TYPES.has(normalizedMime)) {
+          await bestEffortCancel(upstreamResponse.body, 'mfe_invalid_mime');
+          throw new GatewayTransportError(
+            502,
+            'MFE_INVALID_CONTENT_TYPE',
+            'Upstream MFE entry must return JavaScript content type'
+          );
+        }
+      } else if (isUnsafeExecutableContentType(upstreamContentType)) {
         await bestEffortCancel(upstreamResponse.body, 'unsafe_content_type');
         throw new GatewayTransportError(
           502,
