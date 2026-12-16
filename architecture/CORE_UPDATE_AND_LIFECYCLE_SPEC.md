@@ -1,7 +1,7 @@
 # WebbiOS Core Update & Ecosystem Lifecycle Specification
 
-> **STATUS: `v1.1.0 — OFFICIAL — EFFECTIVE` (Effective `06/12/2026`)**
-> Technical specification **`v1.1.0`** — officially effective Target Architecture specification (superseding `v1.0.0` preserved at `main` commit `f6e87a5ff318e98adc673ee534510a2f3bb41325`, `05/12/2026`).
+> **STATUS: `v1.2.0 — OFFICIAL — EFFECTIVE UPON COMPLETED MAINTAINER ADOPTION`** *(Supersedes pinned `v1.1.0` `06/12/2026` commit `596340f275945f98b6cbceb7a1ba3367230a2584` / blob `4fcda90aa365d3267757355cb01f5a5bfb0c33d5` and `v1.0.0` `f6e87a5ff318e98adc673ee534510a2f3bb41325` upon completed adoption)*
+> Technical specification **`v1.2.0`** — adopted Target Architecture specification taking effect upon completed maintainer adoption (prior pinned `v1.1.0` `596340f2...` / blob `4fcda90a...` remains authoritative until adoption completes).
 > Defines target independent release lifecycles, Version Integrity (`SemVer 2.0.0`), rapid first-party delivery safeguards, and safe Core update/rollback architecture; does not claim current codebase compliance or implemented Version Integrity tooling.
 
 ---
@@ -33,7 +33,7 @@ Applies uniformly to Core, every App, every Theme, and any independently release
 ### 1.2. Rapid First-Party App/Theme Iteration & Automated Safety
 - **Rapid Delivery Loop:** First-party Apps and Themes follow a lightweight iteration cycle: `build/package → publish to Control Plane → install/update via Manager → maintainer trial → fix and publish next version`.
 - **Risk-Proportional Safeguards:** A dedicated separate staging environment is **not** mandatory by default for low-risk changes (especially on instances without live customer data) when protected by **Automated Safety** — automated essential checks (build, manifest validation, compatibility, integrity digests, permission diff, migration checks), readiness/smoke probes, compatible rollback, and non-destructive data retention/recovery.
-- **High-Risk & Live-Data Isolation:** Changes touching live customer data, security, schema/data contracts, Core kernel, or breaking contracts require proportional isolated testing prior to rollout. Publishing, tagging, releasing, deploying, and migrating remain explicit maintainer-approved actions; no automatic promotion to `stable`.
+- **High-Risk & Live-Data Isolation:** Changes touching live customer data, security, schema/data contracts, Core kernel, or breaking contracts require proportional isolated testing prior to rollout. Publishing, tagging, releasing, deploying, and migrating require explicit maintainer release approval bound to an exact immutable release candidate/version/action plan (with pre/post verification); `publish ≠ install` and no automatic promotion to `stable`.
 
 ---
 
