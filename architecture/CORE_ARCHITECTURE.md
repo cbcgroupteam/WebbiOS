@@ -30,15 +30,14 @@
 
 | Workspace Path | Package Name | Current Role (`As-Built`) | Target Direction (`v1.0.0` — Target) |
 | :--- | :--- | :--- | :--- |
-| `apps/api` | `@webbios/api` | Hono Cloudflare Worker exposing admin/public routes, Drizzle D1 access, and static Service Bindings for legacy Apps. | Evolve into Minimal Core API Kernel with Local Registry, Generic App Gateway (`/v1/apps/:slug/*`), and `AppTransport` abstraction. |
-| `apps/dashboard` | `@webbios/dashboard` | Vite + React + Tailwind admin shell hosting Module Federation remote apps (`RemoteAppLoader.tsx`), File Manager, and update/management pages *(runtime quality pending audit)*. | Retain under **Admin UI Design Freeze** (no unsolicited redesign); evolve logic/API/security for registry-driven version-pinned first-party federation, minimal Theme Manager, File Manager, and signed release update UI. |
-| `apps/storefront-engine` | `webbios-storefront-engine` | Legacy React 19 streaming edge renderer for JSON-based themes via KV cache. | **Legacy / Conditional Source Cleanup:** Preserve active website hosting continuity first; remove source code only after independent websites are accepted, a full dependency audit confirms zero remaining dependency, and maintainers approve cleanup *(distinct from separate legacy infrastructure/data retirement)*. |
-| `packages/db` | `@webbios/db` | Drizzle ORM schema (`wb_*` tables: users, roles, permissions, sessions, api_keys, menus, installed_apps, settings, audit_logs, webhooks, media, etc.). | Retain as Core-owned D1 schema; extend with Local Installation Registry, Resource Registry, Operation Journal, and Release Pointer tables. |
-| `packages/sdk` | `@webbios/sdk` | TypeScript SDK, API client modules, and Hono auth/RBAC middlewares. | Harden to strict fail-closed auth and DB-independent distributed authorization helpers compatible with isolated App D1 databases. |
+| `apps/api` | `@webbios/api` | Hono Cloudflare Worker exposing admin/public routes, Drizzle D1 access, Local Registry, Generic App Gateway, and Broker primitives. | Evolve into Minimal Core API Kernel with full registry-driven Gateway (`/v1/apps/:slug/*`) and `AppTransport` abstraction. |
+| `apps/dashboard` | `@webbios/dashboard` | Vite + React + Tailwind admin shell hosting Module Federation remote apps (`RemoteAppLoader.tsx`), File Manager, and update/management pages. | Retain under **Admin UI Design Freeze** (no unsolicited redesign); evolve logic/API/security for registry-driven version-pinned first-party federation, minimal Theme Manager, File Manager, and signed release update UI. |
+| `packages/db` | `@webbios/db` | Drizzle ORM schema (`wb_*` tables: users, roles, permissions, sessions, api_keys, menus, installed_apps, settings, audit_logs, webhooks, media, foundation registry/keys/replay). | Retain as Core-owned D1 schema with Local Installation Registry, Resource Registry, Operation Journal, and Release Pointer tables. |
+| `packages/sdk` | `@webbios/sdk` | TypeScript SDK, API client modules, shared schemas (`@webbios/sdk/schemas`), and Hono auth/RBAC/delegation middlewares (`@webbios/sdk/server`). | Harden to strict fail-closed auth and DB-independent distributed authorization helpers compatible with isolated App D1 databases. |
 | `packages/ui` | `@webbios/ui` | Shared Dashboard UI component library (Tailwind, TipTap, icons, forms). | Retain as canonical Dashboard UI kit with versioned semver compatibility. |
-| `packages/storefront-ui` | `@webbios/storefront-ui` | Legacy section renderer components for `storefront-engine`. | **Legacy / Conditional Retirement** alongside `apps/storefront-engine`. |
-| `packages/cli` | `@webbios/cli` | Packaging and developer CLI utilities. | Align with 3-layer Manifest validation, artifact hashing, and operator-approved deployment workflows. |
-| `packages/config` | `@webbios/config` | Shared workspace configuration. | Retain and align with monorepo standards. |
+| `packages/cli` | `@webbios/cli` | Packaging and developer CLI utilities (`webbi`). | Align with 3-layer Manifest validation, artifact hashing, and operator-approved deployment workflows. |
+
+*(Historical note: Legacy `apps/storefront-engine`, `packages/storefront-ui`, and empty stub `packages/config` were removed from the Core repository in `WB-CLEANUP-01` and `WB-CLEAN-01`.)*
 
 ### 2.2. High-Level Target Architecture
 
@@ -68,10 +67,10 @@ All public technical specifications for WebbiOS Core live under `architecture/` 
 | Document | Scope | Status |
 | :--- | :--- | :---: |
 | [`CORE_ARCHITECTURE.md`](CORE_ARCHITECTURE.md) | System overview, evolutionary principles, monorepo As-Built vs Target, component boundaries | `v1.1.0 — OFFICIAL — EFFECTIVE` (`06/12/2026`) |
-| [`APP_MANIFEST_AND_CONTRACT_SPEC.md`](APP_MANIFEST_AND_CONTRACT_SPEC.md) | 3-layer App Manifest, Signed Release Descriptor, Dependency DAG, Inter-App Service Contracts | `v1.0.0 — OFFICIAL — EFFECTIVE` (`05/12/2026`) |
+| [`APP_MANIFEST_AND_CONTRACT_SPEC.md`](APP_MANIFEST_AND_CONTRACT_SPEC.md) | 3-layer App Manifest, Signed Release Descriptor, Dependency DAG, Inter-App Service Contracts | `v2.0.0 — OFFICIAL — EFFECTIVE` (`07/12/2026`) |
 | [`APP_RUNTIME_GATEWAY_AND_TRANSPORT.md`](APP_RUNTIME_GATEWAY_AND_TRANSPORT.md) | Installer/Reconciler, Module Federation trust boundary, Single API Entry Point Gateway, `AppTransport` | `v1.1.0 — OFFICIAL — EFFECTIVE` (`06/12/2026`) |
-| [`AUTH_RBAC_AND_DATA_ISOLATION.md`](AUTH_RBAC_AND_DATA_ISOLATION.md) | Fail-closed auth, Centralized Identity / Distributed Authorization, D1 isolation & Migration Engine | `v1.0.0 — OFFICIAL — EFFECTIVE` (`05/12/2026`) |
-| [`CORE_UPDATE_AND_LIFECYCLE_SPEC.md`](CORE_UPDATE_AND_LIFECYCLE_SPEC.md) | Signed Core releases, Version Integrity (SemVer 2.0.0), Rapid App/Theme loop, lifecycles & recovery | `v1.1.0 — OFFICIAL — EFFECTIVE` (`06/12/2026`) |
+| [`AUTH_RBAC_AND_DATA_ISOLATION.md`](AUTH_RBAC_AND_DATA_ISOLATION.md) | Fail-closed auth, Centralized Identity / Distributed Authorization, D1 isolation & Migration Engine | `v1.1.0 — OFFICIAL — EFFECTIVE` (`07/12/2026`) |
+| [`CORE_UPDATE_AND_LIFECYCLE_SPEC.md`](CORE_UPDATE_AND_LIFECYCLE_SPEC.md) | Signed Core releases, Version Integrity (SemVer 2.0.0), Rapid App/Theme loop, lifecycles & recovery | `v1.2.0 — OFFICIAL — EFFECTIVE` (`16/12/2026`) |
 
 ---
 

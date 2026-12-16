@@ -1101,5 +1101,11 @@
         "retain": "Giữ lại"
       }
     }
+  },
+  "support": {
+    "title": "Trung tâm Hỗ trợ",
+    "subtitle": "Tài liệu hướng dẫn & Bot WebbiOS",
+    "openNewTab": "Mở trong tab mới",
+    "loading": "Đang tải trung tâm hỗ trợ..."
   }
 }

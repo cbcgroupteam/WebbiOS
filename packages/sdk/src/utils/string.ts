@@ -1,3 +1,7 @@
+/**
+ * Converts an arbitrary string (including Vietnamese diacritics) into a
+ * URL-safe lowercase ASCII slug separated by single hyphens.
+ */
 export function slugify(str: string): string {
   if (!str) return '';
   return str

@@ -25,7 +25,9 @@
   "scripts": {
     "build": "tsup src/index.ts src/server.ts src/schemas/index.ts --format cjs,esm --dts",
     "dev": "tsup src/index.ts src/server.ts src/schemas/index.ts --format cjs,esm --dts --watch",
-    "lint": "eslint src/"
+    "lint": "eslint -c ../../eslint.config.mjs src",
+    "typecheck": "tsc --noEmit",
+    "test": "node ../../tools/run-tests.mjs src"
   },
   "dependencies": {
     "hono": "^4.13.23",
@@ -35,6 +37,6 @@
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20240320.1",
     "tsup": "^8.0.2",
-    "typescript": "^5.2.2"
+    "typescript": "^5.4.5"
   }
 }

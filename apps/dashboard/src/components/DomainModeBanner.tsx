@@ -12,7 +12,7 @@ export function DomainModeBanner() {
   const { isAuthenticated, user } = useAuth();
   const { t, i18n } = useTranslation();
   const navigate = useNavigate();
-  const isVi = (i18n.resolvedLanguage || i18n.language || 'vi').toLowerCase().startsWith('vi');
+  const isVi = (i18n.resolvedLanguage || i18n.language || 'en').toLowerCase().startsWith('vi');
 
   const [status, setStatus] = useState<DomainStatusSnapshot | null>(null);
   const [dismissing, setDismissing] = useState(false);

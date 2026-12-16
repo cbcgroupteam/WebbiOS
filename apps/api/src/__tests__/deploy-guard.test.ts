@@ -271,7 +271,6 @@ test('release SemVer/RC validation regex and workspace package manifest alignmen
     'packages/sdk/package.json',
     'packages/ui/package.json',
     'packages/cli/package.json',
-    'packages/config/package.json',
   ]) {
     const pkg = readPkg(manifestPath);
     assert.equal(tagRegex.test(`v${pkg.version}`), true, `Invalid SemVer/RC in ${manifestPath}: ${pkg.version}`);

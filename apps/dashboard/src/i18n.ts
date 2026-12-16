@@ -14,7 +14,7 @@ import ko from './locales/ko.json';
 import en_US from './locales/en-US.json';
 import en_GB from './locales/en-GB.json';
 
-const savedLanguage = localStorage.getItem('webbios_language') || 'vi';
+const savedLanguage = localStorage.getItem('webbios_language') || 'en';
 
 i18n
   .use(initReactI18next)
@@ -34,7 +34,7 @@ i18n
       'en-US': { translation: en_US },
       'en-GB': { translation: en_GB }
     },
-    lng: savedLanguage, // Read from localStorage or fallback to 'vi'
+    lng: savedLanguage, // Read from localStorage or fallback to 'en' (ACDW v5.0.0 system default)
     fallbackLng: 'en',
     interpolation: {
       escapeValue: false // React already escapes values

@@ -168,6 +168,13 @@ export interface CreateProductTypeResponse {
   error?: string;
 }
 
+/**
+ * Legacy CRM API client module retained for backward compatibility with
+ * existing CRM App consumers.
+ *
+ * @deprecated CRM is decoupling into an independent WebbiOS App with its own
+ * API contracts. Prefer app-scoped gateway calls for new integrations.
+ */
 export class CrmModule {
   constructor(private client: ApiClient) {}
 

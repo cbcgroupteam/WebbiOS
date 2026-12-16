@@ -1,5 +1,11 @@
 import { z } from 'zod';
 
+/**
+ * Zod validation schema for CRM supplier payloads.
+ * Retained under `@webbios/sdk/schemas` for active CRM App compatibility.
+ *
+ * @deprecated Scheduled to move into the independent CRM App package in a future major release.
+ */
 export const SupplierSchema = z.object({
   name: z.string().min(2, 'suppliers.validation.nameMin'),
   slug: z.string().min(1, 'suppliers.validation.slugRequired'),

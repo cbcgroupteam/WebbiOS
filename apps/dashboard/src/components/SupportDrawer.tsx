@@ -11,10 +11,10 @@ interface SupportDrawerProps {
 }
 
 export const SupportDrawer: React.FC<SupportDrawerProps> = ({ isOpen, onClose, url, docId }) => {
-  const { i18n } = useTranslation();
+  const { t, i18n } = useTranslation();
   if (!isOpen) return null;
 
-  const currentLang = i18n.language || 'vi';
+  const currentLang = i18n.resolvedLanguage || i18n.language || 'en';
   const viteEnv = import.meta.env as Record<string, string | undefined>;
   const extraOrigins = String(viteEnv?.VITE_SUPPORT_ALLOWED_ORIGINS || '')
     .split(',')
@@ -38,8 +38,12 @@ export const SupportDrawer: React.FC<SupportDrawerProps> = ({ isOpen, onClose, u
             <LifeBuoy size={18} />
           </div>
           <div>
-            <h3 className="font-semibold text-cf-text dark:text-slate-100 leading-tight">Trung tâm Hỗ trợ</h3>
-            <p className="text-[11px] text-cf-gray-text mt-0.5">Tài liệu hướng dẫn & Bot WebbiOS</p>
+            <h3 className="font-semibold text-cf-text dark:text-slate-100 leading-tight">
+              {t('support.title', 'Support Center')}
+            </h3>
+            <p className="text-[11px] text-cf-gray-text mt-0.5">
+              {t('support.subtitle', 'Guides & WebbiOS Assistant')}
+            </p>
           </div>
         </div>
         <div className="flex items-center gap-2">
@@ -49,7 +53,7 @@ export const SupportDrawer: React.FC<SupportDrawerProps> = ({ isOpen, onClose, u
               target="_blank"
               rel="noopener noreferrer"
               className="p-1.5 text-cf-gray-text hover:text-blue-600 dark:hover:text-blue-400 hover:bg-blue-50 dark:hover:bg-slate-800 rounded-md transition-colors"
-              title="Mở trong tab mới"
+              title={t('support.openNewTab', 'Open in new tab')}
             >
               <ExternalLink size={16} />
             </a>
@@ -57,7 +61,7 @@ export const SupportDrawer: React.FC<SupportDrawerProps> = ({ isOpen, onClose, u
           <button
             onClick={onClose}
             className="p-1.5 text-cf-gray-text hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-slate-800 rounded-md transition-colors"
-            title="Đóng"
+            title={t('common.close', 'Close')}
           >
             <X size={16} />
           </button>
@@ -77,7 +81,9 @@ export const SupportDrawer: React.FC<SupportDrawerProps> = ({ isOpen, onClose, u
           <>
             <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center z-0">
               <Loader size={24} className="text-gray-300 dark:text-slate-700 animate-spin mb-4" />
-              <p className="text-sm text-gray-400 dark:text-slate-500">Đang tải trung tâm hỗ trợ...</p>
+              <p className="text-sm text-gray-400 dark:text-slate-500">
+                {t('support.loading', 'Loading support center...')}
+              </p>
             </div>
             <iframe
               src={safeResult.embedUrl}

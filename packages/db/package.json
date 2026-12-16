@@ -4,6 +4,8 @@
   "private": true,
   "main": "./src/index.ts",
   "scripts": {
+    "lint": "eslint -c ../../eslint.config.mjs src",
+    "typecheck": "tsc --noEmit",
     "db:generate": "drizzle-kit generate"
   },
   "types": "./src/index.ts",

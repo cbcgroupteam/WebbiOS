@@ -1,5 +1,12 @@
 import { ulid } from 'ulidx';
 
+/**
+ * Writes an audit record to the Core `wb_audit_logs` D1 table.
+ *
+ * Errors are logged and swallowed so non-critical audit writes do not interrupt
+ * the primary request flow. Independent App Workers with isolated D1 databases
+ * should instead emit audit events through the Core Broker API.
+ */
 export async function logAction(
   db: any,
   userId: string | undefined,

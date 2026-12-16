@@ -1073,5 +1073,11 @@
         "retain": "Retain"
       }
     }
+  },
+  "support": {
+    "title": "Support Center",
+    "subtitle": "Guides & WebbiOS Assistant",
+    "openNewTab": "Open in new tab",
+    "loading": "Loading support center..."
   }
 }

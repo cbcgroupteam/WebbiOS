@@ -10,7 +10,7 @@ import { ulid } from 'ulid';
  * Suite-specific permissions (products, orders, etc.) are NOT here — they are
  * registered dynamically when a Suite is installed.
  */
-export async function seed(env: { DB: D1Database }) {
+export async function seed(env: { DB: Parameters<typeof drizzle>[0] }) {
   const db = drizzle(env.DB, { schema });
 
   console.log('🌱 Seeding Core Kernel Database...');

@@ -26,15 +26,19 @@ import crypto from 'node:crypto';
 import os from 'node:os';
 
 function resolveCliSrcRoot(): string {
-  const fromCompiledOrSrc = path.resolve(__dirname, '..');
+  const currentDir =
+    typeof __dirname !== 'undefined'
+      ? __dirname
+      : path.resolve(process.cwd(), 'packages', 'cli', 'src', '__tests__');
+  const fromCompiledOrSrc = path.resolve(currentDir, '..');
   if (fs.existsSync(path.join(fromCompiledOrSrc, 'index.ts'))) {
     return fromCompiledOrSrc;
   }
-  const siblingSrc = path.resolve(__dirname, '..', '..', 'src');
+  const siblingSrc = path.resolve(currentDir, '..', '..', 'src');
   if (fs.existsSync(path.join(siblingSrc, 'index.ts'))) {
     return siblingSrc;
   }
-  throw new Error(`Unable to locate packages/cli/src from ${__dirname}`);
+  throw new Error(`Unable to locate packages/cli/src from ${currentDir}`);
 }
 
 function listNonTestTsFiles(dir: string): string[] {
