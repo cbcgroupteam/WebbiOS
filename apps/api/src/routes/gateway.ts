@@ -691,6 +691,7 @@ export function createGatewayApp(options: CreateGatewayAppOptions = {}) {
         releaseVersion: activeTarget.observedVersion,
         transportType: 'https-custom-domain',
         endpoint: activeTarget.originHost,
+        ...(verifiedMfeScriptConfig ? { allowVerifiedMfeJsContentType: true } : {}),
       };
 
       const transport = getTransport(c.env);
