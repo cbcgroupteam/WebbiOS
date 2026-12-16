@@ -1,7 +1,7 @@
 # AGENTS — WebbiOS Core (`cbcgroupteam/WebbiOS`)
 
-> **STATUS: `v1.1.0 — PENDING — EFFECTIVE UPON MAINTAINER ADOPTION`** *(Supersedes `v1.0.0`, `05/12/2026`, upon maintainer adoption)*
-> This `AGENTS.md` file (`v1.1.0`) is a **pre-promotion candidate** for the repository engineering ruleset of **WebbiOS Core**; `v1.0.0` on `main` remains effective until maintainer adoption completes.
+> **STATUS: `v1.1.0 — OFFICIAL — EFFECTIVE UPON COMPLETED MAINTAINER ADOPTION`** *(Supersedes pinned `v1.0.0`, `05/12/2026`, commit `596340f275945f98b6cbceb7a1ba3367230a2584` / blob `8d6cf085eae5806750169de9a60200bb843666f5` upon completed adoption)*
+> This `AGENTS.md` file (`v1.1.0`) is the adopted repository engineering ruleset for **WebbiOS Core**, taking effect upon completed maintainer adoption; prior pinned `v1.0.0` (`596340f2...` / blob `8d6cf085...`) remains authoritative until adoption completes.
 > Target capabilities in `architecture/` are directional specifications only and do **not** claim current codebase compliance, nor do they authorize unapproved code changes, infrastructure changes, deployments, migrations, or removals.
 
 ---

@@ -1,7 +1,7 @@
 # WebbiOS Core Update & Ecosystem Lifecycle Specification
 
-> **STATUS: `v1.2.0 — PENDING — EFFECTIVE UPON MAINTAINER ADOPTION`** *(Supersedes `v1.1.0` `06/12/2026` and `v1.0.0` `f6e87a5ff318e98adc673ee534510a2f3bb41325` upon maintainer adoption)*
-> Technical specification **`v1.2.0`** — pre-promotion candidate for the Target Architecture specification (`v1.1.0` on `main` remains effective until maintainer adoption completes).
+> **STATUS: `v1.2.0 — OFFICIAL — EFFECTIVE UPON COMPLETED MAINTAINER ADOPTION`** *(Supersedes pinned `v1.1.0` `06/12/2026` commit `596340f275945f98b6cbceb7a1ba3367230a2584` / blob `4fcda90aa365d3267757355cb01f5a5bfb0c33d5` and `v1.0.0` `f6e87a5ff318e98adc673ee534510a2f3bb41325` upon completed adoption)*
+> Technical specification **`v1.2.0`** — adopted Target Architecture specification taking effect upon completed maintainer adoption (prior pinned `v1.1.0` `596340f2...` / blob `4fcda90a...` remains authoritative until adoption completes).
 > Defines target independent release lifecycles, Version Integrity (`SemVer 2.0.0`), rapid first-party delivery safeguards, and safe Core update/rollback architecture; does not claim current codebase compliance or implemented Version Integrity tooling.
 
 ---
