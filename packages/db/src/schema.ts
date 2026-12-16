@@ -23,7 +23,7 @@ import { sql } from 'drizzle-orm';
 // ============================================================
 export const wbRoles = sqliteTable('wb_roles', {
   id: text('id').primaryKey(), // ULID
-  name: text('name').notNull(), // "Chủ sở hữu", "Nhân viên"
+  name: text('name').notNull(), // e.g. "Owner", "Staff"
   slug: text('slug').notNull().unique(), // "owner", "admin", "staff", "customer"
   description: text('description'),
   isSystem: integer('is_system', { mode: 'boolean' }).notNull().default(false),
@@ -39,12 +39,12 @@ export const wbRoles = sqliteTable('wb_roles', {
 // ============================================================
 export const wbPermissions = sqliteTable('wb_permissions', {
   id: text('id').primaryKey(),
-  name: text('name').notNull(), // "Xem cài đặt"
+  name: text('name').notNull(), // e.g. "View settings"
   slug: text('slug').notNull().unique(), // "settings:view"
   groupName: text('group_name').notNull(), // "settings", "users", "apps"
   description: text('description'),
   sortOrder: integer('sort_order').notNull().default(0),
-  translations: text('translations', { mode: 'json' }).default(sql`'{}'`), // {"vi": "Xem cài đặt"}
+  translations: text('translations', { mode: 'json' }).default(sql`'{}'`), // e.g. {"en": "View settings", "vi": "..."}
 }, (table) => {
   return {
     slugIdx: index('idx_wb_permissions_slug').on(table.slug),
@@ -133,7 +133,7 @@ export const wbSessions = sqliteTable('wb_sessions', {
 // ============================================================
 export const wbApiKeys = sqliteTable('wb_api_keys', {
   id: text('id').primaryKey(),
-  name: text('name').notNull(), // "Mobile App", "Misa Kế toán"
+  name: text('name').notNull(), // e.g. "Mobile App", "ERP Sync"
   secretHash: text('secret_hash').unique().notNull(), // SHA-256 hash
   secretPrefix: text('secret_prefix').notNull(), // "wb_sk_a3f2..." (8 chars for identification)
   scopes: text('scopes', { mode: 'json' }).notNull().default(sql`'[]'`), // ["products:read","orders:write"]
@@ -183,7 +183,7 @@ export const wbMedia = sqliteTable('wb_media', {
 // ============================================================
 export const wbMenus = sqliteTable('wb_menus', {
   id: text('id').primaryKey(),
-  label: text('label').notNull(), // "Sản phẩm", "Đơn hàng"
+  label: text('label').notNull(), // e.g. "Products", "Orders"
   icon: text('icon'), // Icon name: "package", "shopping-cart"
   path: text('path').notNull(), // Route: "/products"
   parentId: text('parent_id'), // Self-ref for sub-menus
@@ -193,7 +193,7 @@ export const wbMenus = sqliteTable('wb_menus', {
   isVisible: integer('is_visible', { mode: 'boolean' }).notNull().default(true),
   isSystem: integer('is_system', { mode: 'boolean' }).notNull().default(false),
   isCategory: integer('is_category', { mode: 'boolean' }).notNull().default(false),
-  translations: text('translations', { mode: 'json' }).default(sql`'{}'`), // {"en":"Products","vi":"Sản phẩm"}
+  translations: text('translations', { mode: 'json' }).default(sql`'{}'`), // e.g. {"en": "Products", "vi": "..."}
   createdAt: text('created_at').notNull().default(sql`(datetime('now'))`),
 }, (table) => {
   return {
@@ -272,10 +272,10 @@ export const wbAuditLogs = sqliteTable('wb_audit_logs', {
 // ============================================================
 export const wbWebhooks = sqliteTable('wb_webhooks', {
   id: text('id').primaryKey(), // ULID
-  name: text('name').notNull(), // Tên webhook (e.g. Gửi KiotViet)
+  name: text('name').notNull(), // Webhook display name
   url: text('url').notNull(), // Endpoint URL
   events: text('events', { mode: 'json' }).notNull().default(sql`'[]'`), // ["order.created", "user.registered"]
-  secret: text('secret'), // Mã xác thực chữ ký (tùy chọn)
+  secret: text('secret'), // Optional HMAC signing secret
   status: text('status').notNull().default('active'), // active | inactive
   createdAt: text('created_at').notNull().default(sql`(datetime('now'))`),
   updatedAt: text('updated_at').notNull().default(sql`(datetime('now'))`),
@@ -290,7 +290,7 @@ export const wbWebhooks = sqliteTable('wb_webhooks', {
 // ============================================================
 export const wbCronJobs = sqliteTable('wb_cron_jobs', {
   id: text('id').primaryKey(), // ULID
-  name: text('name').notNull(), // Tên tác vụ (e.g. "Gửi email sinh nhật")
+  name: text('name').notNull(), // Scheduled job display name
   taskType: text('task_type').notNull(), // 'http_request', 'app_event', 'system_cleanup'
   payload: text('payload', { mode: 'json' }).notNull().default(sql`'{}'`), // JSON config (url, method, app_slug...)
   cronExpression: text('cron_expression'), // "* * * * *" (NULL if run once)

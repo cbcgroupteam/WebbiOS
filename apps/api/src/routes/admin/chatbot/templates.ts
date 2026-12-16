@@ -12,7 +12,7 @@ templatesApp.use('*', authMiddleware, checkPermission('settings:view'));
 
 /**
  * GET /api/admin/chatbot/templates
- * Lấy danh sách chatbot templates
+ * List available chatbot templates.
  */
 templatesApp.get('/', async (c) => {
   const db = drizzle(c.env.DB);

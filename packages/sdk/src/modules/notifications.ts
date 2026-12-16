@@ -1,5 +1,8 @@
 import { ApiClient } from '../client';
 
+/**
+ * Notification entry returned by WebbiOS Core or the Platform Control Plane.
+ */
 export interface Notification {
   id: string;
   type: string;
@@ -10,23 +13,23 @@ export interface Notification {
   createdAt: string;
 }
 
+/**
+ * Read and acknowledge internal Core notifications and system-wide announcements.
+ */
 export class NotificationsModule {
   constructor(private client: ApiClient) {}
 
   /**
-   * Lấy danh sách thông báo nội bộ
+   * Lists internal notifications for the authenticated user.
    */
   async getInternal(): Promise<{ data: Notification[] }> {
     return this.client.get('/notifications');
   }
 
   /**
-   * Lấy danh sách thông báo hệ thống từ Platform Gateway
+   * Lists system-wide announcements from the Platform Control Plane gateway.
    */
   async getSystem(): Promise<{ data: Notification[] }> {
-    // In production, this should ideally be fetched directly if CORS is allowed,
-    // or proxy through the internal API if we want to avoid exposing the client directly.
-    // For now, we fetch directly from platform API gateway as per plan.
     const res = await fetch('https://platform.webbios.dev/api/v1/platform/notifications');
     if (!res.ok) {
       return { data: [] };
@@ -36,7 +39,7 @@ export class NotificationsModule {
   }
 
   /**
-   * Đánh dấu 1 thông báo là đã đọc
+   * Marks a single internal notification as read.
    */
   async markAsRead(id: string): Promise<void> {
     return this.client.put(`/notifications/${id}/read`, {});

@@ -77,14 +77,14 @@ export default function DynamicDashboard({ stats, loading, title }: DynamicDashb
         <div className="flex flex-wrap items-center gap-3">
           {!isEditMode && (
             <div className="flex items-center space-x-2 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded px-3 py-1.5 shadow-sm text-sm">
-              <span className="text-slate-500 dark:text-slate-400">{t('dashboard.timeFilter.label', 'Thời gian:')}</span>
+              <span className="text-slate-500 dark:text-slate-400">{t('dashboard.timeFilter.label', 'Time range:')}</span>
               <select className="bg-transparent font-medium focus:outline-none cursor-pointer">
-                <option value="today">{t('dashboard.timeFilter.today', 'Hôm nay')}</option>
-                <option value="yesterday">{t('dashboard.timeFilter.yesterday', 'Hôm qua')}</option>
-                <option value="last7days">{t('dashboard.timeFilter.last7days', '7 ngày qua')}</option>
-                <option value="last30days">{t('dashboard.timeFilter.last30days', '30 ngày qua')}</option>
-                <option value="thisMonth">{t('dashboard.timeFilter.thisMonth', 'Tháng này')}</option>
-                <option value="lastMonth">{t('dashboard.timeFilter.lastMonth', 'Tháng trước')}</option>
+                <option value="today">{t('dashboard.timeFilter.today', 'Today')}</option>
+                <option value="yesterday">{t('dashboard.timeFilter.yesterday', 'Yesterday')}</option>
+                <option value="last7days">{t('dashboard.timeFilter.last7days', 'Last 7 days')}</option>
+                <option value="last30days">{t('dashboard.timeFilter.last30days', 'Last 30 days')}</option>
+                <option value="thisMonth">{t('dashboard.timeFilter.thisMonth', 'This month')}</option>
+                <option value="lastMonth">{t('dashboard.timeFilter.lastMonth', 'Last month')}</option>
               </select>
             </div>
           )}
@@ -92,17 +92,17 @@ export default function DynamicDashboard({ stats, loading, title }: DynamicDashb
           {!isEditMode ? (
             <Button variant="outline" onClick={() => setIsEditMode(true)} className="flex items-center gap-2 bg-white dark:bg-slate-800 shadow-sm hover:bg-slate-50">
               <Settings size={16} />
-              <span>{t('dashboard.actions.customize', 'Tuỳ chỉnh Dashboard')}</span>
+              <span>{t('dashboard.actions.customize', 'Customize Dashboard')}</span>
             </Button>
           ) : (
             <div className="flex items-center gap-2">
               <Button variant="primary" onClick={handleSave} className="flex items-center gap-2 bg-green-600 hover:bg-green-700 text-white border-transparent">
                 <Save size={16} />
-                <span>{t('dashboard.actions.save', 'Lưu thay đổi')}</span>
+                <span>{t('dashboard.actions.save', 'Save changes')}</span>
               </Button>
               <Button variant="outline" onClick={() => setIsEditMode(false)} className="flex items-center gap-2 bg-white dark:bg-slate-800 shadow-sm hover:bg-slate-50">
                 <X size={16} />
-                <span>{t('dashboard.actions.cancel', 'Huỷ')}</span>
+                <span>{t('dashboard.actions.cancel', 'Cancel')}</span>
               </Button>
             </div>
           )}
@@ -113,7 +113,7 @@ export default function DynamicDashboard({ stats, loading, title }: DynamicDashb
         <div className="bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800 rounded-lg p-4 mb-4 flex flex-col sm:flex-row justify-between gap-4">
           <div>
             <h3 className="text-sm font-semibold mb-3 flex items-center gap-2 text-blue-800 dark:text-blue-300">
-              <Plus size={16} /> {t('dashboard.actions.addWidget', 'Thêm widget')}
+              <Plus size={16} /> {t('dashboard.actions.addWidget', 'Add widget')}
             </h3>
             <div className="flex flex-wrap gap-2">
               {availableWidgets.map(type => {
@@ -139,7 +139,7 @@ export default function DynamicDashboard({ stats, loading, title }: DynamicDashb
                }} 
                className="text-red-600 border-red-200 hover:bg-red-50 dark:hover:bg-red-900/30 whitespace-nowrap text-sm"
              >
-                {t('dashboard.actions.reset', 'Khôi phục bố cục gốc')}
+                {t('dashboard.actions.reset', 'Reset default layout')}
              </Button>
           </div>
         </div>
@@ -160,7 +160,7 @@ export default function DynamicDashboard({ stats, loading, title }: DynamicDashb
                   <button 
                     onClick={() => removeWidget(widget.i)}
                     className="bg-red-500 text-white p-1 rounded-full shadow hover:bg-red-600"
-                    title={t('dashboard.actions.removeWidget', 'Xoá widget')}
+                    title={t('dashboard.actions.removeWidget', 'Remove widget')}
                   >
                     <X size={14} />
                   </button>
@@ -173,7 +173,7 @@ export default function DynamicDashboard({ stats, loading, title }: DynamicDashb
                   <div className="h-full w-full bg-slate-100 dark:bg-slate-800 flex items-center justify-center text-slate-500 rounded-lg border border-dashed border-slate-300 dark:border-slate-700">
                     <span className="text-sm flex flex-col items-center gap-2">
                       <X size={20} className="text-red-400" />
-                      {t('dashboard.errors.noPermission', 'Không có quyền truy cập')}
+                      {t('dashboard.errors.noPermission', 'Access denied')}
                     </span>
                   </div>
                 )}

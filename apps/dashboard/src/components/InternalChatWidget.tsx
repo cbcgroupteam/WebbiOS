@@ -37,7 +37,7 @@ export const InternalChatWidget = () => {
   }
 
   const themeColor = internalBot.themeColor || '#6366f1';
-  const botName = internalBot.name || 'Trợ lý AI';
+  const botName = internalBot.name || 'AI Assistant';
   
   const getPositionClass = () => {
     switch (internalBot.position) {
@@ -93,7 +93,7 @@ export const InternalChatWidget = () => {
               </div>
               <div className="min-w-0">
                 <h4 className="font-semibold text-sm leading-tight truncate">{botName}</h4>
-                <p className="text-[11px] text-white/80 truncate">{internalBot.description || 'Trợ lý nội bộ'}</p>
+                <p className="text-[11px] text-white/80 truncate">{internalBot.description || 'Internal Assistant'}</p>
               </div>
             </div>
             <div className="flex items-center gap-1 shrink-0">
