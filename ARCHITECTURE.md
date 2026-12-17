@@ -1,11 +1,11 @@
 # WebbiOS Architecture Overview
 
-> **Document Status:** `DRAFT — PUBLIC ARCHITECTURE OVERVIEW` *(Aligned with WebbiOS Core public technical specifications under [`architecture/`](architecture/CORE_ARCHITECTURE.md). Clearly separates **As-Built** implemented capabilities from **Target / Planned** architecture. Does not claim production readiness for planned capabilities.)*
+> **Document Status:** `DRAFT — NOT EFFECTIVE (PUBLIC ARCHITECTURE OVERVIEW)` *(Aligned with WebbiOS Core public technical specifications under [`architecture/`](architecture/CORE_ARCHITECTURE.md). Clearly separates **As-Built**, **As-Built Foundation**, and **Target / Planned** capabilities. Does not claim production readiness for planned or unverified capabilities.)*
 
 **WebbiOS** is a **Free-first, Cloudflare-native, Modular Business Growth Platform** with an open-source (**AGPLv3**) standalone Core kernel. It is designed around four foundational engineering principles:
 
 - **Minimal Core & Zero Business Logic:** Core provides platform primitives only (identity, RBAC, local registry, generic API gateway, inter-app broker, file storage, dashboard host, SDK, UI kit). Vertical business domains live in independent Apps.
-- **Standalone & Runtime-Autonomous:** Every WebbiOS instance runs independently on its own Cloudflare resources with full ownership of source code and data. Optional out-of-band release distribution services are never on the live business request path.
+- **Standalone & Runtime-Autonomous:** Every WebbiOS instance runs independently on its own Cloudflare resources with **full ownership and control of instance data** and **AGPLv3 open-source access and self-hosting freedom for WebbiOS Core** (independent Apps and Themes remain governed by their respective licenses). Optional out-of-band release distribution services are never on the live business request path.
 - **Open & Extensible by Design (Target):** Open, versioned contracts for business capabilities, hybrid events, app-owned custom fields, independent AI services, cost transparency, and global regional adaptability — without locking users into proprietary Core forks.
 - **Free-First & Cost-Aware:** Engineered to start lean on Cloudflare Free and scale predictably to Workers Paid only when workload demands justify it.
 
@@ -13,57 +13,65 @@
 
 ## 1. High-Level System Architecture
 
-The diagram below distinguishes implemented **As-Built** runtime components (solid lines) from **Target / Planned** optional extensions and out-of-band services (dashed lines).
-
 ```mermaid
 flowchart TB
+    classDef asbuilt fill:#e8f5e9,stroke:#2e7d32,stroke-width:1.5px,color:#1b5e20
+    classDef foundation fill:#e3f2fd,stroke:#1565c0,stroke-width:1.5px,color:#0d47a1
+    classDef planned fill:#fff8e1,stroke:#ef6c00,stroke-width:1.5px,stroke-dasharray:5 5,color:#e65100
+
     subgraph Clients["Clients & Independent Frontends (API-Only)"]
         direction LR
-        Themes["Independent Themes<br/>(Astro / React / Pages)"]
-        AdminUI["Universal Dashboard<br/>(@webbios/dashboard + MFE Host)"]
-        ExtClients["Mobile / External Clients<br/>& AI / MCP Clients (Planned)"]
+        Themes["Independent Themes<br/>(Astro / React / Pages)<br/>[As-Built]"]:::asbuilt
+        AdminUI["Universal Dashboard<br/>(@webbios/dashboard + MFE Host)<br/>[As-Built Foundation]"]:::foundation
+        ExtClients["Mobile / External Clients<br/>[As-Built]"]:::asbuilt
+        AIClients["AI / MCP Clients<br/>[Target / Planned]"]:::planned
     end
 
     subgraph Core["WebbiOS Core — Standalone Runtime (AGPLv3 · Cloudflare Edge)"]
         direction TB
-        Gateway["Core API Kernel (@webbios/api)<br/>Fail-Closed Auth · RBAC · Local Registry<br/>Single API Entry Point (/v1/apps/:slug/*)<br/>Inter-App Broker (/v1/broker/*)"]
-        CoreD1[("Core D1<br/>(wb_* & Local Registry)")]
-        CoreR2[("Core R2<br/>(Media Storage)")]
+        Gateway["Core API Kernel (@webbios/api)<br/>Fail-Closed Auth · RBAC · Local Registry<br/>Single API Entry Point (/v1/apps/:slug/*)<br/>Inter-App Broker (/v1/broker/*)<br/>[As-Built Foundation]"]:::foundation
+        CoreD1[("Core D1<br/>(wb_* & Local Registry)<br/>[As-Built]")]:::asbuilt
+        CoreR2[("Core R2<br/>(Media Storage)<br/>[As-Built]")]:::asbuilt
         Gateway --- CoreD1
         Gateway --- CoreR2
     end
 
-    subgraph Apps["Independent Business Apps (Zero Core Redeploy)"]
+    subgraph Apps["Independent Business Apps (Zero Core Redeploy Target)"]
         direction LR
-        AppA["Stateful App Worker + MFE<br/>(e.g., CRM)"]
-        AppAD1[("App A D1<br/>(Isolated)")]
-        AppB["Stateful App Worker + MFE<br/>(e.g., Service Ops)"]
-        AppBD1[("App B D1<br/>(Isolated)")]
-        AppExt["Optional Independent Extensions<br/>AI Services · Workflows · Event Delivery · MCP<br/>(Planned)"]
+        AppA["Stateful App Worker + MFE<br/>(e.g., CRM)<br/>[As-Built Foundation]"]:::foundation
+        AppAD1[("App A D1 (Isolated)<br/>[As-Built Foundation]")]:::foundation
+        AppB["Stateful App Worker + MFE<br/>(e.g., Service Ops)<br/>[As-Built Foundation]"]:::foundation
+        AppBD1[("App B D1 (Isolated)<br/>[As-Built Foundation]")]:::foundation
+        AppExt["Optional Independent Extensions<br/>AI Services · Workflows · Event Delivery · MCP<br/>[Target / Planned]"]:::planned
         AppA --- AppAD1
         AppB --- AppBD1
     end
 
     subgraph ControlPlane["Optional Out-of-Band Control Plane"]
-        CP["Release Catalog & Signed Artifact Distribution<br/>(Never on live business request path)"]
+        CP["Release Catalog & Signed Distribution<br/>(Never on live business request path)<br/>[As-Built Foundation]"]:::foundation
     end
 
-    Themes -->|"HTTPS (Single API Entry Point)"| Gateway
-    AdminUI -->|"HTTPS + Module Federation"| Gateway
-    ExtClients -->|"HTTPS / Scoped Tokens"| Gateway
+    Themes -->|"Runtime HTTPS (Single API)"| Gateway
+    AdminUI -->|"Runtime HTTPS + MFE"| Gateway
+    ExtClients -->|"Runtime HTTPS / Scoped Tokens"| Gateway
+    AIClients -.->|"Planned: MCP / Scoped API"| Gateway
 
-    Gateway -->|"Authenticated HTTPS<br/>+ Short-Lived ES256 Delegation JWT"| AppA
-    Gateway -->|"Authenticated HTTPS<br/>+ Short-Lived ES256 Delegation JWT"| AppB
+    Gateway -->|"Runtime: Authenticated HTTPS<br/>+ Short-Lived ES256 Delegation JWT"| AppA
+    Gateway -->|"Runtime: Authenticated HTTPS<br/>+ Short-Lived ES256 Delegation JWT"| AppB
     Gateway -.->|"Planned: Capability Contracts<br/>& CloudEvents"| AppExt
-    AppA <-->|"Brokered Contracts<br/>(core.audit.v1 / Service APIs)"| Gateway
-    AppB <-->|"Brokered Contracts"| Gateway
+    AppA <-->|"Runtime: Brokered Contracts<br/>(core.audit.v1 / Service APIs)"| Gateway
+    AppB <-->|"Runtime: Brokered Contracts"| Gateway
 
-    CP -.->|"Signed Releases (Out-of-Band)<br/>100% Autonomous When Offline"| Core
+    CP -.->|"Out-of-Band Signed Releases<br/>(100% Autonomous When Offline)"| Core
 ```
+
+> **Diagram Legend:**
+> - **Node Status:** `[As-Built]` (green) = implemented in Core/Clients; `[As-Built Foundation]` (blue) = foundation implemented in code, full live multi-app / MFE independence verification pending; `[Target / Planned]` (amber dashed) = planned architecture, not yet implemented.
+> - **Edge Semantics:** Solid arrows (`-->`) = **runtime request path**; Dashed arrows (`-.->`) = **out-of-band distribution** (Control Plane -> Core) OR **planned future paths** (explicitly labeled `Planned:` on each edge).
 
 ---
 
-## 2. Request Flow, Delegation & Inter-App Broker (`As-Built` Foundation)
+## 2. Request Flow, Delegation & Inter-App Broker (`As-Built Foundation`)
 
 Every client communicates through a **Single API Entry Point** (`@webbios/api`). Apps never trust raw client headers, never share signing secrets across trust boundaries, and never read another App's D1 database directly.
 
@@ -91,36 +99,38 @@ sequenceDiagram
 
 ---
 
-## 3. Target Extensibility Layer: AI-Native, Event-Driven, Cost-Aware & Global-Ready (`Planned`)
+## 3. Target Extensibility Layer: AI-Native, Event-Driven, Cost-Aware & Global-Ready (`Target / Planned`)
 
-To keep WebbiOS Core minimal, stable, and Free-first, future AI, workflow, and event-delivery capabilities are architected as **optional independent Apps** integrating through open, versioned Core contracts — never mandatory Core bloat.
+To keep WebbiOS Core minimal, stable, and Free-first, future AI, workflow, and event-delivery capabilities are architected as **optional independent Apps** integrating through open, versioned contracts mediated at runtime by **Core Gateway & Broker** — never mandatory Core bloat and never direct App database access.
 
 ```mermaid
 flowchart LR
-    subgraph Contracts["Open Extension Contracts (Target)"]
-        Cap["Manifest v2.x + OpenAPI / JSON Schema<br/>Commands · Queries · Events · Resource Disclosure"]
-        Events["Hybrid Event Contract<br/>CloudEvents v1.0 · AsyncAPI 3.0<br/>App-Owned Transactional Outbox"]
-        Fields["App-Owned Custom Fields<br/>JSON Schema Validated in App D1<br/>(No Global Core EAV)"]
-        Global["Global-Ready Context<br/>BCP 47 · ISO 3166 · ISO 4217 · IANA TZ<br/>User > Instance > en"]
+    classDef foundation fill:#e3f2fd,stroke:#1565c0,stroke-width:1.5px,color:#0d47a1
+    classDef planned fill:#fff8e1,stroke:#ef6c00,stroke-width:1.5px,stroke-dasharray:5 5,color:#e65100
+
+    subgraph Contracts["Open Extension Contracts (Target / Planned)"]
+        Cap["Manifest v2.x + OpenAPI / JSON Schema<br/>Commands · Queries · Events · Resource Disclosure"]:::planned
+        Events["Hybrid Event Contract<br/>CloudEvents v1.0 · AsyncAPI 3.0<br/>App-Owned Transactional Outbox"]:::planned
+        Fields["App-Owned Custom Fields<br/>JSON Schema Validated in App D1<br/>(No Global Core EAV)"]:::planned
+        Global["Global-Ready Context<br/>BCP 47 · ISO 3166 · ISO 4217 · IANA TZ<br/>User > Instance > en"]:::planned
     end
 
-    subgraph OptionalApps["Optional Independent Services & Apps (Target)"]
-        AI["Independent AI Services<br/>Model Gateway · Agent Runtime · Knowledge/RAG<br/>(Optional; Zero Mandatory Core AI)"]
-        MCP["MCP Adapter / Gateway<br/>Projects Authorized Capabilities as MCP Tools<br/>Mandatory HITL Approval for High-Risk Actions"]
-        WF["Workflow & Delivery Apps<br/>Durable Workflows · Signed Outbound Webhooks"]
-        Cost["Resource & Cost Transparency<br/>Pre-Install Disclosure · Budgets · Alerts"]
+    subgraph Mediator["Core Runtime Mediation & Disclosure"]
+        CoreGW["Core Gateway · Inter-App Broker<br/>Local Registry · RBAC · Audit<br/>Pre-Install Resource/Cost Disclosure<br/>[As-Built Foundation + Planned Extensions]"]:::foundation
     end
 
-    Cap --> AI
-    Cap --> MCP
-    Cap --> WF
-    Cap --> Cost
-    Events --> WF
-    Fields --> Cap
-    Global --> AI
-    Global --> WF
-    AI -->|"Authorized Core Broker Calls Only"| Contracts
-    MCP -->|"Fail-Closed RBAC + Audit"| Contracts
+    subgraph OptionalApps["Optional Independent Services & Apps (Target / Planned)"]
+        AI["Independent AI Services<br/>Model Gateway · Knowledge · Agent Runtime<br/>(Zero Mandatory Core AI)"]:::planned
+        MCP["MCP Adapter / Server<br/>Projects Authorized Capabilities as Tools<br/>Mandatory HITL Approval for High-Risk Actions"]:::planned
+        WF["Workflow & Event Delivery Apps<br/>Durable Workflows · Signed Outbound Webhooks"]:::planned
+        Telemetry["Optional Resource & Cost Telemetry<br/>Monitoring · Forecasts · Alerts · Local Budgets"]:::planned
+    end
+
+    Contracts -.->|"Declared & Validated By"| CoreGW
+    AI -.->|"Authorized Broker Calls Only"| CoreGW
+    MCP -.->|"Fail-Closed RBAC + HITL + Audit"| CoreGW
+    WF -.->|"Authorized Broker & Event Calls"| CoreGW
+    Telemetry -.->|"Out-of-Band & Local Metrics"| CoreGW
 ```
 
 ---
@@ -129,14 +139,14 @@ flowchart LR
 
 | Layer / Capability | Current Status | Notes |
 | :--- | :---: | :--- |
-| **Core API Kernel (`@webbios/api`) & Core D1 (`@webbios/db`)** | `As-Built` | Hono + Drizzle D1, fail-closed auth/RBAC, Local Registry, Key Lifecycle, Generic App Gateway (`/v1/apps/:slug/*`), Inter-App Broker (`/v1/broker/*`). |
+| **Core API Kernel (`@webbios/api`) & Core D1 (`@webbios/db`)** | `As-Built Foundation` | Hono + Drizzle D1, fail-closed auth/RBAC, Local Registry, Key Lifecycle, Generic App Gateway (`/v1/apps/:slug/*`), Inter-App Broker (`/v1/broker/*`). |
 | **Universal Dashboard Host (`@webbios/dashboard`), SDK (`@webbios/sdk`), UI (`@webbios/ui`), CLI (`@webbios/cli`)** | `As-Built` | Vite + React MFE host, shared UI components, TypeScript SDK & server middlewares, CLI packaging tools. Legacy modules (`ThemeBuilderPage`, SDK domain modules, Core `ai`/`chatbot` routes) remain pending scheduled extraction/cleanup. |
-| **3-Layer App Manifest & Isolated Per-App D1** | `As-Built` (Foundation) / `Target` (Full Ecosystem) | Normative specification in [`APP_MANIFEST_AND_CONTRACT_SPEC.md`](architecture/APP_MANIFEST_AND_CONTRACT_SPEC.md); Manifest v2 gateway and broker validation implemented in Core. |
-| **Hybrid Event Architecture (CloudEvents, AsyncAPI, Transactional Outbox, Signed Webhooks)** | `Planned (Target)` | Current Core `webhooks` route is CRUD-only; event envelope, outbox, and signed delivery are planned target extensions. |
-| **Independent AI Services & MCP Integration** | `Planned (Target)` | Current Core still holds legacy `ai` and `chatbot` routes; target direction moves AI services into independent Apps using open, versioned capability contracts with least-privilege RBAC and human-in-the-loop approval for consequential actions. |
-| **App-Owned Custom Fields (JSON Schema)** | `Planned (Target)` | Planned per-App JSON Schema-validated extension pattern preserving strict per-App D1 isolation (no global Core EAV engine). |
-| **Cost-Aware Resource Disclosure & Usage Monitoring** | `Planned (Target)` | Planned Manifest resource/cost disclosure contract, pre-install/pre-update transparency, and honest separation between provider metrics, estimates, and enforceable controls. |
-| **Global-Ready Architecture (Locale, Currency, Time Zone, Units, Regional Compliance)** | `Planned (Target)` | Planned international standards contracts (`BCP 47`, `ISO 3166`, `ISO 4217`, `ISO 8601`, `IANA TZ`, `ECMA-402 Intl`, `SI`/`UCUM`, `E.164`) with `User > Instance > en` precedence and regional rules isolated in Apps. |
+| **3-Layer App Manifest & Isolated Per-App D1** | `As-Built Foundation` / `Target` | Normative specification in [`APP_MANIFEST_AND_CONTRACT_SPEC.md`](architecture/APP_MANIFEST_AND_CONTRACT_SPEC.md); Manifest v2 gateway and broker validation implemented in Core; full live multi-app ecosystem verification pending. |
+| **Hybrid Event Architecture (CloudEvents, AsyncAPI, Transactional Outbox, Signed Webhooks)** | `Target / Planned` | Current Core `webhooks` route is CRUD-only; event envelope, namespace authorization, outbox, and signed delivery are planned target extensions. |
+| **Independent AI Services & MCP Integration** | `Target / Planned` | Current Core still holds legacy `ai` and `chatbot` routes; target direction moves AI services into independent Apps using open, versioned capability contracts with least-privilege RBAC and human-in-the-loop approval for consequential actions. |
+| **App-Owned Custom Fields (JSON Schema)** | `Target / Planned` | Planned per-App JSON Schema-validated extension pattern preserving strict per-App D1 isolation (no global Core EAV engine). |
+| **Cost-Aware Resource Disclosure & Usage Monitoring** | `Target / Planned` | Planned Core/App/Theme Manifest resource/cost disclosure contract, pre-install/pre-update transparency, customer consent, and honest separation between technical limits, included allowances, overages, estimates, and locally enforceable controls. |
+| **Global-Ready Architecture (Locale, Currency, Time Zone, Calendars, Units, Regional Rules)** | `Target / Planned` | Planned international standards contracts (`BCP 47`, `ISO 3166`, `ISO 4217`, `ISO 8601`, `IANA TZ`, `ECMA-402 Intl`, `SI`/`UCUM`, `E.164`) with `User > Instance > en` precedence and regional rules isolated in Apps. |
 
 ---
 
@@ -158,6 +168,6 @@ For developer guides, tutorials, and SDK API reference, see [docs.webbios.dev](h
 
 ## 6. Licensing & Open-Source Boundary
 
-- **WebbiOS Core** (`cbcgroupteam/WebbiOS`) is open-source software licensed under **AGPLv3** ([`LICENSE`](LICENSE)).
+- **WebbiOS Core** (`cbcgroupteam/WebbiOS`) is open-source software licensed under **AGPLv3** ([`LICENSE`](LICENSE)). AGPLv3 grants open-source rights (self-hosting, inspection, modification, and redistribution under AGPLv3 terms) without transferring copyright ownership.
 - Core operates 100% standalone without mandatory proprietary services or private runtime dependencies.
-- Independent Apps, Themes, and optional external services interact through open, documented HTTP/contract boundaries and may carry separate licenses subject to applicable legal terms.
+- Customers retain full ownership and control of their business data. Independent Apps, Themes, and optional external services interact through open, documented HTTP/contract boundaries and are governed by their respective licenses (commercial proprietary licensing eligibility remains subject to applicable legal assessment of AGPLv3 obligations).

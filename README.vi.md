@@ -5,7 +5,7 @@
     <img alt="WebbiOS Logo" src="./.github/assets/logo-light.png" height="80" style="margin-bottom: 20px;">
   </picture>
   <p><strong>WebbiOS | Next-Gen Business Growth Platform</strong></p>
-  <p>Xây dựng website, ứng dụng và hệ thống vận hành doanh nghiệp trên nền tảng mô-đun Cloudflare-native. Lõi mã nguồn mở (Core), làm chủ toàn diện dữ liệu và thiết kế theo định hướng Free-first.</p>
+  <p>Xây dựng website, ứng dụng và hệ thống vận hành doanh nghiệp trên nền tảng mô-đun Cloudflare-native. Lõi Core mã nguồn mở AGPLv3, làm chủ toàn diện dữ liệu và thiết kế theo định hướng Free-first.</p>
 
   *Đọc tài liệu bằng ngôn ngữ khác: [English](README.md).*
 
@@ -20,7 +20,7 @@
 
 ## 🚀 Tổng quan
 
-**WebbiOS** là **Next-Gen Business Growth Platform** do **CBC GROUP** khởi tạo — nền tảng phát triển mô-đun theo định hướng **Free-first** và **Cloudflare-native** phục vụ xây dựng website, ứng dụng, CRM, ERP và hệ thống vận hành nội bộ với quyền sở hữu toàn diện mã nguồn và dữ liệu.
+**WebbiOS** là **Next-Gen Business Growth Platform** do **CBC GROUP** khởi tạo — nền tảng phát triển mô-đun theo định hướng **Free-first** và **Cloudflare-native** phục vụ xây dựng website, ứng dụng, CRM, ERP và hệ thống vận hành nội bộ với toàn quyền kiểm soát dữ liệu và quyền tự lưu trữ mã nguồn mở **AGPLv3** cho WebbiOS Core.
 
 Repository này lưu trữ **WebbiOS Core** (`cbcgroupteam/WebbiOS`) — phần lõi nền tảng mã nguồn mở (**AGPLv3**). Mã nguồn hiện tại (`As-Built`) đang được tiến hóa từng bước theo **Kiến trúc Mục tiêu** được đặc tả công khai tại thư mục [`architecture/`](architecture/CORE_ARCHITECTURE.md).
 
@@ -32,49 +32,57 @@ WebbiOS Core được tổ chức dưới dạng **Monorepo** (`pnpm` + `Turbore
 
 ```mermaid
 flowchart TB
+    classDef asbuilt fill:#e8f5e9,stroke:#2e7d32,stroke-width:1.5px,color:#1b5e20
+    classDef foundation fill:#e3f2fd,stroke:#1565c0,stroke-width:1.5px,color:#0d47a1
+    classDef planned fill:#fff8e1,stroke:#ef6c00,stroke-width:1.5px,stroke-dasharray:5 5,color:#e65100
+
     subgraph Clients["Clients & Frontend Độc lập (API-Only)"]
         direction LR
-        Themes["Independent Themes<br/>(Astro / React / Pages)"]
-        AdminUI["Universal Dashboard<br/>(@webbios/dashboard + MFE Host)"]
-        ExtClients["Mobile / External Clients<br/>& AI / MCP Clients (Planned)"]
+        Themes["Independent Themes<br/>(Astro / React / Pages)<br/>[As-Built]"]:::asbuilt
+        AdminUI["Universal Dashboard<br/>(@webbios/dashboard + MFE Host)<br/>[As-Built Foundation]"]:::foundation
+        ExtClients["Mobile / External Clients<br/>[As-Built]"]:::asbuilt
+        AIClients["AI / MCP Clients<br/>[Target / Planned]"]:::planned
     end
 
     subgraph Core["WebbiOS Core — Runtime Độc lập (AGPLv3 · Cloudflare Edge)"]
         direction TB
-        Gateway["Core API Kernel (@webbios/api)<br/>Fail-Closed Auth · RBAC · Local Registry<br/>Single API Entry Point (/v1/apps/:slug/*)<br/>Inter-App Broker (/v1/broker/*)"]
-        CoreD1[("Core D1<br/>(wb_* & Local Registry)")]
-        CoreR2[("Core R2<br/>(Media Storage)")]
+        Gateway["Core API Kernel (@webbios/api)<br/>Fail-Closed Auth · RBAC · Local Registry<br/>Single API Entry Point (/v1/apps/:slug/*)<br/>Inter-App Broker (/v1/broker/*)<br/>[As-Built Foundation]"]:::foundation
+        CoreD1[("Core D1<br/>(wb_* & Local Registry)<br/>[As-Built]")]:::asbuilt
+        CoreR2[("Core R2<br/>(Media Storage)<br/>[As-Built]")]:::asbuilt
         Gateway --- CoreD1
         Gateway --- CoreR2
     end
 
-    subgraph Apps["Independent Business Apps (Zero Core Redeploy)"]
+    subgraph Apps["Independent Business Apps (Mục tiêu Zero Core Redeploy)"]
         direction LR
-        AppA["Stateful App Worker + MFE<br/>(ví dụ: CRM)"]
-        AppAD1[("App A D1<br/>(Cô lập)")]
-        AppB["Stateful App Worker + MFE<br/>(ví dụ: Service Ops)"]
-        AppBD1[("App B D1<br/>(Cô lập)")]
-        AppExt["Tiện ích Mở rộng Tùy chọn<br/>AI Services · Workflows ·<br/>Event Delivery · MCP (Planned)"]
+        AppA["Stateful App Worker + MFE<br/>(ví dụ: CRM)<br/>[As-Built Foundation]"]:::foundation
+        AppAD1[("App A D1 (Cô lập)<br/>[As-Built Foundation]")]:::foundation
+        AppB["Stateful App Worker + MFE<br/>(ví dụ: Service Ops)<br/>[As-Built Foundation]"]:::foundation
+        AppBD1[("App B D1 (Cô lập)<br/>[As-Built Foundation]")]:::foundation
+        AppExt["Tiện ích Mở rộng Tùy chọn<br/>AI Services · Workflows ·<br/>Event Delivery · MCP<br/>[Target / Planned]"]:::planned
         AppA --- AppAD1
         AppB --- AppBD1
     end
 
     subgraph ControlPlane["Control Plane Tùy chọn (Ngoài luồng Runtime)"]
-        CP["Release Registry & Signed Distribution<br/>(Không nằm trên đường request nghiệp vụ)"]
+        CP["Release Registry & Signed Distribution<br/>(Không nằm trên đường request nghiệp vụ)<br/>[As-Built Foundation]"]:::foundation
     end
 
-    Themes -->|"HTTPS (Single API)"| Gateway
-    AdminUI -->|"HTTPS + MFE"| Gateway
-    ExtClients -->|"HTTPS / Scoped Tokens"| Gateway
+    Themes -->|"Runtime HTTPS (Single API)"| Gateway
+    AdminUI -->|"Runtime HTTPS + MFE"| Gateway
+    ExtClients -->|"Runtime HTTPS / Scoped Tokens"| Gateway
+    AIClients -.->|"Planned: MCP / Scoped API"| Gateway
 
-    Gateway -->|"Authenticated HTTPS +<br/>ES256 JWT ngắn hạn"| AppA
-    Gateway -->|"Authenticated HTTPS +<br/>ES256 JWT ngắn hạn"| AppB
+    Gateway -->|"Runtime: Authenticated HTTPS +<br/>ES256 JWT ngắn hạn"| AppA
+    Gateway -->|"Runtime: Authenticated HTTPS +<br/>ES256 JWT ngắn hạn"| AppB
     Gateway -.->|"Planned: Capability Contracts<br/>& CloudEvents"| AppExt
-    AppA <-->|"Brokered Contracts"| Gateway
-    AppB <-->|"Brokered Contracts"| Gateway
+    AppA <-->|"Runtime: Brokered Contracts"| Gateway
+    AppB <-->|"Runtime: Brokered Contracts"| Gateway
 
-    CP -.->|"Signed Releases (Out-of-Band)<br/>Vận hành 100% độc lập khi Offline"| Core
+    CP -.->|"Phân phối Bản phát hành (Out-of-Band)<br/>Vận hành 100% độc lập khi Offline"| Core
 ```
+
+> **Chú giải sơ đồ:** Xanh lá `[As-Built]` = đã triển khai; Xanh dương `[As-Built Foundation]` = nền tảng đã xây dựng trong mã nguồn (chờ kiểm chứng thực tế đa-App/MFE); Vàng nét đứt `[Target / Planned]` = kiến trúc mục tiêu, chưa triển khai. Mũi tên nét liền (`-->`) = luồng request runtime; mũi tên nét đứt (`-.->`) = phân phối ngoài luồng (`Out-of-Band`) hoặc luồng dự kiến có gắn nhãn `Planned:`.
 
 > **Kiến trúc Công khai & Bộ Đặc tả Kỹ thuật:**
 > Bắt đầu từ **[`ARCHITECTURE.md`](ARCHITECTURE.md)** để xem tổng quan (`As-Built` vs `Target / Planned`). Các đặc tả kỹ thuật chuẩn nằm tại [`architecture/`](architecture/CORE_ARCHITECTURE.md) và [`AGENTS.md`](AGENTS.md):
@@ -113,11 +121,11 @@ WebbiOS được tổ chức quanh bốn trụ cột độc lập:
 
 ## ✨ Nguyên tắc Kiến trúc & Năng lực
 
-- **Open Source (Core)** — *Own your platform. Own your data.* WebbiOS Core là mã nguồn mở theo giấy phép AGPLv3.
-- **Edge Native** — *Built for the Cloudflare Edge.* Thiết kế chuyên biệt cho Cloudflare Workers, D1, R2, KV và Pages.
-- **Free-first** — *Start lean. Scale as you grow.* Tối ưu để khởi chạy tinh gọn trên Cloudflare Free và mở rộng có dự báo sang Workers Paid theo hạn mức và biểu phí công khai của Cloudflare.
-- **Extend Everything** — *Build beyond the Core.* Tách nghiệp vụ chuyên ngành sang các Apps độc lập mà không cần sửa Core.
-- **Bảo mật & Cô lập Dữ liệu (Target)** — Xác thực fail-closed, phân quyền deny-by-default và quyền sở hữu D1 tách biệt theo từng App ([`architecture/AUTH_RBAC_AND_DATA_ISOLATION.md`](architecture/AUTH_RBAC_AND_DATA_ISOLATION.md)).
+- **Open Source (Core)** — *Làm chủ dữ liệu. Tự do tự lưu trữ Core.* WebbiOS Core là mã nguồn mở theo giấy phép AGPLv3 và vận hành độc lập 100%; các Apps và Themes độc lập tuân theo giấy phép riêng tương ứng.
+- **Edge Native & Cost-Aware** — *Thiết kế cho Cloudflare Edge.* Tối ưu để khởi chạy tinh gọn trên Cloudflare Free, mở rộng có dự báo sang Workers Paid và minh bạch yêu cầu tài nguyên mà không gây sốc chi phí *(công bố tài nguyên & giám sát chi phí: Target)*.
+- **Extend Everything** — *Mở rộng vượt ra ngoài Core.* Tách nghiệp vụ chuyên ngành, trường tùy chỉnh (`Custom Fields`), quy trình tự động hóa và dịch vụ AI độc lập sang các Apps tách biệt qua hợp đồng năng lực và sự kiện mở có phiên bản *(Target)*.
+- **Global-Ready by Design (Target)** — Chuẩn quốc tế (`BCP 47`, `ISO 3166`, `ISO 4217`, `ISO 8601`, `IANA TZ`) với thứ tự ưu tiên ngôn ngữ `User > Instance > en` và tách quy tắc thuế/kế toán địa phương sang Apps thay vì tách nhánh Core theo quốc gia.
+- **Bảo mật & Cô lập Dữ liệu (As-Built Foundation / Target)** — Xác thực fail-closed, phân quyền deny-by-default, token ủy quyền ES256 ngắn hạn và quyền sở hữu D1 tách biệt theo từng App ([`architecture/AUTH_RBAC_AND_DATA_ISOLATION.md`](architecture/AUTH_RBAC_AND_DATA_ISOLATION.md)).
 - **Toàn vẹn Phiên bản (Target)** — Tuân thủ SemVer 2.0.0 với release descriptor bất biến và vòng đời cập nhật có kiểm soát ([`architecture/CORE_UPDATE_AND_LIFECYCLE_SPEC.md`](architecture/CORE_UPDATE_AND_LIFECYCLE_SPEC.md)).
 
 ## 📦 Bắt đầu (Phát triển Cục bộ)

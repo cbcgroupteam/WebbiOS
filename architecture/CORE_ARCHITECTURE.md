@@ -1,7 +1,7 @@
 # WebbiOS Core Architecture Specification
 
-> **STATUS: `v1.1.0 — OFFICIAL — EFFECTIVE` (Effective `06/12/2026`)**
-> Core Technical Architecture **`v1.1.0`** — officially effective across the ecosystem as the **Target Architecture** specification (superseding `v1.0.0` preserved at `main` commit `f6e87a5ff318e98adc673ee534510a2f3bb41325`, `05/12/2026`).
+> **STATUS: `v1.1.0 — OFFICIAL — EFFECTIVE` (Effective `06/12/2026`) | Candidate Reconciliation Revision: `v1.1.1-draft` (`DRAFT — NOT EFFECTIVE` until maintainer adoption)**
+> Core Technical Architecture **`v1.1.0`** remains the active effective baseline (superseding `v1.0.0` preserved at `main` commit `f6e87a5ff318e98adc673ee534510a2f3bb41325`, `05/12/2026`). This candidate updates `As-Built` vs `Target` status reconciliation without altering normative Core kernel contracts.
 > Does not claim target capabilities are already implemented in the current codebase, and does not authorize automatic deployments, releases, migrations, or breaking changes. Always distinguish **As-Built (Current Codebase)** from **Target Architecture** sections below.
 
 ---
@@ -48,7 +48,7 @@
                                 • Fail-Closed Auth & Core Identity
                                 • Local Installation & Resource Registry (Core D1)
                                 • Generic App Gateway (/v1/apps/:slug/*)
-                                • AppTransport (Target PoC: Authenticated HTTPS)
+                                • AppTransport (Authenticated HTTPS Custom Domains)
                                       │                      │
                          ┌────────────┘                      └────────────┐
                          ▼                                                ▼
@@ -62,7 +62,7 @@
 
 ## 3. Core Architecture Document Map (Overall Baseline `v1.1.0 — OFFICIAL — EFFECTIVE`)
 
-All public technical specifications for WebbiOS Core live under `architecture/` (individual document revisions reflect unchanged `v1.0.0` vs updated `v1.1.0` specifications):
+All public technical specifications for WebbiOS Core live under `architecture/` (individual documents carry their own effective revisions):
 
 | Document | Scope | Status |
 | :--- | :--- | :---: |
@@ -90,4 +90,4 @@ All public technical specifications for WebbiOS Core live under `architecture/` 
 ## 5. Non-Goals & Constraints
 
 - **No Automatic Production Deployment:** Merging documentation or source code does not authorize automatic production deployment, database migration, or service provisioning.
-- **No Unverified Claims:** Transport performance under Free-tier CPU limits, runtime bindings, and full regression behavior remain **unverified** until dedicated PoC and foundation implementation phases are executed and validated.
+- **No Unverified Claims:** Live multi-App runtime performance under Free-tier CPU limits, production SLA behavior, and full end-to-end MFE independence remain **unverified** until dedicated readiness and verification gates are completed.
