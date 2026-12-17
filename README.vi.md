@@ -88,7 +88,8 @@ flowchart TB
 > Bắt đầu từ **[`ARCHITECTURE.md`](ARCHITECTURE.md)** để xem tổng quan (`As-Built` vs `Target / Planned`). Các đặc tả kỹ thuật chuẩn nằm tại [`architecture/`](architecture/CORE_ARCHITECTURE.md) và [`AGENTS.md`](AGENTS.md):
 > - **`v2.0.0`:** [`APP_MANIFEST_AND_CONTRACT_SPEC.md`](architecture/APP_MANIFEST_AND_CONTRACT_SPEC.md)
 > - **`v1.2.0`:** [`CORE_UPDATE_AND_LIFECYCLE_SPEC.md`](architecture/CORE_UPDATE_AND_LIFECYCLE_SPEC.md)
-> - **`v1.1.0`:** [`CORE_ARCHITECTURE.md`](architecture/CORE_ARCHITECTURE.md), [`APP_RUNTIME_GATEWAY_AND_TRANSPORT.md`](architecture/APP_RUNTIME_GATEWAY_AND_TRANSPORT.md), [`AUTH_RBAC_AND_DATA_ISOLATION.md`](architecture/AUTH_RBAC_AND_DATA_ISOLATION.md), [`AGENTS.md`](AGENTS.md)
+> - **`v1.1.1`:** [`CORE_ARCHITECTURE.md`](architecture/CORE_ARCHITECTURE.md) *(có hiệu lực sau khi hoàn tất hợp nhất)*
+> - **`v1.1.0`:** [`APP_RUNTIME_GATEWAY_AND_TRANSPORT.md`](architecture/APP_RUNTIME_GATEWAY_AND_TRANSPORT.md), [`AUTH_RBAC_AND_DATA_ISOLATION.md`](architecture/AUTH_RBAC_AND_DATA_ISOLATION.md), [`AGENTS.md`](AGENTS.md)
 >
 > Các đặc tả trong `architecture/` là **Kiến trúc Mục tiêu**, **không** khẳng định mã nguồn hiện tại đã triển khai đầy đủ hay sẵn sàng production cho các năng lực dự kiến.
 

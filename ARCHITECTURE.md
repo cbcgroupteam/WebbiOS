@@ -1,6 +1,6 @@
 # WebbiOS Architecture Overview
 
-> **Document Status:** `DRAFT — NOT EFFECTIVE (PUBLIC ARCHITECTURE OVERVIEW)` *(Aligned with WebbiOS Core public technical specifications under [`architecture/`](architecture/CORE_ARCHITECTURE.md). Clearly separates **As-Built**, **As-Built Foundation**, and **Target / Planned** capabilities. Does not claim production readiness for planned or unverified capabilities.)*
+> **Document Status:** `v1.0.0 — OFFICIAL — EFFECTIVE UPON COMPLETED MAINTAINER INTEGRATION & VERIFICATION` *(Public Architecture Overview aligned with WebbiOS Core public technical specifications under [`architecture/`](architecture/CORE_ARCHITECTURE.md). Clearly separates **As-Built**, **As-Built Foundation**, and **Target / Planned** capabilities. Does not claim production readiness for planned or unverified capabilities; prior baseline remains authoritative until integration and verification complete.)*
 
 **WebbiOS** is a **Free-first, Cloudflare-native, Modular Business Growth Platform** with an open-source (**AGPLv3**) standalone Core kernel. It is designed around four foundational engineering principles:
 

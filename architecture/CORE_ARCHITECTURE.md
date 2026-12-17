@@ -1,7 +1,7 @@
 # WebbiOS Core Architecture Specification
 
-> **STATUS: `v1.1.0 — OFFICIAL — EFFECTIVE` (Effective `06/12/2026`) | Candidate Reconciliation Revision: `v1.1.1-draft` (`DRAFT — NOT EFFECTIVE` until maintainer adoption)**
-> Core Technical Architecture **`v1.1.0`** remains the active effective baseline (superseding `v1.0.0` preserved at `main` commit `f6e87a5ff318e98adc673ee534510a2f3bb41325`, `05/12/2026`). This candidate updates `As-Built` vs `Target` status reconciliation without altering normative Core kernel contracts.
+> **STATUS: `v1.1.1 — OFFICIAL — EFFECTIVE UPON COMPLETED MAINTAINER INTEGRATION & VERIFICATION`** *(Supersedes pinned `v1.1.0`, `06/12/2026`, commit `76d511a7b721fa1094ff13b14f6078f0ab69eb20` / blob `806da347...` upon completed integration & verification; historical `v1.0.0` preserved at `f6e87a5ff318e98adc673ee534510a2f3bb41325`, `05/12/2026`.)*
+> Core Technical Architecture **`v1.1.0`** remains the active effective baseline until integration and verification complete. Revision **`v1.1.1`** reconciles `As-Built` vs `Target` status without altering normative Core kernel contracts.
 > Does not claim target capabilities are already implemented in the current codebase, and does not authorize automatic deployments, releases, migrations, or breaking changes. Always distinguish **As-Built (Current Codebase)** from **Target Architecture** sections below.
 
 ---
