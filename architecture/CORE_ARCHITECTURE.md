@@ -1,7 +1,7 @@
 # WebbiOS Core Architecture Specification
 
-> **STATUS: `v1.1.0 — OFFICIAL — EFFECTIVE` (Effective `06/12/2026`)**
-> Core Technical Architecture **`v1.1.0`** — officially effective across the ecosystem as the **Target Architecture** specification (superseding `v1.0.0` preserved at `main` commit `f6e87a5ff318e98adc673ee534510a2f3bb41325`, `05/12/2026`).
+> **STATUS: `v1.1.1 — OFFICIAL — EFFECTIVE UPON COMPLETED MAINTAINER INTEGRATION & VERIFICATION`** *(Supersedes pinned `v1.1.0`, `06/12/2026`, commit `76d511a7b721fa1094ff13b14f6078f0ab69eb20` / blob `806da347...` upon completed integration & verification; historical `v1.0.0` preserved at `f6e87a5ff318e98adc673ee534510a2f3bb41325`, `05/12/2026`.)*
+> Core Technical Architecture **`v1.1.0`** remains the active effective baseline until integration and verification complete. Revision **`v1.1.1`** reconciles `As-Built` vs `Target` status without altering normative Core kernel contracts.
 > Does not claim target capabilities are already implemented in the current codebase, and does not authorize automatic deployments, releases, migrations, or breaking changes. Always distinguish **As-Built (Current Codebase)** from **Target Architecture** sections below.
 
 ---
@@ -48,7 +48,7 @@
                                 • Fail-Closed Auth & Core Identity
                                 • Local Installation & Resource Registry (Core D1)
                                 • Generic App Gateway (/v1/apps/:slug/*)
-                                • AppTransport (Target PoC: Authenticated HTTPS)
+                                • AppTransport (Authenticated HTTPS Custom Domains)
                                       │                      │
                          ┌────────────┘                      └────────────┐
                          ▼                                                ▼
@@ -62,7 +62,7 @@
 
 ## 3. Core Architecture Document Map (Overall Baseline `v1.1.0 — OFFICIAL — EFFECTIVE`)
 
-All public technical specifications for WebbiOS Core live under `architecture/` (individual document revisions reflect unchanged `v1.0.0` vs updated `v1.1.0` specifications):
+All public technical specifications for WebbiOS Core live under `architecture/` (individual documents carry their own effective revisions):
 
 | Document | Scope | Status |
 | :--- | :--- | :---: |
@@ -74,17 +74,20 @@ All public technical specifications for WebbiOS Core live under `architecture/` 
 
 ---
 
-## 4. Key Gaps Between As-Built and Target
+## 4. Key Gaps Between As-Built and Target *(Reconciled against `main`)*
 
-1. **Routing & Transport:** As-Built Core API registers app-specific proxy routes and static Service Bindings in `wrangler.toml`. Target architecture replaces these with a generic registry-driven gateway and an `AppTransport` interface prioritizing Free-first Authenticated HTTPS Custom Domains (pending isolated PoC validation).
-2. **Manifest & Integrity:** As-Built packaging emits minimal metadata without dependency locks or artifact digests. Target architecture enforces a 3-layer manifest with `SHA-256` digests and signatures.
-3. **Database & Authorization Isolation:** As-Built schemas and SDK authorization helpers assume a shared D1 database. Target architecture enforces per-stateful-App D1 isolation and DB-independent scoped authorization tokens.
-4. **Legacy Storefront & Theme Builder:** As-Built Core includes `storefront-engine`, `storefront-ui`, and dashboard Theme Builder scaffolding. Target architecture retains only a minimal Theme Manager (inventory, domain mapping, version, deployment reference, status) and conditionally retires legacy storefront components only after dependent websites are migrated and verified.
-5. **Release & Update Coupling:** As-Built update endpoints couple Core schema maintenance with App-specific SQL and implicit resource provisioning. Target architecture separates Core, App, and Theme release lifecycles strictly.
+> For a high-level visual overview of the current system and planned open extension directions (independent AI services, hybrid events, app-owned custom fields, cost-aware resource disclosure, and global-ready contracts), see [`../ARCHITECTURE.md`](../ARCHITECTURE.md).
+
+1. **Routing & Transport (`As-Built` Foundation Implemented; Full Live Ecosystem `Target`):** As-Built Core API (`apps/api`) now implements the registry-driven Generic App Gateway (`/v1/apps/:slug/*`, `/v1/public/apps/:slug/*`, `/v1/public/jwks`), Core Inter-App Broker (`/v1/broker/*`), and `HttpsCustomDomainTransport` (`AppTransport`), with zero static Service Bindings in `apps/api/wrangler.toml`. Full live multi-App runtime verification and production SLA validation remain pending dedicated readiness gates.
+2. **Manifest & Integrity (`As-Built` v2 Validation Implemented; Full Ecosystem Adoption `Target`):** Core validates Source Manifest `v2.0.0` routes, scopes, and broker grants; legacy prototype Apps still require migration from v1/shared-D1 patterns to signed Layer 2A/2B immutable releases.
+3. **Database & Authorization Isolation (`As-Built` Foundation Implemented; Legacy Extraction Pending):** Core implements ES256 delegation tokens (`<= 60s`) and Local Registry tables (`foundation-schema.ts`) supporting isolated per-App D1 databases. Legacy SDK domain modules (`crm`, `products`) and legacy Core `ai` / `chatbot` / `rag` tables and routes still reside inside Core pending scheduled extraction into independent Apps.
+4. **Legacy Storefront & Theme Builder:** Legacy `apps/storefront-engine`, `packages/storefront-ui`, and empty `packages/config` have already been removed from Core. `apps/dashboard/src/pages/themes/ThemeBuilderPage.tsx` still remains in the Dashboard codebase and is scheduled for cleanup in favor of the minimal Theme Manager.
+5. **Events, Webhooks & Open Extensions (`Target / Planned`):** As-Built `apps/api/src/routes/admin/webhooks.ts` is CRUD-only (`wb_webhooks`) with zero event bus or signed delivery worker. Planned open extension contracts cover Hybrid Events (`CloudEvents`, `AsyncAPI`, App-owned transactional outbox), App-owned JSON Schema-validated Custom Fields, Independent AI Services & MCP adapters, Cost-Aware resource disclosure, and Global-Ready locale/regional contracts — all keeping Core minimal and standalone under AGPLv3.
+6. **Release & Update Coupling:** Core, App, and Theme release lifecycles are architecturally separated via signed descriptors and operator-controlled Admin UI updates; remaining legacy update/migration paths continue to be hardened incrementally.
 
 ---
 
 ## 5. Non-Goals & Constraints
 
 - **No Automatic Production Deployment:** Merging documentation or source code does not authorize automatic production deployment, database migration, or service provisioning.
-- **No Unverified Claims:** Transport performance under Free-tier CPU limits, runtime bindings, and full regression behavior remain **unverified** until dedicated PoC and foundation implementation phases are executed and validated.
+- **No Unverified Claims:** Live multi-App runtime performance under Free-tier CPU limits, production SLA behavior, and full end-to-end MFE independence remain **unverified** until dedicated readiness and verification gates are completed.
