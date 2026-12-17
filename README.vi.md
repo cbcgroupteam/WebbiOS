@@ -28,14 +28,61 @@ Repository này lưu trữ **WebbiOS Core** (`cbcgroupteam/WebbiOS`) — phần 
 
 ## 🏗️ Kiến trúc (`As-Built` vs `Target`)
 
-WebbiOS Core được tổ chức dưới dạng **Monorepo** (`pnpm` + `Turborepo`), tách biệt hạ tầng nền tảng lõi khỏi các Apps độc lập và các Theme frontend không phụ thuộc framework.
+WebbiOS Core được tổ chức dưới dạng **Monorepo** (`pnpm` + `Turborepo`), tách biệt hạ tầng nền tảng lõi khỏi các Apps độc lập và các Theme frontend không phụ thuộc framework. Xem tổng quan kiến trúc chi tiết, sơ đồ luồng xử lý và các hợp đồng mở rộng mục tiêu tại **[`ARCHITECTURE.md`](ARCHITECTURE.md)**.
 
-> **Bộ Đặc tả Kiến trúc Mục tiêu (Baseline `v1.1.0`):**
-> Tài liệu kỹ thuật công khai nằm tại [`architecture/`](architecture/CORE_ARCHITECTURE.md) và [`AGENTS.md`](AGENTS.md). Mỗi tệp giữ phiên bản hiệu lực riêng:
-> - **`v1.1.0`:** [`CORE_ARCHITECTURE.md`](architecture/CORE_ARCHITECTURE.md), [`APP_RUNTIME_GATEWAY_AND_TRANSPORT.md`](architecture/APP_RUNTIME_GATEWAY_AND_TRANSPORT.md), [`CORE_UPDATE_AND_LIFECYCLE_SPEC.md`](architecture/CORE_UPDATE_AND_LIFECYCLE_SPEC.md)
-> - **`v1.0.0`:** [`APP_MANIFEST_AND_CONTRACT_SPEC.md`](architecture/APP_MANIFEST_AND_CONTRACT_SPEC.md), [`AUTH_RBAC_AND_DATA_ISOLATION.md`](architecture/AUTH_RBAC_AND_DATA_ISOLATION.md), [`AGENTS.md`](AGENTS.md)
+```mermaid
+flowchart TB
+    subgraph Clients["Clients & Frontend Độc lập (API-Only)"]
+        direction LR
+        Themes["Independent Themes<br/>(Astro / React / Pages)"]
+        AdminUI["Universal Dashboard<br/>(@webbios/dashboard + MFE Host)"]
+        ExtClients["Mobile / External Clients<br/>& AI / MCP Clients (Planned)"]
+    end
+
+    subgraph Core["WebbiOS Core — Runtime Độc lập (AGPLv3 · Cloudflare Edge)"]
+        direction TB
+        Gateway["Core API Kernel (@webbios/api)<br/>Fail-Closed Auth · RBAC · Local Registry<br/>Single API Entry Point (/v1/apps/:slug/*)<br/>Inter-App Broker (/v1/broker/*)"]
+        CoreD1[("Core D1<br/>(wb_* & Local Registry)")]
+        CoreR2[("Core R2<br/>(Media Storage)")]
+        Gateway --- CoreD1
+        Gateway --- CoreR2
+    end
+
+    subgraph Apps["Independent Business Apps (Zero Core Redeploy)"]
+        direction LR
+        AppA["Stateful App Worker + MFE<br/>(ví dụ: CRM)"]
+        AppAD1[("App A D1<br/>(Cô lập)")]
+        AppB["Stateful App Worker + MFE<br/>(ví dụ: Service Ops)"]
+        AppBD1[("App B D1<br/>(Cô lập)")]
+        AppExt["Tiện ích Mở rộng Tùy chọn<br/>AI Services · Workflows ·<br/>Event Delivery · MCP (Planned)"]
+        AppA --- AppAD1
+        AppB --- AppBD1
+    end
+
+    subgraph ControlPlane["Control Plane Tùy chọn (Ngoài luồng Runtime)"]
+        CP["Release Registry & Signed Distribution<br/>(Không nằm trên đường request nghiệp vụ)"]
+    end
+
+    Themes -->|"HTTPS (Single API)"| Gateway
+    AdminUI -->|"HTTPS + MFE"| Gateway
+    ExtClients -->|"HTTPS / Scoped Tokens"| Gateway
+
+    Gateway -->|"Authenticated HTTPS +<br/>ES256 JWT ngắn hạn"| AppA
+    Gateway -->|"Authenticated HTTPS +<br/>ES256 JWT ngắn hạn"| AppB
+    Gateway -.->|"Planned: Capability Contracts<br/>& CloudEvents"| AppExt
+    AppA <-->|"Brokered Contracts"| Gateway
+    AppB <-->|"Brokered Contracts"| Gateway
+
+    CP -.->|"Signed Releases (Out-of-Band)<br/>Vận hành 100% độc lập khi Offline"| Core
+```
+
+> **Kiến trúc Công khai & Bộ Đặc tả Kỹ thuật:**
+> Bắt đầu từ **[`ARCHITECTURE.md`](ARCHITECTURE.md)** để xem tổng quan (`As-Built` vs `Target / Planned`). Các đặc tả kỹ thuật chuẩn nằm tại [`architecture/`](architecture/CORE_ARCHITECTURE.md) và [`AGENTS.md`](AGENTS.md):
+> - **`v2.0.0`:** [`APP_MANIFEST_AND_CONTRACT_SPEC.md`](architecture/APP_MANIFEST_AND_CONTRACT_SPEC.md)
+> - **`v1.2.0`:** [`CORE_UPDATE_AND_LIFECYCLE_SPEC.md`](architecture/CORE_UPDATE_AND_LIFECYCLE_SPEC.md)
+> - **`v1.1.0`:** [`CORE_ARCHITECTURE.md`](architecture/CORE_ARCHITECTURE.md), [`APP_RUNTIME_GATEWAY_AND_TRANSPORT.md`](architecture/APP_RUNTIME_GATEWAY_AND_TRANSPORT.md), [`AUTH_RBAC_AND_DATA_ISOLATION.md`](architecture/AUTH_RBAC_AND_DATA_ISOLATION.md), [`AGENTS.md`](AGENTS.md)
 >
-> Các đặc tả trong `architecture/` là **Kiến trúc Mục tiêu**, **không** khẳng định mã nguồn hiện tại đã triển khai đầy đủ hay sẵn sàng production.
+> Các đặc tả trong `architecture/` là **Kiến trúc Mục tiêu**, **không** khẳng định mã nguồn hiện tại đã triển khai đầy đủ hay sẵn sàng production cho các năng lực dự kiến.
 
 ### Các Gói Hiện hữu (`As-Built`)
 1. **Core Kernel**:

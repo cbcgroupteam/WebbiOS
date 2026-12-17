@@ -28,14 +28,61 @@ This repository hosts **WebbiOS Core** (`cbcgroupteam/WebbiOS`), the open-source
 
 ## 🏗️ Architecture (`As-Built` vs `Target`)
 
-WebbiOS Core is organized as a **Monorepo** (`pnpm` + `Turborepo`) separating Core platform primitives from independent Apps and framework-agnostic Themes.
+WebbiOS Core is organized as a **Monorepo** (`pnpm` + `Turborepo`) separating Core platform primitives from independent Apps and framework-agnostic Themes. For a full architectural walkthrough, sequence diagrams, and planned extensibility contracts, see **[`ARCHITECTURE.md`](ARCHITECTURE.md)**.
 
-> **Target Architecture Specifications (`v1.1.0` Baseline):**
-> Public technical specifications live in [`architecture/`](architecture/CORE_ARCHITECTURE.md) and [`AGENTS.md`](AGENTS.md). Individual documents carry their own effective revisions:
-> - **`v1.1.0`:** [`CORE_ARCHITECTURE.md`](architecture/CORE_ARCHITECTURE.md), [`APP_RUNTIME_GATEWAY_AND_TRANSPORT.md`](architecture/APP_RUNTIME_GATEWAY_AND_TRANSPORT.md), [`CORE_UPDATE_AND_LIFECYCLE_SPEC.md`](architecture/CORE_UPDATE_AND_LIFECYCLE_SPEC.md)
-> - **`v1.0.0`:** [`APP_MANIFEST_AND_CONTRACT_SPEC.md`](architecture/APP_MANIFEST_AND_CONTRACT_SPEC.md), [`AUTH_RBAC_AND_DATA_ISOLATION.md`](architecture/AUTH_RBAC_AND_DATA_ISOLATION.md), [`AGENTS.md`](AGENTS.md)
+```mermaid
+flowchart TB
+    subgraph Clients["Clients & Independent Frontends (API-Only)"]
+        direction LR
+        Themes["Independent Themes<br/>(Astro / React / Pages)"]
+        AdminUI["Universal Dashboard<br/>(@webbios/dashboard + MFE Host)"]
+        ExtClients["Mobile / External Clients<br/>& AI / MCP Clients (Planned)"]
+    end
+
+    subgraph Core["WebbiOS Core — Standalone Runtime (AGPLv3 · Cloudflare Edge)"]
+        direction TB
+        Gateway["Core API Kernel (@webbios/api)<br/>Fail-Closed Auth · RBAC · Local Registry<br/>Single API Entry Point (/v1/apps/:slug/*)<br/>Inter-App Broker (/v1/broker/*)"]
+        CoreD1[("Core D1<br/>(wb_* & Local Registry)")]
+        CoreR2[("Core R2<br/>(Media Storage)")]
+        Gateway --- CoreD1
+        Gateway --- CoreR2
+    end
+
+    subgraph Apps["Independent Business Apps (Zero Core Redeploy)"]
+        direction LR
+        AppA["Stateful App Worker + MFE<br/>(e.g., CRM)"]
+        AppAD1[("App A D1<br/>(Isolated)")]
+        AppB["Stateful App Worker + MFE<br/>(e.g., Service Ops)"]
+        AppBD1[("App B D1<br/>(Isolated)")]
+        AppExt["Optional Extensions<br/>AI Services · Workflows ·<br/>Event Delivery · MCP (Planned)"]
+        AppA --- AppAD1
+        AppB --- AppBD1
+    end
+
+    subgraph ControlPlane["Optional Out-of-Band Control Plane"]
+        CP["Release Registry & Signed Distribution<br/>(Never on live business request path)"]
+    end
+
+    Themes -->|"HTTPS (Single API)"| Gateway
+    AdminUI -->|"HTTPS + MFE"| Gateway
+    ExtClients -->|"HTTPS / Scoped Tokens"| Gateway
+
+    Gateway -->|"Authenticated HTTPS +<br/>Short-Lived ES256 JWT"| AppA
+    Gateway -->|"Authenticated HTTPS +<br/>Short-Lived ES256 JWT"| AppB
+    Gateway -.->|"Planned: Capability Contracts<br/>& CloudEvents"| AppExt
+    AppA <-->|"Brokered Contracts"| Gateway
+    AppB <-->|"Brokered Contracts"| Gateway
+
+    CP -.->|"Signed Releases (Out-of-Band)<br/>100% Autonomous When Offline"| Core
+```
+
+> **Public Architecture & Specifications:**
+> Start with **[`ARCHITECTURE.md`](ARCHITECTURE.md)** for the high-level overview (`As-Built` vs `Target / Planned`). Normative public technical specifications live in [`architecture/`](architecture/CORE_ARCHITECTURE.md) and [`AGENTS.md`](AGENTS.md):
+> - **`v2.0.0`:** [`APP_MANIFEST_AND_CONTRACT_SPEC.md`](architecture/APP_MANIFEST_AND_CONTRACT_SPEC.md)
+> - **`v1.2.0`:** [`CORE_UPDATE_AND_LIFECYCLE_SPEC.md`](architecture/CORE_UPDATE_AND_LIFECYCLE_SPEC.md)
+> - **`v1.1.0`:** [`CORE_ARCHITECTURE.md`](architecture/CORE_ARCHITECTURE.md), [`APP_RUNTIME_GATEWAY_AND_TRANSPORT.md`](architecture/APP_RUNTIME_GATEWAY_AND_TRANSPORT.md), [`AUTH_RBAC_AND_DATA_ISOLATION.md`](architecture/AUTH_RBAC_AND_DATA_ISOLATION.md), [`AGENTS.md`](AGENTS.md)
 >
-> Specifications in `architecture/` define the **Target** modular architecture and do **not** claim current codebase compliance or production readiness.
+> Specifications in `architecture/` define the **Target** modular architecture and do **not** claim full codebase compliance or production readiness for planned capabilities.
 
 ### Core Packages (`As-Built`)
 1. **Core Kernel**:
@@ -66,12 +113,12 @@ WebbiOS is structured around four independent pillars:
 
 ## ✨ Architectural Principles & Capabilities
 
-- **Open Source (Core)** — *Own your platform. Own your data.* WebbiOS Core is open source under AGPLv3.
-- **Edge Native** — *Built for the Cloudflare Edge.* Designed for Cloudflare Workers, D1, R2, KV, and Pages.
-- **Free-first** — *Start lean. Scale as you grow.* Designed to run well on Cloudflare Free and scale predictably to Workers Paid according to Cloudflare's published limits and pricing.
-- **Extend Everything** — *Build beyond the Core.* Keep domain business logic in independent Apps without modifying Core.
-- **Security & Data Isolation (Target)** — Fail-closed authentication, deny-by-default RBAC, and strict per-App D1 data ownership ([`architecture/AUTH_RBAC_AND_DATA_ISOLATION.md`](architecture/AUTH_RBAC_AND_DATA_ISOLATION.md)).
-- **Version Integrity (Target)** — SemVer 2.0.0 with immutable release descriptors and controlled update lifecycles ([`architecture/CORE_UPDATE_AND_LIFECYCLE_SPEC.md`](architecture/CORE_UPDATE_AND_LIFECYCLE_SPEC.md)).
+- **Open Source (Core)** — *Own your platform. Own your data.* WebbiOS Core is open source under AGPLv3 and operates 100% standalone.
+- **Edge Native & Cost-Aware** — *Built for the Cloudflare Edge.* Designed to start lean on Cloudflare Free, scale predictably to Workers Paid, and surface transparent resource requirements without surprise billing *(cost disclosure & monitoring: Target)*.
+- **Extend Everything** — *Build beyond the Core.* Keep vertical business logic, custom fields, workflows, and independent AI services in decoupled Apps connected through open, versioned capability and event contracts *(Target)*.
+- **Global-Ready by Design (Target)** — International standards (`BCP 47`, `ISO 3166`, `ISO 4217`, `ISO 8601`, `IANA TZ`) with `User > Instance > en` language precedence and regional rules isolated in Apps rather than country-specific Core forks.
+- **Security & Data Isolation** — Fail-closed authentication, deny-by-default RBAC, short-lived ES256 delegation tokens, and strict per-App D1 data ownership ([`architecture/AUTH_RBAC_AND_DATA_ISOLATION.md`](architecture/AUTH_RBAC_AND_DATA_ISOLATION.md)).
+- **Version Integrity** — SemVer 2.0.0 with immutable release descriptors and controlled update lifecycles ([`architecture/CORE_UPDATE_AND_LIFECYCLE_SPEC.md`](architecture/CORE_UPDATE_AND_LIFECYCLE_SPEC.md)).
 
 ## 📦 Getting Started (Local Development)
 
