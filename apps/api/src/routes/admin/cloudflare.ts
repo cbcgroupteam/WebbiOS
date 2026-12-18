@@ -6,6 +6,7 @@ import { inArray } from 'drizzle-orm'
 import { authMiddleware } from '../../middlewares/auth'
 import { checkPermission } from '../../middlewares/rbac'
 import { resolveNormalizedHttpsBaseUrl, verifyAdminMutationOrigin } from '../../foundation/registry-repo'
+import { sha256Hex } from '../../utils/crypto'
 
 const cloudflareApp = new Hono<{ Bindings: Env }>()
 
@@ -228,8 +229,6 @@ cloudflareApp.get('/domains', async (c) => {
 // refresh rotation, and remote revocation directly to the Executor OAuth Vault.
 // ============================================================
 
-const CF_OAUTH_CSRF_COOKIE = 'wb_cf_oauth_csrf';
-
 function bytesToBase64Url(bytes: Uint8Array): string {
   let bin = '';
   for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
@@ -242,16 +241,6 @@ function getHumanPrincipal(c: any): { sub: string; sid: string } | null {
     return null;
   }
   return { sub: user.sub, sid: user.sid };
-}
-
-function parseCookieValue(cookieHeader: string | undefined, name: string): string | null {
-  if (!cookieHeader) return null;
-  for (const part of cookieHeader.split(';')) {
-    const idx = part.indexOf('=');
-    if (idx <= 0) continue;
-    if (part.slice(0, idx).trim() === name) return part.slice(idx + 1).trim();
-  }
-  return null;
 }
 
 function resolveExecutorOAuthConfig(env: Env): { origin: string; token: string } | null {
@@ -349,7 +338,10 @@ cloudflareApp.post('/oauth/start', checkPermission('settings:edit'), async (c) =
     );
   }
 
-  const csrfNonce = `cfcsrf_${bytesToBase64Url(crypto.getRandomValues(new Uint8Array(24)))}`;
+  const clientCsrfNonce = `cfcsrf_${bytesToBase64Url(crypto.getRandomValues(new Uint8Array(24)))}`;
+  // Cookie-free cryptographic session-bound CSRF: binds OAuth transaction to BOTH authenticated human (sub, sid)
+  // AND same-origin browser sessionStorage nonce — works reliably on BOTH custom_domain and free_domain (*.pages.dev -> *.workers.dev).
+  const boundCsrfNonce = await sha256Hex(`${actor.sub}:${actor.sid}:${clientCsrfNonce}`);
   let execRes: Response;
   try {
     execRes = await fetch(`${execCfg.origin}/v1/oauth/start`, {
@@ -359,7 +351,7 @@ cloudflareApp.post('/oauth/start', checkPermission('settings:edit'), async (c) =
         'Content-Type': 'application/json',
         Accept: 'application/json',
       },
-      body: JSON.stringify({ csrfNonce }),
+      body: JSON.stringify({ csrfNonce: boundCsrfNonce }),
       redirect: 'manual',
     });
   } catch {
@@ -383,20 +375,16 @@ cloudflareApp.post('/oauth/start', checkPermission('settings:edit'), async (c) =
     );
   }
 
-  const res = c.json({
+  return c.json({
     success: true,
     data: {
       authorizeUrl: execJson.data.authorizeUrl,
       state: execJson.data.state,
+      csrfNonce: clientCsrfNonce,
       expiresAt: execJson.data.expiresAt,
       codeChallengeMethod: 'S256',
     },
   });
-  res.headers.append(
-    'Set-Cookie',
-    `${CF_OAUTH_CSRF_COOKIE}=${csrfNonce}; Path=/v1/admin/cloudflare; HttpOnly; Secure; SameSite=Lax; Max-Age=900`
-  );
-  return res;
 });
 
 cloudflareApp.post('/oauth/callback', checkPermission('settings:edit'), async (c) => {
@@ -414,18 +402,21 @@ cloudflareApp.post('/oauth/callback', checkPermission('settings:edit'), async (c
     return c.json({ success: false, error_code: 'CLOUDFLARE_OAUTH_NOT_CONFIGURED', error: 'Executor OAuth Vault is not configured.' }, 503);
   }
 
-  const csrfNonce = parseCookieValue(c.req.header('cookie'), CF_OAUTH_CSRF_COOKIE);
-  if (!csrfNonce) {
-    return c.json({ success: false, error_code: 'OAUTH_CSRF_COOKIE_MISSING', error: 'Missing Cloudflare OAuth browser CSRF cookie.' }, 403);
-  }
-
   const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
   const code = typeof body?.code === 'string' ? body.code.trim() : '';
   const state = typeof body?.state === 'string' ? body.state.trim() : '';
+  const clientCsrfNonce = typeof body?.csrfNonce === 'string' ? body.csrfNonce.trim() : '';
+  if (!clientCsrfNonce || clientCsrfNonce.length < 16 || clientCsrfNonce.length > 128) {
+    return c.json(
+      { success: false, error_code: 'OAUTH_CSRF_NONCE_REQUIRED', error: 'Session-bound Cloudflare OAuth CSRF nonce is required.' },
+      403
+    );
+  }
   if (!code || !state) {
     return c.json({ success: false, error_code: 'INVALID_OAUTH_CALLBACK', error: 'Authorization code and state are required.' }, 400);
   }
 
+  const boundCsrfNonce = await sha256Hex(`${actor.sub}:${actor.sid}:${clientCsrfNonce}`);
   let execRes: Response;
   try {
     execRes = await fetch(`${execCfg.origin}/v1/oauth/complete`, {
@@ -435,7 +426,7 @@ cloudflareApp.post('/oauth/callback', checkPermission('settings:edit'), async (c
         'Content-Type': 'application/json',
         Accept: 'application/json',
       },
-      body: JSON.stringify({ code, state, csrfNonce }),
+      body: JSON.stringify({ code, state, csrfNonce: boundCsrfNonce }),
       redirect: 'manual',
     });
   } catch {
@@ -466,7 +457,7 @@ cloudflareApp.post('/oauth/callback', checkPermission('settings:edit'), async (c
   }
   await persistOAuthMetadataSetting(c.env.DB, 'cloudflare.oauth.lastVerifiedAt', execJson.data?.lastVerifiedAt ?? nowIso, nowIso);
 
-  const res = c.json({
+  return c.json({
     success: true,
     data: {
       status: 'connected',
@@ -475,11 +466,6 @@ cloudflareApp.post('/oauth/callback', checkPermission('settings:edit'), async (c
       lastVerifiedAt: execJson.data?.lastVerifiedAt ?? nowIso,
     },
   });
-  res.headers.append(
-    'Set-Cookie',
-    `${CF_OAUTH_CSRF_COOKIE}=; Path=/v1/admin/cloudflare; HttpOnly; Secure; SameSite=Lax; Max-Age=0`
-  );
-  return res;
 });
 
 cloudflareApp.post('/oauth/disconnect', checkPermission('settings:edit'), async (c) => {

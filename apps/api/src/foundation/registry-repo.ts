@@ -5883,6 +5883,14 @@ export interface ExecutorOperationObservationResult {
     readonly provisionedOriginHost: string | null;
     readonly provisionedReleaseDigest: string | null;
   } | null;
+  readonly planContext: {
+    readonly descriptorJwt: string;
+    readonly manifestJson: string | null;
+    readonly resourceRefs: ImmutableOperationPlanPayload['resourceRefs'];
+    readonly targetOriginHost: string | null;
+    readonly approvedBySub: string | null;
+    readonly approvedAt: string | null;
+  };
   readonly observedAt: string;
 }
 
@@ -6122,6 +6130,14 @@ export async function observeExecutorOperationStatus(
         : null,
       observedCore,
       observedApp,
+      planContext: {
+        descriptorJwt: envelope.plan.descriptorJwt,
+        manifestJson: envelope.plan.manifestJson ?? null,
+        resourceRefs: envelope.plan.resourceRefs ?? [],
+        targetOriginHost: envelope.plan.targetOriginHost ?? null,
+        approvedBySub: envelope.approval?.approvedBySub ?? null,
+        approvedAt: envelope.approval?.approvedAt ?? null,
+      },
       observedAt: nowIso,
     },
   };

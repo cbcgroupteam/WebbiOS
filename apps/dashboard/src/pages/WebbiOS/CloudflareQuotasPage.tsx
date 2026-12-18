@@ -58,16 +58,26 @@ export function CloudflareQuotasPage() {
     }
   };
 
+  const CF_OAUTH_TX_STORAGE_KEY = 'wb_cf_oauth_tx';
+
   const handleConnectOAuth = async () => {
     setConnBusy(true);
     setConnNotice(null);
     try {
       const res = (await webbios.client.post('/cloudflare/oauth/start', {})) as {
         success?: boolean;
-        data?: { authorizeUrl?: string };
+        data?: { authorizeUrl?: string; state?: string; csrfNonce?: string };
         error?: string;
       };
-      if (res?.success && res.data?.authorizeUrl) {
+      if (res?.success && res.data?.authorizeUrl && res.data?.state && res.data?.csrfNonce) {
+        try {
+          sessionStorage.setItem(
+            CF_OAUTH_TX_STORAGE_KEY,
+            JSON.stringify({ state: res.data.state, csrfNonce: res.data.csrfNonce })
+          );
+        } catch {
+          // Storage unavailable fails closed during callback verification
+        }
         window.location.assign(res.data.authorizeUrl);
         return;
       }
@@ -110,19 +120,42 @@ export function CloudflareQuotasPage() {
     const oauthError = (params.get('error') || '').trim();
     if (oauthCode && oauthState) {
       window.history.replaceState(null, '', window.location.pathname);
-      setConnBusy(true);
-      void webbios.client
-        .post('/cloudflare/oauth/callback', { code: oauthCode, state: oauthState })
-        .then(async (res: any) => {
-          if (!res?.success) {
-            setConnNotice(res?.error || t('webbios.cloudflare.callbackFailed', 'Cloudflare authorization could not be completed.'));
+      let storedCsrfNonce = '';
+      try {
+        const rawTx = sessionStorage.getItem(CF_OAUTH_TX_STORAGE_KEY);
+        sessionStorage.removeItem(CF_OAUTH_TX_STORAGE_KEY);
+        if (rawTx) {
+          const parsedTx = JSON.parse(rawTx) as { state?: string; csrfNonce?: string };
+          if (parsedTx?.state === oauthState && typeof parsedTx?.csrfNonce === 'string') {
+            storedCsrfNonce = parsedTx.csrfNonce;
           }
-          await fetchConnection();
-        })
-        .catch((err: unknown) => {
-          setConnNotice(err instanceof Error ? err.message : t('webbios.cloudflare.callbackFailed', 'Cloudflare authorization could not be completed.'));
-        })
-        .finally(() => setConnBusy(false));
+        }
+      } catch {
+        // Ignore malformed storage -> fail closed below
+      }
+      if (!storedCsrfNonce) {
+        setConnNotice(
+          t(
+            'webbios.cloudflare.callbackFailed',
+            'Cloudflare authorization could not be completed. Please start connecting again from this browser tab.'
+          )
+        );
+        void fetchConnection();
+      } else {
+        setConnBusy(true);
+        void webbios.client
+          .post('/cloudflare/oauth/callback', { code: oauthCode, state: oauthState, csrfNonce: storedCsrfNonce })
+          .then(async (res: any) => {
+            if (!res?.success) {
+              setConnNotice(res?.error || t('webbios.cloudflare.callbackFailed', 'Cloudflare authorization could not be completed.'));
+            }
+            await fetchConnection();
+          })
+          .catch((err: unknown) => {
+            setConnNotice(err instanceof Error ? err.message : t('webbios.cloudflare.callbackFailed', 'Cloudflare authorization could not be completed.'));
+          })
+          .finally(() => setConnBusy(false));
+      }
     } else if (oauthError) {
       window.history.replaceState(null, '', window.location.pathname);
       setConnNotice(t('webbios.cloudflare.oauthCancelled', 'Cloudflare authorization was cancelled.'));

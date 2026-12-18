@@ -211,13 +211,14 @@ async function seedHumanOwner(raw: DatabaseSync): Promise<{ jwt: string; apiKey:
   return { jwt, apiKey, userId: 'u_owner' };
 }
 
-test('POST /v1/public/bootstrap-owner: single-use fail-closed owner creation while /setup-owner stays 403', async () => {
+test('POST /v1/public/bootstrap-owner: enforces origin, finite expiry, atomic batch rollback, and single-use burn while /setup-owner stays 403', async () => {
   const { db, raw } = createRealSqliteD1();
   const token = 'wbb_single_use_bootstrap_secret_123456';
   const tokenHash = await sha256Hex(token);
   const env: Env = {
     DB: db,
     JWT_SECRET,
+    CORE_ADMIN_ORIGIN: ADMIN_ORIGIN,
     OWNER_BOOTSTRAP_TOKEN_HASH: tokenHash,
     OWNER_BOOTSTRAP_EXPIRES_AT: '2099-01-01T00:00:00Z',
   };
@@ -226,14 +227,39 @@ test('POST /v1/public/bootstrap-owner: single-use fail-closed owner creation whi
   const legacyRes = await workerDefault.fetch(new Request(`${API_ORIGIN}/setup-owner`, { method: 'POST' }), env, {} as any);
   assert.equal(legacyRes.status, 403);
 
+  // Untrusted Origin (e.g. public storefront) MUST be rejected fail-closed
+  const badOriginRes = await workerDefault.fetch(
+    new Request(`${API_ORIGIN}/v1/public/bootstrap-owner`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://storefront.example.org' },
+      body: JSON.stringify({ bootstrapToken: token, email: 'admin@example.org', password: 'StrongPassword!123' }),
+    }),
+    env,
+    {} as any
+  );
+  assert.equal(badOriginRes.status, 403);
+
+  // Missing OWNER_BOOTSTRAP_EXPIRES_AT MUST fail closed 403
+  const missingExpiryRes = await workerDefault.fetch(
+    new Request(`${API_ORIGIN}/v1/public/bootstrap-owner`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: ADMIN_ORIGIN },
+      body: JSON.stringify({ bootstrapToken: token, email: 'admin@example.org', password: 'StrongPassword!123' }),
+    }),
+    { DB: db, JWT_SECRET, CORE_ADMIN_ORIGIN: ADMIN_ORIGIN, OWNER_BOOTSTRAP_TOKEN_HASH: tokenHash },
+    {} as any
+  );
+  assert.equal(missingExpiryRes.status, 403);
+  assert.equal(((await missingExpiryRes.json()) as any).error_code, 'OWNER_BOOTSTRAP_EXPIRY_REQUIRED');
+
   // Disabled when hash unset
   const disabledRes = await workerDefault.fetch(
     new Request(`${API_ORIGIN}/v1/public/bootstrap-owner`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Origin: ADMIN_ORIGIN },
       body: JSON.stringify({ bootstrapToken: token, email: 'admin@example.org', password: 'StrongPassword!123' }),
     }),
-    { DB: db, JWT_SECRET },
+    { DB: db, JWT_SECRET, CORE_ADMIN_ORIGIN: ADMIN_ORIGIN },
     {} as any
   );
   assert.equal(disabledRes.status, 403);
@@ -242,7 +268,7 @@ test('POST /v1/public/bootstrap-owner: single-use fail-closed owner creation whi
   const wrongRes = await workerDefault.fetch(
     new Request(`${API_ORIGIN}/v1/public/bootstrap-owner`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Origin: ADMIN_ORIGIN },
       body: JSON.stringify({ bootstrapToken: 'wbb_wrong_token_1234567890', email: 'admin@example.org', password: 'StrongPassword!123' }),
     }),
     env,
@@ -250,11 +276,46 @@ test('POST /v1/public/bootstrap-owner: single-use fail-closed owner creation whi
   );
   assert.equal(wrongRes.status, 403);
 
-  // Valid single-use bootstrap succeeds on empty wb_users (201)
+  // Atomic D1 batch rollback check: transient failure during user insert must NOT leave token burned on 0-user DB!
+  let failOnce = true;
+  const origBatch = db.batch.bind(db);
+  const flakyDb = {
+    prepare: db.prepare.bind(db),
+    exec: db.exec.bind(db),
+    async batch(stmts: any[]) {
+      if (failOnce) {
+        failOnce = false;
+        raw.exec('BEGIN IMMEDIATE');
+        try {
+          raw.prepare(stmts[0]._sql).run(...(stmts[0]._bound as any[]));
+          throw new Error('SQLITE_BUSY_SIMULATED');
+        } catch (err) {
+          raw.exec('ROLLBACK');
+          throw err;
+        }
+      }
+      return origBatch(stmts);
+    },
+  } as unknown as D1Database;
+
+  const transientRes = await workerDefault.fetch(
+    new Request(`${API_ORIGIN}/v1/public/bootstrap-owner`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: ADMIN_ORIGIN },
+      body: JSON.stringify({ bootstrapToken: token, email: 'admin@example.org', password: 'StrongPassword!123', firstName: 'Jane' }),
+    }),
+    { ...env, DB: flakyDb },
+    {} as any
+  );
+  assert.equal(transientRes.status, 500);
+  const burnAfterRollback = raw.prepare(`SELECT key FROM wb_settings WHERE key = 'security.owner_bootstrap.consumed_at'`).get();
+  assert.equal(burnAfterRollback, undefined, 'Rolled-back batch must NOT permanently burn bootstrap token');
+
+  // Retry succeeds cleanly (201) on empty wb_users
   const okRes = await workerDefault.fetch(
     new Request(`${API_ORIGIN}/v1/public/bootstrap-owner`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Origin: ADMIN_ORIGIN },
       body: JSON.stringify({ bootstrapToken: token, email: 'admin@example.org', password: 'StrongPassword!123', firstName: 'Jane' }),
     }),
     env,
@@ -268,7 +329,7 @@ test('POST /v1/public/bootstrap-owner: single-use fail-closed owner creation whi
   const replayRes = await workerDefault.fetch(
     new Request(`${API_ORIGIN}/v1/public/bootstrap-owner`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Origin: ADMIN_ORIGIN },
       body: JSON.stringify({ bootstrapToken: token, email: 'second@example.org', password: 'StrongPassword!123' }),
     }),
     env,
@@ -299,7 +360,12 @@ test('CSRF origin guard, human-session enforcement & Executor OAuth delegation o
     }
     if (url === 'https://executor.example.org/v1/oauth/complete') {
       const body = JSON.parse(String(init?.body)) as { code: string; state: string; csrfNonce: string };
-      assert.equal(body.csrfNonce, sawCsrfNonce);
+      if (body.csrfNonce !== sawCsrfNonce) {
+        return new Response(
+          JSON.stringify({ success: false, error_code: 'OAUTH_CSRF_MISMATCH', error: 'Session-bound CSRF mismatch' }),
+          { status: 403, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
       return new Response(
         JSON.stringify({ success: true, data: { cfAccountName: 'Isolated Acct', lastVerifiedAt: '2026-12-18T00:00:00Z', status: 'connected' } }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
@@ -359,7 +425,8 @@ test('CSRF origin guard, human-session enforcement & Executor OAuth delegation o
     );
     assert.equal(apiKeyOAuth.status, 403);
 
-    // 4. Human same-origin POST /cloudflare/oauth/start succeeds & sets HttpOnly CSRF cookie
+    // 4. Human cross-origin POST /cloudflare/oauth/start succeeds with cookie-free session-bound csrfNonce
+    //    Works identically across custom_domain (admin.example.org -> api.example.org) and free_domain (*.pages.dev -> *.workers.dev)!
     const startRes = await workerDefault.fetch(
       new Request(`${API_ORIGIN}/v1/admin/cloudflare/oauth/start`, {
         method: 'POST',
@@ -369,12 +436,12 @@ test('CSRF origin guard, human-session enforcement & Executor OAuth delegation o
       {} as any
     );
     assert.equal(startRes.status, 200);
-    const setCookie = startRes.headers.get('set-cookie') ?? '';
-    const cookieMatch = /wb_cf_oauth_csrf=([^;]+)/.exec(setCookie);
-    assert.ok(cookieMatch);
+    const startBody = (await startRes.json()) as { data: { csrfNonce?: string; state?: string } };
+    assert.ok(startBody.data.csrfNonce && startBody.data.csrfNonce.startsWith('cfcsrf_'));
+    assert.equal(startRes.headers.get('set-cookie'), null, 'Cookie-free session-bound OAuth must not depend on cross-site Set-Cookie');
 
-    // 5. Callback without CSRF cookie fails closed (403)
-    const cbNoCookie = await workerDefault.fetch(
+    // 5. Callback without csrfNonce fails closed (403 OAUTH_CSRF_NONCE_REQUIRED)
+    const cbNoNonce = await workerDefault.fetch(
       new Request(`${API_ORIGIN}/v1/admin/cloudflare/oauth/callback`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${jwt}`, Origin: ADMIN_ORIGIN, 'Content-Type': 'application/json' },
@@ -383,19 +450,35 @@ test('CSRF origin guard, human-session enforcement & Executor OAuth delegation o
       env,
       {} as any
     );
-    assert.equal(cbNoCookie.status, 403);
+    assert.equal(cbNoNonce.status, 403);
 
-    // 6. Callback with valid cookie succeeds and persists connected metadata in wb_settings
+    // 5b. Stolen csrfNonce replayed from a DIFFERENT human session (different sid) fails closed 403!
+    raw.prepare(`INSERT INTO wb_sessions (id, user_id, refresh_token, expires_at, created_at) VALUES ('s_other', 'u_owner', 'rt_2', '2099-01-01T00:00:00Z', '2026-12-18T00:00:00Z')`).run();
+    const otherSessionJwt = await sign(
+      { sub: 'u_owner', sid: 's_other', role: 'owner', exp: Math.floor(Date.now() / 1000) + 3600 },
+      JWT_SECRET
+    );
+    const cbCrossSession = await workerDefault.fetch(
+      new Request(`${API_ORIGIN}/v1/admin/cloudflare/oauth/callback`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${otherSessionJwt}`, Origin: ADMIN_ORIGIN, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: 'c1', state: 'st_exec_1', csrfNonce: startBody.data.csrfNonce }),
+      }),
+      env,
+      {} as any
+    );
+    assert.equal(cbCrossSession.status, 403);
+
+    // 6. Callback with matching human session + csrfNonce (ZERO Cookie header needed!) succeeds and persists metadata
     const cbOk = await workerDefault.fetch(
       new Request(`${API_ORIGIN}/v1/admin/cloudflare/oauth/callback`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${jwt}`,
           Origin: ADMIN_ORIGIN,
-          Cookie: `wb_cf_oauth_csrf=${cookieMatch[1]}`,
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ code: 'c1', state: 'st_exec_1' }),
+        body: JSON.stringify({ code: 'c1', state: 'st_exec_1', csrfNonce: startBody.data.csrfNonce }),
       }),
       env,
       {} as any
@@ -820,12 +903,14 @@ test('RC-7 lazy expiry on GET /operations and /reconcile-readiness calls Executo
   const expiredRow = opsJson.data.find((r) => r.opId === 'op_exp_unclaimed_1');
   assert.equal(expiredRow?.state, 'failed');
 
-  // Verify /reconcile-readiness invokes Executor /v1/reconcile-readiness (NOT /v1/dispatch/approved)
+  // Verify /reconcile-readiness invokes Executor /v1/reconcile-readiness with ZERO unverified appliedMigrations
   raw.prepare(`UPDATE wb_operation_journal SET state = 'recovery_required' WHERE op_id = 'op_exp_unclaimed_1'`).run();
   const origFetch = globalThis.fetch;
   let calledUrl = '';
-  globalThis.fetch = (async (input: RequestInfo | URL) => {
+  let forwardedPayload: Record<string, unknown> | null = null;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     calledUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    forwardedPayload = JSON.parse(String(init?.body ?? '{}'));
     return new Response(JSON.stringify({ success: true, data: { finalState: 'succeeded', readinessVerified: true } }), {
       status: 200,
       headers: { 'Content-Type': 'application/json' },
@@ -842,6 +927,8 @@ test('RC-7 lazy expiry on GET /operations and /reconcile-readiness calls Executo
     );
     assert.equal(recRes.status, 200);
     assert.equal(calledUrl, 'https://executor.example.org/v1/reconcile-readiness');
+    assert.equal('appliedMigrations' in (forwardedPayload ?? {}), false, 'Core must NOT forward unverified appliedMigrations');
+    assert.equal('workerScriptId' in (forwardedPayload ?? {}), false, 'Core must NOT fabricate workerScriptId');
   } finally {
     globalThis.fetch = origFetch;
   }

@@ -2056,32 +2056,9 @@ app.post('/operations/:opId/reconcile-readiness', checkPermission('apps:manage')
 
   const envelope = parseOperationEnvelope(row.steps_json);
   const reconcileUrl = `${new URL(dispatchBase).origin}/v1/reconcile-readiness`;
-  let expectedMfeSha256: string | null = null;
-  let appliedMigrations: Array<{ id: string; sha256: string }> | undefined;
-  if (envelope?.plan?.descriptorJwt) {
-    const parts = envelope.plan.descriptorJwt.split('.');
-    if (parts.length === 3) {
-      try {
-        const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (parts[1].length % 4)) % 4);
-        const parsedDesc = JSON.parse(atob(b64)) as {
-          assetIntegrityManifest?: Record<string, string>;
-          migrationsDigests?: Record<string, string>;
-        };
-        if (typeof parsedDesc.assetIntegrityManifest?.['frontend/remoteEntry.js'] === 'string') {
-          expectedMfeSha256 = parsedDesc.assetIntegrityManifest['frontend/remoteEntry.js'].trim().toLowerCase();
-        }
-        if (parsedDesc.migrationsDigests && typeof parsedDesc.migrationsDigests === 'object') {
-          appliedMigrations = Object.entries(parsedDesc.migrationsDigests).map(([id, sha256]) => ({
-            id,
-            sha256: String(sha256).toLowerCase(),
-          }));
-        }
-      } catch {
-        // Non-fatal: Executor also verifies authoritative Core state
-      }
-    }
-  }
 
+  // Forward strictly operation identity; Executor reads authoritative signed descriptor, live D1 migrations,
+  // live Worker Custom Domain binding, and app client public key independently over ES256-authenticated channels.
   let execRes: Response;
   try {
     execRes = await fetch(reconcileUrl, {
@@ -2098,10 +2075,6 @@ app.post('/operations/:opId/reconcile-readiness', checkPermission('apps:manage')
         planHash: row.plan_hash,
         claimId: envelope?.claim?.claimId ?? undefined,
         targetOriginHost: envelope?.plan?.targetOriginHost ?? undefined,
-        expectedMfeSha256: expectedMfeSha256 ?? undefined,
-        approvedBySub: envelope?.approval?.approvedBySub ?? actor.sub,
-        approvedAtSec: envelope?.approval?.approvedAt ? Math.floor(Date.parse(envelope.approval.approvedAt) / 1000) : undefined,
-        appliedMigrations,
       }),
       redirect: 'manual',
     });

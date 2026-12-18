@@ -95,6 +95,11 @@ const AppsStorePage = () => {
     name: string;
     plan: LifecycleOperationRecord;
   } | null>(null);
+  const [confirmToggleAction, setConfirmToggleAction] = useState<{
+    slug: string;
+    name: string;
+    action: 'disable' | 'uninstall';
+  } | null>(null);
   const [detailAppSlug, setDetailAppSlug] = useState<string | null>(null);
 
   const fetchData = useCallback(async (silent = false) => {
@@ -687,7 +692,7 @@ const AppsStorePage = () => {
               inst?.status === 'active'
                 ? () => {
                     setDetailAppSlug(null);
-                    void handleAppLifecycleToggle(detailApp.slug, displayName, 'disable');
+                    setConfirmToggleAction({ slug: detailApp.slug, name: displayName, action: 'disable' });
                   }
                 : undefined
             }
@@ -695,7 +700,7 @@ const AppsStorePage = () => {
               inst && inst.status !== 'uninstalled'
                 ? () => {
                     setDetailAppSlug(null);
-                    void handleAppLifecycleToggle(detailApp.slug, displayName, 'uninstall');
+                    setConfirmToggleAction({ slug: detailApp.slug, name: displayName, action: 'uninstall' });
                   }
                 : undefined
             }
@@ -724,6 +729,34 @@ const AppsStorePage = () => {
           />
         );
       })()}
+
+      <ModalConfirm
+        isOpen={Boolean(confirmToggleAction)}
+        onClose={() => setConfirmToggleAction(null)}
+        title={
+          confirmToggleAction?.action === 'uninstall'
+            ? t('lifecycle.apps.confirm.uninstallTitle', { name: confirmToggleAction?.name ?? '' })
+            : t('lifecycle.apps.confirm.disableTitle', { name: confirmToggleAction?.name ?? '' })
+        }
+        description={
+          confirmToggleAction?.action === 'uninstall'
+            ? t('lifecycle.apps.confirm.uninstallDesc')
+            : t('lifecycle.apps.confirm.disableDesc')
+        }
+        variant={confirmToggleAction?.action === 'uninstall' ? 'danger' : 'warning'}
+        confirmText={
+          confirmToggleAction?.action === 'uninstall'
+            ? t('lifecycle.apps.confirm.uninstallConfirm')
+            : t('lifecycle.apps.confirm.disableConfirm')
+        }
+        cancelText={t('lifecycle.apps.confirm.cancel')}
+        onConfirm={() => {
+          if (!confirmToggleAction) return;
+          const { slug, name, action } = confirmToggleAction;
+          setConfirmToggleAction(null);
+          void handleAppLifecycleToggle(slug, name, action);
+        }}
+      />
     </div>
   );
 };

@@ -7,7 +7,7 @@ import { useAuth, hasRouteAccess } from '../../App';
 import { isOperationActivelyPolling, mapOperationToProgress, type LifecycleOperationRecord } from '../../utils/lifecycle-policy';
 
 /**
- * Compact persistent cross-route lifecycle activity bar (`F-10`).
+ * Compact persistent cross-route lifecycle activity bar.
  * Survives route navigation and browser reloads by polling authoritative Core operation journals.
  */
 export function LifecycleActivityBar() {

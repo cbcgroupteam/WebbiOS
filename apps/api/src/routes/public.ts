@@ -4,7 +4,8 @@ import { getDb } from '../db'
 import { wbMedia, wbSettings } from '@webbios/db/src/schema'
 import { and, eq, inArray, ne } from 'drizzle-orm'
 import { Env } from '../bindings'
-import { getObservedCoreState } from '../foundation/registry-repo'
+import { getObservedCoreState, verifyAdminMutationOrigin } from '../foundation/registry-repo'
+import { createBodyLimitMiddleware } from '../middlewares/body-limit'
 import { hashPassword, sha256Hex, timingSafeEqualStrings } from '../utils/crypto'
 
 const RESERVED_PUBLIC_FOLDERS = new Set([
@@ -118,22 +119,38 @@ const BOOTSTRAP_NO_STORE_HEADERS = {
  *
  * Security invariants:
  * - Legacy `/setup-owner` remains permanently 403 disabled.
- * - Fails closed 403 unless `OWNER_BOOTSTRAP_TOKEN_HASH` (64-hex SHA-256) is configured and unexpired.
+ * - Enforces bounded JSON body (`<= 4 KiB`) and strict `verifyAdminMutationOrigin` against `CORE_ADMIN_ORIGIN`.
+ * - Fails closed 403 unless BOTH `OWNER_BOOTSTRAP_TOKEN_HASH` (64-hex SHA-256) AND a valid finite unexpired
+ *   `OWNER_BOOTSTRAP_EXPIRES_AT` ISO timestamp are configured.
  * - Fails closed 403 if ANY user already exists in `wb_users` (existing instances always preserve identities).
- * - Atomically burns `security.owner_bootstrap.consumed_at` in `wb_settings` (`changes === 1`) before inserting
- *   the initial Owner account (`WHERE NOT EXISTS (SELECT 1 FROM wb_users)`), preventing replay or concurrent races.
+ * - Atomically commits burn marker, owner role, and initial Owner user inside ONE `DB.batch(...)` transaction
+ *   so transient D1 failures never permanently burn the token on a zero-user instance.
  */
-publicApp.post('/bootstrap-owner', async (c) => {
-  const expectedHash = (c.env?.OWNER_BOOTSTRAP_TOKEN_HASH ?? '').trim().toLowerCase()
-  if (!/^[a-f0-9]{64}$/.test(expectedHash)) {
-    return c.json(
-      { success: false, error_code: 'OWNER_BOOTSTRAP_DISABLED', error: 'Owner bootstrap is not enabled on this instance.' },
-      403,
-      BOOTSTRAP_NO_STORE_HEADERS
-    )
-  }
-  const expiresAtRaw = (c.env?.OWNER_BOOTSTRAP_EXPIRES_AT ?? '').trim()
-  if (expiresAtRaw) {
+publicApp.post(
+  '/bootstrap-owner',
+  createBodyLimitMiddleware({ maxBytes: 4096, mode: 'json', maxJsonDepth: 2, requireNonEmptyJson: true }),
+  async (c) => {
+    const originCheck = verifyAdminMutationOrigin(c.req.header('origin'), c.env?.CORE_ADMIN_ORIGIN, c.req.url)
+    if (!originCheck.ok) {
+      const err = originCheck as { ok: false; status: 403; code: string; error: string }
+      return c.json({ success: false, error_code: err.code, error: err.error }, err.status, BOOTSTRAP_NO_STORE_HEADERS)
+    }
+    const expectedHash = (c.env?.OWNER_BOOTSTRAP_TOKEN_HASH ?? '').trim().toLowerCase()
+    if (!/^[a-f0-9]{64}$/.test(expectedHash)) {
+      return c.json(
+        { success: false, error_code: 'OWNER_BOOTSTRAP_DISABLED', error: 'Owner bootstrap is not enabled on this instance.' },
+        403,
+        BOOTSTRAP_NO_STORE_HEADERS
+      )
+    }
+    const expiresAtRaw = (c.env?.OWNER_BOOTSTRAP_EXPIRES_AT ?? '').trim()
+    if (!expiresAtRaw) {
+      return c.json(
+        { success: false, error_code: 'OWNER_BOOTSTRAP_EXPIRY_REQUIRED', error: 'Owner bootstrap requires a finite expiration timestamp.' },
+        403,
+        BOOTSTRAP_NO_STORE_HEADERS
+      )
+    }
     const expMs = Date.parse(expiresAtRaw)
     if (!Number.isFinite(expMs) || expMs <= Date.now()) {
       return c.json(
@@ -142,121 +159,128 @@ publicApp.post('/bootstrap-owner', async (c) => {
         BOOTSTRAP_NO_STORE_HEADERS
       )
     }
-  }
-  if (!c.env?.DB) {
-    return c.json(
-      { success: false, error_code: 'DB_UNAVAILABLE', error: 'Database binding unavailable.' },
-      503,
-      BOOTSTRAP_NO_STORE_HEADERS
-    )
-  }
-
-  let body: Record<string, unknown>
-  try {
-    const parsed = await c.req.json()
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return c.json({ success: false, error_code: 'INVALID_BODY', error: 'JSON object body required.' }, 400, BOOTSTRAP_NO_STORE_HEADERS)
+    if (!c.env?.DB) {
+      return c.json(
+        { success: false, error_code: 'DB_UNAVAILABLE', error: 'Database binding unavailable.' },
+        503,
+        BOOTSTRAP_NO_STORE_HEADERS
+      )
     }
-    body = parsed as Record<string, unknown>
-  } catch {
-    return c.json({ success: false, error_code: 'INVALID_JSON', error: 'Malformed JSON body.' }, 400, BOOTSTRAP_NO_STORE_HEADERS)
-  }
 
-  const bootstrapToken = typeof body.bootstrapToken === 'string' ? body.bootstrapToken.trim() : ''
-  const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : ''
-  const password = typeof body.password === 'string' ? body.password : ''
-  const firstName = typeof body.firstName === 'string' ? body.firstName.trim().slice(0, 64) : 'Owner'
-  const lastName = typeof body.lastName === 'string' ? body.lastName.trim().slice(0, 64) : ''
+    let body: Record<string, unknown>
+    try {
+      const parsed = await c.req.json()
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return c.json({ success: false, error_code: 'INVALID_BODY', error: 'JSON object body required.' }, 400, BOOTSTRAP_NO_STORE_HEADERS)
+      }
+      body = parsed as Record<string, unknown>
+    } catch {
+      return c.json({ success: false, error_code: 'INVALID_JSON', error: 'Malformed JSON body.' }, 400, BOOTSTRAP_NO_STORE_HEADERS)
+    }
 
-  if (!bootstrapToken || bootstrapToken.length < 16 || bootstrapToken.length > 256) {
-    return c.json({ success: false, error_code: 'INVALID_BOOTSTRAP_TOKEN', error: 'Valid bootstrap token is required.' }, 403, BOOTSTRAP_NO_STORE_HEADERS)
-  }
-  const providedHash = await sha256Hex(bootstrapToken)
-  if (!timingSafeEqualStrings(providedHash, expectedHash)) {
-    return c.json({ success: false, error_code: 'INVALID_BOOTSTRAP_TOKEN', error: 'Invalid bootstrap token.' }, 403, BOOTSTRAP_NO_STORE_HEADERS)
-  }
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 160) {
-    return c.json({ success: false, error_code: 'INVALID_EMAIL', error: 'Please provide a valid email address.' }, 400, BOOTSTRAP_NO_STORE_HEADERS)
-  }
-  if (password.length < 10 || password.length > 128) {
+    const bootstrapToken = typeof body.bootstrapToken === 'string' ? body.bootstrapToken.trim() : ''
+    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : ''
+    const password = typeof body.password === 'string' ? body.password : ''
+    const firstName = typeof body.firstName === 'string' ? body.firstName.trim().slice(0, 64) : 'Owner'
+    const lastName = typeof body.lastName === 'string' ? body.lastName.trim().slice(0, 64) : ''
+
+    if (!bootstrapToken || bootstrapToken.length < 16 || bootstrapToken.length > 256) {
+      return c.json({ success: false, error_code: 'INVALID_BOOTSTRAP_TOKEN', error: 'Valid bootstrap token is required.' }, 403, BOOTSTRAP_NO_STORE_HEADERS)
+    }
+    const providedHash = await sha256Hex(bootstrapToken)
+    if (!timingSafeEqualStrings(providedHash, expectedHash)) {
+      return c.json({ success: false, error_code: 'INVALID_BOOTSTRAP_TOKEN', error: 'Invalid bootstrap token.' }, 403, BOOTSTRAP_NO_STORE_HEADERS)
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 160) {
+      return c.json({ success: false, error_code: 'INVALID_EMAIL', error: 'Please provide a valid email address.' }, 400, BOOTSTRAP_NO_STORE_HEADERS)
+    }
+    if (password.length < 10 || password.length > 128) {
+      return c.json(
+        { success: false, error_code: 'WEAK_PASSWORD', error: 'Password must be between 10 and 128 characters.' },
+        400,
+        BOOTSTRAP_NO_STORE_HEADERS
+      )
+    }
+
+    const existingUsers = (await c.env.DB.prepare(`SELECT COUNT(*) AS cnt FROM wb_users`).first()) as { cnt?: number } | null
+    if (Number(existingUsers?.cnt ?? 0) > 0) {
+      return c.json(
+        { success: false, error_code: 'OWNER_ALREADY_EXISTS', error: 'An administrator account already exists on this instance.' },
+        403,
+        BOOTSTRAP_NO_STORE_HEADERS
+      )
+    }
+
+    const nowIso = new Date().toISOString()
+    const burnValue = JSON.stringify({ consumedAt: nowIso, nonce: ulid() })
+    const fallbackRoleId = `role_${ulid()}`
+    const userId = ulid()
+    const passwordHash = await hashPassword(password)
+
+    // Single atomic D1 batch transaction: burn marker + conditional owner role + initial user insert.
+    // Any transient SQL failure rolls back the entire batch so the bootstrap token is never permanently burned on a 0-user DB.
+    const batchRes = await c.env.DB.batch([
+      c.env.DB.prepare(
+        `INSERT OR IGNORE INTO wb_settings (key, value, updated_at)
+         SELECT 'security.owner_bootstrap.consumed_at', ?1, ?2
+         WHERE NOT EXISTS (SELECT 1 FROM wb_users)
+           AND NOT EXISTS (SELECT 1 FROM wb_settings WHERE key = 'security.owner_bootstrap.consumed_at')`
+      ).bind(burnValue, nowIso),
+      c.env.DB.prepare(
+        `INSERT OR IGNORE INTO wb_roles (id, name, slug, description, is_system, created_at)
+         SELECT ?1, 'Owner', 'owner', 'Instance owner role', 1, ?2
+         WHERE NOT EXISTS (SELECT 1 FROM wb_roles WHERE slug IN ('owner', 'super_admin', 'admin'))
+           AND EXISTS (SELECT 1 FROM wb_settings WHERE key = 'security.owner_bootstrap.consumed_at' AND value = ?3)`
+      ).bind(fallbackRoleId, nowIso, burnValue),
+      c.env.DB.prepare(
+        `INSERT INTO wb_users (id, email, password_hash, first_name, last_name, role_id, status, created_at, updated_at)
+         SELECT ?1, ?2, ?3, ?4, ?5,
+                (SELECT id FROM wb_roles WHERE slug IN ('owner', 'super_admin', 'admin') ORDER BY CASE slug WHEN 'owner' THEN 0 WHEN 'super_admin' THEN 1 ELSE 2 END LIMIT 1),
+                'active', ?6, ?6
+         WHERE NOT EXISTS (SELECT 1 FROM wb_users)
+           AND EXISTS (SELECT 1 FROM wb_settings WHERE key = 'security.owner_bootstrap.consumed_at' AND value = ?7)`
+      ).bind(userId, email, passwordHash, firstName || 'Owner', lastName, nowIso, burnValue),
+    ])
+
+    const burnChanges = Number(batchRes[0]?.meta?.changes ?? 0)
+    const userChanges = Number(batchRes[2]?.meta?.changes ?? 0)
+    if (burnChanges !== 1) {
+      const checkUsers = (await c.env.DB.prepare(`SELECT COUNT(*) AS cnt FROM wb_users`).first()) as { cnt?: number } | null
+      if (Number(checkUsers?.cnt ?? 0) > 0) {
+        return c.json(
+          { success: false, error_code: 'OWNER_ALREADY_EXISTS', error: 'An administrator account already exists on this instance.' },
+          403,
+          BOOTSTRAP_NO_STORE_HEADERS
+        )
+      }
+      return c.json(
+        { success: false, error_code: 'BOOTSTRAP_ALREADY_CONSUMED', error: 'Owner bootstrap token has already been used.' },
+        409,
+        BOOTSTRAP_NO_STORE_HEADERS
+      )
+    }
+    if (userChanges !== 1) {
+      return c.json(
+        { success: false, error_code: 'OWNER_ALREADY_EXISTS', error: 'An administrator account already exists on this instance.' },
+        403,
+        BOOTSTRAP_NO_STORE_HEADERS
+      )
+    }
+
     return c.json(
-      { success: false, error_code: 'WEAK_PASSWORD', error: 'Password must be between 10 and 128 characters.' },
-      400,
-      BOOTSTRAP_NO_STORE_HEADERS
-    )
-  }
-
-  const existingUsers = (await c.env.DB.prepare(`SELECT COUNT(*) AS cnt FROM wb_users`).first()) as { cnt?: number } | null
-  if (Number(existingUsers?.cnt ?? 0) > 0) {
-    return c.json(
-      { success: false, error_code: 'OWNER_ALREADY_EXISTS', error: 'An administrator account already exists on this instance.' },
-      403,
-      BOOTSTRAP_NO_STORE_HEADERS
-    )
-  }
-
-  const nowIso = new Date().toISOString()
-  // Atomic single-use burn marker prevents concurrent or replayed bootstrap attempts
-  const burnRes = await c.env.DB.prepare(
-    `INSERT OR IGNORE INTO wb_settings (key, value, updated_at)
-     VALUES ('security.owner_bootstrap.consumed_at', ?1, ?2)`
-  )
-    .bind(JSON.stringify(nowIso), nowIso)
-    .run()
-  if (Number(burnRes.meta?.changes ?? 0) !== 1) {
-    return c.json(
-      { success: false, error_code: 'BOOTSTRAP_ALREADY_CONSUMED', error: 'Owner bootstrap token has already been used.' },
-      409,
-      BOOTSTRAP_NO_STORE_HEADERS
-    )
-  }
-
-  // Ensure owner role exists (authoritative WebbiOS Core super-owner slug is 'owner')
-  let roleRow = (await c.env.DB.prepare(
-    `SELECT id FROM wb_roles WHERE slug IN ('owner', 'super_admin', 'admin') ORDER BY CASE slug WHEN 'owner' THEN 0 WHEN 'super_admin' THEN 1 ELSE 2 END LIMIT 1`
-  ).first()) as { id: string } | null
-  let roleId = roleRow?.id
-  if (!roleId) {
-    roleId = `role_${ulid()}`
-    await c.env.DB.prepare(
-      `INSERT OR IGNORE INTO wb_roles (id, name, slug, description, is_system, created_at)
-       VALUES (?1, 'Owner', 'owner', 'Instance owner role', 1, ?2)`
-    )
-      .bind(roleId, nowIso)
-      .run()
-  }
-
-  const userId = ulid()
-  const passwordHash = await hashPassword(password)
-  const insertRes = await c.env.DB.prepare(
-    `INSERT INTO wb_users (id, email, password_hash, first_name, last_name, role_id, status, created_at, updated_at)
-     SELECT ?1, ?2, ?3, ?4, ?5, ?6, 'active', ?7, ?7
-     WHERE NOT EXISTS (SELECT 1 FROM wb_users)`
-  )
-    .bind(userId, email, passwordHash, firstName || 'Owner', lastName, roleId, nowIso)
-    .run()
-
-  if (Number(insertRes.meta?.changes ?? 0) !== 1) {
-    return c.json(
-      { success: false, error_code: 'OWNER_ALREADY_EXISTS', error: 'An administrator account already exists on this instance.' },
-      403,
-      BOOTSTRAP_NO_STORE_HEADERS
-    )
-  }
-
-  return c.json(
-    {
-      success: true,
-      data: {
-        userId,
-        email,
-        created: true,
+      {
+        success: true,
+        data: {
+          userId,
+          email,
+          created: true,
+        },
       },
-    },
-    201,
-    BOOTSTRAP_NO_STORE_HEADERS
-  )
-})
+      201,
+      BOOTSTRAP_NO_STORE_HEADERS
+    )
+  }
+)
 
 /**
  * Non-secret informational instance metadata for Dashboard pre-auth cross-binding check (R2-IR-01).
