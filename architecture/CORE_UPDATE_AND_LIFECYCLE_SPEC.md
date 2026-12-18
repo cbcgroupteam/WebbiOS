@@ -65,6 +65,14 @@ Applies uniformly to Core, every App, every Theme, and any independently release
    - Partial failure transitions the operation journal to `recovery_required` (never falsely reporting success).
    - Code rollback switches Worker/Pages back to the prior verified release version independently of D1 restore; Core D1 point-in-time restore is executed only under an explicit recovery procedure with cross-domain verification.
 
+### 2.3. Per-Instance Dedicated Executor & OAuth Credential Policy Contract (`v1.1`)
+1. **Customer-Hosted Dedicated Executor Boundary:** Each WebbiOS instance runs its own dedicated Executor, durable execution ledger, and encrypted OAuth Connection Vault inside the instance owner's Cloudflare account. WebbiOS Core never stores raw Cloudflare OAuth refresh tokens or API tokens; Core communicates with its dedicated Executor exclusively over authenticated, instance-scoped contracts (`EXECUTOR_DISPATCH_TOKEN` and disjoint ES256 JWKS).
+2. **Signed Deployment Manifest OAuth Credential Policy (`credentialAuthPolicy`):**
+   - Deployment Manifests (`wb-deployment-manifest+jwt`) support an ES256-signed `credentialAuthPolicy` section (`mode: "cloudflare_oauth_vault"`, `accountId`, `zoneId`, least-privilege `requiredScopes`, `policyVersion`) cryptographically bound to `instanceId`, `opId`, `planHash`, `targetSlug`, `targetVersion`, and `bundleSha256`.
+   - **Strict Mutual Exclusion:** A signed Deployment Manifest declares either `credentialAuthPolicy` (persistent OAuth Vault mode) or legacy bounded static token attestation — never both.
+   - **Fail-Closed Revocation:** When an instance's OAuth connection is `revoked`, `reconnect_required`, or otherwise inactive, lifecycle dispatch, workflow execution, and readiness reconciliation fail closed and never silently fall back to static credentials.
+   - **Browser OAuth CSRF Protection:** Admin-initiated Cloudflare OAuth flows bind state to the authenticated human session (`sub`, `sid`, client nonce) without relying on fragile cross-site third-party cookies across custom-domain or free-domain deployments.
+
 ---
 
 ## 3. Three Independent Lifecycle State Machines
