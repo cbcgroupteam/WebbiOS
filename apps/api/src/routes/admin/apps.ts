@@ -33,18 +33,21 @@ import {
   expireUnclaimedApprovedOperationIfNeeded,
   fetchBoundedControlPlaneJson,
   getObservedCoreState,
+  isAppTransportReady,
   isValidProvisionedOriginHost,
   listLocalResources,
   parseAppProvisioningPolicyJson,
   parseOperationEnvelope,
   parseTrustedJwksJson,
   recordOperationDispatch,
+  resolveAppProvisioningPolicyEntry,
   resolveNormalizedHttpsBaseUrl,
   sanitizeOperationForAdmin,
   uninstallLocalInstallationGuarded,
   validateAppResourceRefsAgainstManifest,
   validateRetainedResourcesForReinstall,
   verifyAdminMutationOrigin,
+  verifyManifestTransportCapabilityForHost,
   verifySignedAppManifestSource,
 } from '../../foundation/registry-repo';
 import { generateToken } from '../../utils/crypto';
@@ -104,9 +107,7 @@ function getHumanPrincipal(c: any): { sub: string; sid: string } | null {
 }
 
 function isCustomDomainTransportReady(env: Env): boolean {
-  const mode = (env.CORE_DOMAIN_MODE || 'free_domain').trim();
-  const readiness = (env.CORE_DOMAIN_READINESS || 'pending').trim();
-  return mode === 'custom_domain' && readiness === 'verified';
+  return isAppTransportReady(env);
 }
 
 const app = new Hono<{ Bindings: Env }>();
@@ -879,13 +880,14 @@ async function createVerifiedAppLifecyclePlan(
     manifest: unknown;
     expectedSlug?: string;
     expectedVersion?: string;
-    targetOriginHost: string;
-    resourceRefs: Array<{ logicalName: string; resourceType: 'd1' | 'r2' | 'kv'; physicalRef: string }>;
+    targetOriginHost?: string;
+    resourceRefs?: Array<{ logicalName: string; resourceType: 'd1' | 'r2' | 'kv'; physicalRef: string }>;
+    provisioningPolicy?: Extract<ReturnType<typeof parseAppProvisioningPolicyJson>, { ok: true }>;
     quiesceOnDeploy: boolean;
     expiresInSeconds?: number;
   }
 ) {
-  const { actor, identity, publisherKeys, operationType, signedDescriptorJwt, manifest: manifestInput, resourceRefs } = input;
+  const { actor, identity, publisherKeys, operationType, signedDescriptorJwt, manifest: manifestInput } = input;
   const descRes = await verifySignedReleaseDescriptor({
     descriptorJwt: signedDescriptorJwt,
     resolvePublisherKey: async (kid) => publisherKeys.get(kid) ?? null,
@@ -934,13 +936,32 @@ async function createVerifiedAppLifecyclePlan(
   }
   const { manifest, manifestSource, manifestSha256 } = manifestRes;
 
-  const hostRes = isValidProvisionedOriginHost(input.targetOriginHost, c.env.GATEWAY_ALLOWED_ZONE_SUFFIX, {
+  let targetOriginHostInput = input.targetOriginHost ?? '';
+  let resourceRefs = input.resourceRefs ?? [];
+  if (input.provisioningPolicy) {
+    const resolvedEntry = resolveAppProvisioningPolicyEntry(input.provisioningPolicy, descriptor.slug, manifest);
+    if (!resolvedEntry.ok) {
+      const err = resolvedEntry as { ok: false; code: string; error: string };
+      const status = err.code === 'APP_NOT_IN_PROVISIONING_POLICY' || err.code === 'APP_SLUG_RESERVED' ? 403 : 400;
+      return c.json({ success: false, error_code: err.code, error: err.error }, status, SECURITY_HEADERS);
+    }
+    targetOriginHostInput = resolvedEntry.entry.targetOriginHost;
+    resourceRefs = resolvedEntry.entry.resourceRefs;
+  }
+
+  const hostRes = isValidProvisionedOriginHost(targetOriginHostInput, c.env.GATEWAY_ALLOWED_ZONE_SUFFIX, {
     requireZoneSuffix: true,
   });
   if (!hostRes.ok) {
     return c.json({ success: false, error_code: 'INVALID_ORIGIN_HOST', error: (hostRes as { ok: false; error: string }).error }, 400, SECURITY_HEADERS);
   }
   const normalizedOriginHost = hostRes.normalizedHost;
+
+  const transportCapCheck = verifyManifestTransportCapabilityForHost(manifest, normalizedOriginHost);
+  if (!transportCapCheck.ok) {
+    const err = transportCapCheck as { ok: false; code: string; error: string };
+    return c.json({ success: false, error_code: err.code, error: err.error }, 409, SECURITY_HEADERS);
+  }
 
   // Core compatibility & aligned state check against observed runtime Core state (LC-R3-01 / LC-AUD-07)
   const observedCore = await getObservedCoreState(c.env.DB, c.env);
@@ -1462,13 +1483,23 @@ app.post(
       const err = policyRes as { ok: false; code: string; error: string };
       return c.json({ success: false, error_code: err.code, error: err.error }, 503, SECURITY_HEADERS);
     }
-    const appPolicy = policyRes.apps.get(slug);
-    if (!appPolicy) {
+    if (policyRes.schemaVersion === '1.0.0' && !policyRes.apps.has(slug)) {
       return c.json(
         {
           success: false,
           error_code: 'APP_NOT_IN_PROVISIONING_POLICY',
           error: `App "${slug}" is not allowlisted in instance APP_PROVISIONING_POLICY_JSON.`,
+        },
+        403,
+        SECURITY_HEADERS
+      );
+    }
+    if (policyRes.schemaVersion === '2.0.0' && policyRes.dynamic.reservedSubdomains.has(slug)) {
+      return c.json(
+        {
+          success: false,
+          error_code: 'APP_SLUG_RESERVED',
+          error: `App slug "${slug}" collides with a reserved instance subdomain.`,
         },
         403,
         SECURITY_HEADERS
@@ -1558,8 +1589,7 @@ app.post(
       manifest: manifestJson,
       expectedSlug: slug,
       expectedVersion: targetVersion,
-      targetOriginHost: appPolicy.targetOriginHost,
-      resourceRefs: appPolicy.resourceRefs,
+      provisioningPolicy: policyRes,
       quiesceOnDeploy: Boolean(rec.quiesceOnDeploy === true),
       expiresInSeconds: typeof rec.expiresInSeconds === 'number' ? rec.expiresInSeconds : undefined,
     });

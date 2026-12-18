@@ -20,6 +20,7 @@ import {
   authenticateManifestSignerRequest,
   claimOperationPlan,
   commitOperationReceipt,
+  isAppTransportReady,
   listApprovedOperationsForExecutor,
   markOperationVerifying,
   observeCoreUpdateCandidate,
@@ -149,9 +150,7 @@ executorApp.post(
         error: 'RELEASE_PUBLISHER_JWKS_JSON must be configured to verify release trust at claim time.',
       });
     }
-    const customDomainReady =
-      (c.env.CORE_DOMAIN_MODE || 'free_domain').trim() === 'custom_domain' &&
-      (c.env.CORE_DOMAIN_READINESS || 'pending').trim() === 'verified';
+    const customDomainReady = isAppTransportReady(c.env);
 
     const claimedBy =
       auth.authMode === 'es256_assertion'

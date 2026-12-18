@@ -996,7 +996,7 @@ export function createBrokerApp(options: CreateBrokerAppOptions = {}) {
         appSlug: targetRoute.slug,
         instanceId: targetRoute.instanceId,
         releaseVersion: targetRoute.observedVersion,
-        transportType: 'https-custom-domain',
+        transportType: targetRoute.originHost.endsWith('.workers.dev') ? 'workers-dev-account-bound' : 'https-custom-domain',
         endpoint: targetRoute.originHost,
       };
 

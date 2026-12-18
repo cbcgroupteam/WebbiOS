@@ -933,3 +933,269 @@ test('RC-7 lazy expiry on GET /operations and /reconcile-readiness calls Executo
     globalThis.fetch = origFetch;
   }
 });
+
+test('Dynamic App Store v2 policy & Free Domain Mode account-scoped workers.dev transport: installs 4th app without Core redeploy and fails closed on legacy/foreign hosts', async () => {
+  const { db, raw } = createRealSqliteD1();
+  const { jwt } = await seedHumanOwner(raw);
+  const pubKey = await generateEs256KeyPair();
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  const freeApiOrigin = 'https://wb-demo-core.acct-demo.workers.dev';
+  const freeAdminOrigin = 'https://wb-demo-admin.pages.dev';
+  const pubJwksJson = JSON.stringify({ keys: [{ ...pubKey.publicJwk, kid: 'pub-dyn-1' }] });
+  const dynamicFreePolicyJson = JSON.stringify({
+    schemaVersion: '2.0.0',
+    mode: 'dynamic_instance_namespace',
+    instanceSlug: 'demo',
+    domainMode: 'free_domain',
+    zoneSuffix: 'acct-demo.workers.dev',
+  });
+
+  const makeSignedAppRelease = async (slug: string, version: string, transportCapabilities: string[]) => {
+    const manifestObj = {
+      schemaVersion: '2.0.0',
+      identity: {
+        slug,
+        name: `App ${slug}`,
+        version,
+        publisher: 'first-party',
+        license: 'AGPL-3.0-only',
+      },
+      compatibility: {
+        core: '>=1.0.0-rc.1 <2.0.0',
+        sdk: '>=2.0.0-rc.1 <4.0.0',
+        ui: '>=1.0.0-rc.1 <4.0.0',
+        minInfraProfile: 'free',
+      },
+      dependencies: { required: [], optional: [] },
+      backend: {
+        workerEntry: 'dist/index.js',
+        transportCapabilities,
+        readinessPath: '/_internal/ready',
+        routes: {
+          public: [],
+          admin: [{ method: 'GET', path: '/v1/notes', requiredScopes: [`${slug}.notes.read`] }],
+        },
+      },
+      permissions: [{ slug: `${slug}.notes.read`, description: 'Read notes' }],
+      capabilities: [],
+      menus: [],
+      resources: { d1: { logicalName: 'app_primary_db', required: true }, r2: [], kv: [], queues: [] },
+      migrations: { engine: 'd1-sqlite', ordered: [] },
+      lifecycle: {
+        disablePolicy: 'block-traffic',
+        uninstallDataPolicy: 'retain',
+        readinessPath: '/_internal/ready',
+      },
+      exports: [],
+    };
+    const manifestJson = JSON.stringify(manifestObj);
+    const manifestSha = await sha256Hex(manifestJson);
+    const bundleDigest = await sha256Hex(`bundle:${slug}:${version}`);
+    const descriptorJwt = await signReleaseDescriptor(
+      {
+        schemaVersion: '1.0.0',
+        artifactType: 'app',
+        releaseId: `rel_${slug}_${version}`,
+        slug,
+        version,
+        bundleSha256: bundleDigest,
+        assetIntegrityManifest: { 'dist/index.js': bundleDigest, [APP_MANIFEST_ASSET_KEY]: manifestSha },
+        migrationsDigests: [],
+        issuedAt: nowSec,
+        publisher: 'first-party',
+      },
+      'pub-dyn-1',
+      pubKey.privateKey
+    );
+    return { manifestObj, manifestJson, manifestSha, bundleDigest, descriptorJwt };
+  };
+
+  const feedOrigin = 'https://releases.webbios.test';
+  const freeEnv: Env = {
+    DB: db,
+    JWT_SECRET,
+    CORE_INSTANCE_ID: INSTANCE_ID,
+    CORE_ADMIN_ORIGIN: freeAdminOrigin,
+    CORE_API_ORIGIN: freeApiOrigin,
+    CORE_DOMAIN_MODE: 'free_domain',
+    CORE_DOMAIN_READINESS: 'verified',
+    CORE_RELEASE_VERSION: '1.0.0-rc.6',
+    CORE_API_VERSION: '1.0.0-rc.6',
+    CORE_API_RELEASE_DIGEST: 'a'.repeat(64),
+    CORE_DASHBOARD_VERSION: '1.0.0-rc.6',
+    CORE_DASHBOARD_RELEASE_DIGEST: 'b'.repeat(64),
+    CORE_OVERLAY_CONFIG_VERSION: '1',
+    CORE_OVERLAY_DIGEST: 'c'.repeat(64),
+    CORE_SDK_COMPAT_VERSION: '2.0.0',
+    GATEWAY_ALLOWED_ZONE_SUFFIX: 'acct-demo.workers.dev',
+    APP_PROVISIONING_POLICY_JSON: dynamicFreePolicyJson,
+    RELEASE_PUBLISHER_JWKS_JSON: pubJwksJson,
+    PLATFORM_CONTROL_PLANE_URL: feedOrigin,
+    PLATFORM_RELEASE_READ_TOKEN: 'tok_rel_read_free_test',
+    ALLOWED_ORIGINS: freeAdminOrigin,
+  };
+
+  // Seed canonical observed Core runtime state in wb_settings so Core is aligned
+  raw
+    .prepare(
+      `INSERT OR REPLACE INTO wb_settings (key, value, group_name, created_at, updated_at)
+       VALUES ('system.observed_core_runtime', ?1, 'system', '2026-12-18T00:00:00Z', '2026-12-18T00:00:00Z')`
+    )
+    .run(
+      JSON.stringify({
+        schemaVersion: '1.0.0',
+        instanceId: INSTANCE_ID,
+        coreReleaseVersion: '1.0.0-rc.6',
+        apiVersion: '1.0.0-rc.6',
+        apiReleaseDigest: 'a'.repeat(64),
+        dashboardVersion: '1.0.0-rc.6',
+        dashboardReleaseDigest: 'b'.repeat(64),
+        overlayConfigVersion: 1,
+        overlayDigest: 'c'.repeat(64),
+        versionState: 'aligned',
+      })
+    );
+
+  // 1. /v1/admin/settings/domain-status truthfully reports account-scoped Free Domain App transport available
+  const dsRes = await workerDefault.fetch(
+    new Request(`${freeApiOrigin}/v1/admin/settings/domain-status`, { headers: { Authorization: `Bearer ${jwt}` } }),
+    freeEnv,
+    {} as any
+  );
+  assert.equal(dsRes.status, 200);
+  const dsBody = (await dsRes.json()) as { data: { capabilities: Array<{ id: string; status: string }> } };
+  const freeCap = dsBody.data.capabilities.find((c) => c.id === 'domainless_app_transport');
+  assert.equal(freeCap?.status, 'available');
+
+  const legacyOnly = await makeSignedAppRelease('notes', '1.0.0-rc.1', ['https-custom-domain']);
+  const dynNotes = await makeSignedAppRelease('notes', '1.0.0-rc.2', ['https-custom-domain', 'workers-dev-account-bound']);
+  const reservedApp = await makeSignedAppRelease('executor', '1.0.0-rc.1', ['https-custom-domain', 'workers-dev-account-bound']);
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (u.startsWith(`${feedOrigin}/api/v1/control-plane/catalog`)) {
+      return new Response(
+        JSON.stringify({
+          success: true,
+          items: [
+            {
+              slug: 'notes',
+              status: 'published',
+              latestVersion: '1.0.0-rc.2',
+              availableReleases: [
+                {
+                  version: '1.0.0-rc.1',
+                  status: 'published',
+                  descriptorJwt: legacyOnly.descriptorJwt,
+                  manifestJson: legacyOnly.manifestJson,
+                },
+                {
+                  version: '1.0.0-rc.2',
+                  status: 'published',
+                  descriptorJwt: dynNotes.descriptorJwt,
+                  manifestJson: dynNotes.manifestJson,
+                },
+              ],
+            },
+            {
+              slug: 'executor',
+              status: 'published',
+              latestVersion: '1.0.0-rc.1',
+              availableReleases: [
+                {
+                  version: '1.0.0-rc.1',
+                  status: 'published',
+                  descriptorJwt: reservedApp.descriptorJwt,
+                  manifestJson: reservedApp.manifestJson,
+                },
+              ],
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    throw new Error(`Unexpected fetch in dynamic catalog test: ${u}`);
+  }) as typeof fetch;
+
+  try {
+    // 2. Legacy custom-domain-only manifest is rejected fail-closed in Free Domain Mode (409 FREE_DOMAIN_TRANSPORT_UNSUPPORTED)
+    const badPlanRes = await workerDefault.fetch(
+      new Request(`${freeApiOrigin}/v1/admin/apps/plans/from-catalog`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${jwt}`, Origin: freeAdminOrigin, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          operationType: 'install',
+          slug: 'notes',
+          channel: 'preview',
+          targetVersion: '1.0.0-rc.1',
+        }),
+      }),
+      freeEnv,
+      {} as any
+    );
+    assert.equal(badPlanRes.status, 409);
+    const badPlanJson = (await badPlanRes.json()) as { error_code?: string };
+    assert.equal(badPlanJson.error_code, 'FREE_DOMAIN_TRANSPORT_UNSUPPORTED');
+
+    // 3. Brand-new 4th app (`notes`) declaring `workers-dev-account-bound` plans dynamically with deterministic host & D1 ref!
+    const okPlanRes = await workerDefault.fetch(
+      new Request(`${freeApiOrigin}/v1/admin/apps/plans/from-catalog`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${jwt}`, Origin: freeAdminOrigin, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          operationType: 'install',
+          slug: 'notes',
+          channel: 'preview',
+          targetVersion: '1.0.0-rc.2',
+        }),
+      }),
+      freeEnv,
+      {} as any
+    );
+    assert.equal(okPlanRes.status, 201);
+    const okPlanJson = (await okPlanRes.json()) as {
+      data: { opId: string; planHash: string; targetOriginHost: string };
+    };
+    assert.equal(okPlanJson.data.targetOriginHost, 'wb-demo-notes.acct-demo.workers.dev');
+    const storedRow = raw
+      .prepare(`SELECT steps_json FROM wb_operation_journal WHERE op_id = ?1`)
+      .get(okPlanJson.data.opId) as { steps_json: string };
+    const storedEnvelope = JSON.parse(storedRow.steps_json) as {
+      plan: { targetOriginHost: string; resourceRefs: unknown[] };
+    };
+    assert.equal(storedEnvelope.plan.targetOriginHost, 'wb-demo-notes.acct-demo.workers.dev');
+    assert.deepEqual(storedEnvelope.plan.resourceRefs, [
+      { logicalName: 'app_primary_db', resourceType: 'd1', physicalRef: 'wb-demo-notes-db' },
+    ]);
+
+    // 4. Reserved slug (`executor`) is rejected fail-closed by dynamic provisioning policy
+    const reservedRes = await workerDefault.fetch(
+      new Request(`${freeApiOrigin}/v1/admin/apps/plans/from-catalog`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${jwt}`, Origin: freeAdminOrigin, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          operationType: 'install',
+          slug: 'executor',
+          channel: 'preview',
+          targetVersion: '1.0.0-rc.1',
+        }),
+      }),
+      freeEnv,
+      {} as any
+    );
+    assert.equal(reservedRes.status, 403);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // 5. Provisioned origin validator still rejects foreign workers.dev and pages.dev hosts
+  const { isValidProvisionedOriginHost } = await import('../foundation/registry-repo');
+  assert.equal(isValidProvisionedOriginHost('wb-demo-notes.acct-demo.workers.dev', 'acct-demo.workers.dev').ok, true);
+  assert.equal(isValidProvisionedOriginHost('evil.workers.dev', 'acct-demo.workers.dev').ok, false);
+  assert.equal(isValidProvisionedOriginHost('wb-demo-notes.other-acct.workers.dev', 'acct-demo.workers.dev').ok, false);
+  assert.equal(isValidProvisionedOriginHost('wb-demo-admin.pages.dev', 'acct-demo.workers.dev').ok, false);
+  assert.equal(isValidProvisionedOriginHost('wb-demo-notes.acct-demo.workers.dev', 'example.org').ok, false);
+});
