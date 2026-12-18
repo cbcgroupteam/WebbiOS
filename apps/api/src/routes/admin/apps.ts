@@ -21,6 +21,7 @@ import {
   approveOperationPlan,
   buildAppMaterialMetadata,
   buildVerifiedAppMaterialPreview,
+  cancelUnclaimedOperationPlan,
   canonicalJsonSerialize,
   captureDependencySnapshot,
   checkLocalResourceOwnershipConflicts,
@@ -29,6 +30,7 @@ import {
   disableLocalInstallationGuarded,
   dispatchApprovedOperation,
   enableLocalInstallationGuarded,
+  expireUnclaimedApprovedOperationIfNeeded,
   fetchBoundedControlPlaneJson,
   getObservedCoreState,
   isValidProvisionedOriginHost,
@@ -1685,6 +1687,20 @@ app.post('/plans/:opId/redispatch', checkPermission('apps:manage'), async (c) =>
       SECURITY_HEADERS
     );
   }
+  const nowIso = new Date().toISOString();
+  const expiredCheck = await expireUnclaimedApprovedOperationIfNeeded(c.env.DB, row, nowIso);
+  if (expiredCheck.expired) {
+    return c.json(
+      {
+        success: false,
+        error_code: 'OPERATION_EXPIRED',
+        error: 'Approval window expired before executor claim; operation was closed so you can start a fresh action.',
+        data: sanitizeOperationForAdmin(expiredCheck.row),
+      },
+      409,
+      SECURITY_HEADERS
+    );
+  }
   const dispatch = await dispatchApprovedOperation({
     enabled: c.env.EXECUTOR_DISPATCH_ENABLED === 'true',
     dispatchUrl: c.env.EXECUTOR_DISPATCH_URL,
@@ -1692,7 +1708,7 @@ app.post('/plans/:opId/redispatch', checkPermission('apps:manage'), async (c) =>
     instanceId: identity.instanceId,
     opId: row.op_id,
     planHash: row.plan_hash,
-    nowIso: new Date().toISOString(),
+    nowIso,
   });
   await recordOperationDispatch(c.env.DB, {
     opId: row.op_id,
@@ -1940,6 +1956,94 @@ app.delete('/:id', checkPermission('apps:manage'), async (c) => {
       message: 'App uninstalled safely from Local Registry (data and tombstone retained).',
     },
     200,
+    SECURITY_HEADERS
+  );
+});
+
+app.post('/plans/:opId/cancel', checkPermission('apps:manage'), async (c) => {
+  const originCheck = verifyAdminMutationOrigin(c.req.header('origin'), c.env.CORE_ADMIN_ORIGIN, c.req.url);
+  if (!originCheck.ok) {
+    const err = originCheck as { ok: false; status: 403; code: string; error: string };
+    return c.json({ success: false, error_code: err.code, error: err.error }, err.status, SECURITY_HEADERS);
+  }
+  const actor = getHumanPrincipal(c);
+  if (!actor) {
+    return c.json(
+      { success: false, error_code: 'HUMAN_SESSION_REQUIRED', error: 'Cancelling plans requires a human session JWT.' },
+      403,
+      SECURITY_HEADERS
+    );
+  }
+  const opId = c.req.param('opId');
+  const row = (await c.env.DB.prepare(
+    `SELECT * FROM wb_operation_journal WHERE op_id = ?1 AND operation_type != 'core_update' LIMIT 1`
+  )
+    .bind(opId)
+    .first()) as OperationJournalRow | null;
+  if (!row) {
+    return c.json({ success: false, error_code: 'OPERATION_NOT_FOUND', error: 'App lifecycle operation not found.' }, 404, SECURITY_HEADERS);
+  }
+  const cancelled = await cancelUnclaimedOperationPlan(c.env.DB, row, actor.sub, new Date().toISOString());
+  if (!cancelled.ok) {
+    const err = cancelled as { ok: false; code: string; error: string };
+    return c.json({ success: false, error_code: err.code, error: err.error }, 409, SECURITY_HEADERS);
+  }
+  return c.json({ success: true, data: sanitizeOperationForAdmin(cancelled.row) }, 200, SECURITY_HEADERS);
+});
+
+app.post('/operations/:opId/reconcile-readiness', checkPermission('apps:manage'), async (c) => {
+  const originCheck = verifyAdminMutationOrigin(c.req.header('origin'), c.env.CORE_ADMIN_ORIGIN, c.req.url);
+  if (!originCheck.ok) {
+    const err = originCheck as { ok: false; status: 403; code: string; error: string };
+    return c.json({ success: false, error_code: err.code, error: err.error }, err.status, SECURITY_HEADERS);
+  }
+  const actor = getHumanPrincipal(c);
+  if (!actor) {
+    return c.json(
+      { success: false, error_code: 'HUMAN_SESSION_REQUIRED', error: 'Reconciling operations requires a human session JWT.' },
+      403,
+      SECURITY_HEADERS
+    );
+  }
+  const identity = getInstanceIdentity(c.env);
+  if (!identity) {
+    return c.json({ success: false, error_code: 'INSTANCE_UNCONFIGURED', error: 'CORE_INSTANCE_ID must be configured.' }, 503, SECURITY_HEADERS);
+  }
+  const opId = c.req.param('opId');
+  const row = (await c.env.DB.prepare(
+    `SELECT * FROM wb_operation_journal WHERE op_id = ?1 AND operation_type != 'core_update' LIMIT 1`
+  )
+    .bind(opId)
+    .first()) as OperationJournalRow | null;
+  if (!row) {
+    return c.json({ success: false, error_code: 'OPERATION_NOT_FOUND', error: 'App lifecycle operation not found.' }, 404, SECURITY_HEADERS);
+  }
+  if (row.state !== 'recovery_required') {
+    return c.json(
+      { success: false, error_code: 'OPERATION_NOT_IN_RECOVERY', error: `Only recovery_required operations can run readiness reconciliation (state=${row.state}).` },
+      409,
+      SECURITY_HEADERS
+    );
+  }
+  const dispatch = await dispatchApprovedOperation({
+    enabled: c.env.EXECUTOR_DISPATCH_ENABLED === 'true',
+    dispatchUrl: c.env.EXECUTOR_DISPATCH_URL,
+    dispatchToken: c.env.EXECUTOR_DISPATCH_TOKEN,
+    instanceId: identity.instanceId,
+    opId: row.op_id,
+    planHash: row.plan_hash,
+    nowIso: new Date().toISOString(),
+  });
+  return c.json(
+    {
+      success: dispatch.accepted,
+      data: sanitizeOperationForAdmin(row),
+      reconcileDispatch: dispatch,
+      message: dispatch.accepted
+        ? 'Read-only readiness verification dispatched to executor; awaiting signed receipt.'
+        : dispatch.note,
+    },
+    dispatch.accepted ? 202 : 502,
     SECURITY_HEADERS
   );
 });

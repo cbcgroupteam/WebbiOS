@@ -22,6 +22,7 @@ import {
   ACTIVE_LIFECYCLE_POLL_STATES,
   executeAppPlanFlow,
   isMaterialPreviewActionable,
+  isOperationActivelyPolling,
   resolveAuthorizedDiscoveryChannel,
   type ClientLifecycleStage,
   type LifecycleOperationRecord,
@@ -117,8 +118,8 @@ const AppsPage = () => {
     }
   }, [authorizedChannel]);
 
-  const fetchApps = useCallback(async () => {
-    setLoading(true);
+  const fetchApps = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
     try {
       const json = (await webbios.client.get('/apps')) as {
         success?: boolean;
@@ -127,7 +128,7 @@ const AppsPage = () => {
       };
       if (json?.success && Array.isArray(json.data)) {
         setInstalledApps(json.data);
-      } else {
+      } else if (!silent) {
         setStatusNotice({
           type: 'error',
           text: json?.error || t('apps.installed.loadFailed', 'Failed to load installed applications.'),
@@ -135,20 +136,22 @@ const AppsPage = () => {
       }
       await loadAuxiliaryLifecycle();
     } catch (err: unknown) {
-      setStatusNotice({
-        type: 'error',
-        text: err instanceof Error ? err.message : t('apps.installed.loadFailed', 'Failed to load installed applications.'),
-      });
+      if (!silent) {
+        setStatusNotice({
+          type: 'error',
+          text: err instanceof Error ? err.message : t('apps.installed.loadFailed', 'Failed to load installed applications.'),
+        });
+      }
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, [t, loadAuxiliaryLifecycle]);
 
   useEffect(() => {
-    void fetchApps();
+    void fetchApps(false);
   }, [fetchApps]);
 
-  const hasActiveOp = operations.some((op) => ACTIVE_LIFECYCLE_POLL_STATES.has(op.state));
+  const hasActiveOp = operations.some((op) => isOperationActivelyPolling(op));
   useEffect(() => {
     if (!hasActiveOp) {
       setPollingExhausted(false);
@@ -158,7 +161,7 @@ const AppsPage = () => {
     setPollingExhausted(false);
     const timer = window.setInterval(() => {
       ticks += 1;
-      void fetchApps();
+      void fetchApps(true);
       if (ticks >= MAX_POLL_TICKS) {
         window.clearInterval(timer);
         setPollingExhausted(true);

@@ -220,4 +220,114 @@ cloudflareApp.get('/domains', async (c) => {
   }
 })
 
+// ============================================================
+// Cloudflare Self-Managed OAuth Connection Lifecycle (Zero Manual Tokens)
+// Raw OAuth access/refresh tokens are NEVER stored in Core D1; Core tracks only
+// non-secret connection metadata and delegates token vaulting/revocation to Executor.
+// ============================================================
+
+const REQUIRED_CF_OAUTH_SCOPES = [
+  'offline_access',
+  'account-settings.read',
+  'user-details.read',
+  'zone.read',
+  'dns.write',
+  'd1.write',
+  'page.write',
+  'workers-scripts.admin',
+  'workers-scripts.edit',
+  'workers-scripts.content_read',
+  'workers-scripts.metadata_read',
+];
+
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+cloudflareApp.get('/connection', async (c) => {
+  const db = getDb(c.env.DB);
+  const rows = await db
+    .select()
+    .from(wbSettings)
+    .where(inArray(wbSettings.key, ['cloudflare.oauth.status', 'cloudflare.oauth.accountName', 'cloudflare.oauth.lastVerifiedAt', 'cloudflare.accountId']))
+    .all();
+  const map = new Map<string, string>();
+  for (const r of rows) {
+    const raw = typeof r.value === 'string' ? r.value : String(r.value ?? '');
+    try {
+      map.set(r.key, String(JSON.parse(raw)));
+    } catch {
+      map.set(r.key, raw);
+    }
+  }
+  const oauthClientConfigured = Boolean((c.env as unknown as Record<string, unknown>).CLOUDFLARE_OAUTH_CLIENT_ID);
+  const status = map.get('cloudflare.oauth.status') || 'not_connected';
+  return c.json({
+    success: true,
+    data: {
+      status,
+      oauthClientConfigured,
+      accountName: map.get('cloudflare.oauth.accountName') || null,
+      hasAccountBinding: Boolean(map.get('cloudflare.accountId') || c.env.CLOUDFLARE_ACCOUNT_ID),
+      lastVerifiedAt: map.get('cloudflare.oauth.lastVerifiedAt') || null,
+      authMode: status === 'connected' ? 'oauth' : 'unconnected',
+    },
+  });
+});
+
+cloudflareApp.post('/oauth/start', checkPermission('settings:edit'), async (c) => {
+  const envAny = c.env as unknown as Record<string, unknown>;
+  const clientId = typeof envAny.CLOUDFLARE_OAUTH_CLIENT_ID === 'string' ? envAny.CLOUDFLARE_OAUTH_CLIENT_ID.trim() : '';
+  const redirectUri = typeof envAny.CLOUDFLARE_OAUTH_REDIRECT_URI === 'string' ? envAny.CLOUDFLARE_OAUTH_REDIRECT_URI.trim() : '';
+  if (!clientId || !redirectUri) {
+    return c.json(
+      {
+        success: false,
+        error_code: 'CLOUDFLARE_OAUTH_NOT_CONFIGURED',
+        error: 'Cloudflare OAuth client is not configured on this instance.',
+      },
+      503
+    );
+  }
+  const verifier = bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32)));
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier));
+  const challenge = bytesToBase64Url(new Uint8Array(digest));
+  const state = bytesToBase64Url(crypto.getRandomValues(new Uint8Array(24)));
+
+  const authUrl = new URL('https://dash.cloudflare.com/oauth2/auth');
+  authUrl.searchParams.set('response_type', 'code');
+  authUrl.searchParams.set('client_id', clientId);
+  authUrl.searchParams.set('redirect_uri', redirectUri);
+  authUrl.searchParams.set('scope', REQUIRED_CF_OAUTH_SCOPES.join(' '));
+  authUrl.searchParams.set('state', state);
+  authUrl.searchParams.set('code_challenge', challenge);
+  authUrl.searchParams.set('code_challenge_method', 'S256');
+
+  return c.json({
+    success: true,
+    data: {
+      authorizeUrl: authUrl.toString(),
+      state,
+      codeChallengeMethod: 'S256',
+    },
+  });
+});
+
+cloudflareApp.post('/oauth/disconnect', checkPermission('settings:edit'), async (c) => {
+  const nowIso = new Date().toISOString();
+  await c.env.DB.prepare(
+    `INSERT INTO wb_settings (key, value, updated_at)
+     VALUES ('cloudflare.oauth.status', '"revoked"', ?1)
+     ON CONFLICT(key) DO UPDATE SET value = '"revoked"', updated_at = excluded.updated_at`
+  )
+    .bind(nowIso)
+    .run();
+  return c.json({
+    success: true,
+    data: { status: 'revoked', disconnectedAt: nowIso },
+  });
+});
+
 export default cloudflareApp

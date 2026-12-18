@@ -20,12 +20,14 @@ import {
   approveOperationPlan,
   authenticateExecutorRequest,
   buildCoreMaterialMetadata,
+  cancelUnclaimedOperationPlan,
   canonicalJsonSerialize,
   captureInstalledAppsSnapshot,
   claimOperationPlan,
   commitOperationReceipt,
   createOperationPlan,
   dispatchApprovedOperation,
+  expireUnclaimedApprovedOperationIfNeeded,
   extractSignedCoreComponentDigests,
   fenceInterruptedOperationToRecovery,
   fetchBoundedControlPlaneJson,
@@ -518,7 +520,9 @@ app.get('/check', authMiddleware, checkPermission('settings:view'), async (c) =>
 });
 
 app.get('/operations', authMiddleware, checkPermission('settings:view'), async (c) => {
-  const rows = await c.env.DB.prepare(`SELECT * FROM wb_operation_journal ORDER BY created_at DESC LIMIT 50`).all();
+  const rows = await c.env.DB.prepare(
+    `SELECT * FROM wb_operation_journal WHERE operation_type = 'core_update' ORDER BY created_at DESC LIMIT 50`
+  ).all();
   return jsonResponse(200, {
     success: true,
     data: ((rows.results ?? []) as unknown as OperationJournalRow[]).map(sanitizeOperationForAdmin),
@@ -526,7 +530,9 @@ app.get('/operations', authMiddleware, checkPermission('settings:view'), async (
 });
 
 app.get('/operations/:opId', authMiddleware, checkPermission('settings:view'), async (c) => {
-  const row = (await c.env.DB.prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
+  const row = (await c.env.DB.prepare(
+    `SELECT * FROM wb_operation_journal WHERE op_id = ?1 AND operation_type = 'core_update' LIMIT 1`
+  )
     .bind(c.req.param('opId'))
     .first()) as OperationJournalRow | null;
   if (!row) return jsonResponse(404, { success: false, error_code: 'OPERATION_NOT_FOUND', error: 'Operation not found' });
@@ -1013,12 +1019,24 @@ app.post(
       return jsonResponse(503, { success: false, error_code: 'INSTANCE_UNCONFIGURED', error: 'CORE_INSTANCE_ID must be configured.' });
     }
     const opId = c.req.param('opId');
-    const row = (await c.env.DB.prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
+    const row = (await c.env.DB.prepare(
+      `SELECT * FROM wb_operation_journal WHERE op_id = ?1 AND operation_type = 'core_update' LIMIT 1`
+    )
       .bind(opId)
       .first()) as OperationJournalRow | null;
     if (!row) return jsonResponse(404, { success: false, error_code: 'OPERATION_NOT_FOUND', error: 'Operation not found' });
     if (row.state !== 'approved') {
       return jsonResponse(409, { success: false, error_code: 'OPERATION_NOT_APPROVED', error: `Only approved operations can be re-dispatched (state=${row.state}).` });
+    }
+    const nowIso = new Date().toISOString();
+    const expiredCheck = await expireUnclaimedApprovedOperationIfNeeded(c.env.DB, row, nowIso);
+    if (expiredCheck.expired) {
+      return jsonResponse(409, {
+        success: false,
+        error_code: 'OPERATION_EXPIRED',
+        error: 'Approval window expired before executor claim; operation was closed so you can start a fresh update.',
+        data: sanitizeOperationForAdmin(expiredCheck.row),
+      });
     }
     const dispatch = await dispatchApprovedOperation({
       enabled: c.env.EXECUTOR_DISPATCH_ENABLED === 'true',
@@ -1027,17 +1045,44 @@ app.post(
       instanceId: identity.instanceId,
       opId: row.op_id,
       planHash: row.plan_hash,
-      nowIso: new Date().toISOString(),
+      nowIso,
     });
     await recordOperationDispatch(c.env.DB, {
       opId: row.op_id,
       expectedPlanHash: row.plan_hash,
       dispatch,
     });
-    const refreshed = (await c.env.DB.prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
+    const refreshed = (await c.env.DB.prepare(
+      `SELECT * FROM wb_operation_journal WHERE op_id = ?1 AND operation_type = 'core_update' LIMIT 1`
+    )
       .bind(row.op_id)
       .first()) as OperationJournalRow;
     return jsonResponse(200, { success: true, data: sanitizeOperationForAdmin(refreshed), dispatch });
+  }
+);
+
+app.post(
+  '/plans/:opId/cancel',
+  authMiddleware,
+  checkPermission('settings:edit'),
+  async (c) => {
+    const actor = getHumanPrincipal(c);
+    if (!actor) {
+      return jsonResponse(403, { success: false, error_code: 'HUMAN_SESSION_REQUIRED', error: 'Cancelling plans requires a human session JWT.' });
+    }
+    const opId = c.req.param('opId');
+    const row = (await c.env.DB.prepare(
+      `SELECT * FROM wb_operation_journal WHERE op_id = ?1 AND operation_type = 'core_update' LIMIT 1`
+    )
+      .bind(opId)
+      .first()) as OperationJournalRow | null;
+    if (!row) return jsonResponse(404, { success: false, error_code: 'OPERATION_NOT_FOUND', error: 'Operation not found' });
+    const cancelled = await cancelUnclaimedOperationPlan(c.env.DB, row, actor.sub, new Date().toISOString());
+    if (!cancelled.ok) {
+      const err = cancelled as { ok: false; code: string; error: string };
+      return jsonResponse(409, { success: false, error_code: err.code, error: err.error });
+    }
+    return jsonResponse(200, { success: true, data: sanitizeOperationForAdmin(cancelled.row) });
   }
 );
 

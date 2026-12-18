@@ -3529,12 +3529,31 @@ export async function dispatchApprovedOperation(params: {
     });
     const accepted = res.status >= 200 && res.status < 300;
     let externalRef: string | null = null;
+    let sanitizedErrorCode: string | null = null;
     try {
       const refHeader = res.headers.get('x-dispatch-id') || res.headers.get('x-request-id');
       if (refHeader && SAFE_ID_RE.test(refHeader.trim())) {
         externalRef = refHeader.trim();
       }
-      await res.body?.cancel();
+      if (!accepted) {
+        const rawText = (await res.text()).slice(0, 4096);
+        try {
+          const parsed = JSON.parse(rawText) as { error_code?: unknown; code?: unknown };
+          const candidate =
+            typeof parsed.error_code === 'string'
+              ? parsed.error_code.trim()
+              : typeof parsed.code === 'string'
+                ? parsed.code.trim()
+                : '';
+          if (/^[A-Z][A-Z0-9_]{2,63}$/.test(candidate)) {
+            sanitizedErrorCode = candidate;
+          }
+        } catch {
+          // Ignore non-JSON error body; never echo raw upstream response
+        }
+      } else {
+        await res.body?.cancel();
+      }
     } catch {
       // ignore
     }
@@ -3545,7 +3564,9 @@ export async function dispatchApprovedOperation(params: {
       externalRef,
       note: accepted
         ? 'Dispatch request accepted by external endpoint (NOT deployment completion; awaiting signed claim and receipt).'
-        : `Dispatch endpoint rejected request with HTTP ${res.status}.`,
+        : sanitizedErrorCode
+          ? `Dispatch endpoint rejected request with HTTP ${res.status} (${sanitizedErrorCode}).`
+          : `Dispatch endpoint rejected request with HTTP ${res.status}.`,
     };
   } catch {
     return {
@@ -3558,6 +3579,109 @@ export async function dispatchApprovedOperation(params: {
   } finally {
     clearTimeout(timer);
   }
+}
+
+export async function expireUnclaimedApprovedOperationIfNeeded(
+  db: D1Database,
+  row: OperationJournalRow,
+  nowIso: string
+): Promise<{ readonly expired: boolean; readonly row: OperationJournalRow }> {
+  if (row.state !== 'approved') return { expired: false, row };
+  let env: Record<string, any>;
+  try {
+    env = JSON.parse(row.steps_json || '{}');
+  } catch {
+    return { expired: false, row };
+  }
+  if (env.claim || env.receipt) return { expired: false, row };
+  const expiresAt = env.approval?.approvalExpiresAt || env.plan?.expiresAt;
+  if (typeof expiresAt !== 'string' || !Number.isFinite(Date.parse(expiresAt)) || Date.parse(expiresAt) > Date.parse(nowIso)) {
+    return { expired: false, row };
+  }
+  const steps = Array.isArray(env.steps) ? [...env.steps] : [];
+  steps.push({
+    at: nowIso,
+    state: 'failed',
+    event: 'EXPIRED_BEFORE_CLAIM',
+    detail: 'Approval TTL elapsed before executor claim.',
+  });
+  const nextJson = JSON.stringify({ ...env, steps });
+  await db
+    .prepare(
+      `UPDATE wb_operation_journal
+       SET state = 'failed', steps_json = ?1, updated_at = ?2
+       WHERE op_id = ?3 AND state = 'approved'
+         AND json_extract(steps_json, '$.claim') IS NULL
+         AND json_extract(steps_json, '$.receipt') IS NULL`
+    )
+    .bind(nextJson, nowIso, row.op_id)
+    .run();
+  const updated = (await db
+    .prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
+    .bind(row.op_id)
+    .first()) as OperationJournalRow | null;
+  return { expired: true, row: updated ?? { ...row, state: 'failed', steps_json: nextJson, updated_at: nowIso } };
+}
+
+export async function cancelUnclaimedOperationPlan(
+  db: D1Database,
+  row: OperationJournalRow,
+  actorSub: string,
+  nowIso: string
+): Promise<
+  | { readonly ok: true; readonly row: OperationJournalRow }
+  | { readonly ok: false; readonly code: string; readonly error: string }
+> {
+  if (row.state !== 'planned' && row.state !== 'approved') {
+    return {
+      ok: false,
+      code: 'OPERATION_NOT_CANCELLABLE',
+      error: `Only unclaimed planned or approved operations can be cancelled (state=${row.state}).`,
+    };
+  }
+  let env: Record<string, any>;
+  try {
+    env = JSON.parse(row.steps_json || '{}');
+  } catch {
+    return { ok: false, code: 'OPERATION_ENVELOPE_INVALID', error: 'Invalid operation envelope.' };
+  }
+  if (env.claim || env.receipt) {
+    return {
+      ok: false,
+      code: 'OPERATION_ALREADY_CLAIMED',
+      error: 'Cannot cancel an operation already claimed by the executor.',
+    };
+  }
+  const steps = Array.isArray(env.steps) ? [...env.steps] : [];
+  steps.push({
+    at: nowIso,
+    state: 'failed',
+    event: 'CANCELLED_BEFORE_CLAIM',
+    detail: `Cancelled by operator (${actorSub}) prior to executor claim.`,
+  });
+  const nextJson = JSON.stringify({ ...env, steps });
+  const res = await db
+    .prepare(
+      `UPDATE wb_operation_journal
+       SET state = 'failed', steps_json = ?1, updated_at = ?2
+       WHERE op_id = ?3 AND state IN ('planned', 'approved')
+         AND json_extract(steps_json, '$.claim') IS NULL
+         AND json_extract(steps_json, '$.receipt') IS NULL`
+    )
+    .bind(nextJson, nowIso, row.op_id)
+    .run();
+  if (Number(res.meta?.changes ?? 0) !== 1) {
+    return {
+      ok: false,
+      code: 'OPERATION_STATE_CONFLICT',
+      error: 'Operation state changed concurrently; refresh and verify.',
+    };
+  }
+  const updated = (await db
+    .prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
+    .bind(row.op_id)
+    .first()) as OperationJournalRow | null;
+  return { ok: true, row: updated ?? { ...row, state: 'failed', steps_json: nextJson, updated_at: nowIso } };
 }
 
 export async function recordOperationDispatch(
