@@ -5,6 +5,7 @@ import { wbSettings } from '@webbios/db/src/schema'
 import { inArray } from 'drizzle-orm'
 import { authMiddleware } from '../../middlewares/auth'
 import { checkPermission } from '../../middlewares/rbac'
+import { resolveNormalizedHttpsBaseUrl, verifyAdminMutationOrigin } from '../../foundation/registry-repo'
 
 const cloudflareApp = new Hono<{ Bindings: Env }>()
 
@@ -222,23 +223,12 @@ cloudflareApp.get('/domains', async (c) => {
 
 // ============================================================
 // Cloudflare Self-Managed OAuth Connection Lifecycle (Zero Manual Tokens)
-// Raw OAuth access/refresh tokens are NEVER stored in Core D1; Core tracks only
-// non-secret connection metadata and delegates token vaulting/revocation to Executor.
+// Raw OAuth access/refresh tokens are NEVER stored in Core D1; Core enforces
+// human session + Origin CSRF checks and delegates PKCE state, vaulting,
+// refresh rotation, and remote revocation directly to the Executor OAuth Vault.
 // ============================================================
 
-const REQUIRED_CF_OAUTH_SCOPES = [
-  'offline_access',
-  'account-settings.read',
-  'user-details.read',
-  'zone.read',
-  'dns.write',
-  'd1.write',
-  'page.write',
-  'workers-scripts.admin',
-  'workers-scripts.edit',
-  'workers-scripts.content_read',
-  'workers-scripts.metadata_read',
-];
+const CF_OAUTH_CSRF_COOKIE = 'wb_cf_oauth_csrf';
 
 function bytesToBase64Url(bytes: Uint8Array): string {
   let bin = '';
@@ -246,7 +236,71 @@ function bytesToBase64Url(bytes: Uint8Array): string {
   return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
+function getHumanPrincipal(c: any): { sub: string; sid: string } | null {
+  const user = c.get('user');
+  if (!user || user.authType !== 'jwt' || typeof user.sub !== 'string' || !user.sub || typeof user.sid !== 'string' || !user.sid) {
+    return null;
+  }
+  return { sub: user.sub, sid: user.sid };
+}
+
+function parseCookieValue(cookieHeader: string | undefined, name: string): string | null {
+  if (!cookieHeader) return null;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    if (part.slice(0, idx).trim() === name) return part.slice(idx + 1).trim();
+  }
+  return null;
+}
+
+function resolveExecutorOAuthConfig(env: Env): { origin: string; token: string } | null {
+  const base = resolveNormalizedHttpsBaseUrl(env.EXECUTOR_DISPATCH_URL);
+  const token = (env.EXECUTOR_DISPATCH_TOKEN ?? '').trim();
+  if (!base || !token) return null;
+  return { origin: new URL(base).origin, token };
+}
+
+async function persistOAuthMetadataSetting(db: D1Database, key: string, value: string, nowIso: string): Promise<void> {
+  await db
+    .prepare(
+      `INSERT INTO wb_settings (key, value, updated_at)
+       VALUES (?1, ?2, ?3)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+    )
+    .bind(key, JSON.stringify(value), nowIso)
+    .run();
+}
+
 cloudflareApp.get('/connection', async (c) => {
+  const execCfg = resolveExecutorOAuthConfig(c.env);
+  if (execCfg) {
+    try {
+      const res = await fetch(`${execCfg.origin}/v1/oauth/status`, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${execCfg.token}`, Accept: 'application/json' },
+        redirect: 'manual',
+      });
+      const json = (await res.json().catch(() => null)) as { success?: boolean; data?: Record<string, unknown> } | null;
+      if (res.ok && json?.success === true && json.data) {
+        return c.json({
+          success: true,
+          data: {
+            status: String(json.data.status ?? 'not_connected'),
+            connected: json.data.connected === true,
+            oauthClientConfigured: true,
+            accountName: typeof json.data.cfAccountName === 'string' ? json.data.cfAccountName : null,
+            hasAccountBinding: Boolean(json.data.cfAccountId || c.env.CLOUDFLARE_ACCOUNT_ID),
+            lastVerifiedAt: typeof json.data.lastVerifiedAt === 'string' ? json.data.lastVerifiedAt : null,
+            authMode: String(json.data.authMode ?? 'unconfigured'),
+          },
+        });
+      }
+    } catch {
+      // Fall through to cached non-secret metadata if Executor is temporarily unreachable
+    }
+  }
+
   const db = getDb(c.env.DB);
   const rows = await db
     .select()
@@ -262,13 +316,13 @@ cloudflareApp.get('/connection', async (c) => {
       map.set(r.key, raw);
     }
   }
-  const oauthClientConfigured = Boolean((c.env as unknown as Record<string, unknown>).CLOUDFLARE_OAUTH_CLIENT_ID);
   const status = map.get('cloudflare.oauth.status') || 'not_connected';
   return c.json({
     success: true,
     data: {
       status,
-      oauthClientConfigured,
+      connected: status === 'connected',
+      oauthClientConfigured: Boolean(execCfg),
       accountName: map.get('cloudflare.oauth.accountName') || null,
       hasAccountBinding: Boolean(map.get('cloudflare.accountId') || c.env.CLOUDFLARE_ACCOUNT_ID),
       lastVerifiedAt: map.get('cloudflare.oauth.lastVerifiedAt') || null,
@@ -278,55 +332,206 @@ cloudflareApp.get('/connection', async (c) => {
 });
 
 cloudflareApp.post('/oauth/start', checkPermission('settings:edit'), async (c) => {
-  const envAny = c.env as unknown as Record<string, unknown>;
-  const clientId = typeof envAny.CLOUDFLARE_OAUTH_CLIENT_ID === 'string' ? envAny.CLOUDFLARE_OAUTH_CLIENT_ID.trim() : '';
-  const redirectUri = typeof envAny.CLOUDFLARE_OAUTH_REDIRECT_URI === 'string' ? envAny.CLOUDFLARE_OAUTH_REDIRECT_URI.trim() : '';
-  if (!clientId || !redirectUri) {
+  const originCheck = verifyAdminMutationOrigin(c.req.header('origin'), c.env.CORE_ADMIN_ORIGIN, c.req.url);
+  if (!originCheck.ok) {
+    const err = originCheck as { ok: false; status: 403; code: string; error: string };
+    return c.json({ success: false, error_code: err.code, error: err.error }, err.status);
+  }
+  const actor = getHumanPrincipal(c);
+  if (!actor) {
+    return c.json({ success: false, error_code: 'HUMAN_SESSION_REQUIRED', error: 'Cloudflare OAuth requires a human session JWT.' }, 403);
+  }
+  const execCfg = resolveExecutorOAuthConfig(c.env);
+  if (!execCfg) {
     return c.json(
-      {
-        success: false,
-        error_code: 'CLOUDFLARE_OAUTH_NOT_CONFIGURED',
-        error: 'Cloudflare OAuth client is not configured on this instance.',
-      },
+      { success: false, error_code: 'CLOUDFLARE_OAUTH_NOT_CONFIGURED', error: 'Executor OAuth Vault is not configured on this instance.' },
       503
     );
   }
-  const verifier = bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32)));
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier));
-  const challenge = bytesToBase64Url(new Uint8Array(digest));
-  const state = bytesToBase64Url(crypto.getRandomValues(new Uint8Array(24)));
 
-  const authUrl = new URL('https://dash.cloudflare.com/oauth2/auth');
-  authUrl.searchParams.set('response_type', 'code');
-  authUrl.searchParams.set('client_id', clientId);
-  authUrl.searchParams.set('redirect_uri', redirectUri);
-  authUrl.searchParams.set('scope', REQUIRED_CF_OAUTH_SCOPES.join(' '));
-  authUrl.searchParams.set('state', state);
-  authUrl.searchParams.set('code_challenge', challenge);
-  authUrl.searchParams.set('code_challenge_method', 'S256');
+  const csrfNonce = `cfcsrf_${bytesToBase64Url(crypto.getRandomValues(new Uint8Array(24)))}`;
+  let execRes: Response;
+  try {
+    execRes = await fetch(`${execCfg.origin}/v1/oauth/start`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${execCfg.token}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({ csrfNonce }),
+      redirect: 'manual',
+    });
+  } catch {
+    return c.json({ success: false, error_code: 'EXECUTOR_UNREACHABLE', error: 'Unable to reach Executor OAuth service.' }, 502);
+  }
 
-  return c.json({
+  const execJson = (await execRes.json().catch(() => null)) as {
+    success?: boolean;
+    error_code?: string;
+    error?: string;
+    data?: { authorizeUrl?: string; state?: string; expiresAt?: string };
+  } | null;
+  if (!execRes.ok || execJson?.success !== true || !execJson.data?.authorizeUrl) {
+    return c.json(
+      {
+        success: false,
+        error_code: execJson?.error_code || 'OAUTH_START_FAILED',
+        error: execJson?.error || 'Failed to initiate Cloudflare OAuth authorization.',
+      },
+      execRes.status >= 400 && execRes.status < 600 ? (execRes.status as 400 | 502 | 503) : 502
+    );
+  }
+
+  const res = c.json({
     success: true,
     data: {
-      authorizeUrl: authUrl.toString(),
-      state,
+      authorizeUrl: execJson.data.authorizeUrl,
+      state: execJson.data.state,
+      expiresAt: execJson.data.expiresAt,
       codeChallengeMethod: 'S256',
     },
   });
+  res.headers.append(
+    'Set-Cookie',
+    `${CF_OAUTH_CSRF_COOKIE}=${csrfNonce}; Path=/v1/admin/cloudflare; HttpOnly; Secure; SameSite=Lax; Max-Age=900`
+  );
+  return res;
+});
+
+cloudflareApp.post('/oauth/callback', checkPermission('settings:edit'), async (c) => {
+  const originCheck = verifyAdminMutationOrigin(c.req.header('origin'), c.env.CORE_ADMIN_ORIGIN, c.req.url);
+  if (!originCheck.ok) {
+    const err = originCheck as { ok: false; status: 403; code: string; error: string };
+    return c.json({ success: false, error_code: err.code, error: err.error }, err.status);
+  }
+  const actor = getHumanPrincipal(c);
+  if (!actor) {
+    return c.json({ success: false, error_code: 'HUMAN_SESSION_REQUIRED', error: 'Completing Cloudflare OAuth requires a human session JWT.' }, 403);
+  }
+  const execCfg = resolveExecutorOAuthConfig(c.env);
+  if (!execCfg) {
+    return c.json({ success: false, error_code: 'CLOUDFLARE_OAUTH_NOT_CONFIGURED', error: 'Executor OAuth Vault is not configured.' }, 503);
+  }
+
+  const csrfNonce = parseCookieValue(c.req.header('cookie'), CF_OAUTH_CSRF_COOKIE);
+  if (!csrfNonce) {
+    return c.json({ success: false, error_code: 'OAUTH_CSRF_COOKIE_MISSING', error: 'Missing Cloudflare OAuth browser CSRF cookie.' }, 403);
+  }
+
+  const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
+  const code = typeof body?.code === 'string' ? body.code.trim() : '';
+  const state = typeof body?.state === 'string' ? body.state.trim() : '';
+  if (!code || !state) {
+    return c.json({ success: false, error_code: 'INVALID_OAUTH_CALLBACK', error: 'Authorization code and state are required.' }, 400);
+  }
+
+  let execRes: Response;
+  try {
+    execRes = await fetch(`${execCfg.origin}/v1/oauth/complete`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${execCfg.token}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({ code, state, csrfNonce }),
+      redirect: 'manual',
+    });
+  } catch {
+    return c.json({ success: false, error_code: 'EXECUTOR_UNREACHABLE', error: 'Unable to reach Executor OAuth service.' }, 502);
+  }
+
+  const execJson = (await execRes.json().catch(() => null)) as {
+    success?: boolean;
+    error_code?: string;
+    error?: string;
+    data?: { cfAccountName?: string | null; lastVerifiedAt?: string | null; status?: string };
+  } | null;
+  if (!execRes.ok || execJson?.success !== true) {
+    return c.json(
+      {
+        success: false,
+        error_code: execJson?.error_code || 'OAUTH_COMPLETE_FAILED',
+        error: execJson?.error || 'Failed to complete Cloudflare authorization.',
+      },
+      execRes.status >= 400 && execRes.status < 600 ? (execRes.status as 400 | 403 | 422 | 502) : 502
+    );
+  }
+
+  const nowIso = new Date().toISOString();
+  await persistOAuthMetadataSetting(c.env.DB, 'cloudflare.oauth.status', 'connected', nowIso);
+  if (execJson.data?.cfAccountName) {
+    await persistOAuthMetadataSetting(c.env.DB, 'cloudflare.oauth.accountName', execJson.data.cfAccountName, nowIso);
+  }
+  await persistOAuthMetadataSetting(c.env.DB, 'cloudflare.oauth.lastVerifiedAt', execJson.data?.lastVerifiedAt ?? nowIso, nowIso);
+
+  const res = c.json({
+    success: true,
+    data: {
+      status: 'connected',
+      connected: true,
+      accountName: execJson.data?.cfAccountName ?? null,
+      lastVerifiedAt: execJson.data?.lastVerifiedAt ?? nowIso,
+    },
+  });
+  res.headers.append(
+    'Set-Cookie',
+    `${CF_OAUTH_CSRF_COOKIE}=; Path=/v1/admin/cloudflare; HttpOnly; Secure; SameSite=Lax; Max-Age=0`
+  );
+  return res;
 });
 
 cloudflareApp.post('/oauth/disconnect', checkPermission('settings:edit'), async (c) => {
+  const originCheck = verifyAdminMutationOrigin(c.req.header('origin'), c.env.CORE_ADMIN_ORIGIN, c.req.url);
+  if (!originCheck.ok) {
+    const err = originCheck as { ok: false; status: 403; code: string; error: string };
+    return c.json({ success: false, error_code: err.code, error: err.error }, err.status);
+  }
+  const actor = getHumanPrincipal(c);
+  if (!actor) {
+    return c.json({ success: false, error_code: 'HUMAN_SESSION_REQUIRED', error: 'Disconnecting Cloudflare OAuth requires a human session JWT.' }, 403);
+  }
+  const execCfg = resolveExecutorOAuthConfig(c.env);
+  if (!execCfg) {
+    return c.json({ success: false, error_code: 'CLOUDFLARE_OAUTH_NOT_CONFIGURED', error: 'Executor OAuth Vault is not configured.' }, 503);
+  }
+
+  let execRes: Response;
+  try {
+    execRes = await fetch(`${execCfg.origin}/v1/oauth/revoke`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${execCfg.token}`, Accept: 'application/json' },
+      redirect: 'manual',
+    });
+  } catch {
+    return c.json(
+      {
+        success: false,
+        error_code: 'CLOUDFLARE_REMOTE_REVOKE_FAILED',
+        error: 'Could not reach Executor to revoke Cloudflare tokens; connection status preserved for retry.',
+      },
+      502
+    );
+  }
+
+  const execJson = (await execRes.json().catch(() => null)) as { success?: boolean; error_code?: string; error?: string } | null;
+  if (!execRes.ok || execJson?.success !== true) {
+    return c.json(
+      {
+        success: false,
+        error_code: execJson?.error_code || 'CLOUDFLARE_REMOTE_REVOKE_FAILED',
+        error: execJson?.error || 'Cloudflare remote token revocation failed; local status preserved for retry.',
+      },
+      502
+    );
+  }
+
   const nowIso = new Date().toISOString();
-  await c.env.DB.prepare(
-    `INSERT INTO wb_settings (key, value, updated_at)
-     VALUES ('cloudflare.oauth.status', '"revoked"', ?1)
-     ON CONFLICT(key) DO UPDATE SET value = '"revoked"', updated_at = excluded.updated_at`
-  )
-    .bind(nowIso)
-    .run();
+  await persistOAuthMetadataSetting(c.env.DB, 'cloudflare.oauth.status', 'revoked', nowIso);
   return c.json({
     success: true,
-    data: { status: 'revoked', disconnectedAt: nowIso },
+    data: { status: 'revoked', remoteRevoked: true, disconnectedAt: nowIso },
   });
 });
 

@@ -189,6 +189,37 @@ const AppsStorePage = () => {
     }
   };
 
+  const handleAppLifecycleToggle = async (slug: string, name: string, action: 'enable' | 'disable' | 'uninstall') => {
+    setBusySlug(slug);
+    setStatusNotice(null);
+    try {
+      const res = (
+        action === 'uninstall'
+          ? await webbios.client.delete(`/apps/${encodeURIComponent(slug)}`)
+          : await webbios.client.post(`/apps/${encodeURIComponent(slug)}/${action}`, {})
+      ) as { success?: boolean; error?: string };
+      if (res?.success) {
+        window.dispatchEvent(new Event('menusUpdated'));
+        setStatusNotice({
+          kind: 'info',
+          text: t(
+            action === 'enable'
+              ? 'lifecycle.apps.notices.enabled'
+              : action === 'disable'
+                ? 'lifecycle.apps.notices.disabled'
+                : 'lifecycle.apps.notices.uninstalled',
+            { name }
+          ),
+        });
+        await fetchData(true);
+      } else {
+        setStatusNotice({ kind: 'error', text: res?.error || t('lifecycle.progress.failed') });
+      }
+    } finally {
+      setBusySlug(null);
+    }
+  };
+
   const approveAppOperation = async (
     opId: string,
     expectedPlanHash: string,
@@ -400,6 +431,9 @@ const AppsStorePage = () => {
               (isBusy && clientStage !== 'idle') ||
               (latestOp &&
                 (isOperationActivelyPolling(latestOp) ||
+                  latestOp.state === 'planned' ||
+                  latestOp.state === 'approved' ||
+                  latestOp.state === 'failed' ||
                   latestOp.state === 'recovery_required'));
 
             return (
@@ -443,6 +477,8 @@ const AppsStorePage = () => {
                       onRefresh={() => void fetchData(true)}
                       onApprovePending={(op) => setConfirmApprovePlan({ name: displayName, plan: op })}
                       onRetryDispatch={(op) => void handleRedispatchOp(op)}
+                      onCancelPending={(op) => void handleCancelUnclaimed(op)}
+                      onReconcileReadiness={(op) => void handleReconcileReadiness(op)}
                       actionBusy={isBusy}
                     />
                   )}
@@ -596,19 +632,87 @@ const AppsStorePage = () => {
         if (!detailApp) return null;
         const inst = installedApps.find((a) => a.slug === detailApp.slug);
         const ver = detailApp.latestVersion || detailApp.version || 'unknown';
+        const curVer = inst ? inst.observedVersion ?? inst.desiredVersion : null;
         const op = operations.find((o) => o.targetSlug === detailApp.slug) ?? null;
+        const isRevoked = detailApp.status === 'revoked';
+        const canReinstall = Boolean(inst && inst.status === 'uninstalled' && ver !== 'unknown');
+        const hasNewer = Boolean(inst && inst.status !== 'uninstalled' && curVer && ver !== 'unknown' && compareSemVerLite(ver, curVer) > 0);
+        const materialOk = isMaterialPreviewActionable(detailApp.materialPreview);
+        const displayName = detailApp.name || detailApp.slug;
+        const canRunPlan = !op || (!isOperationActivelyPolling(op) && op.state !== 'planned' && op.state !== 'recovery_required');
+
+        let primaryActionLabel: string | null = null;
+        let onPrimaryAction: (() => void) | undefined = undefined;
+        if (canRunPlan && !isRevoked && ver !== 'unknown') {
+          if (!inst) {
+            primaryActionLabel = t('lifecycle.apps.actions.installShort', 'Install');
+            onPrimaryAction = () => {
+              setDetailAppSlug(null);
+              void handleOneClickStoreAction(detailApp.slug, displayName, 'install', ver, detailApp.bundleSha256, detailApp.materialPreview);
+            };
+          } else if (hasNewer) {
+            primaryActionLabel = t('lifecycle.apps.actions.updateShort', 'Update');
+            onPrimaryAction = () => {
+              setDetailAppSlug(null);
+              void handleOneClickStoreAction(detailApp.slug, displayName, 'update', ver, detailApp.bundleSha256, detailApp.materialPreview);
+            };
+          }
+        }
+
         return (
           <AppDetailModal
             open
             onClose={() => setDetailAppSlug(null)}
             slug={detailApp.slug}
-            name={detailApp.name || detailApp.slug}
+            name={displayName}
             description={detailApp.description}
             version={ver}
-            installedVersion={inst ? inst.observedVersion ?? inst.desiredVersion : null}
+            installedVersion={curVer}
             installedStatus={inst?.status ?? null}
             materialPreview={detailApp.materialPreview}
             latestOp={op}
+            lifecycleActionBusy={busySlug === detailApp.slug}
+            primaryActionLabel={primaryActionLabel}
+            primaryActionDisabled={!materialOk}
+            onPrimaryAction={onPrimaryAction}
+            onEnable={
+              inst?.status === 'disabled'
+                ? () => {
+                    setDetailAppSlug(null);
+                    void handleAppLifecycleToggle(detailApp.slug, displayName, 'enable');
+                  }
+                : undefined
+            }
+            onDisable={
+              inst?.status === 'active'
+                ? () => {
+                    setDetailAppSlug(null);
+                    void handleAppLifecycleToggle(detailApp.slug, displayName, 'disable');
+                  }
+                : undefined
+            }
+            onUninstall={
+              inst && inst.status !== 'uninstalled'
+                ? () => {
+                    setDetailAppSlug(null);
+                    void handleAppLifecycleToggle(detailApp.slug, displayName, 'uninstall');
+                  }
+                : undefined
+            }
+            onReinstall={
+              canReinstall && materialOk
+                ? () => {
+                    setDetailAppSlug(null);
+                    setConfirmReinstall({
+                      slug: detailApp.slug,
+                      name: displayName,
+                      version: ver,
+                      bundleSha256: detailApp.bundleSha256,
+                      materialPreview: detailApp.materialPreview,
+                    });
+                  }
+                : undefined
+            }
             onReconcileReadiness={(o) => {
               setDetailAppSlug(null);
               void handleReconcileReadiness(o);

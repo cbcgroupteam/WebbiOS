@@ -83,15 +83,53 @@ export function CloudflareQuotasPage() {
     setConnBusy(true);
     setConnNotice(null);
     try {
-      await webbios.client.post('/cloudflare/oauth/disconnect', {});
+      const res = (await webbios.client.post('/cloudflare/oauth/disconnect', {})) as {
+        success?: boolean;
+        error?: string;
+      };
+      if (!res?.success) {
+        setConnNotice(res?.error || t('webbios.cloudflare.disconnectFailed', 'Could not revoke Cloudflare connection remotely. Please retry.'));
+      }
       await fetchConnection();
+    } catch (e: unknown) {
+      setConnNotice(
+        e instanceof Error
+          ? e.message
+          : t('webbios.cloudflare.disconnectFailed', 'Could not revoke Cloudflare connection remotely. Please retry.')
+      );
     } finally {
       setConnBusy(false);
     }
   };
 
   useEffect(() => {
-    void fetchConnection();
+    // Handle Cloudflare OAuth callback (?code=...&state=...) and immediately scrub query params
+    const params = new URLSearchParams(window.location.search);
+    const oauthCode = (params.get('code') || '').trim();
+    const oauthState = (params.get('state') || '').trim();
+    const oauthError = (params.get('error') || '').trim();
+    if (oauthCode && oauthState) {
+      window.history.replaceState(null, '', window.location.pathname);
+      setConnBusy(true);
+      void webbios.client
+        .post('/cloudflare/oauth/callback', { code: oauthCode, state: oauthState })
+        .then(async (res: any) => {
+          if (!res?.success) {
+            setConnNotice(res?.error || t('webbios.cloudflare.callbackFailed', 'Cloudflare authorization could not be completed.'));
+          }
+          await fetchConnection();
+        })
+        .catch((err: unknown) => {
+          setConnNotice(err instanceof Error ? err.message : t('webbios.cloudflare.callbackFailed', 'Cloudflare authorization could not be completed.'));
+        })
+        .finally(() => setConnBusy(false));
+    } else if (oauthError) {
+      window.history.replaceState(null, '', window.location.pathname);
+      setConnNotice(t('webbios.cloudflare.oauthCancelled', 'Cloudflare authorization was cancelled.'));
+      void fetchConnection();
+    } else {
+      void fetchConnection();
+    }
     async function fetchQuotas() {
       try {
         setLoading(true);

@@ -234,6 +234,26 @@ export const UpdatesPage = () => {
     await approvePlanByHash(op.opId, op.planHash, op.targetVersion);
   };
 
+  const handleCancelUnclaimedPlan = async (op: LifecycleOperationRecord) => {
+    setBusyOpId(op.opId);
+    setActionNotice(null);
+    try {
+      const res = (await webbios.client.post(`/updates/plans/${encodeURIComponent(op.opId)}/cancel`, {})) as {
+        success?: boolean;
+        error?: string;
+      };
+      if (!res?.success && res?.error) {
+        setActionNotice({ kind: 'error', text: res.error });
+      }
+      await loadOperations();
+      await loadStatus();
+    } catch (err: unknown) {
+      setActionNotice({ kind: 'error', text: err instanceof Error ? err.message : t('lifecycle.progress.failed') });
+    } finally {
+      setBusyOpId(null);
+    }
+  };
+
   const handleRedispatchPlan = async (op: LifecycleOperationRecord) => {
     setBusyOpId(op.opId);
     setActionNotice(null);
@@ -357,6 +377,7 @@ export const UpdatesPage = () => {
         }}
         onApprovePending={(op) => handleRequestApprovePending(op)}
         onRetryDispatch={(op) => void handleRedispatchPlan(op)}
+        onCancelPending={(op) => void handleCancelUnclaimedPlan(op)}
         actionBusy={Boolean(busyOpId) || clientStage !== 'idle'}
       />
 

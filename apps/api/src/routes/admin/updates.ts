@@ -523,9 +523,20 @@ app.get('/operations', authMiddleware, checkPermission('settings:view'), async (
   const rows = await c.env.DB.prepare(
     `SELECT * FROM wb_operation_journal WHERE operation_type = 'core_update' ORDER BY created_at DESC LIMIT 50`
   ).all();
+  const nowIso = new Date().toISOString();
+  const rawRows = (rows.results ?? []) as unknown as OperationJournalRow[];
+  const resolved: OperationJournalRow[] = [];
+  for (const r of rawRows) {
+    if (r.state === 'approved') {
+      const checked = await expireUnclaimedApprovedOperationIfNeeded(c.env.DB, r, nowIso);
+      resolved.push(checked.row);
+    } else {
+      resolved.push(r);
+    }
+  }
   return jsonResponse(200, {
     success: true,
-    data: ((rows.results ?? []) as unknown as OperationJournalRow[]).map(sanitizeOperationForAdmin),
+    data: resolved.map(sanitizeOperationForAdmin),
   });
 });
 
@@ -536,7 +547,10 @@ app.get('/operations/:opId', authMiddleware, checkPermission('settings:view'), a
     .bind(c.req.param('opId'))
     .first()) as OperationJournalRow | null;
   if (!row) return jsonResponse(404, { success: false, error_code: 'OPERATION_NOT_FOUND', error: 'Operation not found' });
-  return jsonResponse(200, { success: true, data: sanitizeOperationForAdmin(row) });
+  const resolved = row.state === 'approved'
+    ? (await expireUnclaimedApprovedOperationIfNeeded(c.env.DB, row, new Date().toISOString())).row
+    : row;
+  return jsonResponse(200, { success: true, data: sanitizeOperationForAdmin(resolved) });
 });
 
 async function createVerifiedCoreUpdatePlan(params: {
@@ -1066,6 +1080,11 @@ app.post(
   authMiddleware,
   checkPermission('settings:edit'),
   async (c) => {
+    const originCheck = verifyAdminMutationOrigin(c.req.header('origin'), c.env.CORE_ADMIN_ORIGIN, c.req.url);
+    if (!originCheck.ok) {
+      const err = originCheck as { ok: false; status: 403; code: string; error: string };
+      return jsonResponse(err.status, { success: false, error_code: err.code, error: err.error });
+    }
     const actor = getHumanPrincipal(c);
     if (!actor) {
       return jsonResponse(403, { success: false, error_code: 'HUMAN_SESSION_REQUIRED', error: 'Cancelling plans requires a human session JWT.' });

@@ -61,6 +61,12 @@ export interface Env {
   GATEWAY_ALLOWED_ZONE_SUFFIX?: string;
   GATEWAY_REQUEST_TIMEOUT_MS?: string;
   PRIVATE_STORAGE?: R2Bucket;
+  // Single-use fresh-install Owner bootstrap credential hash (fail-closed disabled when unset or once any user exists)
+  OWNER_BOOTSTRAP_TOKEN_HASH?: string;
+  OWNER_BOOTSTRAP_EXPIRES_AT?: string;
+  // Optional Cloudflare OAuth metadata (tokens are vaulted strictly inside the Executor, never in Core)
+  CLOUDFLARE_OAUTH_CLIENT_ID?: string;
+  CLOUDFLARE_OAUTH_REDIRECT_URI?: string;
 }
 
 declare module 'hono' {

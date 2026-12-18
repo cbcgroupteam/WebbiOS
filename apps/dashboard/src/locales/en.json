@@ -26,6 +26,8 @@
       "createFailed": "Failed to create"
     },
     "loading": "Loading...",
+    "close": "Close",
+    "details": "Details",
     "noData": "No data available",
     "systemDefault": "Default",
     "system": "System",
@@ -161,6 +163,21 @@
         "description": "Upload a previous backup file to restore system configurations and data.",
         "button": "Select Backup File"
       }
+    },
+    "cloudflare": {
+      "connectionTitle": "Cloudflare Account Connection",
+      "statusConnected": "Connected",
+      "statusReconnect": "Reconnect Required",
+      "statusDisconnected": "Not Connected",
+      "connectedHelp": "Connected via secure OAuth. Credentials refresh automatically without manual API tokens.",
+      "connectHelp": "Connect your Cloudflare account in one click to enable self-service updates and app installations with zero manual tokens.",
+      "connect": "Connect Cloudflare",
+      "reconnect": "Reconnect",
+      "disconnect": "Disconnect",
+      "oauthNotConfigured": "Cloudflare OAuth is not yet enabled on this instance.",
+      "oauthCancelled": "Cloudflare authorization was cancelled.",
+      "callbackFailed": "Cloudflare authorization could not be completed.",
+      "disconnectFailed": "Could not revoke Cloudflare connection remotely. Please retry."
     },
     "cloudflareQuotas": {
       "title": "Cloudflare Quotas",
@@ -912,7 +929,8 @@
       "incompatibleApps": "One or more installed applications are incompatible with this version.",
       "signatureUnverified": "Release signature could not be verified.",
       "controlPlaneUnavailable": "Release catalog is temporarily unavailable. Installed applications continue running normally.",
-      "planBindingMismatch": "The created plan did not match the reviewed release metadata. Please review and approve manually in the operation history."
+      "planBindingMismatch": "The created plan did not match the reviewed release metadata. Please review and approve manually in the operation history.",
+      "technicalDiagnostics": "Technical Diagnostics (Operators)"
     },
     "updates": {
       "title": "System Updates",
@@ -939,6 +957,7 @@
       "installedBadge": "Installed • v{{version}}",
       "updateAvailableBadge": "v{{version}} available",
       "dataRetained": "Data retained",
+      "statusActive": "Active",
       "journalTitle": "Application Operation History",
       "status": {
         "active": "Active",
@@ -949,8 +968,10 @@
       },
       "actions": {
         "install": "Install v{{version}}",
+        "installShort": "Install",
         "installing": "Installing...",
         "update": "Update to v{{version}}",
+        "updateShort": "Update",
         "updating": "Updating...",
         "reinstall": "Reinstall",
         "reinstalling": "Reinstalling...",
@@ -982,7 +1003,17 @@
       "reloadPage": "Reload page",
       "refreshStatus": "Refresh status",
       "approvePending": "Approve plan",
-      "retryDispatch": "Retry dispatch"
+      "retryDispatch": "Retry dispatch",
+      "cancelPending": "Cancel Pending"
+    },
+    "recovery": {
+      "verifyPrompt": "The application service was deployed but readiness verification was interrupted. Run a read-only verification to complete activation safely.",
+      "verifyAndActivate": "Verify & Activate",
+      "verifyDispatched": "Readiness verification requested.",
+      "cancelPendingHint": "Pending operation was not claimed by the executor."
+    },
+    "activity": {
+      "viewProgress": "View details"
     },
     "progress": {
       "idle": "Ready",
@@ -1073,6 +1104,23 @@
         "retain": "Retain"
       }
     }
+  },
+  "setupOwner": {
+    "title": "Create Owner Account",
+    "subtitle": "Set up the first administrator account for this new WebbiOS workspace.",
+    "successTitle": "Owner account created",
+    "successSubtitle": "Your WebbiOS workspace is secured. Sign in with your new credentials.",
+    "firstName": "First name",
+    "lastName": "Last name",
+    "confirmPassword": "Confirm password",
+    "submit": "Complete Owner Setup",
+    "continueLogin": "Continue to Login",
+    "backToLogin": "Already have an account? Sign in",
+    "missingToken": "Missing single-use setup token. Re-open the setup link from your WebbiOS installation summary.",
+    "passwordMin": "Password must be at least 10 characters.",
+    "passwordMismatch": "Passwords do not match.",
+    "failed": "Could not create owner account.",
+    "networkError": "Unable to reach Core API right now. Please try again."
   },
   "support": {
     "title": "Support Center",

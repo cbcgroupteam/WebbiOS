@@ -13,6 +13,7 @@ import { CommandPalette } from '../components/CommandPalette';
 import { InternalChatWidget } from '../components/InternalChatWidget';
 import { SupportDrawer } from '../components/SupportDrawer';
 import { DomainModeBanner } from '../components/DomainModeBanner';
+import { LifecycleActivityBar } from '../components/lifecycle/LifecycleActivityBar';
 import { buildSafeSupportUrl, resolveSafeMediaUrl } from '../utils/security';
 
 interface LayoutProps {
@@ -652,6 +653,7 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
           <div className="flex-1 overflow-auto p-6 md:p-8 transition-all duration-300">
             <div className="mx-auto">
               <DomainModeBanner />
+              <LifecycleActivityBar />
               {children}
             </div>
           </div>

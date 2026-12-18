@@ -1675,6 +1675,7 @@ export interface OperationReceiptPayload {
   appClientPublicKey?: ReceiptAppClientPublicKey | null;
   failureCode?: string | null;
   failureMessage?: string | null;
+  reconcileFromRecovery?: boolean;
   iat: number;
   exp: number;
 }
@@ -1716,6 +1717,18 @@ export interface OperationJournalEnvelope {
     failureCode: string | null;
     failureMessage: string | null;
   } | null;
+  historicalReceipts?: Array<{
+    kid: string;
+    receiptNonce: string;
+    outcome: OperationReceiptPayload['outcome'];
+    sideEffectsStarted: boolean;
+    readinessVerified: boolean;
+    readinessCheckedAt: string | null;
+    deploymentId: string | null;
+    receivedAt: string;
+    failureCode: string | null;
+    failureMessage: string | null;
+  }>;
   reconciliation: {
     reconciledBySub: string;
     reconciledBySid: string;
@@ -6162,7 +6175,22 @@ export async function commitOperationReceipt(
   if (!row) {
     return { ok: false, status: 404, code: 'OPERATION_NOT_FOUND', error: 'Operation not found' };
   }
-  if (row.state !== 'locked_executing' && row.state !== 'verifying') {
+  const envelope = parseOperationEnvelope(row.steps_json);
+  const plan = envelope?.plan ?? null;
+  // Controlled readiness-reconciliation transition (`recovery_required -> succeeded`) strictly for ES256-verified
+  // app receipts carrying `reconcileFromRecovery: true`, `outcome: 'succeeded'`, and `readinessVerified: true`.
+  // Preserves all prior receipts append-only in `historicalReceipts` and forbids replaying an existing receiptNonce.
+  const isRecoveryReconciliation = Boolean(
+    row.state === 'recovery_required' &&
+      envelope &&
+      envelope.claim &&
+      plan?.artifactType === 'app' &&
+      receipt.reconcileFromRecovery === true &&
+      receipt.outcome === 'succeeded' &&
+      receipt.readinessVerified === true
+  );
+
+  if (row.state !== 'locked_executing' && row.state !== 'verifying' && !isRecoveryReconciliation) {
     return {
       ok: false,
       status: 409,
@@ -6170,10 +6198,28 @@ export async function commitOperationReceipt(
       error: `Operation "${params.opId}" is already in state "${row.state}" and rejects further receipts`,
     };
   }
-  const envelope = parseOperationEnvelope(row.steps_json);
-  if (
-    !envelope ||
-    !envelope.claim ||
+  if (!envelope || !envelope.claim || !plan) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'OPERATION_RECEIPT_REPLAY_OR_INVALID_STATE',
+      error: 'Operation has no active claim or malformed journal envelope',
+    };
+  }
+  if (isRecoveryReconciliation) {
+    const priorNonces = new Set<string>([
+      ...(envelope.receipt ? [envelope.receipt.receiptNonce] : []),
+      ...(envelope.historicalReceipts ?? []).map((r) => r.receiptNonce),
+    ]);
+    if (priorNonces.has(receipt.receiptNonce)) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'OPERATION_RECEIPT_REPLAY_OR_INVALID_STATE',
+        error: 'Reconciliation receipt replayed a previously consumed receiptNonce',
+      };
+    }
+  } else if (
     envelope.receipt !== null ||
     (envelope.receiptReservation !== undefined && envelope.receiptReservation !== null)
   ) {
@@ -6184,7 +6230,6 @@ export async function commitOperationReceipt(
       error: 'Operation has no active claim or receipt consumption is already reserved/committed',
     };
   }
-  const plan = envelope.plan;
   if (plan.instanceId !== params.expectedInstanceId || row.plan_hash !== receipt.planHash) {
     return { ok: false, status: 409, code: 'RECEIPT_PLAN_MISMATCH', error: 'Receipt does not match stored plan hash/instance' };
   }
@@ -6201,21 +6246,37 @@ export async function commitOperationReceipt(
     receiptSha256,
     reservedAt: reserveIso,
   };
+  const historicalReceipts = isRecoveryReconciliation
+    ? [...(envelope.historicalReceipts ?? []), ...(envelope.receipt ? [envelope.receipt] : [])]
+    : envelope.historicalReceipts;
   const reservedEnvelope: OperationJournalEnvelope = {
     ...envelope,
+    receipt: null,
+    ...(historicalReceipts && historicalReceipts.length > 0 ? { historicalReceipts } : {}),
     receiptReservation: reservation,
     steps: [
       ...envelope.steps,
-      { at: reserveIso, state: 'verifying', event: 'RECEIPT_COMMIT_RESERVED', detail: receipt.receiptNonce },
+      {
+        at: reserveIso,
+        state: 'verifying',
+        event: isRecoveryReconciliation ? 'RECOVERY_RECONCILE_RECEIPT_RESERVED' : 'RECEIPT_COMMIT_RESERVED',
+        detail: receipt.receiptNonce,
+      },
     ],
   };
 
   // Phase 1: Durable single-winner receipt reservation via atomic CAS BEFORE ANY domain-table mutation (LC-F02).
   // Holds state = 'verifying' so uq_wb_op_journal_active_lock stays active until terminal finalization.
-  // Any concurrent duplicate or conflicting signed receipt gets changes === 0 and exits 409 with zero mutations.
-  const reserveRes = await db
-    .prepare(
-      `UPDATE wb_operation_journal
+  const reserveSql = isRecoveryReconciliation
+    ? `UPDATE wb_operation_journal
+       SET state = 'verifying',
+           steps_json = ?1,
+           updated_at = ?2
+       WHERE op_id = ?3
+         AND state = 'recovery_required'
+         AND plan_hash = ?4
+         AND updated_at = ?5`
+    : `UPDATE wb_operation_journal
        SET state = 'verifying',
            steps_json = ?1,
            updated_at = ?2
@@ -6224,8 +6285,10 @@ export async function commitOperationReceipt(
          AND plan_hash = ?4
          AND updated_at = ?5
          AND json_extract(steps_json, '$.receipt') IS NULL
-         AND json_extract(steps_json, '$.receiptReservation') IS NULL`
-    )
+         AND json_extract(steps_json, '$.receiptReservation') IS NULL`;
+
+  const reserveRes = await db
+    .prepare(reserveSql)
     .bind(JSON.stringify(reservedEnvelope), reserveIso, row.op_id, row.plan_hash, row.updated_at)
     .run();
 
@@ -6536,7 +6599,7 @@ export async function commitOperationReceipt(
         .prepare(`SELECT * FROM wb_local_installations WHERE slug = ?1 LIMIT 1`)
         .bind(plan.targetSlug)
         .first()) as LocalInstallationRecord | null;
-      if (liveApp?.status === 'recovery_required') {
+      if (liveApp?.status === 'recovery_required' && !isRecoveryReconciliation) {
         return await commitRecoveryAtomically(
           'APP_ALREADY_IN_RECOVERY',
           `Installation "${plan.targetSlug}" is in recovery_required and cannot activate.`

@@ -36,6 +36,7 @@ import {
   isValidProvisionedOriginHost,
   listLocalResources,
   parseAppProvisioningPolicyJson,
+  parseOperationEnvelope,
   parseTrustedJwksJson,
   recordOperationDispatch,
   resolveNormalizedHttpsBaseUrl,
@@ -836,7 +837,18 @@ app.get('/operations', checkPermission('apps:view'), async (c) => {
   const rows = await c.env.DB.prepare(
     `SELECT * FROM wb_operation_journal WHERE operation_type != 'core_update' ORDER BY created_at DESC LIMIT 50`
   ).all();
-  const data = ((rows.results ?? []) as unknown as OperationJournalRow[]).map(sanitizeOperationForAdmin);
+  const nowIso = new Date().toISOString();
+  const rawRows = (rows.results ?? []) as unknown as OperationJournalRow[];
+  const resolved: OperationJournalRow[] = [];
+  for (const r of rawRows) {
+    if (r.state === 'approved') {
+      const checked = await expireUnclaimedApprovedOperationIfNeeded(c.env.DB, r, nowIso);
+      resolved.push(checked.row);
+    } else {
+      resolved.push(r);
+    }
+  }
+  const data = resolved.map(sanitizeOperationForAdmin);
   return c.json({ success: true, data }, 200, SECURITY_HEADERS);
 });
 
@@ -850,7 +862,10 @@ app.get('/operations/:opId', checkPermission('apps:view'), async (c) => {
   if (!row) {
     return c.json({ success: false, error_code: 'OPERATION_NOT_FOUND', error: 'Operation not found' }, 404, SECURITY_HEADERS);
   }
-  return c.json({ success: true, data: sanitizeOperationForAdmin(row) }, 200, SECURITY_HEADERS);
+  const resolved = row.state === 'approved'
+    ? (await expireUnclaimedApprovedOperationIfNeeded(c.env.DB, row, new Date().toISOString())).row
+    : row;
+  return c.json({ success: true, data: sanitizeOperationForAdmin(resolved) }, 200, SECURITY_HEADERS);
 });
 
 async function createVerifiedAppLifecyclePlan(
@@ -2025,25 +2040,111 @@ app.post('/operations/:opId/reconcile-readiness', checkPermission('apps:manage')
       SECURITY_HEADERS
     );
   }
-  const dispatch = await dispatchApprovedOperation({
-    enabled: c.env.EXECUTOR_DISPATCH_ENABLED === 'true',
-    dispatchUrl: c.env.EXECUTOR_DISPATCH_URL,
-    dispatchToken: c.env.EXECUTOR_DISPATCH_TOKEN,
-    instanceId: identity.instanceId,
-    opId: row.op_id,
-    planHash: row.plan_hash,
-    nowIso: new Date().toISOString(),
-  });
+  const dispatchBase = resolveNormalizedHttpsBaseUrl(c.env.EXECUTOR_DISPATCH_URL);
+  const dispatchToken = (c.env.EXECUTOR_DISPATCH_TOKEN ?? '').trim();
+  if (c.env.EXECUTOR_DISPATCH_ENABLED !== 'true' || !dispatchBase || !dispatchToken) {
+    return c.json(
+      {
+        success: false,
+        error_code: 'EXECUTOR_RECONCILE_UNCONFIGURED',
+        error: 'Executor readiness reconciliation endpoint is not configured on this instance.',
+      },
+      503,
+      SECURITY_HEADERS
+    );
+  }
+
+  const envelope = parseOperationEnvelope(row.steps_json);
+  const reconcileUrl = `${new URL(dispatchBase).origin}/v1/reconcile-readiness`;
+  let expectedMfeSha256: string | null = null;
+  let appliedMigrations: Array<{ id: string; sha256: string }> | undefined;
+  if (envelope?.plan?.descriptorJwt) {
+    const parts = envelope.plan.descriptorJwt.split('.');
+    if (parts.length === 3) {
+      try {
+        const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (parts[1].length % 4)) % 4);
+        const parsedDesc = JSON.parse(atob(b64)) as {
+          assetIntegrityManifest?: Record<string, string>;
+          migrationsDigests?: Record<string, string>;
+        };
+        if (typeof parsedDesc.assetIntegrityManifest?.['frontend/remoteEntry.js'] === 'string') {
+          expectedMfeSha256 = parsedDesc.assetIntegrityManifest['frontend/remoteEntry.js'].trim().toLowerCase();
+        }
+        if (parsedDesc.migrationsDigests && typeof parsedDesc.migrationsDigests === 'object') {
+          appliedMigrations = Object.entries(parsedDesc.migrationsDigests).map(([id, sha256]) => ({
+            id,
+            sha256: String(sha256).toLowerCase(),
+          }));
+        }
+      } catch {
+        // Non-fatal: Executor also verifies authoritative Core state
+      }
+    }
+  }
+
+  let execRes: Response;
+  try {
+    execRes = await fetch(reconcileUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${dispatchToken}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({
+        schemaVersion: '1.0.0',
+        instanceId: identity.instanceId,
+        opId: row.op_id,
+        planHash: row.plan_hash,
+        claimId: envelope?.claim?.claimId ?? undefined,
+        targetOriginHost: envelope?.plan?.targetOriginHost ?? undefined,
+        expectedMfeSha256: expectedMfeSha256 ?? undefined,
+        approvedBySub: envelope?.approval?.approvedBySub ?? actor.sub,
+        approvedAtSec: envelope?.approval?.approvedAt ? Math.floor(Date.parse(envelope.approval.approvedAt) / 1000) : undefined,
+        appliedMigrations,
+      }),
+      redirect: 'manual',
+    });
+  } catch {
+    return c.json(
+      {
+        success: false,
+        error_code: 'EXECUTOR_UNREACHABLE',
+        error: 'Could not reach Executor readiness reconciliation service.',
+      },
+      502,
+      SECURITY_HEADERS
+    );
+  }
+
+  const execBody = (await execRes.json().catch(() => null)) as Record<string, unknown> | null;
+  const refreshed = (await c.env.DB.prepare(
+    `SELECT * FROM wb_operation_journal WHERE op_id = ?1 AND operation_type != 'core_update' LIMIT 1`
+  )
+    .bind(row.op_id)
+    .first()) as OperationJournalRow | null;
+
+  if (!execRes.ok || execBody?.success !== true) {
+    return c.json(
+      {
+        success: false,
+        error_code: typeof execBody?.error_code === 'string' ? execBody.error_code : 'READINESS_RECONCILIATION_FAILED',
+        error: typeof execBody?.error === 'string' ? execBody.error : `Executor returned HTTP ${execRes.status}.`,
+        data: sanitizeOperationForAdmin(refreshed ?? row),
+      },
+      execRes.status >= 400 && execRes.status < 600 ? (execRes.status as 400 | 403 | 409 | 502) : 502,
+      SECURITY_HEADERS
+    );
+  }
+
   return c.json(
     {
-      success: dispatch.accepted,
-      data: sanitizeOperationForAdmin(row),
-      reconcileDispatch: dispatch,
-      message: dispatch.accepted
-        ? 'Read-only readiness verification dispatched to executor; awaiting signed receipt.'
-        : dispatch.note,
+      success: true,
+      data: sanitizeOperationForAdmin(refreshed ?? row),
+      reconciliation: execBody.data ?? null,
+      message: 'Live application readiness verified and operation reconciled safely.',
     },
-    dispatch.accepted ? 202 : 502,
+    200,
     SECURITY_HEADERS
   );
 });

@@ -20,6 +20,11 @@ export interface AppDetailModalProps {
   primaryActionLabel?: string | null;
   primaryActionDisabled?: boolean;
   onPrimaryAction?: () => void;
+  onEnable?: () => void;
+  onDisable?: () => void;
+  onUninstall?: () => void;
+  onReinstall?: () => void;
+  lifecycleActionBusy?: boolean;
   onReconcileReadiness?: (op: LifecycleOperationRecord) => void;
   onCancelUnclaimed?: (op: LifecycleOperationRecord) => void;
 }
@@ -38,6 +43,11 @@ export function AppDetailModal({
   primaryActionLabel,
   primaryActionDisabled,
   onPrimaryAction,
+  onEnable,
+  onDisable,
+  onUninstall,
+  onReinstall,
+  lifecycleActionBusy,
   onReconcileReadiness,
   onCancelUnclaimed,
 }: AppDetailModalProps) {
@@ -140,15 +150,39 @@ export function AppDetailModal({
           </div>
         </div>
 
-        <div className="flex items-center justify-end gap-2 p-4 border-t border-cf-border dark:border-slate-800 bg-gray-50/50 dark:bg-slate-900/50">
-          <Button type="button" size="sm" variant="outline" onClick={onClose}>
-            {t('common.close', 'Close')}
-          </Button>
-          {primaryActionLabel && onPrimaryAction && (
-            <Button type="button" size="sm" disabled={primaryActionDisabled} onClick={onPrimaryAction}>
-              {primaryActionLabel}
+        <div className="flex flex-wrap items-center justify-between gap-2 p-4 border-t border-cf-border dark:border-slate-800 bg-gray-50/50 dark:bg-slate-900/50">
+          <div className="flex flex-wrap items-center gap-2">
+            {installedStatus === 'active' && onDisable && (
+              <Button type="button" size="sm" variant="outline" disabled={lifecycleActionBusy} onClick={onDisable}>
+                {t('lifecycle.apps.actions.disable')}
+              </Button>
+            )}
+            {installedStatus === 'disabled' && onEnable && (
+              <Button type="button" size="sm" variant="outline" disabled={lifecycleActionBusy} onClick={onEnable}>
+                {t('lifecycle.apps.actions.enable')}
+              </Button>
+            )}
+            {installedStatus === 'uninstalled' && onReinstall && (
+              <Button type="button" size="sm" variant="outline" disabled={lifecycleActionBusy} onClick={onReinstall}>
+                {t('lifecycle.apps.actions.reinstall')}
+              </Button>
+            )}
+            {installedStatus && installedStatus !== 'uninstalled' && onUninstall && (
+              <Button type="button" size="sm" variant="outline" disabled={lifecycleActionBusy} onClick={onUninstall}>
+                {t('lifecycle.apps.actions.uninstall')}
+              </Button>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <Button type="button" size="sm" variant="outline" onClick={onClose}>
+              {t('common.close', 'Close')}
             </Button>
-          )}
+            {primaryActionLabel && onPrimaryAction && (
+              <Button type="button" size="sm" disabled={primaryActionDisabled || lifecycleActionBusy} onClick={onPrimaryAction}>
+                {primaryActionLabel}
+              </Button>
+            )}
+          </div>
         </div>
       </div>
     </div>
