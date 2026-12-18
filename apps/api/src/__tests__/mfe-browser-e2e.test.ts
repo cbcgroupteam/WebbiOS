@@ -821,7 +821,9 @@ test('[REAL-BROWSER-E2E] Built Dashboard + Core API/Gateway + Strict CSP + Chrom
       '!document.querySelector("[data-testid=\\"sample-mfe-root\\"]") && document.querySelector("[role=\\"alert\\"]")?.textContent?.includes("MFE_RELEASE_OR_STATUS_CHANGED")'
     );
     await cdp.evalExpr('document.querySelector("[role=\\"alert\\"] button").click(); true;');
-    await cdp.waitFor('document.querySelector("[data-testid=\\"sample-mfe-title\\"]")?.textContent === "Sample App 1.1.0"');
+    await cdp.waitFor(
+      'document.querySelector("[data-testid=\\"sample-mfe-title\\"]")?.textContent === "Sample App 1.1.0" && document.querySelector("[data-testid=\\"sample-mfe-api\\"]")?.textContent?.includes("items=2")'
+    );
     const v2Api = await cdp.evalExpr('document.querySelector("[data-testid=\\"sample-mfe-api\\"]")?.textContent');
     assert.equal(v2Api, 'items=2|hasTokenProp=false');
 
@@ -840,7 +842,9 @@ test('[REAL-BROWSER-E2E] Built Dashboard + Core API/Gateway + Strict CSP + Chrom
 
     upstreamDelayMs = 0;
     await cdp.evalExpr('window.history.pushState({}, "", "/apps/sample-app"); window.dispatchEvent(new PopStateEvent("popstate")); true;');
-    await cdp.waitFor('document.querySelector("[data-testid=\\"sample-mfe-title\\"]")?.textContent === "Sample App 1.2.0"');
+    await cdp.waitFor(
+      'document.querySelector("[data-testid=\\"sample-mfe-title\\"]")?.textContent === "Sample App 1.2.0" && document.querySelector("[data-testid=\\"sample-mfe-api\\"]")?.textContent?.includes("items=2")'
+    );
     const v3Api = await cdp.evalExpr('document.querySelector("[data-testid=\\"sample-mfe-api\\"]")?.textContent');
     assert.equal(v3Api, 'items=2|hasTokenProp=false');
 

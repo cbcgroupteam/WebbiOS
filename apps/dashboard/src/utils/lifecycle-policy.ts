@@ -79,6 +79,32 @@ export type ClientLifecycleStage = 'idle' | 'creating_plan' | 'approving';
 export const ACTIVE_LIFECYCLE_POLL_STATES = new Set(['approved', 'locked_executing', 'verifying']);
 export const TERMINAL_ERROR_STATES = new Set(['failed', 'recovery_required', 'compensated']);
 
+/**
+ * Returns true if an unclaimed `approved` operation has passed its TTL (`RC-7`).
+ */
+export function isOperationExpiredUnclaimed(op: LifecycleOperationRecord | null | undefined, nowMs: number = Date.now()): boolean {
+  if (!op || op.state !== 'approved') return false;
+  const expiresAt = (op as { approvalExpiresAt?: string | null }).approvalExpiresAt || op.expiresAt;
+  if (!expiresAt) return false;
+  const parsed = Date.parse(expiresAt);
+  return Number.isFinite(parsed) && parsed <= nowMs;
+}
+
+/**
+ * Truthful active polling guard (`RC-7`):
+ * - Polls `locked_executing` and `verifying` operations.
+ * - Polls `approved` ONLY when dispatch was accepted (or pending initial dispatch) AND TTL has not elapsed.
+ * - Stops polling immediately when `dispatch.accepted === false` or TTL expired to prevent 3.5s flicker loops.
+ */
+export function isOperationActivelyPolling(op: LifecycleOperationRecord | null | undefined, nowMs: number = Date.now()): boolean {
+  if (!op || !ACTIVE_LIFECYCLE_POLL_STATES.has(op.state)) return false;
+  if (op.state === 'approved') {
+    if (op.dispatch && op.dispatch.accepted === false) return false;
+    if (isOperationExpiredUnclaimed(op, nowMs)) return false;
+  }
+  return true;
+}
+
 const PLAN_HASH_REGEX = /^[a-f0-9]{64}$/i;
 
 /**

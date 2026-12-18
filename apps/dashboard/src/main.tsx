@@ -3,6 +3,17 @@ import { createRoot } from 'react-dom/client';
 import './index.css';
 import { initializeRuntimeConfig } from './api';
 
+declare const __WEBBIOS_DASHBOARD_BUILD_LABEL__: string | undefined;
+const DASHBOARD_BUILD_LABEL =
+  typeof __WEBBIOS_DASHBOARD_BUILD_LABEL__ === 'string' && __WEBBIOS_DASHBOARD_BUILD_LABEL__.trim()
+    ? __WEBBIOS_DASHBOARD_BUILD_LABEL__.trim()
+    : '1.0.0-rc.6';
+try {
+  document.documentElement.dataset.webbiosBuild = DASHBOARD_BUILD_LABEL;
+} catch {
+  // non-DOM test guard
+}
+
 const rootEl = document.getElementById('root')!;
 const root = createRoot(rootEl);
 

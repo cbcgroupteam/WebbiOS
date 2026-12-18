@@ -120,6 +120,91 @@ function isSqliteConstraintError(err: unknown): boolean {
   return /SQLITE_CONSTRAINT|UNIQUE constraint failed|PRIMARY KEY constraint failed|CHECK constraint failed/i.test(msg);
 }
 
+const ACCOUNT_WORKERS_DEV_SUFFIX_RE = /^[a-z0-9][a-z0-9-]{0,62}\.workers\.dev$/;
+const WORKER_SINGLE_LABEL_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
+const INSTANCE_SLUG_RE = /^[a-z0-9][a-z0-9-]{1,28}$/;
+
+export const DEFAULT_RESERVED_APP_SUBDOMAINS = Object.freeze([
+  'api',
+  'admin',
+  'executor',
+  'www',
+  'mail',
+  'ns1',
+  'ns2',
+  'core',
+  'webbios-core',
+  'webbios-executor',
+] as const);
+
+/**
+ * Check whether a `GATEWAY_ALLOWED_ZONE_SUFFIX` is strictly an account-scoped Cloudflare
+ * `*.workers.dev` suffix (`<accountSubdomain>.workers.dev`, never bare `workers.dev`).
+ */
+export function isAccountScopedWorkersDevSuffix(suffix: string | undefined | null): boolean {
+  if (typeof suffix !== 'string') return false;
+  const clean = suffix.trim().toLowerCase().replace(/^\.+|\.+$/g, '');
+  return ACCOUNT_WORKERS_DEV_SUFFIX_RE.test(clean);
+}
+
+/**
+ * Determine whether `originHost` uses the bounded `workers-dev-account-bound` transport profile.
+ */
+export function isAccountScopedWorkersDevHost(host: string): boolean {
+  const normalized = typeof host === 'string' ? host.trim().toLowerCase().replace(/\.+$/, '') : '';
+  return normalized.endsWith('.workers.dev');
+}
+
+/**
+ * Determine whether an Instance is ready to plan/claim/run independent Apps under either:
+ * 1. Verified Custom Domain Mode (`CORE_DOMAIN_MODE=custom_domain` & `CORE_DOMAIN_READINESS=verified`), OR
+ * 2. Account-Bound Free Domain Mode (`CORE_DOMAIN_MODE=free_domain` & valid account-scoped
+ *    `GATEWAY_ALLOWED_ZONE_SUFFIX` = `.<accountSubdomain>.workers.dev`) per `ADR-TRANSPORT-001 v1.1.0`.
+ */
+export function isAppTransportReady(env: {
+  CORE_DOMAIN_MODE?: string;
+  CORE_DOMAIN_READINESS?: string;
+  GATEWAY_ALLOWED_ZONE_SUFFIX?: string;
+}): boolean {
+  const mode = (env.CORE_DOMAIN_MODE || 'free_domain').trim();
+  const readiness = (env.CORE_DOMAIN_READINESS || 'pending').trim();
+  if (mode === 'custom_domain' && readiness === 'verified') {
+    return true;
+  }
+  if (mode === 'free_domain' && isAccountScopedWorkersDevSuffix(env.GATEWAY_ALLOWED_ZONE_SUFFIX)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Verify that an App manifest declares the required `transportCapabilities` entry for `originHost`.
+ */
+export function verifyManifestTransportCapabilityForHost(
+  manifest: ValidatedAppManifestV2,
+  originHost: string
+): { ok: true; transportType: 'https-custom-domain' | 'workers-dev-account-bound' } | { ok: false; code: string; error: string } {
+  const caps = Array.isArray(manifest.backend?.transportCapabilities) ? manifest.backend.transportCapabilities : [];
+  if (isAccountScopedWorkersDevHost(originHost)) {
+    if (!caps.includes('workers-dev-account-bound')) {
+      return {
+        ok: false,
+        code: 'FREE_DOMAIN_TRANSPORT_UNSUPPORTED',
+        error: `App "${manifest.identity.slug}@${manifest.identity.version}" does not declare "workers-dev-account-bound" transport capability required for Free Domain Mode.`,
+      };
+    }
+    return { ok: true, transportType: 'workers-dev-account-bound' };
+  }
+  if (!caps.includes('https-custom-domain')) {
+    return {
+      ok: false,
+      code: 'CUSTOM_DOMAIN_TRANSPORT_UNSUPPORTED',
+      error: `App "${manifest.identity.slug}@${manifest.identity.version}" does not declare "https-custom-domain" transport capability.`,
+    };
+  }
+  return { ok: true, transportType: 'https-custom-domain' };
+}
+
 export function isValidProvisionedOriginHost(
   host: string,
   allowedZoneSuffix?: string,
@@ -142,13 +227,30 @@ export function isValidProvisionedOriginHost(
   if (normalized === 'localhost' || normalized.endsWith('.localhost') || IPV4_RE.test(normalized)) {
     return { ok: false, error: 'originHost must not be localhost or an IP address' };
   }
-  if (normalized.endsWith('.workers.dev') || normalized.endsWith('.pages.dev')) {
-    return { ok: false, error: 'originHost must be a provisioned Custom Domain, never workers.dev or pages.dev' };
+  if (normalized.endsWith('.pages.dev') || normalized === 'pages.dev' || normalized === 'workers.dev') {
+    return { ok: false, error: 'originHost must not be pages.dev or bare workers.dev' };
+  }
+  const cleanSuffix = typeof allowedZoneSuffix === 'string' ? allowedZoneSuffix.trim().toLowerCase().replace(/^\.+/, '') : '';
+  if (normalized.endsWith('.workers.dev')) {
+    // Bounded `ADR-TRANSPORT-001 v1.1.0` Free Domain Mode: permit `*.workers.dev` ONLY when
+    // `allowedZoneSuffix` is strictly pinned to an exact account subdomain (`<acct>.workers.dev`)
+    // AND `normalized` is a single-label worker hostname directly under that exact account subdomain.
+    if (!ACCOUNT_WORKERS_DEV_SUFFIX_RE.test(cleanSuffix)) {
+      return { ok: false, error: 'originHost must be a provisioned Custom Domain, never workers.dev or pages.dev' };
+    }
+    const expectedDotSuffix = `.${cleanSuffix}`;
+    if (!normalized.endsWith(expectedDotSuffix)) {
+      return { ok: false, error: `originHost "${normalized}" is outside allowed account workers.dev subdomain ".${cleanSuffix}"` };
+    }
+    const workerLabel = normalized.slice(0, normalized.length - expectedDotSuffix.length);
+    if (!WORKER_SINGLE_LABEL_RE.test(workerLabel)) {
+      return { ok: false, error: `originHost "${normalized}" must be a single-label worker name under ".${cleanSuffix}"` };
+    }
+    return { ok: true, normalizedHost: normalized };
   }
   if (!DNS_HOSTNAME_RE.test(normalized)) {
     return { ok: false, error: `Invalid DNS hostname format: "${normalized}"` };
   }
-  const cleanSuffix = typeof allowedZoneSuffix === 'string' ? allowedZoneSuffix.trim().toLowerCase().replace(/^\.+/, '') : '';
   if (options.requireZoneSuffix && !cleanSuffix) {
     return { ok: false, error: 'GATEWAY_ALLOWED_ZONE_SUFFIX must be configured before binding custom domain hosts' };
   }
@@ -1675,6 +1777,7 @@ export interface OperationReceiptPayload {
   appClientPublicKey?: ReceiptAppClientPublicKey | null;
   failureCode?: string | null;
   failureMessage?: string | null;
+  reconcileFromRecovery?: boolean;
   iat: number;
   exp: number;
 }
@@ -1716,6 +1819,18 @@ export interface OperationJournalEnvelope {
     failureCode: string | null;
     failureMessage: string | null;
   } | null;
+  historicalReceipts?: Array<{
+    kid: string;
+    receiptNonce: string;
+    outcome: OperationReceiptPayload['outcome'];
+    sideEffectsStarted: boolean;
+    readinessVerified: boolean;
+    readinessCheckedAt: string | null;
+    deploymentId: string | null;
+    receivedAt: string;
+    failureCode: string | null;
+    failureMessage: string | null;
+  }>;
   reconciliation: {
     reconciledBySub: string;
     reconciledBySid: string;
@@ -3529,12 +3644,31 @@ export async function dispatchApprovedOperation(params: {
     });
     const accepted = res.status >= 200 && res.status < 300;
     let externalRef: string | null = null;
+    let sanitizedErrorCode: string | null = null;
     try {
       const refHeader = res.headers.get('x-dispatch-id') || res.headers.get('x-request-id');
       if (refHeader && SAFE_ID_RE.test(refHeader.trim())) {
         externalRef = refHeader.trim();
       }
-      await res.body?.cancel();
+      if (!accepted) {
+        const rawText = (await res.text()).slice(0, 4096);
+        try {
+          const parsed = JSON.parse(rawText) as { error_code?: unknown; code?: unknown };
+          const candidate =
+            typeof parsed.error_code === 'string'
+              ? parsed.error_code.trim()
+              : typeof parsed.code === 'string'
+                ? parsed.code.trim()
+                : '';
+          if (/^[A-Z][A-Z0-9_]{2,63}$/.test(candidate)) {
+            sanitizedErrorCode = candidate;
+          }
+        } catch {
+          // Ignore non-JSON error body; never echo raw upstream response
+        }
+      } else {
+        await res.body?.cancel();
+      }
     } catch {
       // ignore
     }
@@ -3545,7 +3679,9 @@ export async function dispatchApprovedOperation(params: {
       externalRef,
       note: accepted
         ? 'Dispatch request accepted by external endpoint (NOT deployment completion; awaiting signed claim and receipt).'
-        : `Dispatch endpoint rejected request with HTTP ${res.status}.`,
+        : sanitizedErrorCode
+          ? `Dispatch endpoint rejected request with HTTP ${res.status} (${sanitizedErrorCode}).`
+          : `Dispatch endpoint rejected request with HTTP ${res.status}.`,
     };
   } catch {
     return {
@@ -3558,6 +3694,109 @@ export async function dispatchApprovedOperation(params: {
   } finally {
     clearTimeout(timer);
   }
+}
+
+export async function expireUnclaimedApprovedOperationIfNeeded(
+  db: D1Database,
+  row: OperationJournalRow,
+  nowIso: string
+): Promise<{ readonly expired: boolean; readonly row: OperationJournalRow }> {
+  if (row.state !== 'approved') return { expired: false, row };
+  let env: Record<string, any>;
+  try {
+    env = JSON.parse(row.steps_json || '{}');
+  } catch {
+    return { expired: false, row };
+  }
+  if (env.claim || env.receipt) return { expired: false, row };
+  const expiresAt = env.approval?.approvalExpiresAt || env.plan?.expiresAt;
+  if (typeof expiresAt !== 'string' || !Number.isFinite(Date.parse(expiresAt)) || Date.parse(expiresAt) > Date.parse(nowIso)) {
+    return { expired: false, row };
+  }
+  const steps = Array.isArray(env.steps) ? [...env.steps] : [];
+  steps.push({
+    at: nowIso,
+    state: 'failed',
+    event: 'EXPIRED_BEFORE_CLAIM',
+    detail: 'Approval TTL elapsed before executor claim.',
+  });
+  const nextJson = JSON.stringify({ ...env, steps });
+  await db
+    .prepare(
+      `UPDATE wb_operation_journal
+       SET state = 'failed', steps_json = ?1, updated_at = ?2
+       WHERE op_id = ?3 AND state = 'approved'
+         AND json_extract(steps_json, '$.claim') IS NULL
+         AND json_extract(steps_json, '$.receipt') IS NULL`
+    )
+    .bind(nextJson, nowIso, row.op_id)
+    .run();
+  const updated = (await db
+    .prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
+    .bind(row.op_id)
+    .first()) as OperationJournalRow | null;
+  return { expired: true, row: updated ?? { ...row, state: 'failed', steps_json: nextJson, updated_at: nowIso } };
+}
+
+export async function cancelUnclaimedOperationPlan(
+  db: D1Database,
+  row: OperationJournalRow,
+  actorSub: string,
+  nowIso: string
+): Promise<
+  | { readonly ok: true; readonly row: OperationJournalRow }
+  | { readonly ok: false; readonly code: string; readonly error: string }
+> {
+  if (row.state !== 'planned' && row.state !== 'approved') {
+    return {
+      ok: false,
+      code: 'OPERATION_NOT_CANCELLABLE',
+      error: `Only unclaimed planned or approved operations can be cancelled (state=${row.state}).`,
+    };
+  }
+  let env: Record<string, any>;
+  try {
+    env = JSON.parse(row.steps_json || '{}');
+  } catch {
+    return { ok: false, code: 'OPERATION_ENVELOPE_INVALID', error: 'Invalid operation envelope.' };
+  }
+  if (env.claim || env.receipt) {
+    return {
+      ok: false,
+      code: 'OPERATION_ALREADY_CLAIMED',
+      error: 'Cannot cancel an operation already claimed by the executor.',
+    };
+  }
+  const steps = Array.isArray(env.steps) ? [...env.steps] : [];
+  steps.push({
+    at: nowIso,
+    state: 'failed',
+    event: 'CANCELLED_BEFORE_CLAIM',
+    detail: `Cancelled by operator (${actorSub}) prior to executor claim.`,
+  });
+  const nextJson = JSON.stringify({ ...env, steps });
+  const res = await db
+    .prepare(
+      `UPDATE wb_operation_journal
+       SET state = 'failed', steps_json = ?1, updated_at = ?2
+       WHERE op_id = ?3 AND state IN ('planned', 'approved')
+         AND json_extract(steps_json, '$.claim') IS NULL
+         AND json_extract(steps_json, '$.receipt') IS NULL`
+    )
+    .bind(nextJson, nowIso, row.op_id)
+    .run();
+  if (Number(res.meta?.changes ?? 0) !== 1) {
+    return {
+      ok: false,
+      code: 'OPERATION_STATE_CONFLICT',
+      error: 'Operation state changed concurrently; refresh and verify.',
+    };
+  }
+  const updated = (await db
+    .prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
+    .bind(row.op_id)
+    .first()) as OperationJournalRow | null;
+  return { ok: true, row: updated ?? { ...row, state: 'failed', steps_json: nextJson, updated_at: nowIso } };
 }
 
 export async function recordOperationDispatch(
@@ -3802,6 +4041,13 @@ export async function claimOperationPlan(
         code: 'INCOMPATIBLE_CORE_VERSION',
         error: `App requires Core "${manifest.compatibility.core}", live observed Core is "${liveCoreVersion}".`,
       };
+    }
+    if (plan.targetOriginHost) {
+      const transportCheck = verifyManifestTransportCapabilityForHost(manifest, plan.targetOriginHost);
+      if (!transportCheck.ok) {
+        const err = transportCheck as { ok: false; code: string; error: string };
+        return { ok: false, status: 409, code: err.code, error: err.error };
+      }
     }
 
     // Validate plan.resourceRefs against publisher-verified manifest (incl. empty stateless set)
@@ -4920,16 +5166,31 @@ export interface AppProvisioningPolicyEntry {
   resourceRefs: Array<{ logicalName: string; resourceType: 'd1' | 'r2' | 'kv'; physicalRef: string }>;
 }
 
+export interface DynamicAppProvisioningPolicyConfig {
+  readonly schemaVersion: '2.0.0';
+  readonly mode: 'dynamic_instance_namespace';
+  readonly instanceSlug: string;
+  readonly domainMode: 'custom_domain' | 'free_domain';
+  readonly zoneSuffix: string;
+  readonly reservedSubdomains: ReadonlySet<string>;
+  readonly overrides: ReadonlyMap<string, Partial<AppProvisioningPolicyEntry>>;
+}
+
+export type ParsedAppProvisioningPolicy =
+  | { readonly ok: true; readonly schemaVersion: '1.0.0'; readonly apps: Map<string, AppProvisioningPolicyEntry> }
+  | { readonly ok: true; readonly schemaVersion: '2.0.0'; readonly dynamic: DynamicAppProvisioningPolicyConfig; readonly apps: Map<string, AppProvisioningPolicyEntry> }
+  | { readonly ok: false; readonly code: string; readonly error: string };
+
 /**
- * Parse env-bound `APP_PROVISIONING_POLICY_JSON` mapping allowlisted app slugs to fixed
- * `targetOriginHost` and pre-provisioned `resourceRefs` so browsers never pass arbitrary hosts
- * or physical Cloudflare D1/R2/KV resource IDs during `from-catalog` plan creation.
+ * Parse env-bound `APP_PROVISIONING_POLICY_JSON` supporting:
+ * - `schemaVersion: "1.0.0"` (legacy static per-slug `apps` map), AND
+ * - `schemaVersion: "2.0.0"` (`mode: "dynamic_instance_namespace"` — dynamic App Store extensibility
+ *   deriving deterministic instance-scoped hostnames & D1 physicalRefs for ANY valid signed Manifest v2.0.0 App
+ *   in both `custom_domain` and `free_domain` modes with ZERO Core redeploy per App).
  */
 export function parseAppProvisioningPolicyJson(
   raw: string | undefined
-):
-  | { ok: true; apps: Map<string, AppProvisioningPolicyEntry> }
-  | { ok: false; code: string; error: string } {
+): ParsedAppProvisioningPolicy {
   const trimmed = (raw || '').trim();
   if (!trimmed) {
     return {
@@ -4952,6 +5213,121 @@ export function parseAppProvisioningPolicyJson(
     return { ok: false, code: 'APP_PROVISIONING_POLICY_INVALID', error: 'APP_PROVISIONING_POLICY_JSON must be a JSON object.' };
   }
   const root = parsed as Record<string, unknown>;
+
+  if (root.schemaVersion === '2.0.0') {
+    const allowedV2Keys = new Set([
+      'schemaVersion',
+      'mode',
+      'instanceSlug',
+      'domainMode',
+      'zoneSuffix',
+      'reservedSubdomains',
+      'overrides',
+    ]);
+    for (const key of Object.keys(root)) {
+      if (!allowedV2Keys.has(key)) {
+        return { ok: false, code: 'APP_PROVISIONING_POLICY_INVALID', error: `Unsupported key "${key}" in APP_PROVISIONING_POLICY_JSON v2.0.0.` };
+      }
+    }
+    if (root.mode !== 'dynamic_instance_namespace') {
+      return { ok: false, code: 'APP_PROVISIONING_POLICY_INVALID', error: 'APP_PROVISIONING_POLICY_JSON v2.0.0 requires mode "dynamic_instance_namespace".' };
+    }
+    const instanceSlug = typeof root.instanceSlug === 'string' ? root.instanceSlug.trim().toLowerCase() : '';
+    if (!INSTANCE_SLUG_RE.test(instanceSlug)) {
+      return { ok: false, code: 'APP_PROVISIONING_POLICY_INVALID', error: 'Invalid instanceSlug in APP_PROVISIONING_POLICY_JSON v2.0.0.' };
+    }
+    const domainMode = root.domainMode;
+    if (domainMode !== 'custom_domain' && domainMode !== 'free_domain') {
+      return { ok: false, code: 'APP_PROVISIONING_POLICY_INVALID', error: 'domainMode must be "custom_domain" or "free_domain".' };
+    }
+    const zoneSuffix = typeof root.zoneSuffix === 'string' ? root.zoneSuffix.trim().toLowerCase().replace(/^\.+|\.+$/g, '') : '';
+    if (domainMode === 'free_domain') {
+      if (!isAccountScopedWorkersDevSuffix(zoneSuffix)) {
+        return {
+          ok: false,
+          code: 'APP_PROVISIONING_POLICY_INVALID',
+          error: 'free_domain APP_PROVISIONING_POLICY_JSON requires an account-scoped "<subdomain>.workers.dev" zoneSuffix.',
+        };
+      }
+    } else if (!zoneSuffix || !DNS_HOSTNAME_RE.test(zoneSuffix) || zoneSuffix.endsWith('.workers.dev') || zoneSuffix.endsWith('.pages.dev')) {
+      return { ok: false, code: 'APP_PROVISIONING_POLICY_INVALID', error: 'Invalid custom_domain zoneSuffix in APP_PROVISIONING_POLICY_JSON v2.0.0.' };
+    }
+    const reservedSubdomains = new Set<string>(DEFAULT_RESERVED_APP_SUBDOMAINS);
+    if (root.reservedSubdomains !== undefined) {
+      if (!Array.isArray(root.reservedSubdomains) || root.reservedSubdomains.length > 64) {
+        return { ok: false, code: 'APP_PROVISIONING_POLICY_INVALID', error: 'reservedSubdomains must be an array of at most 64 labels.' };
+      }
+      for (const r of root.reservedSubdomains) {
+        if (typeof r !== 'string' || !/^[a-z0-9][a-z0-9-]{0,62}$/.test(r.trim().toLowerCase())) {
+          return { ok: false, code: 'APP_PROVISIONING_POLICY_INVALID', error: `Invalid reservedSubdomains entry "${String(r)}".` };
+        }
+        reservedSubdomains.add(r.trim().toLowerCase());
+      }
+    }
+    const overrides = new Map<string, Partial<AppProvisioningPolicyEntry>>();
+    if (root.overrides !== undefined) {
+      if (!root.overrides || typeof root.overrides !== 'object' || Array.isArray(root.overrides)) {
+        return { ok: false, code: 'APP_PROVISIONING_POLICY_INVALID', error: 'overrides must be a JSON object map.' };
+      }
+      const entries = Object.entries(root.overrides as Record<string, unknown>);
+      if (entries.length > 32) {
+        return { ok: false, code: 'APP_PROVISIONING_POLICY_INVALID', error: 'overrides may declare at most 32 entries.' };
+      }
+      for (const [slug, val] of entries) {
+        if (!SLUG_RE.test(slug) || !val || typeof val !== 'object' || Array.isArray(val)) {
+          return { ok: false, code: 'APP_PROVISIONING_POLICY_INVALID', error: `Invalid override for "${slug}".` };
+        }
+        const rec = val as Record<string, unknown>;
+        for (const k of Object.keys(rec)) {
+          if (k !== 'targetOriginHost' && k !== 'resourceRefs') {
+            return { ok: false, code: 'APP_PROVISIONING_POLICY_INVALID', error: `Unsupported override field "${k}" for "${slug}".` };
+          }
+        }
+        const parsedEntry: Partial<AppProvisioningPolicyEntry> = {};
+        if (rec.targetOriginHost !== undefined) {
+          const h = typeof rec.targetOriginHost === 'string' ? rec.targetOriginHost.trim().toLowerCase() : '';
+          if (!h) return { ok: false, code: 'APP_PROVISIONING_POLICY_INVALID', error: `Invalid override targetOriginHost for "${slug}".` };
+          parsedEntry.targetOriginHost = h;
+        }
+        if (rec.resourceRefs !== undefined) {
+          if (!Array.isArray(rec.resourceRefs) || rec.resourceRefs.length > 16) {
+            return { ok: false, code: 'APP_PROVISIONING_POLICY_INVALID', error: `Invalid override resourceRefs for "${slug}".` };
+          }
+          const refs: AppProvisioningPolicyEntry['resourceRefs'] = [];
+          for (const item of rec.resourceRefs) {
+            if (!item || typeof item !== 'object' || Array.isArray(item)) {
+              return { ok: false, code: 'APP_PROVISIONING_POLICY_INVALID', error: `Malformed override resourceRef for "${slug}".` };
+            }
+            const r = item as Record<string, unknown>;
+            const logicalName = typeof r.logicalName === 'string' ? r.logicalName.trim() : '';
+            const physicalRef = typeof r.physicalRef === 'string' ? r.physicalRef.trim() : '';
+            const resourceType = r.resourceType;
+            if (!SAFE_ID_RE.test(logicalName) || !SAFE_ID_RE.test(physicalRef) || (resourceType !== 'd1' && resourceType !== 'r2' && resourceType !== 'kv')) {
+              return { ok: false, code: 'APP_PROVISIONING_POLICY_INVALID', error: `Invalid override resourceRef for "${slug}".` };
+            }
+            refs.push({ logicalName, resourceType, physicalRef });
+          }
+          parsedEntry.resourceRefs = refs;
+        }
+        overrides.set(slug, parsedEntry);
+      }
+    }
+    return {
+      ok: true,
+      schemaVersion: '2.0.0',
+      dynamic: {
+        schemaVersion: '2.0.0',
+        mode: 'dynamic_instance_namespace',
+        instanceSlug,
+        domainMode,
+        zoneSuffix,
+        reservedSubdomains,
+        overrides,
+      },
+      apps: new Map<string, AppProvisioningPolicyEntry>(),
+    };
+  }
+
   for (const key of Object.keys(root)) {
     if (key !== 'schemaVersion' && key !== 'apps') {
       return { ok: false, code: 'APP_PROVISIONING_POLICY_INVALID', error: `Unsupported key "${key}" in APP_PROVISIONING_POLICY_JSON.` };
@@ -4961,7 +5337,7 @@ export function parseAppProvisioningPolicyJson(
     return {
       ok: false,
       code: 'APP_PROVISIONING_POLICY_INVALID',
-      error: 'APP_PROVISIONING_POLICY_JSON requires schemaVersion "1.0.0" and an apps object map.',
+      error: 'APP_PROVISIONING_POLICY_JSON requires schemaVersion "1.0.0" (with apps map) or "2.0.0" (dynamic_instance_namespace).',
     };
   }
   const appEntries = Object.entries(root.apps as Record<string, unknown>);
@@ -5017,7 +5393,76 @@ export function parseAppProvisioningPolicyJson(
     }
     apps.set(slug, { targetOriginHost, resourceRefs: refs });
   }
-  return { ok: true, apps };
+  return { ok: true, schemaVersion: '1.0.0', apps };
+}
+
+/**
+ * Resolve exact `targetOriginHost` and deterministic `resourceRefs` for a publisher-verified App manifest
+ * under either legacy `1.0.0` static policy or `2.0.0` dynamic instance namespace policy (`ADR-TRANSPORT-001 v1.1.0`).
+ */
+export function resolveAppProvisioningPolicyEntry(
+  policy: Extract<ParsedAppProvisioningPolicy, { ok: true }>,
+  slug: string,
+  manifest: ValidatedAppManifestV2
+): { ok: true; entry: AppProvisioningPolicyEntry } | { ok: false; code: string; error: string } {
+  const cleanSlug = slug.trim().toLowerCase();
+  if (!SLUG_RE.test(cleanSlug)) {
+    return { ok: false, code: 'INVALID_SLUG', error: `Invalid app slug "${slug}".` };
+  }
+  if (policy.schemaVersion === '1.0.0') {
+    const found = policy.apps.get(cleanSlug);
+    if (!found) {
+      return {
+        ok: false,
+        code: 'APP_NOT_IN_PROVISIONING_POLICY',
+        error: `App "${cleanSlug}" is not allowlisted in instance APP_PROVISIONING_POLICY_JSON.`,
+      };
+    }
+    return { ok: true, entry: found };
+  }
+
+  const dyn = policy.dynamic;
+  if (dyn.reservedSubdomains.has(cleanSlug)) {
+    return {
+      ok: false,
+      code: 'APP_SLUG_RESERVED',
+      error: `App slug "${cleanSlug}" collides with a reserved instance subdomain.`,
+    };
+  }
+  const override = dyn.overrides.get(cleanSlug);
+  const targetOriginHost =
+    override?.targetOriginHost ??
+    (dyn.domainMode === 'free_domain'
+      ? `wb-${dyn.instanceSlug}-${cleanSlug}.${dyn.zoneSuffix}`
+      : `${cleanSlug}.${dyn.zoneSuffix}`);
+
+  let resourceRefs: AppProvisioningPolicyEntry['resourceRefs'];
+  if (override?.resourceRefs !== undefined) {
+    resourceRefs = override.resourceRefs;
+  } else {
+    const decl = extractDeclaredAppResources(manifest);
+    if (!decl.ok) {
+      const err = decl as { ok: false; code: string; error: string };
+      return { ok: false, code: err.code, error: err.error };
+    }
+    resourceRefs = [];
+    for (const r of decl.declared.values()) {
+      if (r.resourceType === 'd1') {
+        resourceRefs.push({
+          logicalName: r.logicalName,
+          resourceType: 'd1',
+          physicalRef: `wb-${dyn.instanceSlug}-${cleanSlug}-db`,
+        });
+      } else {
+        return {
+          ok: false,
+          code: 'UNSUPPORTED_DYNAMIC_RESOURCE_TYPE',
+          error: `Dynamic provisioning currently supports D1 resources only (declared "${r.resourceType}:${r.logicalName}").`,
+        };
+      }
+    }
+  }
+  return { ok: true, entry: { targetOriginHost, resourceRefs } };
 }
 
 /**
@@ -5746,6 +6191,14 @@ export interface ExecutorOperationObservationResult {
     readonly provisionedOriginHost: string | null;
     readonly provisionedReleaseDigest: string | null;
   } | null;
+  readonly planContext: {
+    readonly descriptorJwt: string;
+    readonly manifestJson: string | null;
+    readonly resourceRefs: ImmutableOperationPlanPayload['resourceRefs'];
+    readonly targetOriginHost: string | null;
+    readonly approvedBySub: string | null;
+    readonly approvedAt: string | null;
+  };
   readonly observedAt: string;
 }
 
@@ -5985,6 +6438,14 @@ export async function observeExecutorOperationStatus(
         : null,
       observedCore,
       observedApp,
+      planContext: {
+        descriptorJwt: envelope.plan.descriptorJwt,
+        manifestJson: envelope.plan.manifestJson ?? null,
+        resourceRefs: envelope.plan.resourceRefs ?? [],
+        targetOriginHost: envelope.plan.targetOriginHost ?? null,
+        approvedBySub: envelope.approval?.approvedBySub ?? null,
+        approvedAt: envelope.approval?.approvedAt ?? null,
+      },
       observedAt: nowIso,
     },
   };
@@ -6038,7 +6499,22 @@ export async function commitOperationReceipt(
   if (!row) {
     return { ok: false, status: 404, code: 'OPERATION_NOT_FOUND', error: 'Operation not found' };
   }
-  if (row.state !== 'locked_executing' && row.state !== 'verifying') {
+  const envelope = parseOperationEnvelope(row.steps_json);
+  const plan = envelope?.plan ?? null;
+  // Controlled readiness-reconciliation transition (`recovery_required -> succeeded`) strictly for ES256-verified
+  // app receipts carrying `reconcileFromRecovery: true`, `outcome: 'succeeded'`, and `readinessVerified: true`.
+  // Preserves all prior receipts append-only in `historicalReceipts` and forbids replaying an existing receiptNonce.
+  const isRecoveryReconciliation = Boolean(
+    row.state === 'recovery_required' &&
+      envelope &&
+      envelope.claim &&
+      plan?.artifactType === 'app' &&
+      receipt.reconcileFromRecovery === true &&
+      receipt.outcome === 'succeeded' &&
+      receipt.readinessVerified === true
+  );
+
+  if (row.state !== 'locked_executing' && row.state !== 'verifying' && !isRecoveryReconciliation) {
     return {
       ok: false,
       status: 409,
@@ -6046,10 +6522,28 @@ export async function commitOperationReceipt(
       error: `Operation "${params.opId}" is already in state "${row.state}" and rejects further receipts`,
     };
   }
-  const envelope = parseOperationEnvelope(row.steps_json);
-  if (
-    !envelope ||
-    !envelope.claim ||
+  if (!envelope || !envelope.claim || !plan) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'OPERATION_RECEIPT_REPLAY_OR_INVALID_STATE',
+      error: 'Operation has no active claim or malformed journal envelope',
+    };
+  }
+  if (isRecoveryReconciliation) {
+    const priorNonces = new Set<string>([
+      ...(envelope.receipt ? [envelope.receipt.receiptNonce] : []),
+      ...(envelope.historicalReceipts ?? []).map((r) => r.receiptNonce),
+    ]);
+    if (priorNonces.has(receipt.receiptNonce)) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'OPERATION_RECEIPT_REPLAY_OR_INVALID_STATE',
+        error: 'Reconciliation receipt replayed a previously consumed receiptNonce',
+      };
+    }
+  } else if (
     envelope.receipt !== null ||
     (envelope.receiptReservation !== undefined && envelope.receiptReservation !== null)
   ) {
@@ -6060,7 +6554,6 @@ export async function commitOperationReceipt(
       error: 'Operation has no active claim or receipt consumption is already reserved/committed',
     };
   }
-  const plan = envelope.plan;
   if (plan.instanceId !== params.expectedInstanceId || row.plan_hash !== receipt.planHash) {
     return { ok: false, status: 409, code: 'RECEIPT_PLAN_MISMATCH', error: 'Receipt does not match stored plan hash/instance' };
   }
@@ -6077,21 +6570,37 @@ export async function commitOperationReceipt(
     receiptSha256,
     reservedAt: reserveIso,
   };
+  const historicalReceipts = isRecoveryReconciliation
+    ? [...(envelope.historicalReceipts ?? []), ...(envelope.receipt ? [envelope.receipt] : [])]
+    : envelope.historicalReceipts;
   const reservedEnvelope: OperationJournalEnvelope = {
     ...envelope,
+    receipt: null,
+    ...(historicalReceipts && historicalReceipts.length > 0 ? { historicalReceipts } : {}),
     receiptReservation: reservation,
     steps: [
       ...envelope.steps,
-      { at: reserveIso, state: 'verifying', event: 'RECEIPT_COMMIT_RESERVED', detail: receipt.receiptNonce },
+      {
+        at: reserveIso,
+        state: 'verifying',
+        event: isRecoveryReconciliation ? 'RECOVERY_RECONCILE_RECEIPT_RESERVED' : 'RECEIPT_COMMIT_RESERVED',
+        detail: receipt.receiptNonce,
+      },
     ],
   };
 
   // Phase 1: Durable single-winner receipt reservation via atomic CAS BEFORE ANY domain-table mutation (LC-F02).
   // Holds state = 'verifying' so uq_wb_op_journal_active_lock stays active until terminal finalization.
-  // Any concurrent duplicate or conflicting signed receipt gets changes === 0 and exits 409 with zero mutations.
-  const reserveRes = await db
-    .prepare(
-      `UPDATE wb_operation_journal
+  const reserveSql = isRecoveryReconciliation
+    ? `UPDATE wb_operation_journal
+       SET state = 'verifying',
+           steps_json = ?1,
+           updated_at = ?2
+       WHERE op_id = ?3
+         AND state = 'recovery_required'
+         AND plan_hash = ?4
+         AND updated_at = ?5`
+    : `UPDATE wb_operation_journal
        SET state = 'verifying',
            steps_json = ?1,
            updated_at = ?2
@@ -6100,8 +6609,10 @@ export async function commitOperationReceipt(
          AND plan_hash = ?4
          AND updated_at = ?5
          AND json_extract(steps_json, '$.receipt') IS NULL
-         AND json_extract(steps_json, '$.receiptReservation') IS NULL`
-    )
+         AND json_extract(steps_json, '$.receiptReservation') IS NULL`;
+
+  const reserveRes = await db
+    .prepare(reserveSql)
     .bind(JSON.stringify(reservedEnvelope), reserveIso, row.op_id, row.plan_hash, row.updated_at)
     .run();
 
@@ -6412,7 +6923,7 @@ export async function commitOperationReceipt(
         .prepare(`SELECT * FROM wb_local_installations WHERE slug = ?1 LIMIT 1`)
         .bind(plan.targetSlug)
         .first()) as LocalInstallationRecord | null;
-      if (liveApp?.status === 'recovery_required') {
+      if (liveApp?.status === 'recovery_required' && !isRecoveryReconciliation) {
         return await commitRecoveryAtomically(
           'APP_ALREADY_IN_RECOVERY',
           `Installation "${plan.targetSlug}" is in recovery_required and cannot activate.`
@@ -7891,14 +8402,16 @@ export async function buildVerifiedAppMaterialPreview(params: {
       manifestSha256,
     });
   }
-  const appPolicy = policyRes.apps.get(params.slug);
-  if (!appPolicy) {
-    return incomplete('APP_PROVISIONING_POLICY_MISSING', {
+  const resolvedPolicy = resolveAppProvisioningPolicyEntry(policyRes, params.slug, manifest);
+  if (!resolvedPolicy.ok) {
+    const rpErr = resolvedPolicy as { ok: false; code: string; error: string };
+    return incomplete(rpErr.code === 'APP_NOT_IN_PROVISIONING_POLICY' ? 'APP_PROVISIONING_POLICY_MISSING' : rpErr.code, {
       targetReleaseId: descriptor.releaseId,
       targetDigest: descriptor.bundleSha256,
       manifestSha256,
     });
   }
+  const appPolicy = (resolvedPolicy as { ok: true; entry: AppProvisioningPolicyEntry }).entry;
   const hostRes = isValidProvisionedOriginHost(appPolicy.targetOriginHost, params.env.GATEWAY_ALLOWED_ZONE_SUFFIX, {
     requireZoneSuffix: true,
   });
@@ -7907,6 +8420,16 @@ export async function buildVerifiedAppMaterialPreview(params: {
       targetReleaseId: descriptor.releaseId,
       targetDigest: descriptor.bundleSha256,
       manifestSha256,
+    });
+  }
+  const transportCapCheck = verifyManifestTransportCapabilityForHost(manifest, hostRes.normalizedHost);
+  if (!transportCapCheck.ok) {
+    const tcErr = transportCapCheck as { ok: false; code: string; error: string };
+    return incomplete(tcErr.code, {
+      targetReleaseId: descriptor.releaseId,
+      targetDigest: descriptor.bundleSha256,
+      manifestSha256,
+      targetOriginHost: hostRes.normalizedHost,
     });
   }
   const resDecl = validateAppResourceRefsAgainstManifest({

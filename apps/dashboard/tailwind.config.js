@@ -6,6 +6,9 @@ export default {
     "../../packages/ui/src/**/*.{js,ts,jsx,tsx}"
   ],
   darkMode: 'class',
+  safelist: [
+    'dark:border-green-800',
+  ],
   theme: {
     extend: {
       colors: {

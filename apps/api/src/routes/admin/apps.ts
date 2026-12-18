@@ -21,6 +21,7 @@ import {
   approveOperationPlan,
   buildAppMaterialMetadata,
   buildVerifiedAppMaterialPreview,
+  cancelUnclaimedOperationPlan,
   canonicalJsonSerialize,
   captureDependencySnapshot,
   checkLocalResourceOwnershipConflicts,
@@ -29,19 +30,24 @@ import {
   disableLocalInstallationGuarded,
   dispatchApprovedOperation,
   enableLocalInstallationGuarded,
+  expireUnclaimedApprovedOperationIfNeeded,
   fetchBoundedControlPlaneJson,
   getObservedCoreState,
+  isAppTransportReady,
   isValidProvisionedOriginHost,
   listLocalResources,
   parseAppProvisioningPolicyJson,
+  parseOperationEnvelope,
   parseTrustedJwksJson,
   recordOperationDispatch,
+  resolveAppProvisioningPolicyEntry,
   resolveNormalizedHttpsBaseUrl,
   sanitizeOperationForAdmin,
   uninstallLocalInstallationGuarded,
   validateAppResourceRefsAgainstManifest,
   validateRetainedResourcesForReinstall,
   verifyAdminMutationOrigin,
+  verifyManifestTransportCapabilityForHost,
   verifySignedAppManifestSource,
 } from '../../foundation/registry-repo';
 import { generateToken } from '../../utils/crypto';
@@ -101,9 +107,7 @@ function getHumanPrincipal(c: any): { sub: string; sid: string } | null {
 }
 
 function isCustomDomainTransportReady(env: Env): boolean {
-  const mode = (env.CORE_DOMAIN_MODE || 'free_domain').trim();
-  const readiness = (env.CORE_DOMAIN_READINESS || 'pending').trim();
-  return mode === 'custom_domain' && readiness === 'verified';
+  return isAppTransportReady(env);
 }
 
 const app = new Hono<{ Bindings: Env }>();
@@ -834,7 +838,18 @@ app.get('/operations', checkPermission('apps:view'), async (c) => {
   const rows = await c.env.DB.prepare(
     `SELECT * FROM wb_operation_journal WHERE operation_type != 'core_update' ORDER BY created_at DESC LIMIT 50`
   ).all();
-  const data = ((rows.results ?? []) as unknown as OperationJournalRow[]).map(sanitizeOperationForAdmin);
+  const nowIso = new Date().toISOString();
+  const rawRows = (rows.results ?? []) as unknown as OperationJournalRow[];
+  const resolved: OperationJournalRow[] = [];
+  for (const r of rawRows) {
+    if (r.state === 'approved') {
+      const checked = await expireUnclaimedApprovedOperationIfNeeded(c.env.DB, r, nowIso);
+      resolved.push(checked.row);
+    } else {
+      resolved.push(r);
+    }
+  }
+  const data = resolved.map(sanitizeOperationForAdmin);
   return c.json({ success: true, data }, 200, SECURITY_HEADERS);
 });
 
@@ -848,7 +863,10 @@ app.get('/operations/:opId', checkPermission('apps:view'), async (c) => {
   if (!row) {
     return c.json({ success: false, error_code: 'OPERATION_NOT_FOUND', error: 'Operation not found' }, 404, SECURITY_HEADERS);
   }
-  return c.json({ success: true, data: sanitizeOperationForAdmin(row) }, 200, SECURITY_HEADERS);
+  const resolved = row.state === 'approved'
+    ? (await expireUnclaimedApprovedOperationIfNeeded(c.env.DB, row, new Date().toISOString())).row
+    : row;
+  return c.json({ success: true, data: sanitizeOperationForAdmin(resolved) }, 200, SECURITY_HEADERS);
 });
 
 async function createVerifiedAppLifecyclePlan(
@@ -862,13 +880,14 @@ async function createVerifiedAppLifecyclePlan(
     manifest: unknown;
     expectedSlug?: string;
     expectedVersion?: string;
-    targetOriginHost: string;
-    resourceRefs: Array<{ logicalName: string; resourceType: 'd1' | 'r2' | 'kv'; physicalRef: string }>;
+    targetOriginHost?: string;
+    resourceRefs?: Array<{ logicalName: string; resourceType: 'd1' | 'r2' | 'kv'; physicalRef: string }>;
+    provisioningPolicy?: Extract<ReturnType<typeof parseAppProvisioningPolicyJson>, { ok: true }>;
     quiesceOnDeploy: boolean;
     expiresInSeconds?: number;
   }
 ) {
-  const { actor, identity, publisherKeys, operationType, signedDescriptorJwt, manifest: manifestInput, resourceRefs } = input;
+  const { actor, identity, publisherKeys, operationType, signedDescriptorJwt, manifest: manifestInput } = input;
   const descRes = await verifySignedReleaseDescriptor({
     descriptorJwt: signedDescriptorJwt,
     resolvePublisherKey: async (kid) => publisherKeys.get(kid) ?? null,
@@ -917,13 +936,32 @@ async function createVerifiedAppLifecyclePlan(
   }
   const { manifest, manifestSource, manifestSha256 } = manifestRes;
 
-  const hostRes = isValidProvisionedOriginHost(input.targetOriginHost, c.env.GATEWAY_ALLOWED_ZONE_SUFFIX, {
+  let targetOriginHostInput = input.targetOriginHost ?? '';
+  let resourceRefs = input.resourceRefs ?? [];
+  if (input.provisioningPolicy) {
+    const resolvedEntry = resolveAppProvisioningPolicyEntry(input.provisioningPolicy, descriptor.slug, manifest);
+    if (!resolvedEntry.ok) {
+      const err = resolvedEntry as { ok: false; code: string; error: string };
+      const status = err.code === 'APP_NOT_IN_PROVISIONING_POLICY' || err.code === 'APP_SLUG_RESERVED' ? 403 : 400;
+      return c.json({ success: false, error_code: err.code, error: err.error }, status, SECURITY_HEADERS);
+    }
+    targetOriginHostInput = resolvedEntry.entry.targetOriginHost;
+    resourceRefs = resolvedEntry.entry.resourceRefs;
+  }
+
+  const hostRes = isValidProvisionedOriginHost(targetOriginHostInput, c.env.GATEWAY_ALLOWED_ZONE_SUFFIX, {
     requireZoneSuffix: true,
   });
   if (!hostRes.ok) {
     return c.json({ success: false, error_code: 'INVALID_ORIGIN_HOST', error: (hostRes as { ok: false; error: string }).error }, 400, SECURITY_HEADERS);
   }
   const normalizedOriginHost = hostRes.normalizedHost;
+
+  const transportCapCheck = verifyManifestTransportCapabilityForHost(manifest, normalizedOriginHost);
+  if (!transportCapCheck.ok) {
+    const err = transportCapCheck as { ok: false; code: string; error: string };
+    return c.json({ success: false, error_code: err.code, error: err.error }, 409, SECURITY_HEADERS);
+  }
 
   // Core compatibility & aligned state check against observed runtime Core state (LC-R3-01 / LC-AUD-07)
   const observedCore = await getObservedCoreState(c.env.DB, c.env);
@@ -1445,13 +1483,23 @@ app.post(
       const err = policyRes as { ok: false; code: string; error: string };
       return c.json({ success: false, error_code: err.code, error: err.error }, 503, SECURITY_HEADERS);
     }
-    const appPolicy = policyRes.apps.get(slug);
-    if (!appPolicy) {
+    if (policyRes.schemaVersion === '1.0.0' && !policyRes.apps.has(slug)) {
       return c.json(
         {
           success: false,
           error_code: 'APP_NOT_IN_PROVISIONING_POLICY',
           error: `App "${slug}" is not allowlisted in instance APP_PROVISIONING_POLICY_JSON.`,
+        },
+        403,
+        SECURITY_HEADERS
+      );
+    }
+    if (policyRes.schemaVersion === '2.0.0' && policyRes.dynamic.reservedSubdomains.has(slug)) {
+      return c.json(
+        {
+          success: false,
+          error_code: 'APP_SLUG_RESERVED',
+          error: `App slug "${slug}" collides with a reserved instance subdomain.`,
         },
         403,
         SECURITY_HEADERS
@@ -1541,8 +1589,7 @@ app.post(
       manifest: manifestJson,
       expectedSlug: slug,
       expectedVersion: targetVersion,
-      targetOriginHost: appPolicy.targetOriginHost,
-      resourceRefs: appPolicy.resourceRefs,
+      provisioningPolicy: policyRes,
       quiesceOnDeploy: Boolean(rec.quiesceOnDeploy === true),
       expiresInSeconds: typeof rec.expiresInSeconds === 'number' ? rec.expiresInSeconds : undefined,
     });
@@ -1685,6 +1732,20 @@ app.post('/plans/:opId/redispatch', checkPermission('apps:manage'), async (c) =>
       SECURITY_HEADERS
     );
   }
+  const nowIso = new Date().toISOString();
+  const expiredCheck = await expireUnclaimedApprovedOperationIfNeeded(c.env.DB, row, nowIso);
+  if (expiredCheck.expired) {
+    return c.json(
+      {
+        success: false,
+        error_code: 'OPERATION_EXPIRED',
+        error: 'Approval window expired before executor claim; operation was closed so you can start a fresh action.',
+        data: sanitizeOperationForAdmin(expiredCheck.row),
+      },
+      409,
+      SECURITY_HEADERS
+    );
+  }
   const dispatch = await dispatchApprovedOperation({
     enabled: c.env.EXECUTOR_DISPATCH_ENABLED === 'true',
     dispatchUrl: c.env.EXECUTOR_DISPATCH_URL,
@@ -1692,7 +1753,7 @@ app.post('/plans/:opId/redispatch', checkPermission('apps:manage'), async (c) =>
     instanceId: identity.instanceId,
     opId: row.op_id,
     planHash: row.plan_hash,
-    nowIso: new Date().toISOString(),
+    nowIso,
   });
   await recordOperationDispatch(c.env.DB, {
     opId: row.op_id,
@@ -1938,6 +1999,153 @@ app.delete('/:id', checkPermission('apps:manage'), async (c) => {
       revocationEpoch: res.revocationEpoch,
       dataRetained: true,
       message: 'App uninstalled safely from Local Registry (data and tombstone retained).',
+    },
+    200,
+    SECURITY_HEADERS
+  );
+});
+
+app.post('/plans/:opId/cancel', checkPermission('apps:manage'), async (c) => {
+  const originCheck = verifyAdminMutationOrigin(c.req.header('origin'), c.env.CORE_ADMIN_ORIGIN, c.req.url);
+  if (!originCheck.ok) {
+    const err = originCheck as { ok: false; status: 403; code: string; error: string };
+    return c.json({ success: false, error_code: err.code, error: err.error }, err.status, SECURITY_HEADERS);
+  }
+  const actor = getHumanPrincipal(c);
+  if (!actor) {
+    return c.json(
+      { success: false, error_code: 'HUMAN_SESSION_REQUIRED', error: 'Cancelling plans requires a human session JWT.' },
+      403,
+      SECURITY_HEADERS
+    );
+  }
+  const opId = c.req.param('opId');
+  const row = (await c.env.DB.prepare(
+    `SELECT * FROM wb_operation_journal WHERE op_id = ?1 AND operation_type != 'core_update' LIMIT 1`
+  )
+    .bind(opId)
+    .first()) as OperationJournalRow | null;
+  if (!row) {
+    return c.json({ success: false, error_code: 'OPERATION_NOT_FOUND', error: 'App lifecycle operation not found.' }, 404, SECURITY_HEADERS);
+  }
+  const cancelled = await cancelUnclaimedOperationPlan(c.env.DB, row, actor.sub, new Date().toISOString());
+  if (!cancelled.ok) {
+    const err = cancelled as { ok: false; code: string; error: string };
+    return c.json({ success: false, error_code: err.code, error: err.error }, 409, SECURITY_HEADERS);
+  }
+  return c.json({ success: true, data: sanitizeOperationForAdmin(cancelled.row) }, 200, SECURITY_HEADERS);
+});
+
+app.post('/operations/:opId/reconcile-readiness', checkPermission('apps:manage'), async (c) => {
+  const originCheck = verifyAdminMutationOrigin(c.req.header('origin'), c.env.CORE_ADMIN_ORIGIN, c.req.url);
+  if (!originCheck.ok) {
+    const err = originCheck as { ok: false; status: 403; code: string; error: string };
+    return c.json({ success: false, error_code: err.code, error: err.error }, err.status, SECURITY_HEADERS);
+  }
+  const actor = getHumanPrincipal(c);
+  if (!actor) {
+    return c.json(
+      { success: false, error_code: 'HUMAN_SESSION_REQUIRED', error: 'Reconciling operations requires a human session JWT.' },
+      403,
+      SECURITY_HEADERS
+    );
+  }
+  const identity = getInstanceIdentity(c.env);
+  if (!identity) {
+    return c.json({ success: false, error_code: 'INSTANCE_UNCONFIGURED', error: 'CORE_INSTANCE_ID must be configured.' }, 503, SECURITY_HEADERS);
+  }
+  const opId = c.req.param('opId');
+  const row = (await c.env.DB.prepare(
+    `SELECT * FROM wb_operation_journal WHERE op_id = ?1 AND operation_type != 'core_update' LIMIT 1`
+  )
+    .bind(opId)
+    .first()) as OperationJournalRow | null;
+  if (!row) {
+    return c.json({ success: false, error_code: 'OPERATION_NOT_FOUND', error: 'App lifecycle operation not found.' }, 404, SECURITY_HEADERS);
+  }
+  if (row.state !== 'recovery_required') {
+    return c.json(
+      { success: false, error_code: 'OPERATION_NOT_IN_RECOVERY', error: `Only recovery_required operations can run readiness reconciliation (state=${row.state}).` },
+      409,
+      SECURITY_HEADERS
+    );
+  }
+  const dispatchBase = resolveNormalizedHttpsBaseUrl(c.env.EXECUTOR_DISPATCH_URL);
+  const dispatchToken = (c.env.EXECUTOR_DISPATCH_TOKEN ?? '').trim();
+  if (c.env.EXECUTOR_DISPATCH_ENABLED !== 'true' || !dispatchBase || !dispatchToken) {
+    return c.json(
+      {
+        success: false,
+        error_code: 'EXECUTOR_RECONCILE_UNCONFIGURED',
+        error: 'Executor readiness reconciliation endpoint is not configured on this instance.',
+      },
+      503,
+      SECURITY_HEADERS
+    );
+  }
+
+  const envelope = parseOperationEnvelope(row.steps_json);
+  const reconcileUrl = `${new URL(dispatchBase).origin}/v1/reconcile-readiness`;
+
+  // Forward strictly operation identity; Executor reads authoritative signed descriptor, live D1 migrations,
+  // live Worker Custom Domain binding, and app client public key independently over ES256-authenticated channels.
+  let execRes: Response;
+  try {
+    execRes = await fetch(reconcileUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${dispatchToken}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({
+        schemaVersion: '1.0.0',
+        instanceId: identity.instanceId,
+        opId: row.op_id,
+        planHash: row.plan_hash,
+        claimId: envelope?.claim?.claimId ?? undefined,
+        targetOriginHost: envelope?.plan?.targetOriginHost ?? undefined,
+      }),
+      redirect: 'manual',
+    });
+  } catch {
+    return c.json(
+      {
+        success: false,
+        error_code: 'EXECUTOR_UNREACHABLE',
+        error: 'Could not reach Executor readiness reconciliation service.',
+      },
+      502,
+      SECURITY_HEADERS
+    );
+  }
+
+  const execBody = (await execRes.json().catch(() => null)) as Record<string, unknown> | null;
+  const refreshed = (await c.env.DB.prepare(
+    `SELECT * FROM wb_operation_journal WHERE op_id = ?1 AND operation_type != 'core_update' LIMIT 1`
+  )
+    .bind(row.op_id)
+    .first()) as OperationJournalRow | null;
+
+  if (!execRes.ok || execBody?.success !== true) {
+    return c.json(
+      {
+        success: false,
+        error_code: typeof execBody?.error_code === 'string' ? execBody.error_code : 'READINESS_RECONCILIATION_FAILED',
+        error: typeof execBody?.error === 'string' ? execBody.error : `Executor returned HTTP ${execRes.status}.`,
+        data: sanitizeOperationForAdmin(refreshed ?? row),
+      },
+      execRes.status >= 400 && execRes.status < 600 ? (execRes.status as 400 | 403 | 409 | 502) : 502,
+      SECURITY_HEADERS
+    );
+  }
+
+  return c.json(
+    {
+      success: true,
+      data: sanitizeOperationForAdmin(refreshed ?? row),
+      reconciliation: execBody.data ?? null,
+      message: 'Live application readiness verified and operation reconciled safely.',
     },
     200,
     SECURITY_HEADERS

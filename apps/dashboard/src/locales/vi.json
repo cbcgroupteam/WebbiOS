@@ -26,6 +26,8 @@
       "createFailed": "Tạo thất bại"
     },
     "loading": "Đang tải...",
+    "close": "Đóng",
+    "details": "Chi tiết",
     "noData": "Không có dữ liệu",
     "systemDefault": "Mặc định",
     "system": "Hệ thống",
@@ -161,6 +163,21 @@
         "description": "Tải lên tệp sao lưu trước đó để khôi phục lại cấu hình và dữ liệu hệ thống.",
         "button": "Chọn tệp khôi phục"
       }
+    },
+    "cloudflare": {
+      "connectionTitle": "Kết nối tài khoản Cloudflare",
+      "statusConnected": "Đã kết nối",
+      "statusReconnect": "Cần kết nối lại",
+      "statusDisconnected": "Chưa kết nối",
+      "connectedHelp": "Đã kết nối qua OAuth bảo mật. Phiên xác thực tự động làm mới mà không cần tạo API Token thủ công.",
+      "connectHelp": "Kết nối tài khoản Cloudflare chỉ với một cú nhấp để bật cập nhật và cài đặt ứng dụng tự phục vụ không cần token thủ công.",
+      "connect": "Kết nối Cloudflare",
+      "reconnect": "Kết nối lại",
+      "disconnect": "Ngắt kết nối",
+      "oauthNotConfigured": "Cloudflare OAuth chưa được kích hoạt trên hệ thống này.",
+      "oauthCancelled": "Đã hủy ủy quyền Cloudflare.",
+      "callbackFailed": "Không thể hoàn tất xác thực Cloudflare.",
+      "disconnectFailed": "Không thể thu hồi kết nối Cloudflare từ xa. Vui lòng thử lại."
     },
     "cloudflareQuotas": {
       "title": "Hạn mức Cloudflare",
@@ -940,7 +957,8 @@
       "incompatibleApps": "Một số ứng dụng chưa tương thích với phiên bản mới.",
       "signatureUnverified": "Chưa xác minh chữ ký phát hành.",
       "controlPlaneUnavailable": "Không thể kết nối kho phát hành lúc này. Các ứng dụng đang cài đặt vẫn hoạt động bình thường.",
-      "planBindingMismatch": "Kế hoạch tạo ra không khớp thông tin đã xem xét. Vui lòng kiểm tra và phê duyệt thủ công trong nhật ký."
+      "planBindingMismatch": "Kế hoạch tạo ra không khớp thông tin đã xem xét. Vui lòng kiểm tra và phê duyệt thủ công trong nhật ký.",
+      "technicalDiagnostics": "Thông tin kỹ thuật (Quản trị viên)"
     },
     "updates": {
       "title": "Cập nhật hệ thống",
@@ -967,6 +985,7 @@
       "installedBadge": "Đã cài đặt • v{{version}}",
       "updateAvailableBadge": "Có bản v{{version}}",
       "dataRetained": "Dữ liệu đang được giữ lại",
+      "statusActive": "Đang hoạt động",
       "journalTitle": "Lịch sử thao tác ứng dụng",
       "status": {
         "active": "Đang hoạt động",
@@ -977,8 +996,10 @@
       },
       "actions": {
         "install": "Cài đặt v{{version}}",
+        "installShort": "Cài đặt",
         "installing": "Đang cài đặt...",
         "update": "Cập nhật v{{version}}",
+        "updateShort": "Cập nhật",
         "updating": "Đang cập nhật...",
         "reinstall": "Cài đặt lại",
         "reinstalling": "Đang cài đặt lại...",
@@ -1010,7 +1031,17 @@
       "reloadPage": "Tải lại trang",
       "refreshStatus": "Làm mới trạng thái",
       "approvePending": "Phê duyệt kế hoạch",
-      "retryDispatch": "Gửi lại triển khai"
+      "retryDispatch": "Gửi lại triển khai",
+      "cancelPending": "Hủy kế hoạch chờ"
+    },
+    "recovery": {
+      "verifyPrompt": "Dịch vụ ứng dụng đã được triển khai nhưng bước xác minh trạng thái bị gián đoạn. Chạy xác minh chỉ đọc để kích hoạt an toàn.",
+      "verifyAndActivate": "Xác minh & Kích hoạt",
+      "verifyDispatched": "Đã gửi yêu cầu xác minh trạng thái.",
+      "cancelPendingHint": "Tác vụ đang chờ chưa được hệ thống triển khai tiếp nhận."
+    },
+    "activity": {
+      "viewProgress": "Xem chi tiết"
     },
     "progress": {
       "idle": "Sẵn sàng",
@@ -1101,6 +1132,23 @@
         "retain": "Giữ lại"
       }
     }
+  },
+  "setupOwner": {
+    "title": "Tạo tài khoản Chủ sở hữu",
+    "subtitle": "Thiết lập tài khoản quản trị viên đầu tiên cho không gian WebbiOS mới của bạn.",
+    "successTitle": "Đã tạo tài khoản Chủ sở hữu",
+    "successSubtitle": "Hệ thống WebbiOS của bạn đã được bảo vệ. Hãy đăng nhập bằng tài khoản mới tạo.",
+    "firstName": "Tên",
+    "lastName": "Họ",
+    "confirmPassword": "Xác nhận mật khẩu",
+    "submit": "Hoàn tất thiết lập",
+    "continueLogin": "Tiếp tục đăng nhập",
+    "backToLogin": "Đã có tài khoản? Đăng nhập",
+    "missingToken": "Thiếu mã thiết lập dùng một lần. Vui lòng mở lại liên kết từ trang hoàn tất cài đặt WebbiOS.",
+    "passwordMin": "Mật khẩu phải có ít nhất 10 ký tự.",
+    "passwordMismatch": "Mật khẩu xác nhận không khớp.",
+    "failed": "Không thể tạo tài khoản Chủ sở hữu.",
+    "networkError": "Không thể kết nối đến Core API lúc này. Vui lòng thử lại."
   },
   "support": {
     "title": "Trung tâm Hỗ trợ",

@@ -10,6 +10,7 @@ import { sha256HexString } from '../../foundation/delegation-jwt'
 import {
   DOMAIN_GUIDANCE_SEEN_PREFIX,
   canonicalJsonSerialize,
+  isAccountScopedWorkersDevSuffix,
   isReservedSettingKey,
 } from '../../foundation/registry-repo'
 
@@ -82,7 +83,9 @@ async function buildDomainStatusCore(env: Env) {
     rawReadiness === 'verified' || rawReadiness === 'pending' || rawReadiness === 'failed'
       ? rawReadiness
       : 'pending'
-  // Default strictly to T2 Basic Mode in free_domain until a domainless transport addendum is ratified (R2-IR-03/04)
+  // Account-scoped Free Domain App transport (ADR-TRANSPORT-001 v1.1.0)
+  const freeDomainAppTransportReady =
+    domainMode === 'free_domain' && isAccountScopedWorkersDevSuffix(env.GATEWAY_ALLOWED_ZONE_SUFFIX)
   const transportProfile: 'custom_domain' | 'basic_t2' =
     domainMode === 'custom_domain' && readinessStatus === 'verified' ? 'custom_domain' : 'basic_t2'
 
@@ -96,8 +99,8 @@ async function buildDomainStatusCore(env: Env) {
     },
     {
       id: 'domainless_app_transport',
-      status: 'not_ratified_blocked',
-      label: 'Domainless Multi-App Transport (pending PoC & ADR ratification)',
+      status: freeDomainAppTransportReady ? 'available' : 'unavailable_in_current_release',
+      label: 'Account-Scoped Free Domain App Transport (workers.dev)',
     },
     {
       id: 'domain_connect_flow',

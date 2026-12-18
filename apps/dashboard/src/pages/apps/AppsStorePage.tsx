@@ -4,18 +4,18 @@ import { useState, useEffect, useCallback } from 'react';
 import { webbios } from '../../api';
 import { PageHeader, Badge, Button, ModalConfirm } from '@webbios/ui';
 import {
-  ACTIVE_LIFECYCLE_POLL_STATES,
   executeAppPlanFlow,
   isMaterialPreviewActionable,
+  isOperationActivelyPolling,
   resolveAuthorizedDiscoveryChannel,
   type ClientLifecycleStage,
   type LifecycleOperationRecord,
   type SanitizedMaterialSummary,
 } from '../../utils/lifecycle-policy';
-import { ReleaseNotesCard } from '../../components/lifecycle/ReleaseNotesCard';
 import { OperationProgressBanner } from '../../components/lifecycle/OperationProgressBanner';
 import { PlanReviewModal } from '../../components/lifecycle/PlanReviewModal';
 import { MaterialEffectsSummary } from '../../components/lifecycle/MaterialEffectsSummary';
+import { AppDetailModal } from '../../components/lifecycle/AppDetailModal';
 
 interface CatalogAppItem {
   slug: string;
@@ -95,9 +95,15 @@ const AppsStorePage = () => {
     name: string;
     plan: LifecycleOperationRecord;
   } | null>(null);
+  const [confirmToggleAction, setConfirmToggleAction] = useState<{
+    slug: string;
+    name: string;
+    action: 'disable' | 'uninstall';
+  } | null>(null);
+  const [detailAppSlug, setDetailAppSlug] = useState<string | null>(null);
 
-  const fetchData = useCallback(async () => {
-    setLoading(true);
+  const fetchData = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
     try {
       const [storeRes, installedRes, opsRes] = await Promise.all([
         webbios.client
@@ -112,7 +118,7 @@ const AppsStorePage = () => {
 
       if (storeRes?.success && Array.isArray(storeRes.data)) {
         setStoreApps(storeRes.data);
-      } else {
+      } else if (!silent) {
         setStoreApps([]);
         setStatusNotice({
           kind: 'error',
@@ -127,15 +133,15 @@ const AppsStorePage = () => {
         setOperations(opsRes.data as LifecycleOperationRecord[]);
       }
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, [authorizedChannel, t]);
 
   useEffect(() => {
-    void fetchData();
+    void fetchData(false);
   }, [fetchData]);
 
-  const hasActiveOp = operations.some((op) => ACTIVE_LIFECYCLE_POLL_STATES.has(op.state));
+  const hasActiveOp = operations.some((op) => isOperationActivelyPolling(op));
   useEffect(() => {
     if (!hasActiveOp) {
       setPollingExhausted(false);
@@ -145,7 +151,7 @@ const AppsStorePage = () => {
     setPollingExhausted(false);
     const timer = window.setInterval(() => {
       ticks += 1;
-      void fetchData();
+      void fetchData(true);
       if (ticks >= MAX_APP_POLL_TICKS) {
         window.clearInterval(timer);
         setPollingExhausted(true);
@@ -153,6 +159,71 @@ const AppsStorePage = () => {
     }, POLL_INTERVAL_MS);
     return () => window.clearInterval(timer);
   }, [hasActiveOp, fetchData]);
+
+  const handleReconcileReadiness = async (op: LifecycleOperationRecord) => {
+    setBusySlug(op.targetSlug);
+    try {
+      const res = (await webbios.client.post(`/apps/operations/${encodeURIComponent(op.opId)}/reconcile-readiness`, {})) as {
+        success?: boolean;
+        message?: string;
+        error?: string;
+      };
+      setStatusNotice({
+        kind: res?.success ? 'info' : 'error',
+        text: res?.message || res?.error || t('lifecycle.recovery.verifyDispatched', 'Readiness verification requested.'),
+      });
+      await fetchData(true);
+    } finally {
+      setBusySlug(null);
+    }
+  };
+
+  const handleCancelUnclaimed = async (op: LifecycleOperationRecord) => {
+    setBusySlug(op.targetSlug);
+    try {
+      const res = (await webbios.client.post(`/apps/plans/${encodeURIComponent(op.opId)}/cancel`, {})) as {
+        success?: boolean;
+        error?: string;
+      };
+      if (!res?.success && res?.error) {
+        setStatusNotice({ kind: 'error', text: res.error });
+      }
+      await fetchData(true);
+    } finally {
+      setBusySlug(null);
+    }
+  };
+
+  const handleAppLifecycleToggle = async (slug: string, name: string, action: 'enable' | 'disable' | 'uninstall') => {
+    setBusySlug(slug);
+    setStatusNotice(null);
+    try {
+      const res = (
+        action === 'uninstall'
+          ? await webbios.client.delete(`/apps/${encodeURIComponent(slug)}`)
+          : await webbios.client.post(`/apps/${encodeURIComponent(slug)}/${action}`, {})
+      ) as { success?: boolean; error?: string };
+      if (res?.success) {
+        window.dispatchEvent(new Event('menusUpdated'));
+        setStatusNotice({
+          kind: 'info',
+          text: t(
+            action === 'enable'
+              ? 'lifecycle.apps.notices.enabled'
+              : action === 'disable'
+                ? 'lifecycle.apps.notices.disabled'
+                : 'lifecycle.apps.notices.uninstalled',
+            { name }
+          ),
+        });
+        await fetchData(true);
+      } else {
+        setStatusNotice({ kind: 'error', text: res?.error || t('lifecycle.progress.failed') });
+      }
+    } finally {
+      setBusySlug(null);
+    }
+  };
 
   const approveAppOperation = async (
     opId: string,
@@ -343,7 +414,7 @@ const AppsStorePage = () => {
           {t('lifecycle.apps.emptyStore')}
         </div>
       ) : (
-        <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
           {filteredStoreApps.map((app) => {
             const displayName = app.name || app.slug;
             const installed = installedApps.find((a) => a.slug === app.slug);
@@ -364,43 +435,43 @@ const AppsStorePage = () => {
             const showBanner =
               (isBusy && clientStage !== 'idle') ||
               (latestOp &&
-                (ACTIVE_LIFECYCLE_POLL_STATES.has(latestOp.state) ||
+                (isOperationActivelyPolling(latestOp) ||
                   latestOp.state === 'planned' ||
+                  latestOp.state === 'approved' ||
                   latestOp.state === 'failed' ||
                   latestOp.state === 'recovery_required'));
 
             return (
               <div
                 key={app.slug}
-                className="bg-surface dark:bg-slate-900 border border-cf-border dark:border-slate-800 rounded-xl p-5 flex gap-4"
+                className="bg-surface dark:bg-slate-900 border border-cf-border dark:border-slate-800 rounded-xl p-4 flex flex-col justify-between gap-3 hover:border-blue-300 dark:hover:border-slate-600 transition-colors"
               >
-                <div className="w-11 h-11 bg-blue-50 dark:bg-slate-800 flex items-center justify-center rounded-lg border border-blue-100 dark:border-slate-700 text-blue-600 dark:text-blue-400 flex-shrink-0">
-                  <Box size={22} />
-                </div>
-                <div className="flex-1 min-w-0 space-y-3">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <h3 className="text-base font-semibold text-cf-text dark:text-slate-100 truncate">
+                <div className="space-y-2.5">
+                  <div className="flex items-start gap-3">
+                    <div className="w-10 h-10 bg-blue-50 dark:bg-slate-800 flex items-center justify-center rounded-lg border border-blue-100 dark:border-slate-700 text-blue-600 dark:text-blue-400 flex-shrink-0">
+                      <Box size={20} />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <h3 className="text-sm font-semibold text-cf-text dark:text-slate-100 truncate">
                         {displayName}
                       </h3>
-                      <p className="text-xs text-cf-gray-text dark:text-slate-400">
-                        v{candidateVer}
-                      </p>
+                      <div className="flex items-center gap-1.5 mt-0.5">
+                        <span className="text-xs text-cf-gray-text dark:text-slate-400">v{candidateVer}</span>
+                        {isRevoked && <Badge variant="error">{t('lifecycle.apps.actions.revoked')}</Badge>}
+                        {installed && currentVer && installed.status !== 'uninstalled' && !hasNewerVersion && (
+                          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-green-700 dark:text-green-400">
+                            <CheckCircle size={12} />
+                            {t('lifecycle.apps.statusActive', 'Active')}
+                          </span>
+                        )}
+                      </div>
                     </div>
-                    {isRevoked && <Badge variant="error">{t('lifecycle.apps.actions.revoked')}</Badge>}
                   </div>
 
                   {app.description && (
-                    <p className="text-sm text-gray-600 dark:text-slate-400 line-clamp-2">{app.description}</p>
-                  )}
-
-                  {candidateVer !== 'unknown' && (
-                    <>
-                      {(!installed || hasNewerVersion || canReinstall) && (
-                        <MaterialEffectsSummary material={app.materialPreview} compact />
-                      )}
-                      <ReleaseNotesCard productSlug={app.slug} version={candidateVer} compact />
-                    </>
+                    <p className="text-xs text-gray-600 dark:text-slate-400 line-clamp-2 min-h-[2rem]">
+                      {app.description}
+                    </p>
                   )}
 
                   {showBanner && (
@@ -408,22 +479,36 @@ const AppsStorePage = () => {
                       operation={latestOp}
                       clientStage={isBusy ? clientStage : 'idle'}
                       pollingExhausted={pollingExhausted}
-                      onRefresh={() => void fetchData()}
+                      onRefresh={() => void fetchData(true)}
                       onApprovePending={(op) => setConfirmApprovePlan({ name: displayName, plan: op })}
                       onRetryDispatch={(op) => void handleRedispatchOp(op)}
+                      onCancelPending={(op) => void handleCancelUnclaimed(op)}
+                      onReconcileReadiness={(op) => void handleReconcileReadiness(op)}
                       actionBusy={isBusy}
                     />
                   )}
+                </div>
 
-                  <div className="pt-1 flex flex-wrap items-center gap-2">
-                    {installed && currentVer && installed.status !== 'uninstalled' && (
-                      <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-medium bg-green-50 text-green-700 dark:bg-green-900/30 dark:text-green-400 border border-green-200 dark:border-green-800/50">
-                        <CheckCircle size={14} />
-                        {t('lifecycle.apps.installedBadge', { version: currentVer })}
-                      </span>
-                    )}
+                <div className="pt-2 border-t border-cf-border/60 dark:border-slate-800 flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setDetailAppSlug(app.slug)}
+                    className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline"
+                  >
+                    {t('common.details', 'Details')}
+                  </button>
 
-                    {(!latestOp || (!ACTIVE_LIFECYCLE_POLL_STATES.has(latestOp.state) && latestOp.state !== 'planned')) && (
+                  <div className="flex items-center gap-1.5">
+                    {latestOp?.state === 'recovery_required' ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={isBusy}
+                        onClick={() => void handleReconcileReadiness(latestOp)}
+                      >
+                        {t('lifecycle.recovery.verifyAndActivate', 'Verify & Activate')}
+                      </Button>
+                    ) : (!latestOp || (!isOperationActivelyPolling(latestOp) && latestOp.state !== 'planned')) ? (
                       <>
                         {!installed ? (
                           <Button
@@ -443,7 +528,7 @@ const AppsStorePage = () => {
                           >
                             {isBusy
                               ? t('lifecycle.apps.actions.installing')
-                              : t('lifecycle.apps.actions.install', { version: candidateVer })}
+                              : t('lifecycle.apps.actions.installShort', 'Install')}
                           </Button>
                         ) : canReinstall ? (
                           <Button
@@ -480,11 +565,11 @@ const AppsStorePage = () => {
                           >
                             {isBusy
                               ? t('lifecycle.apps.actions.updating')
-                              : t('lifecycle.apps.actions.update', { version: candidateVer })}
+                              : t('lifecycle.apps.actions.updateShort', 'Update')}
                           </Button>
                         ) : null}
                       </>
-                    )}
+                    ) : null}
                   </div>
                 </div>
               </div>
@@ -544,6 +629,132 @@ const AppsStorePage = () => {
           const targetName = confirmApprovePlan?.name ?? op.targetSlug;
           setConfirmApprovePlan(null);
           void handleApprovePendingOp(op, targetName);
+        }}
+      />
+
+      {(() => {
+        const detailApp = detailAppSlug ? storeApps.find((a) => a.slug === detailAppSlug) : null;
+        if (!detailApp) return null;
+        const inst = installedApps.find((a) => a.slug === detailApp.slug);
+        const ver = detailApp.latestVersion || detailApp.version || 'unknown';
+        const curVer = inst ? inst.observedVersion ?? inst.desiredVersion : null;
+        const op = operations.find((o) => o.targetSlug === detailApp.slug) ?? null;
+        const isRevoked = detailApp.status === 'revoked';
+        const canReinstall = Boolean(inst && inst.status === 'uninstalled' && ver !== 'unknown');
+        const hasNewer = Boolean(inst && inst.status !== 'uninstalled' && curVer && ver !== 'unknown' && compareSemVerLite(ver, curVer) > 0);
+        const materialOk = isMaterialPreviewActionable(detailApp.materialPreview);
+        const displayName = detailApp.name || detailApp.slug;
+        const canRunPlan = !op || (!isOperationActivelyPolling(op) && op.state !== 'planned' && op.state !== 'recovery_required');
+
+        let primaryActionLabel: string | null = null;
+        let onPrimaryAction: (() => void) | undefined = undefined;
+        if (canRunPlan && !isRevoked && ver !== 'unknown') {
+          if (!inst) {
+            primaryActionLabel = t('lifecycle.apps.actions.installShort', 'Install');
+            onPrimaryAction = () => {
+              setDetailAppSlug(null);
+              void handleOneClickStoreAction(detailApp.slug, displayName, 'install', ver, detailApp.bundleSha256, detailApp.materialPreview);
+            };
+          } else if (hasNewer) {
+            primaryActionLabel = t('lifecycle.apps.actions.updateShort', 'Update');
+            onPrimaryAction = () => {
+              setDetailAppSlug(null);
+              void handleOneClickStoreAction(detailApp.slug, displayName, 'update', ver, detailApp.bundleSha256, detailApp.materialPreview);
+            };
+          }
+        }
+
+        return (
+          <AppDetailModal
+            open
+            onClose={() => setDetailAppSlug(null)}
+            slug={detailApp.slug}
+            name={displayName}
+            description={detailApp.description}
+            version={ver}
+            installedVersion={curVer}
+            installedStatus={inst?.status ?? null}
+            materialPreview={detailApp.materialPreview}
+            latestOp={op}
+            lifecycleActionBusy={busySlug === detailApp.slug}
+            primaryActionLabel={primaryActionLabel}
+            primaryActionDisabled={!materialOk}
+            onPrimaryAction={onPrimaryAction}
+            onEnable={
+              inst?.status === 'disabled'
+                ? () => {
+                    setDetailAppSlug(null);
+                    void handleAppLifecycleToggle(detailApp.slug, displayName, 'enable');
+                  }
+                : undefined
+            }
+            onDisable={
+              inst?.status === 'active'
+                ? () => {
+                    setDetailAppSlug(null);
+                    setConfirmToggleAction({ slug: detailApp.slug, name: displayName, action: 'disable' });
+                  }
+                : undefined
+            }
+            onUninstall={
+              inst && inst.status !== 'uninstalled'
+                ? () => {
+                    setDetailAppSlug(null);
+                    setConfirmToggleAction({ slug: detailApp.slug, name: displayName, action: 'uninstall' });
+                  }
+                : undefined
+            }
+            onReinstall={
+              canReinstall && materialOk
+                ? () => {
+                    setDetailAppSlug(null);
+                    setConfirmReinstall({
+                      slug: detailApp.slug,
+                      name: displayName,
+                      version: ver,
+                      bundleSha256: detailApp.bundleSha256,
+                      materialPreview: detailApp.materialPreview,
+                    });
+                  }
+                : undefined
+            }
+            onReconcileReadiness={(o) => {
+              setDetailAppSlug(null);
+              void handleReconcileReadiness(o);
+            }}
+            onCancelUnclaimed={(o) => {
+              setDetailAppSlug(null);
+              void handleCancelUnclaimed(o);
+            }}
+          />
+        );
+      })()}
+
+      <ModalConfirm
+        isOpen={Boolean(confirmToggleAction)}
+        onClose={() => setConfirmToggleAction(null)}
+        title={
+          confirmToggleAction?.action === 'uninstall'
+            ? t('lifecycle.apps.confirm.uninstallTitle', { name: confirmToggleAction?.name ?? '' })
+            : t('lifecycle.apps.confirm.disableTitle', { name: confirmToggleAction?.name ?? '' })
+        }
+        description={
+          confirmToggleAction?.action === 'uninstall'
+            ? t('lifecycle.apps.confirm.uninstallDesc')
+            : t('lifecycle.apps.confirm.disableDesc')
+        }
+        variant={confirmToggleAction?.action === 'uninstall' ? 'danger' : 'warning'}
+        confirmText={
+          confirmToggleAction?.action === 'uninstall'
+            ? t('lifecycle.apps.confirm.uninstallConfirm')
+            : t('lifecycle.apps.confirm.disableConfirm')
+        }
+        cancelText={t('lifecycle.apps.confirm.cancel')}
+        onConfirm={() => {
+          if (!confirmToggleAction) return;
+          const { slug, name, action } = confirmToggleAction;
+          setConfirmToggleAction(null);
+          void handleAppLifecycleToggle(slug, name, action);
         }}
       />
     </div>

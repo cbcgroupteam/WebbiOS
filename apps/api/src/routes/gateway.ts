@@ -689,7 +689,7 @@ export function createGatewayApp(options: CreateGatewayAppOptions = {}) {
         appSlug: activeTarget.slug,
         instanceId: activeTarget.instanceId,
         releaseVersion: activeTarget.observedVersion,
-        transportType: 'https-custom-domain',
+        transportType: activeTarget.originHost.endsWith('.workers.dev') ? 'workers-dev-account-bound' : 'https-custom-domain',
         endpoint: activeTarget.originHost,
         ...(verifiedMfeScriptConfig ? { allowVerifiedMfeJsContentType: true } : {}),
       };

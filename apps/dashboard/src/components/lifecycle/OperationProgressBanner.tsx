@@ -16,6 +16,8 @@ interface OperationProgressBannerProps {
   onRefresh?: () => void;
   onRetryDispatch?: (op: LifecycleOperationRecord) => void;
   onApprovePending?: (op: LifecycleOperationRecord) => void;
+  onCancelPending?: (op: LifecycleOperationRecord) => void;
+  onReconcileReadiness?: (op: LifecycleOperationRecord) => void;
   actionBusy?: boolean;
 }
 
@@ -28,6 +30,8 @@ export const OperationProgressBanner = ({
   onRefresh,
   onRetryDispatch,
   onApprovePending,
+  onCancelPending,
+  onReconcileReadiness,
   actionBusy = false,
 }: OperationProgressBannerProps) => {
   const { t } = useTranslation();
@@ -106,6 +110,29 @@ export const OperationProgressBanner = ({
               onClick={() => onRetryDispatch(operation)}
             >
               {t('lifecycle.actions.retryDispatch')}
+            </Button>
+          )}
+          {operation &&
+            (operation.state === 'planned' || (operation.state === 'approved' && operation.dispatch?.accepted === false)) &&
+            onCancelPending && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={actionBusy}
+                onClick={() => onCancelPending(operation)}
+              >
+                {t('lifecycle.actions.cancelPending', 'Cancel Pending')}
+              </Button>
+            )}
+          {operation?.state === 'recovery_required' && onReconcileReadiness && (
+            <Button
+              type="button"
+              size="sm"
+              disabled={actionBusy}
+              onClick={() => onReconcileReadiness(operation)}
+            >
+              {t('lifecycle.recovery.verifyAndActivate', 'Verify & Activate')}
             </Button>
           )}
           {pollingExhausted && progress.active && onRefresh && (

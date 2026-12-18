@@ -2,6 +2,7 @@ import { useState, useEffect, useRef, createContext, useContext } from 'react';
 import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import Login from './pages/Login';
 import ForgotPassword from './pages/ForgotPassword';
+import SetupOwnerPage from './pages/SetupOwnerPage';
 import Dashboard from './pages/Dashboard';
 import ProductsPage from './pages/products/ProductsPage';
 import { webbios, resolveApiUrl } from './api';
@@ -386,6 +387,7 @@ function App() {
         <Routes>
           <Route path="/login" element={<Login />} />
           <Route path="/forgot-password" element={<ForgotPassword />} />
+          <Route path="/setup-owner" element={<SetupOwnerPage />} />
           <Route 
             path="/" 
             element={

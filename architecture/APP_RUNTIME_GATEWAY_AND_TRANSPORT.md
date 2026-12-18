@@ -2,7 +2,7 @@
 
 > **BASELINE STATUS: `v1.1.0 — OFFICIAL — EFFECTIVE` (Effective `06/12/2026`)**
 > Technical specification **`v1.1.0`** — officially effective Target Architecture baseline (superseding `v1.0.0` preserved at `main` commit `f6e87a5ff318e98adc673ee534510a2f3bb41325`, `05/12/2026`).
-> **TRANSPORT ADDENDUM STATUS (`ADR-TRANSPORT-001 v1.0.0 — OFFICIAL — EFFECTIVE`, effective upon merge/ratification into `main`):** Updates in Section 5.1 and Section 5.3–5.4 record the approved Foundation transport decision (**Registry-driven Authenticated HTTPS to per-App Worker Custom Domains**, Free-first `$0`, no Workers for Platforms) and isolated Free-tier PoC findings/limitations. Ratifying this addendum takes effect upon merge into `main`, does **not** alter runtime code, does **not** claim production readiness or a production SLA, does **not** automatically lift implementation holds or close readiness gates prior to final acceptance, and keeps **As-Built** vs **Target** strictly separated.
+> **TRANSPORT ADDENDUM STATUS (`ADR-TRANSPORT-001 v1.1.0 — OFFICIAL — EFFECTIVE` upon Merge/Ratification):** Updates in Section 5 record both Foundation Custom-Domain HTTPS transport (`https-custom-domain`) and **Free-Domain Account-Scoped Transport (`workers-dev-account-bound`)** so instances operating in Free Domain Mode (`*.workers.dev` without a custom domain) achieve full dynamic App Store, Admin MFE, Core Broker, and Executor lifecycle support with zero per-App Core redeploy and strict account/host isolation. Ratifying this addendum takes effect upon merge into `main`, does **not** claim production SLA compliance, preserves active holds unless explicitly authorized, and keeps **As-Built** vs **Target** clearly separated.
 
 ---
 
@@ -72,7 +72,7 @@ export interface AppTransportTarget {
   appSlug: string;
   instanceId: string;
   releaseVersion: string;
-  transportType: 'https-custom-domain' | 'service-binding' | 'wfp-dispatch';
+  transportType: 'https-custom-domain' | 'workers-dev-account-bound' | 'service-binding' | 'wfp-dispatch';
   endpoint: string; // Provisioned exact hostname or binding identifier from Local Registry
 }
 
@@ -81,22 +81,25 @@ export interface AppTransport {
 }
 ```
 
-### 5.1. Transport Comparison (`ADR-TRANSPORT-001 v1.0.0 — OFFICIAL — EFFECTIVE` upon Merge/Ratification — Public Cloudflare Docs Retrieved `2026-12-04`)
+### 5.1. Transport Comparison (`ADR-TRANSPORT-001 v1.1.0 — OFFICIAL — EFFECTIVE` upon Merge/Ratification)
 
-> *Note:* Platform quotas (hard limits), base included usage, and overage billing are distinct; published base tier prices do not represent total account invoices. Isolated Free-tier PoC findings are summarized in Section 5.3; **Workers Paid (`$5/mo`) runtime, live 3rd physical App hostname routing, per-scenario Edge wall-time targets, pure transport overhead targets, and production SLAs remain `NOT VERIFIED`**.
+> *Note:* Platform quotas (hard limits), base included usage, and overage billing are distinct; published base tier prices do not represent total account invoices. Isolated Free-tier PoC findings are summarized in Section 5.3; **Workers Paid (`$5/mo`) runtime, live multi-App production Free-Domain latency, per-scenario Edge wall-time targets, and production SLAs remain `NOT VERIFIED` until live release gate validation**.
 
 | Transport Option | Meets Zero Core Redeploy? | Infrastructure Profile | Status | Notes & Mandatory Controls |
 | :--- | :---: | :--- | :---: | :--- |
-| **A. Registry-Driven Authenticated HTTPS to Worker Custom Domains** | **YES** | **Free-First (`$0` base) & Standard (`$5/mo` Workers Paid base + usage overages)** | **Foundation Default (`ADR-TRANSPORT-001 v1.0.0 — OFFICIAL — EFFECTIVE` upon Merge/Ratification — Isolated Free PoC Accepted with Limitations)** | Cloudflare docs (`2026-12-04`) confirm same-zone `fetch()` to Worker Custom Domains works without static Service Bindings (unlike Routes), with a `100` Custom Domains/zone quota. Requires strict host allowlist, `redirect: 'manual'`, disabled `*.workers.dev`/preview URLs, target fail-closed auth, replay protection, **`OBS-01..04` hardening**, **Pre-Production Gate**, and **no reliance on same-zone WAF**. |
-| **B. Static Service Bindings** | **NO** *(requires Core `wrangler` update & redeploy)* | Free / Standard | **Rejected as App default** | Allowed only for stable, fixed internal Core services where zero-hop binding is explicitly justified. |
-| **C. Workers for Platforms (WfP) Dynamic Dispatch** | **YES** | **Scale (Optional — `$25/mo` WfP component + other resource/overage charges)** | **Optional Future Profile (Not Used in Foundation)** | Useful only if untrusted third-party code isolation or >100 dynamic Apps per zone becomes a hard requirement; **not** used in Foundation. |
+| **A. Registry-Driven Authenticated HTTPS to Worker Custom Domains (`https-custom-domain`)** | **YES** | **Free-First (`$0` base) & Standard (`$5/mo` Workers Paid base + usage overages)** | **Foundation Custom-Domain Default (`ADR-TRANSPORT-001 v1.1.0`)** | Cloudflare docs (`2026-12-04`) confirm same-zone `fetch()` to Worker Custom Domains works without static Service Bindings (unlike Routes), with a `100` Custom Domains/zone quota. Requires strict host allowlist, `redirect: 'manual'`, disabled `*.workers.dev`/preview URLs, target fail-closed auth, replay protection, **`OBS-01..04` hardening**, and **no reliance on same-zone WAF**. |
+| **B. Account-Scoped Workers.dev Transport (`workers-dev-account-bound`)** | **YES** | **Free-First (`$0` base, zero zone/domain required)** | **Foundation Free-Domain Default (`ADR-TRANSPORT-001 v1.1.0`)** | Enables full App Install, Update, Gateway routing, MFE loading, and Core Broker audit/calls in Free Domain Mode (`*.workers.dev`). App Workers enable account-bound subdomain routing (`workers_dev = true`, `previews_enabled = false`) and restrict accepted Core API/JWKS/target origins strictly to `<single-label>.<allowedAccountWorkersDevSubdomain>`. Rejects bare `<slug>.workers.dev`, nested multi-label subdomains, `*.pages.dev`, and foreign-account `.workers.dev` hostnames fail-closed. |
+| **C. Static Service Bindings** | **NO** *(requires Core `wrangler` update & redeploy)* | Free / Standard | **Rejected as App default** | Allowed only for stable, fixed internal Core services where zero-hop binding is explicitly justified. |
+| **D. Workers for Platforms (WfP) Dynamic Dispatch** | **YES** | **Scale (Optional — `$25/mo` WfP component + other resource/overage charges)** | **Optional Future Profile (Not Used in Foundation)** | Useful only if untrusted third-party code isolation or >100 dynamic Apps per zone becomes a hard requirement; **not** used in Foundation. |
 
-### 5.2. Hard Security Invariants for HTTPS Custom Domains
-1. **Exact Provisioned Host Allowlist:** Target hostname comes strictly from the Local Installation Registry (provisioned by approved installer); never constructed from untrusted request input or raw manifest URLs.
-2. **No Redirect Following:** Gateway invokes `fetch(url, { redirect: 'manual' })` to prevent open-redirect SSRF.
-3. **Disable Alternate Entrypoints:** App Workers set `workers_dev = false` and disable preview URLs so traffic cannot bypass documented custom-domain policies.
-4. **Target-Side Fail-Closed Verification:** Every App Worker independently verifies the short-lived canonical delegation token (`iss`, `aud`, `inst`, `sub`, `caller_service`, `auth_ctx`, `scope`, `exp`, `jti`) — including `anonymous_public` calls on public routes — because same-zone calls do not evaluate target WAF rules.
-5. **Bounded Latency & Replay Controls:** Enforce strict per-call timeouts, bounded retries for safe reads only, and `Idempotency-Key` / `jti` replay protection for mutations.
+### 5.2. Hard Security Invariants for HTTPS Custom Domains & Account-Scoped Free Domains
+1. **Exact Provisioned Host Allowlist & Mode Compatibility:** Target hostname comes strictly from the Local Installation Registry (provisioned from signed manifests by an approved Executor) and must declare compatibility with the instance's active transport capability (`https-custom-domain` or `workers-dev-account-bound`). Never construct target URLs from untrusted request input or raw unverified manifest fields.
+2. **Strict Account-Subdomain Scoping (`workers-dev-account-bound`):** When an instance operates without a custom domain (`free_domain`), BOTH Core (via `APP_PROVISIONING_POLICY_JSON` / Registry host validator) and App Workers (via `ALLOWED_WORKERS_DEV_SUBDOMAIN`) MUST validate that peer Core/App/JWKS HTTPS origins have an exact host suffix `<single-label>.<accountSubdomain>.workers.dev` matching the verified Cloudflare account subdomain — rejecting `*.pages.dev`, bare `*.workers.dev`, multi-label prefixes, and foreign account subdomains fail-closed. Custom-domain instances MUST continue disabling `workers.dev` (`workers_dev = false`, `previews_enabled = false`) on App Workers.
+3. **Disable Preview URLs Always:** App Workers in both modes MUST set `previews_enabled = false` so unauthenticated or unversioned Worker preview endpoints cannot bypass gateway delegation checks.
+4. **No Redirect Following:** Gateway invokes `fetch(url, { redirect: 'manual' })` to prevent open-redirect SSRF.
+5. **Target-Side Fail-Closed Verification:** Every App Worker independently verifies the short-lived canonical delegation token (`iss`, `aud`, `inst`, `sub`, `caller_service`, `auth_ctx`, `scope`, `exp`, `jti`) — including `anonymous_public` calls on public routes — because neither same-zone Custom Domains nor `workers.dev` endpoints evaluate external gateway WAF policies.
+6. **Dynamic App Extensibility (`APP_PROVISIONING_POLICY_JSON` v2.0.0):** Core provisioning policy policies use `mode: "dynamic_instance_namespace"` (and compatible Executor-managed ledger bindings) so newly published, signed, compatible Apps become installable dynamically with zero per-App Core or Executor source changes.
+7. **Bounded Latency & Replay Controls:** Enforce strict per-call timeouts, bounded retries for safe reads only, and `Idempotency-Key` / `jti` replay protection for mutations.
 
 ### 5.3. Isolated Free-Tier PoC Verification Status & Known Limitations (`ADR-TRANSPORT-001 v1.0.0 — OFFICIAL — EFFECTIVE` upon Merge/Ratification)
 

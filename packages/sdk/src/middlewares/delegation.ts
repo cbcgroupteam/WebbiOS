@@ -265,6 +265,105 @@ function isPrivateOrLocalHostname(hostname: string): boolean {
   return false;
 }
 
+const ACCOUNT_WORKERS_DEV_SUFFIX_RE = /^[a-z0-9][a-z0-9-]{0,62}\.workers\.dev$/;
+const WORKER_SINGLE_LABEL_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
+
+/**
+ * Validate whether `suffix` is a strictly account-scoped Cloudflare `*.workers.dev` suffix
+ * (exact 3-label `<accountSubdomain>.workers.dev`, never bare `workers.dev`).
+ */
+export function isAccountScopedWorkersDevSuffix(suffix: string | undefined | null): boolean {
+  if (typeof suffix !== 'string') return false;
+  const clean = suffix.trim().toLowerCase().replace(/^\.+|\.+$/g, '');
+  return ACCOUNT_WORKERS_DEV_SUFFIX_RE.test(clean);
+}
+
+/**
+ * Validate whether `hostname` is an allowed WebbiOS origin/endpoint hostname under
+ * `ADR-TRANSPORT-001 v1.1.0`:
+ * - Always rejects localhost, `.local`, `.internal`, `.pages.dev`, raw IPs, ports, and empty hosts.
+ * - Rejects `*.workers.dev` by default (`custom_domain` mode).
+ * - When `allowedWorkersDevSubdomain` is explicitly pinned to an account-scoped `<acct>.workers.dev`
+ *   suffix (Free Domain Mode), allows ONLY exact single-label `<worker>.<acct>.workers.dev` hosts
+ *   (still rejecting bare `evil.workers.dev`, multi-label spoofing, or foreign accounts).
+ */
+export function isAllowedAppOriginHostname(
+  hostname: string,
+  options: { readonly allowedWorkersDevSubdomain?: string | null } = {}
+): boolean {
+  const lower = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  if (!lower || isPrivateOrLocalHostname(lower) || !lower.includes('.')) {
+    return false;
+  }
+  if (lower.endsWith('.pages.dev') || lower === 'pages.dev' || lower === 'workers.dev') {
+    return false;
+  }
+  if (lower.endsWith('.workers.dev')) {
+    const allowedSub = (options.allowedWorkersDevSubdomain ?? '').trim().toLowerCase().replace(/^\.+|\.+$/g, '');
+    if (!ACCOUNT_WORKERS_DEV_SUFFIX_RE.test(allowedSub)) {
+      return false;
+    }
+    const suffix = `.${allowedSub}`;
+    if (!lower.endsWith(suffix)) return false;
+    const workerLabel = lower.slice(0, lower.length - suffix.length);
+    return WORKER_SINGLE_LABEL_RE.test(workerLabel);
+  }
+  return true;
+}
+
+/**
+ * Validate a trusted HTTPS Core origin URL (`CORE_API_BASE_URL`) under `ADR-TRANSPORT-001 v1.1.0`.
+ */
+export function validateTrustedCoreOriginUrl(
+  rawUrl: string | undefined,
+  options: { readonly allowedWorkersDevSubdomain?: string | null } = {}
+): string | null {
+  const trimmed = (rawUrl ?? '').trim().replace(/\/+$/, '');
+  if (!trimmed || trimmed.length > 256) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (
+    parsed.protocol !== 'https:' ||
+    parsed.username ||
+    parsed.password ||
+    parsed.port ||
+    (parsed.pathname && parsed.pathname !== '/') ||
+    parsed.search ||
+    parsed.hash
+  ) {
+    return null;
+  }
+  if (!isAllowedAppOriginHostname(parsed.hostname, options)) {
+    return null;
+  }
+  return parsed.origin;
+}
+
+/**
+ * Validate a trusted HTTPS Core JWKS URL (`CORE_JWKS_URL`) under `ADR-TRANSPORT-001 v1.1.0`.
+ */
+export function validateTrustedCoreJwksUrl(
+  rawUrl: string | undefined,
+  options: { readonly allowedWorkersDevSubdomain?: string | null } = {}
+): string | null {
+  const trimmed = (rawUrl ?? '').trim();
+  if (!trimmed) return null;
+  try {
+    const validated = validateTrustedJwksUrl(trimmed);
+    const parsed = new URL(validated);
+    if (!isAllowedAppOriginHostname(parsed.hostname, options)) {
+      return null;
+    }
+    return validated;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Validate that a configured JWKS endpoint URL is strictly a trusted HTTPS origin URL
  * without credentials, fragments, raw IP literals, or localhost hosts.

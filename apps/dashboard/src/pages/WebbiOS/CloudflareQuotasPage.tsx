@@ -1,5 +1,5 @@
-import {  Database, Server, ExternalLink, HardDrive, LayoutGrid, Loader2 , HelpCircle } from 'lucide-react';
-import { Button } from '@webbios/ui';
+import { Database, Server, ExternalLink, HardDrive, LayoutGrid, Loader2, HelpCircle, Cloud, Link2, Unlink } from 'lucide-react';
+import { Badge, Button } from '@webbios/ui';
 import { useTranslation } from 'react-i18next';
 import { useState, useEffect } from 'react';
 import { webbios } from '../../api';
@@ -40,8 +40,129 @@ export function CloudflareQuotasPage() {
   const [quotas, setQuotas] = useState<CloudflareQuotas | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [cfConn, setCfConn] = useState<{
+    status: string;
+    oauthClientConfigured: boolean;
+    accountName: string | null;
+    lastVerifiedAt: string | null;
+  } | null>(null);
+  const [connBusy, setConnBusy] = useState(false);
+  const [connNotice, setConnNotice] = useState<string | null>(null);
+
+  const fetchConnection = async () => {
+    try {
+      const res = (await webbios.client.get('/cloudflare/connection')) as { success?: boolean; data?: any };
+      if (res?.success && res.data) setCfConn(res.data);
+    } catch {
+      // Non-blocking
+    }
+  };
+
+  const CF_OAUTH_TX_STORAGE_KEY = 'wb_cf_oauth_tx';
+
+  const handleConnectOAuth = async () => {
+    setConnBusy(true);
+    setConnNotice(null);
+    try {
+      const res = (await webbios.client.post('/cloudflare/oauth/start', {})) as {
+        success?: boolean;
+        data?: { authorizeUrl?: string; state?: string; csrfNonce?: string };
+        error?: string;
+      };
+      if (res?.success && res.data?.authorizeUrl && res.data?.state && res.data?.csrfNonce) {
+        try {
+          sessionStorage.setItem(
+            CF_OAUTH_TX_STORAGE_KEY,
+            JSON.stringify({ state: res.data.state, csrfNonce: res.data.csrfNonce })
+          );
+        } catch {
+          // Storage unavailable fails closed during callback verification
+        }
+        window.location.assign(res.data.authorizeUrl);
+        return;
+      }
+      setConnNotice(res?.error || t('webbios.cloudflare.oauthNotConfigured', 'Cloudflare OAuth is not yet enabled on this instance.'));
+    } catch (e: unknown) {
+      setConnNotice(e instanceof Error ? e.message : 'Failed to start Cloudflare OAuth flow.');
+    } finally {
+      setConnBusy(false);
+    }
+  };
+
+  const handleDisconnectOAuth = async () => {
+    setConnBusy(true);
+    setConnNotice(null);
+    try {
+      const res = (await webbios.client.post('/cloudflare/oauth/disconnect', {})) as {
+        success?: boolean;
+        error?: string;
+      };
+      if (!res?.success) {
+        setConnNotice(res?.error || t('webbios.cloudflare.disconnectFailed', 'Could not revoke Cloudflare connection remotely. Please retry.'));
+      }
+      await fetchConnection();
+    } catch (e: unknown) {
+      setConnNotice(
+        e instanceof Error
+          ? e.message
+          : t('webbios.cloudflare.disconnectFailed', 'Could not revoke Cloudflare connection remotely. Please retry.')
+      );
+    } finally {
+      setConnBusy(false);
+    }
+  };
 
   useEffect(() => {
+    // Handle Cloudflare OAuth callback (?code=...&state=...) and immediately scrub query params
+    const params = new URLSearchParams(window.location.search);
+    const oauthCode = (params.get('code') || '').trim();
+    const oauthState = (params.get('state') || '').trim();
+    const oauthError = (params.get('error') || '').trim();
+    if (oauthCode && oauthState) {
+      window.history.replaceState(null, '', window.location.pathname);
+      let storedCsrfNonce = '';
+      try {
+        const rawTx = sessionStorage.getItem(CF_OAUTH_TX_STORAGE_KEY);
+        sessionStorage.removeItem(CF_OAUTH_TX_STORAGE_KEY);
+        if (rawTx) {
+          const parsedTx = JSON.parse(rawTx) as { state?: string; csrfNonce?: string };
+          if (parsedTx?.state === oauthState && typeof parsedTx?.csrfNonce === 'string') {
+            storedCsrfNonce = parsedTx.csrfNonce;
+          }
+        }
+      } catch {
+        // Ignore malformed storage -> fail closed below
+      }
+      if (!storedCsrfNonce) {
+        setConnNotice(
+          t(
+            'webbios.cloudflare.callbackFailed',
+            'Cloudflare authorization could not be completed. Please start connecting again from this browser tab.'
+          )
+        );
+        void fetchConnection();
+      } else {
+        setConnBusy(true);
+        void webbios.client
+          .post('/cloudflare/oauth/callback', { code: oauthCode, state: oauthState, csrfNonce: storedCsrfNonce })
+          .then(async (res: any) => {
+            if (!res?.success) {
+              setConnNotice(res?.error || t('webbios.cloudflare.callbackFailed', 'Cloudflare authorization could not be completed.'));
+            }
+            await fetchConnection();
+          })
+          .catch((err: unknown) => {
+            setConnNotice(err instanceof Error ? err.message : t('webbios.cloudflare.callbackFailed', 'Cloudflare authorization could not be completed.'));
+          })
+          .finally(() => setConnBusy(false));
+      }
+    } else if (oauthError) {
+      window.history.replaceState(null, '', window.location.pathname);
+      setConnNotice(t('webbios.cloudflare.oauthCancelled', 'Cloudflare authorization was cancelled.'));
+      void fetchConnection();
+    } else {
+      void fetchConnection();
+    }
     async function fetchQuotas() {
       try {
         setLoading(true);
@@ -92,6 +213,49 @@ export function CloudflareQuotasPage() {
           {t('webbios.cloudflareQuotas.dashboardBtn', 'Open Cloudflare Dashboard')}
           <ExternalLink className="h-4 w-4" />
         </Button>
+      </div>
+
+      {/* Cloudflare Persistent OAuth Connection Card (Zero Manual API Tokens) */}
+      <div className="bg-surface dark:bg-slate-900 border border-cf-border dark:border-slate-800 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="flex items-start gap-3">
+          <div className="w-10 h-10 rounded-lg bg-orange-50 dark:bg-orange-950/30 border border-orange-100 dark:border-orange-900/40 flex items-center justify-center text-orange-600 dark:text-orange-400 flex-shrink-0">
+            <Cloud size={20} />
+          </div>
+          <div>
+            <div className="flex items-center gap-2">
+              <h2 className="text-sm font-semibold text-cf-text dark:text-slate-100">
+                {t('webbios.cloudflare.connectionTitle', 'Cloudflare Account Connection')}
+              </h2>
+              <Badge variant={cfConn?.status === 'connected' ? 'success' : cfConn?.status === 'reconnect_required' ? 'warning' : 'default'}>
+                {cfConn?.status === 'connected'
+                  ? t('webbios.cloudflare.statusConnected', 'Connected')
+                  : cfConn?.status === 'reconnect_required'
+                    ? t('webbios.cloudflare.statusReconnect', 'Reconnect Required')
+                    : t('webbios.cloudflare.statusDisconnected', 'Not Connected')}
+              </Badge>
+            </div>
+            <p className="mt-1 text-xs text-cf-gray-text dark:text-slate-400">
+              {cfConn?.status === 'connected'
+                ? t('webbios.cloudflare.connectedHelp', 'Connected via secure OAuth. Credentials refresh automatically without manual API tokens.')
+                : t('webbios.cloudflare.connectHelp', 'Connect your Cloudflare account in one click to enable self-service updates and app installations with zero manual tokens.')}
+            </p>
+            {connNotice && <p className="mt-1.5 text-xs text-amber-600 dark:text-amber-400">{connNotice}</p>}
+          </div>
+        </div>
+        <div className="flex items-center gap-2 flex-shrink-0">
+          <Button type="button" size="sm" disabled={connBusy} onClick={() => void handleConnectOAuth()}>
+            <Link2 size={14} className="mr-1.5" />
+            {cfConn?.status === 'connected'
+              ? t('webbios.cloudflare.reconnect', 'Reconnect')
+              : t('webbios.cloudflare.connect', 'Connect Cloudflare')}
+          </Button>
+          {cfConn?.status === 'connected' && (
+            <Button type="button" size="sm" variant="outline" disabled={connBusy} onClick={() => void handleDisconnectOAuth()}>
+              <Unlink size={14} className="mr-1.5" />
+              {t('webbios.cloudflare.disconnect', 'Disconnect')}
+            </Button>
+          )}
+        </div>
       </div>
 
       {error && (

@@ -19,9 +19,9 @@ import { webbios } from '../../api';
 import { sanitizeSafeExternalUrl } from '../../utils/security';
 import { PageHeader, Badge, Button, ModalConfirm } from '@webbios/ui';
 import {
-  ACTIVE_LIFECYCLE_POLL_STATES,
   executeAppPlanFlow,
   isMaterialPreviewActionable,
+  isOperationActivelyPolling,
   resolveAuthorizedDiscoveryChannel,
   type ClientLifecycleStage,
   type LifecycleOperationRecord,
@@ -32,6 +32,7 @@ import { OperationProgressBanner } from '../../components/lifecycle/OperationPro
 import { OperationHistoryList } from '../../components/lifecycle/OperationHistoryList';
 import { PlanReviewModal } from '../../components/lifecycle/PlanReviewModal';
 import { MaterialEffectsSummary } from '../../components/lifecycle/MaterialEffectsSummary';
+import { AppDetailModal } from '../../components/lifecycle/AppDetailModal';
 
 interface InstalledRegistryApp {
   id: string;
@@ -87,6 +88,7 @@ const AppsPage = () => {
     displayName: string;
     plan: LifecycleOperationRecord;
   } | null>(null);
+  const [detailAppSlug, setDetailAppSlug] = useState<string | null>(null);
   const [pollingExhausted, setPollingExhausted] = useState(false);
 
   const loadAuxiliaryLifecycle = useCallback(async () => {
@@ -117,8 +119,8 @@ const AppsPage = () => {
     }
   }, [authorizedChannel]);
 
-  const fetchApps = useCallback(async () => {
-    setLoading(true);
+  const fetchApps = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
     try {
       const json = (await webbios.client.get('/apps')) as {
         success?: boolean;
@@ -127,7 +129,7 @@ const AppsPage = () => {
       };
       if (json?.success && Array.isArray(json.data)) {
         setInstalledApps(json.data);
-      } else {
+      } else if (!silent) {
         setStatusNotice({
           type: 'error',
           text: json?.error || t('apps.installed.loadFailed', 'Failed to load installed applications.'),
@@ -135,20 +137,22 @@ const AppsPage = () => {
       }
       await loadAuxiliaryLifecycle();
     } catch (err: unknown) {
-      setStatusNotice({
-        type: 'error',
-        text: err instanceof Error ? err.message : t('apps.installed.loadFailed', 'Failed to load installed applications.'),
-      });
+      if (!silent) {
+        setStatusNotice({
+          type: 'error',
+          text: err instanceof Error ? err.message : t('apps.installed.loadFailed', 'Failed to load installed applications.'),
+        });
+      }
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, [t, loadAuxiliaryLifecycle]);
 
   useEffect(() => {
-    void fetchApps();
+    void fetchApps(false);
   }, [fetchApps]);
 
-  const hasActiveOp = operations.some((op) => ACTIVE_LIFECYCLE_POLL_STATES.has(op.state));
+  const hasActiveOp = operations.some((op) => isOperationActivelyPolling(op));
   useEffect(() => {
     if (!hasActiveOp) {
       setPollingExhausted(false);
@@ -158,7 +162,7 @@ const AppsPage = () => {
     setPollingExhausted(false);
     const timer = window.setInterval(() => {
       ticks += 1;
-      void fetchApps();
+      void fetchApps(true);
       if (ticks >= MAX_POLL_TICKS) {
         window.clearInterval(timer);
         setPollingExhausted(true);
@@ -306,6 +310,46 @@ const AppsPage = () => {
     }
   };
 
+  const handleCancelUnclaimedOp = async (op: LifecycleOperationRecord) => {
+    setBusySlug(op.targetSlug);
+    setStatusNotice(null);
+    try {
+      const res = (await webbios.client.post(`/apps/plans/${encodeURIComponent(op.opId)}/cancel`, {})) as {
+        success?: boolean;
+        error?: string;
+      };
+      if (!res?.success && res?.error) {
+        setStatusNotice({ type: 'error', text: res.error });
+      }
+      await fetchApps(true);
+    } catch (err: unknown) {
+      setStatusNotice({ type: 'error', text: err instanceof Error ? err.message : t('lifecycle.progress.failed') });
+    } finally {
+      setBusySlug(null);
+    }
+  };
+
+  const handleReconcileReadinessOp = async (op: LifecycleOperationRecord) => {
+    setBusySlug(op.targetSlug);
+    setStatusNotice(null);
+    try {
+      const res = (await webbios.client.post(`/apps/operations/${encodeURIComponent(op.opId)}/reconcile-readiness`, {})) as {
+        success?: boolean;
+        message?: string;
+        error?: string;
+      };
+      setStatusNotice({
+        type: res?.success ? 'info' : 'error',
+        text: res?.message || res?.error || t('lifecycle.recovery.verifyDispatched', 'Readiness verification completed.'),
+      });
+      await fetchApps(true);
+    } catch (err: unknown) {
+      setStatusNotice({ type: 'error', text: err instanceof Error ? err.message : t('lifecycle.progress.failed') });
+    } finally {
+      setBusySlug(null);
+    }
+  };
+
   const executeLifecycleToggle = async (app: InstalledRegistryApp, action: 'disable' | 'enable' | 'uninstall') => {
     setBusySlug(app.slug);
     setStatusNotice(null);
@@ -425,7 +469,7 @@ const AppsPage = () => {
           {t('lifecycle.apps.emptyInstalled')}
         </div>
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-6">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
           {filteredApps.map((app) => {
             const isBusy = busySlug === app.slug;
             const latestOp = operations.find((op) => op.targetSlug === app.slug) ?? null;
@@ -436,8 +480,9 @@ const AppsPage = () => {
             const showBanner =
               (isBusy && clientStage !== 'idle') ||
               (latestOp &&
-                (ACTIVE_LIFECYCLE_POLL_STATES.has(latestOp.state) ||
+                (isOperationActivelyPolling(latestOp) ||
                   latestOp.state === 'planned' ||
+                  latestOp.state === 'approved' ||
                   latestOp.state === 'failed' ||
                   latestOp.state === 'recovery_required'));
 
@@ -482,9 +527,11 @@ const AppsPage = () => {
                       operation={latestOp}
                       clientStage={isBusy ? clientStage : 'idle'}
                       pollingExhausted={pollingExhausted}
-                      onRefresh={() => void fetchApps()}
+                      onRefresh={() => void fetchApps(true)}
                       onApprovePending={(op) => handleRequestApprovePendingOp(op)}
                       onRetryDispatch={(op) => void handleRedispatchOp(op)}
+                      onCancelPending={(op) => void handleCancelUnclaimedOp(op)}
+                      onReconcileReadiness={(op) => void handleReconcileReadinessOp(op)}
                       actionBusy={isBusy}
                     />
                   )}
@@ -561,7 +608,14 @@ const AppsPage = () => {
 
                 <div className="border-t border-cf-border dark:border-slate-800 px-5 py-3 bg-background/50 dark:bg-slate-900/50 flex flex-wrap items-center justify-between gap-2 rounded-b-xl">
                   <div className="flex flex-wrap items-center gap-2">
-                    {app.status !== 'uninstalled' && updateInfo && (!latestOp || !ACTIVE_LIFECYCLE_POLL_STATES.has(latestOp.state)) && latestOp?.state !== 'planned' && (
+                    <button
+                      type="button"
+                      onClick={() => setDetailAppSlug(app.slug)}
+                      className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline mr-1"
+                    >
+                      {t('common.details', 'Details')}
+                    </button>
+                    {app.status !== 'uninstalled' && updateInfo && (!latestOp || !isOperationActivelyPolling(latestOp)) && latestOp?.state !== 'planned' && (
                       <Button
                         type="button"
                         size="sm"
@@ -570,10 +624,10 @@ const AppsPage = () => {
                       >
                         {isBusy
                           ? t('lifecycle.apps.actions.updating')
-                          : t('lifecycle.apps.actions.update', { version: updateInfo.candidateVersion })}
+                          : t('lifecycle.apps.actions.updateShort', 'Update')}
                       </Button>
                     )}
-                    {app.status === 'uninstalled' && reinstallInfo && (!latestOp || !ACTIVE_LIFECYCLE_POLL_STATES.has(latestOp.state)) && latestOp?.state !== 'planned' && (
+                    {app.status === 'uninstalled' && reinstallInfo && (!latestOp || !isOperationActivelyPolling(latestOp)) && latestOp?.state !== 'planned' && (
                       <Button
                         type="button"
                         size="sm"
@@ -696,6 +750,71 @@ const AppsPage = () => {
         onClose={() => setReviewingAppPlan(null)}
         onConfirm={(op) => void handleConfirmApprovePendingOp(op)}
       />
+
+      {(() => {
+        const detailApp = detailAppSlug ? installedApps.find((a) => a.slug === detailAppSlug) : null;
+        if (!detailApp) return null;
+        const upd = updateMap[detailApp.slug];
+        const reinst = reinstallMap[detailApp.slug];
+        const op = operations.find((o) => o.targetSlug === detailApp.slug) ?? null;
+        const isBusy = busySlug === detailApp.slug;
+        const primaryActionLabel =
+          detailApp.status !== 'uninstalled' && upd && (!op || !isOperationActivelyPolling(op))
+            ? t('lifecycle.apps.actions.update', { version: upd.candidateVersion })
+            : null;
+        return (
+          <AppDetailModal
+            open
+            onClose={() => setDetailAppSlug(null)}
+            slug={detailApp.slug}
+            name={detailApp.name}
+            version={upd?.candidateVersion ?? detailApp.observedVersion ?? detailApp.desiredVersion}
+            installedVersion={detailApp.observedVersion ?? detailApp.desiredVersion}
+            installedStatus={detailApp.status}
+            materialPreview={upd?.materialPreview ?? reinst?.materialPreview ?? null}
+            latestOp={op}
+            lifecycleActionBusy={isBusy}
+            primaryActionLabel={primaryActionLabel}
+            primaryActionDisabled={!upd || !isMaterialPreviewActionable(upd.materialPreview)}
+            onPrimaryAction={
+              upd
+                ? () => {
+                    setDetailAppSlug(null);
+                    void handleOneClickAppPlan(detailApp, 'update', upd);
+                  }
+                : undefined
+            }
+            onEnable={() => {
+              setDetailAppSlug(null);
+              void executeLifecycleToggle(detailApp, 'enable');
+            }}
+            onDisable={() => {
+              setDetailAppSlug(null);
+              setPendingConfirm({ kind: 'disable', app: detailApp });
+            }}
+            onUninstall={() => {
+              setDetailAppSlug(null);
+              setPendingConfirm({ kind: 'uninstall', app: detailApp });
+            }}
+            onReinstall={
+              reinst
+                ? () => {
+                    setDetailAppSlug(null);
+                    setPendingConfirm({ kind: 'reinstall', app: detailApp, info: reinst });
+                  }
+                : undefined
+            }
+            onReconcileReadiness={(o) => {
+              setDetailAppSlug(null);
+              void handleReconcileReadinessOp(o);
+            }}
+            onCancelUnclaimed={(o) => {
+              setDetailAppSlug(null);
+              void handleCancelUnclaimedOp(o);
+            }}
+          />
+        );
+      })()}
     </div>
   );
 };

@@ -87,7 +87,7 @@ export interface AppTransportTarget {
   appSlug: string;
   instanceId: string;
   releaseVersion: string;
-  transportType: 'https-custom-domain';
+  transportType: 'https-custom-domain' | 'workers-dev-account-bound';
   endpoint: string; // Provisioned exact bare DNS hostname from wb_provisioned_hosts
   /**
    * Opt-in flag set strictly by Core Gateway for verified first-party single-bundle MFE
@@ -1152,7 +1152,7 @@ export class HttpsCustomDomainTransport implements AppTransport {
     timeoutMs: number,
     externalSignal?: AbortSignal
   ): Promise<Response> {
-    if (target.transportType !== 'https-custom-domain') {
+    if (target.transportType !== 'https-custom-domain' && target.transportType !== 'workers-dev-account-bound') {
       throw new GatewayTransportError(502, 'UNSUPPORTED_TRANSPORT', 'Unsupported AppTransport type');
     }
 

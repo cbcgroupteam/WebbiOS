@@ -17,6 +17,7 @@ import {
   ACTIVE_LIFECYCLE_POLL_STATES,
   TERMINAL_ERROR_STATES,
   executeCoreOneClickFlow,
+  isOperationActivelyPolling,
   resolveSelectedCoreUpdateCandidate,
   type ClientLifecycleStage,
   type LifecycleOperationRecord,
@@ -62,7 +63,8 @@ export const UpdatesPage = () => {
         data?: LifecycleOperationRecord[];
       };
       if (res?.success && Array.isArray(res.data)) {
-        setOperations(res.data);
+        // RC-6 defensive client guard: UpdatesPage only displays core_update operations
+        setOperations(res.data.filter((op) => op.operationType === 'core_update'));
       }
     } catch {
       // Preserve last observed operation history on transient connectivity drop
@@ -75,13 +77,14 @@ export const UpdatesPage = () => {
   }, [loadOperations, checkUpdate, channel]);
 
   const activeOperation =
+    operations.find((op) => isOperationActivelyPolling(op)) ||
     operations.find((op) => ACTIVE_LIFECYCLE_POLL_STATES.has(op.state)) ||
     (trackedOpId ? operations.find((op) => op.opId === trackedOpId) ?? null : null) ||
     (operations[0] && (operations[0].state === 'planned' || TERMINAL_ERROR_STATES.has(operations[0].state))
       ? operations[0]
       : null);
 
-  const hasActiveOperation = operations.some((op) => ACTIVE_LIFECYCLE_POLL_STATES.has(op.state));
+  const hasActiveOperation = operations.some((op) => isOperationActivelyPolling(op));
 
   useEffect(() => {
     if (!hasActiveOperation) {
@@ -231,6 +234,26 @@ export const UpdatesPage = () => {
     await approvePlanByHash(op.opId, op.planHash, op.targetVersion);
   };
 
+  const handleCancelUnclaimedPlan = async (op: LifecycleOperationRecord) => {
+    setBusyOpId(op.opId);
+    setActionNotice(null);
+    try {
+      const res = (await webbios.client.post(`/updates/plans/${encodeURIComponent(op.opId)}/cancel`, {})) as {
+        success?: boolean;
+        error?: string;
+      };
+      if (!res?.success && res?.error) {
+        setActionNotice({ kind: 'error', text: res.error });
+      }
+      await loadOperations();
+      await loadStatus();
+    } catch (err: unknown) {
+      setActionNotice({ kind: 'error', text: err instanceof Error ? err.message : t('lifecycle.progress.failed') });
+    } finally {
+      setBusyOpId(null);
+    }
+  };
+
   const handleRedispatchPlan = async (op: LifecycleOperationRecord) => {
     setBusyOpId(op.opId);
     setActionNotice(null);
@@ -354,6 +377,7 @@ export const UpdatesPage = () => {
         }}
         onApprovePending={(op) => handleRequestApprovePending(op)}
         onRetryDispatch={(op) => void handleRedispatchPlan(op)}
+        onCancelPending={(op) => void handleCancelUnclaimedPlan(op)}
         actionBusy={Boolean(busyOpId) || clientStage !== 'idle'}
       />
 

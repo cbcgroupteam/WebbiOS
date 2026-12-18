@@ -110,7 +110,7 @@ export interface AppManifestV1 {
   };
   backend?: {
     workerEntry: string;
-    transportCapabilities: Array<'https-custom-domain' | 'service-binding' | 'wfp-dispatch'>;
+    transportCapabilities: Array<'https-custom-domain' | 'workers-dev-account-bound' | 'service-binding' | 'wfp-dispatch'>;
     readinessPath: string;
     routes: {
       public: Array<{ method: string; path: string }>;
@@ -202,7 +202,7 @@ export interface AppManifestV2 {
   frontend?: AppManifestV1['frontend'];
   backend?: {
     workerEntry: string;
-    transportCapabilities: Array<'https-custom-domain' | 'service-binding' | 'wfp-dispatch'>;
+    transportCapabilities: Array<'https-custom-domain' | 'workers-dev-account-bound' | 'service-binding' | 'wfp-dispatch'>;
     readinessPath: string;
     routes: ManifestRoutesAllowlistV2;
   };
@@ -869,7 +869,7 @@ export function validateAppManifestV2(
       if (!Array.isArray(m.backend.transportCapabilities) || m.backend.transportCapabilities.length === 0) {
         errors.push('backend.transportCapabilities must be a non-empty array');
       } else {
-        const validCaps = new Set(['https-custom-domain', 'service-binding', 'wfp-dispatch']);
+        const validCaps = new Set(['https-custom-domain', 'workers-dev-account-bound', 'service-binding', 'wfp-dispatch']);
         for (const cap of m.backend.transportCapabilities) {
           if (typeof cap !== 'string' || !validCaps.has(cap)) {
             errors.push(`Unsupported backend.transportCapabilities entry "${String(cap)}"`);
