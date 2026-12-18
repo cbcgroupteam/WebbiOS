@@ -118,7 +118,7 @@ function createRealSqliteD1(): { db: D1Database; raw: DatabaseSync } {
     CREATE TABLE wb_settings (
       key text PRIMARY KEY NOT NULL,
       value text NOT NULL,
-      group_name text NOT NULL DEFAULT 'general',
+      group_name text NOT NULL,
       created_at text NOT NULL DEFAULT (datetime('now')),
       updated_at text NOT NULL DEFAULT (datetime('now'))
     );
@@ -324,6 +324,10 @@ test('POST /v1/public/bootstrap-owner: enforces origin, finite expiry, atomic ba
   assert.equal(okRes.status, 201);
   const userCount = raw.prepare(`SELECT COUNT(*) AS cnt FROM wb_users`).get() as { cnt: number };
   assert.equal(userCount.cnt, 1);
+  const burnRow = raw
+    .prepare(`SELECT key, group_name FROM wb_settings WHERE key = 'security.owner_bootstrap.consumed_at'`)
+    .get() as { key: string; group_name: string } | undefined;
+  assert.equal(burnRow?.group_name, 'security', 'Bootstrap burn marker must populate NOT NULL wb_settings.group_name');
 
   // Second attempt fails closed (403 OWNER_ALREADY_EXISTS)
   const replayRes = await workerDefault.fetch(

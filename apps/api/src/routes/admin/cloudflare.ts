@@ -253,8 +253,8 @@ function resolveExecutorOAuthConfig(env: Env): { origin: string; token: string }
 async function persistOAuthMetadataSetting(db: D1Database, key: string, value: string, nowIso: string): Promise<void> {
   await db
     .prepare(
-      `INSERT INTO wb_settings (key, value, updated_at)
-       VALUES (?1, ?2, ?3)
+      `INSERT INTO wb_settings (key, value, group_name, created_at, updated_at)
+       VALUES (?1, ?2, 'cloudflare', ?3, ?3)
        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
     )
     .bind(key, JSON.stringify(value), nowIso)

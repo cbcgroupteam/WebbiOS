@@ -227,8 +227,8 @@ publicApp.post(
     // Any transient SQL failure rolls back the entire batch so the bootstrap token is never permanently burned on a 0-user DB.
     const batchRes = await c.env.DB.batch([
       c.env.DB.prepare(
-        `INSERT OR IGNORE INTO wb_settings (key, value, updated_at)
-         SELECT 'security.owner_bootstrap.consumed_at', ?1, ?2
+        `INSERT OR IGNORE INTO wb_settings (key, value, group_name, created_at, updated_at)
+         SELECT 'security.owner_bootstrap.consumed_at', ?1, 'security', ?2, ?2
          WHERE NOT EXISTS (SELECT 1 FROM wb_users)
            AND NOT EXISTS (SELECT 1 FROM wb_settings WHERE key = 'security.owner_bootstrap.consumed_at')`
       ).bind(burnValue, nowIso),
