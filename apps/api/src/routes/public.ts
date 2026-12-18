@@ -8,6 +8,12 @@ import { getObservedCoreState, verifyAdminMutationOrigin } from '../foundation/r
 import { createBodyLimitMiddleware } from '../middlewares/body-limit'
 import { hashPassword, sha256Hex, timingSafeEqualStrings } from '../utils/crypto'
 
+declare const __WEBBIOS_CORE_BUILD_LABEL__: string | undefined
+const CORE_API_BUILD_LABEL =
+  typeof __WEBBIOS_CORE_BUILD_LABEL__ === 'string' && __WEBBIOS_CORE_BUILD_LABEL__.trim()
+    ? __WEBBIOS_CORE_BUILD_LABEL__.trim()
+    : '1.0.0-rc.6'
+
 const RESERVED_PUBLIC_FOLDERS = new Set([
   'webbios-apps',
   'webbios-themes',
@@ -294,6 +300,7 @@ publicApp.get('/instance-metadata', async (c) => {
     Pragma: 'no-cache',
     'X-Content-Type-Options': 'nosniff',
     'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'",
+    'X-WebbiOS-Core-Build': CORE_API_BUILD_LABEL,
   } as const
 
   const instanceId = (c.env?.CORE_INSTANCE_ID || '').trim()

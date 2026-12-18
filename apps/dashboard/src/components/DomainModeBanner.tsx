@@ -73,6 +73,10 @@ export function DomainModeBanner() {
   };
 
   const isFreeDomain = status.domainMode === 'free_domain';
+  const hasDomainlessApps =
+    isFreeDomain &&
+    Array.isArray(status.capabilities) &&
+    status.capabilities.some((cap) => cap.id === 'domainless_app_transport' && cap.status === 'available');
   const isFailed = !isFreeDomain && status.readinessStatus === 'failed';
 
   const capabilityBadge = (capStatus: string) => {
@@ -150,16 +154,24 @@ export function DomainModeBanner() {
               </h2>
               <Badge variant={isFailed ? 'error' : isFreeDomain ? 'default' : 'warning'}>
                 {isFreeDomain
-                  ? `T2 Basic • ${status.domainMode}`
+                  ? hasDomainlessApps
+                    ? isVi
+                      ? 'Chế độ Tên miền Miễn phí'
+                      : 'Free Domain Mode'
+                    : `T2 Basic • ${status.domainMode}`
                   : `${status.domainMode} • ${status.readinessStatus}`}
               </Badge>
             </div>
 
             <p className="text-xs leading-relaxed text-slate-700 dark:text-slate-300">
               {isFreeDomain
-                ? isVi
-                  ? 'Bạn vẫn có thể tiếp tục sử dụng các tính năng Core được hỗ trợ mà không bắt buộc mua tên miền. Lưu ý: gói Cloudflare Free ($0) khác với tên miền mặc định miễn phí — kết nối tên miền riêng không đòi hỏi nâng cấp gói Cloudflare trả phí.'
-                  : 'You can continue using supported Core features without purchasing a domain. Note: the Cloudflare Free plan ($0) is distinct from default free hostnames — connecting your own domain does not require upgrading to a paid Cloudflare plan.'
+                ? hasDomainlessApps
+                  ? isVi
+                    ? 'Không gian làm việc WebbiOS, cập nhật Core và các Ứng dụng tương thích đã sẵn sàng ở Chế độ Tên miền Miễn phí mà không bắt buộc mua tên miền. Bạn có thể kết nối tên miền riêng bất cứ lúc nào để dùng địa chỉ thương hiệu — gói Cloudflare Free ($0) hỗ trợ tên miền riêng mà không cần nâng cấp gói trả phí.'
+                    : 'Your WebbiOS workspace, Core updates, and compatible Apps are ready in Free Domain Mode without purchasing a domain. Connect a custom domain whenever you want branded URLs — the Cloudflare Free plan ($0) supports custom domains without upgrading to a paid Cloudflare plan.'
+                  : isVi
+                    ? 'Bạn vẫn có thể tiếp tục sử dụng các tính năng Core được hỗ trợ mà không bắt buộc mua tên miền. Lưu ý: gói Cloudflare Free ($0) khác với tên miền mặc định miễn phí — kết nối tên miền riêng không đòi hỏi nâng cấp gói Cloudflare trả phí.'
+                    : 'You can continue using supported Core features without purchasing a domain. Note: the Cloudflare Free plan ($0) is distinct from default free hostnames — connecting your own domain does not require upgrading to a paid Cloudflare plan.'
                 : isVi
                   ? 'Trạng thái tên miền riêng chưa được xác minh sẵn sàng. Hệ thống giữ chế độ vận hành hạn chế cho đến khi cấu hình DNS/TLS và runtime config khớp hoàn toàn.'
                   : 'Custom domain readiness is not yet verified. Restricted mode remains active until DNS/TLS and runtime configuration alignment are verified.'}

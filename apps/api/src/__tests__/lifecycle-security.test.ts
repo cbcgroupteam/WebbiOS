@@ -703,7 +703,6 @@ test('Readiness reconciliation receipt transitions recovery_required -> succeede
       previewUrlsDisabled: true,
       approvedBy: 'u_owner',
       approvedAt: nowSec + 1,
-      iat: nowSec + 4,
       exp: nowSec + 300,
     },
     'adp-1',
