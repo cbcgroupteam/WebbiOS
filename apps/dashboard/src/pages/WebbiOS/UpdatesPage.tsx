@@ -346,10 +346,11 @@ export const UpdatesPage = () => {
         </Button>
       </div>
 
-      {status?.activeBlockingOperation && (
+      {status?.activeBlockingOperation &&
+        (!activeOperation || status.activeBlockingOperation.opId !== activeOperation.opId) && (
         <div
           role="alert"
-          className="rounded-lg border border-red-200 bg-red-50 dark:border-red-900/50 dark:bg-red-950/30 p-4 text-sm text-red-800 dark:text-red-300 flex items-start gap-3"
+          className="rounded-lg border border-amber-200 bg-amber-50 dark:border-amber-900/50 dark:bg-amber-950/30 p-4 text-sm text-amber-800 dark:text-amber-300 flex items-start gap-3"
         >
           <AlertTriangle size={18} className="mt-0.5 flex-shrink-0" />
           <div>
