@@ -538,7 +538,7 @@ export function buildBootstrapPagesHeaders(apiOrigin: string): string {
     '  X-Content-Type-Options: nosniff',
     '',
     '/*',
-    `  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self' ${parsed.origin}; object-src 'none'; base-uri 'self'; frame-ancestors 'none'`,
+    `  Content-Security-Policy: default-src 'self'; script-src 'self' ${parsed.origin}; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self' ${parsed.origin}; object-src 'none'; base-uri 'self'; frame-ancestors 'none'`,
     '  X-Content-Type-Options: nosniff',
     '  Referrer-Policy: strict-origin-when-cross-origin',
     '',

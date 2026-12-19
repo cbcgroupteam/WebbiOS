@@ -268,9 +268,12 @@ test('CLI bootstrap runs offline in --plan-only and writes overlay + 0600 ES256 
       assert.equal(serializedReturn.includes(receiptPriv.d), false);
 
       const headersText = fs.readFileSync(path.join(tmpDir, 'overlay', '_headers'), 'utf8');
+      const cspLine = headersText.split('\n').find((l) => l.includes('Content-Security-Policy:')) || '';
       assert.ok(headersText.includes('/webbios-config.json'));
       assert.ok(headersText.includes('Cache-Control: no-store'));
-      assert.ok(headersText.includes("connect-src 'self' https://api.example.org"));
+      assert.ok(cspLine.includes("script-src 'self' https://api.example.org;"));
+      assert.ok(cspLine.includes("connect-src 'self' https://api.example.org;"));
+      assert.ok(!cspLine.includes('*'));
 
       // Second invocation without --overwrite MUST fail closed without altering existing private key bytes
       const originalIssuerRaw = fs.readFileSync(issuerPath, 'utf8');

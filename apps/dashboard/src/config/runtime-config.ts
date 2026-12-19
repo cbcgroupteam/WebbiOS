@@ -622,8 +622,8 @@ export async function loadAndVerifyRuntimeConfig(options: {
 
 export function buildInstancePagesHeaders(apiOrigin: string): string {
   const safeOrigin = parseStrictOrigin(apiOrigin, false);
-  if (!safeOrigin) {
-    throw new Error('apiOrigin must be a valid HTTPS origin without credentials, path, or query');
+  if (!safeOrigin || safeOrigin.includes('*')) {
+    throw new Error('apiOrigin must be a valid HTTPS origin without credentials, wildcards, path, or query');
   }
   return [
     `${RUNTIME_CONFIG_PATH}`,
@@ -632,7 +632,7 @@ export function buildInstancePagesHeaders(apiOrigin: string): string {
     '  X-Content-Type-Options: nosniff',
     '',
     '/*',
-    `  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self' ${safeOrigin}; object-src 'none'; base-uri 'self'; frame-ancestors 'none'`,
+    `  Content-Security-Policy: default-src 'self'; script-src 'self' ${safeOrigin}; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self' ${safeOrigin}; object-src 'none'; base-uri 'self'; frame-ancestors 'none'`,
     '  X-Content-Type-Options: nosniff',
     '  Referrer-Policy: strict-origin-when-cross-origin',
     '',
