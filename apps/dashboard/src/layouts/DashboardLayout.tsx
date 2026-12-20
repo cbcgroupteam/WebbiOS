@@ -203,7 +203,9 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
       }
     }
 
-    const localizedLabel = translationsObj?.[currentLang] || apiItem.label || apiItem.title;
+    const rawLocalizedLabel = translationsObj?.[currentLang] || apiItem.label || apiItem.title;
+    const localizedLabel =
+      apiItem.path === '/apps/store' && rawLocalizedLabel === 'Apps Store' ? 'App Store' : rawLocalizedLabel;
 
     const isCategory = apiItem.isCategory === true || apiItem.isCategory === 1 || apiItem.is_category === true || apiItem.is_category === 1 || false;
 
@@ -218,19 +220,29 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
       );
     }
 
+    const filteredChildren = apiItem.children
+      ? [...apiItem.children]
+          .filter((child) => child.path !== '/apps' && child.id !== 'sys_menu_apps_installed')
+          .sort((a, b) => (a.position || 0) - (b.position || 0))
+          .map(mapApiMenu)
+      : [];
+
     return {
       id: apiItem.id,
       label: localizedLabel,
       icon: iconEl,
       path: apiItem.path,
       isBeta: apiItem.isBeta,
-      children: apiItem.children ? [...apiItem.children].sort((a, b) => (a.position || 0) - (b.position || 0)).map(mapApiMenu) : [],
+      children: filteredChildren,
       isCategory
     };
   };
 
   const menuData: MenuItemType[] = [
-    ...[...dynamicMenus].sort((a, b) => (a.position || 0) - (b.position || 0)).map(mapApiMenu)
+    ...[...dynamicMenus]
+      .filter((item) => item.path !== '/apps' && item.id !== 'sys_menu_apps_installed')
+      .sort((a, b) => (a.position || 0) - (b.position || 0))
+      .map(mapApiMenu)
   ];
 
   const renderMenuItem = (item: MenuItemType, level: number = 0) => {

@@ -67,7 +67,7 @@ export const CORE_SYSTEM_MENUS: readonly CoreSystemMenuNode[] = Object.freeze([
     isCategory: 0,
   },
 
-  // Apps Category
+  // Apps Category (WB-47-UX-01: Single unified App Store navigation item)
   {
     id: 'sys_menu_cat_apps',
     parentId: null,
@@ -81,27 +81,15 @@ export const CORE_SYSTEM_MENUS: readonly CoreSystemMenuNode[] = Object.freeze([
     isCategory: 1,
   },
   {
-    id: 'sys_menu_apps_installed',
-    parentId: 'sys_menu_cat_apps',
-    key: 'installed_apps',
-    labelVi: 'Đã cài đặt',
-    labelEn: 'Installed Apps',
-    icon: 'Package',
-    path: '/apps',
-    permissionSlug: 'apps:view',
-    position: 1,
-    isCategory: 0,
-  },
-  {
     id: 'sys_menu_apps_store',
     parentId: 'sys_menu_cat_apps',
     key: 'apps_store',
     labelVi: 'Kho ứng dụng',
-    labelEn: 'Apps Store',
+    labelEn: 'App Store',
     icon: 'Grid',
     path: '/apps/store',
     permissionSlug: 'apps:view',
-    position: 2,
+    position: 1,
     isCategory: 0,
   },
 
