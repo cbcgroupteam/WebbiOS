@@ -1,6 +1,6 @@
 # WebbiOS Core Update & Ecosystem Lifecycle Specification
 
-> **STATUS: `v1.2.1 — CANDIDATE`** *(Reconciles `v1.2.0 — OFFICIAL — EFFECTIVE` §2.1 As-Built summary with §2.3 implemented Dedicated Executor & signed OAuth lifecycle, and records the target three-channel Open Distribution trust direction without altering existing ES256/R2 invariants.)*
+> **STATUS: `v1.2.1 — OFFICIAL — EFFECTIVE UPON COMPLETED MAINTAINER INTEGRATION & VERIFICATION`** *(Supersedes `v1.2.0 — OFFICIAL — EFFECTIVE` upon completed maintainer integration & verification; reconciles §2.1 As-Built summary with §2.3 implemented Dedicated Executor & signed OAuth lifecycle, and records the target three-channel Open Distribution trust direction without altering existing ES256/R2 invariants.)*
 > Defines independent release lifecycles, Version Integrity (`SemVer 2.0.0`), rapid delivery safeguards, dedicated per-instance Executor boundaries, and safe Core update/rollback architecture; does not claim public production readiness for deferred or planned capabilities.
 
 ---

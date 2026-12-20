@@ -87,9 +87,10 @@ flowchart TB
 > **Public Architecture & Specifications:**
 > Start with **[`ARCHITECTURE.md`](ARCHITECTURE.md)** for the high-level overview (`As-Built` vs `Target / Planned`). Normative public technical specifications live in [`architecture/`](architecture/CORE_ARCHITECTURE.md) and [`AGENTS.md`](AGENTS.md):
 > - **`v2.0.0`:** [`APP_MANIFEST_AND_CONTRACT_SPEC.md`](architecture/APP_MANIFEST_AND_CONTRACT_SPEC.md)
-> - **`v1.2.1` (candidate) / `v1.2.0`:** [`CORE_UPDATE_AND_LIFECYCLE_SPEC.md`](architecture/CORE_UPDATE_AND_LIFECYCLE_SPEC.md)
-> - **`v1.1.2` (candidate) / `v1.1.1`:** [`CORE_ARCHITECTURE.md`](architecture/CORE_ARCHITECTURE.md)
-> - **`v1.1.1` (candidate) / `v1.1.0`:** [`APP_RUNTIME_GATEWAY_AND_TRANSPORT.md`](architecture/APP_RUNTIME_GATEWAY_AND_TRANSPORT.md), [`AUTH_RBAC_AND_DATA_ISOLATION.md`](architecture/AUTH_RBAC_AND_DATA_ISOLATION.md), [`AGENTS.md`](AGENTS.md)
+> - **`v1.2.1`:** [`CORE_UPDATE_AND_LIFECYCLE_SPEC.md`](architecture/CORE_UPDATE_AND_LIFECYCLE_SPEC.md) *(effective upon completed maintainer integration & verification)*
+> - **`v1.1.2`:** [`CORE_ARCHITECTURE.md`](architecture/CORE_ARCHITECTURE.md) *(effective upon completed maintainer integration & verification)*
+> - **`v1.1.1`:** [`APP_RUNTIME_GATEWAY_AND_TRANSPORT.md`](architecture/APP_RUNTIME_GATEWAY_AND_TRANSPORT.md) *(effective upon completed maintainer integration & verification)*
+> - **`v1.1.0`:** [`AUTH_RBAC_AND_DATA_ISOLATION.md`](architecture/AUTH_RBAC_AND_DATA_ISOLATION.md), [`AGENTS.md`](AGENTS.md)
 >
 > Specifications in `architecture/` distinguish **As-Built** reality from **Target** architecture and do **not** claim public production readiness for planned or deferred capabilities.
 

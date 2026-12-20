@@ -1,6 +1,6 @@
 # WebbiOS Architecture Overview
 
-> **Document Status:** `v1.1.0 — CANDIDATE` *(Public Architecture Overview aligned with WebbiOS Core public technical specifications under [`architecture/`](architecture/CORE_ARCHITECTURE.md); evolves `v1.0.0 — OFFICIAL — EFFECTIVE`. Clearly separates **As-Built**, **As-Built Foundation**, and **Target / Planned** capabilities. Does not claim public production readiness for planned, deferred, or unverified capabilities.)*
+> **Document Status:** `v1.1.0 — OFFICIAL — EFFECTIVE UPON COMPLETED MAINTAINER INTEGRATION & VERIFICATION` *(Public Architecture Overview aligned with WebbiOS Core public technical specifications under [`architecture/`](architecture/CORE_ARCHITECTURE.md); supersedes `v1.0.0 — OFFICIAL — EFFECTIVE` upon completed maintainer integration & verification. Clearly separates **As-Built**, **As-Built Foundation**, and **Target / Planned** capabilities. Does not claim public production readiness for planned, deferred, or unverified capabilities.)*
 
 **WebbiOS** — **AI-Native Business Growth Platform** — is *an open-core platform designed to help businesses build, operate, automate, and grow with AI while retaining control of their data, infrastructure, and digital ecosystem.* It is built around five foundational engineering principles:
 

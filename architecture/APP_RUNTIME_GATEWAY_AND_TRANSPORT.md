@@ -1,6 +1,6 @@
 # WebbiOS App Runtime, Gateway & Transport Specification
 
-> **STATUS: `v1.1.1 — CANDIDATE`** *(Reconciles `v1.1.0 — OFFICIAL — EFFECTIVE` Section 1 As-Built summary with implemented Generic App Gateway, `https-custom-domain` + `workers-dev-account-bound` Free Domain transport, and Unified App Store / Dynamic App Navigation; adds `Cloudflare First, Not Cloudflare Only` provider-adapter target note. Does not claim production SLA compliance or Node.js runtime support.)*
+> **STATUS: `v1.1.1 — OFFICIAL — EFFECTIVE UPON COMPLETED MAINTAINER INTEGRATION & VERIFICATION`** *(Supersedes `v1.1.0 — OFFICIAL — EFFECTIVE` upon completed maintainer integration & verification; reconciles Section 1 As-Built summary with implemented Generic App Gateway, `https-custom-domain` + `workers-dev-account-bound` Free Domain transport, and Unified App Store / Dynamic App Navigation; adds `Cloudflare First, Not Cloudflare Only` provider-adapter target note. Does not claim production SLA compliance or Node.js runtime support.)*
 
 ---
 

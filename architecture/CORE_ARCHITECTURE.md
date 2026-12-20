@@ -1,6 +1,6 @@
 # WebbiOS Core Architecture Specification
 
-> **STATUS: `v1.1.2 — CANDIDATE`** *(Evolves `v1.1.1 — OFFICIAL — EFFECTIVE` to reconcile As-Built lifecycle, Unified App Store, Dynamic App Navigation, Free Domain transport parity, official brand positioning, and Cloudflare-First portability direction without altering normative Core kernel contracts.)*
+> **STATUS: `v1.1.2 — OFFICIAL — EFFECTIVE UPON COMPLETED MAINTAINER INTEGRATION & VERIFICATION`** *(Supersedes `v1.1.1 — OFFICIAL — EFFECTIVE` upon completed maintainer integration & verification; reconciles As-Built lifecycle, Unified App Store, Dynamic App Navigation, Free Domain transport parity, official brand positioning, and Cloudflare-First portability direction without altering normative Core kernel contracts.)*
 > Does not claim target capabilities are already implemented in the current codebase, and does not authorize automatic deployments, releases, migrations, or breaking changes. Always distinguish **As-Built (Current Codebase)** from **Target Architecture** sections below.
 
 ---
@@ -65,11 +65,11 @@ All public technical specifications for WebbiOS Core live under `architecture/` 
 
 | Document | Scope | Status |
 | :--- | :--- | :---: |
-| [`CORE_ARCHITECTURE.md`](CORE_ARCHITECTURE.md) | System overview, evolutionary principles, monorepo As-Built vs Target, component boundaries | `v1.1.2` candidate (`v1.1.1 — OFFICIAL — EFFECTIVE`) |
+| [`CORE_ARCHITECTURE.md`](CORE_ARCHITECTURE.md) | System overview, evolutionary principles, monorepo As-Built vs Target, component boundaries | `v1.1.2 — OFFICIAL — EFFECTIVE UPON INTEGRATION` |
 | [`APP_MANIFEST_AND_CONTRACT_SPEC.md`](APP_MANIFEST_AND_CONTRACT_SPEC.md) | 3-layer App Manifest, Signed Release Descriptor, Dependency DAG, Inter-App Service Contracts | `v2.0.0 — OFFICIAL — EFFECTIVE` (`07/12/2026`) |
-| [`APP_RUNTIME_GATEWAY_AND_TRANSPORT.md`](APP_RUNTIME_GATEWAY_AND_TRANSPORT.md) | Installer/Reconciler, Module Federation trust boundary, Single API Entry Point Gateway, `AppTransport` | `v1.1.1` candidate (`v1.1.0 — OFFICIAL — EFFECTIVE`) |
+| [`APP_RUNTIME_GATEWAY_AND_TRANSPORT.md`](APP_RUNTIME_GATEWAY_AND_TRANSPORT.md) | Installer/Reconciler, Module Federation trust boundary, Single API Entry Point Gateway, `AppTransport` | `v1.1.1 — OFFICIAL — EFFECTIVE UPON INTEGRATION` |
 | [`AUTH_RBAC_AND_DATA_ISOLATION.md`](AUTH_RBAC_AND_DATA_ISOLATION.md) | Fail-closed auth, Centralized Identity / Distributed Authorization, D1 isolation & Migration Engine | `v1.1.0 — OFFICIAL — EFFECTIVE` (`07/12/2026`) |
-| [`CORE_UPDATE_AND_LIFECYCLE_SPEC.md`](CORE_UPDATE_AND_LIFECYCLE_SPEC.md) | Signed Core releases, Version Integrity (SemVer 2.0.0), Rapid App/Theme loop, lifecycles & recovery | `v1.2.1` candidate (`v1.2.0 — OFFICIAL — EFFECTIVE`) |
+| [`CORE_UPDATE_AND_LIFECYCLE_SPEC.md`](CORE_UPDATE_AND_LIFECYCLE_SPEC.md) | Signed Core releases, Version Integrity (SemVer 2.0.0), Rapid App/Theme loop, lifecycles & recovery | `v1.2.1 — OFFICIAL — EFFECTIVE UPON INTEGRATION` |
 
 ---
 
