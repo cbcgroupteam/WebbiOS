@@ -4,8 +4,8 @@
     <source media="(prefers-color-scheme: light)" srcset="./.github/assets/logo-light.png">
     <img alt="WebbiOS Logo" src="./.github/assets/logo-light.png" height="80" style="margin-bottom: 20px;">
   </picture>
-  <p><strong>WebbiOS | Next-Gen Business Growth Platform</strong></p>
-  <p>Build websites, apps, and business systems with a modular, Cloudflare-native platform. AGPLv3 open-source Core, full data ownership, and Free-first by design.</p>
+  <p><strong>WebbiOS | AI-Native Business Growth Platform</strong></p>
+  <p>An open-core platform designed to help businesses build, operate, automate, and grow with AI while retaining control of their data, infrastructure, and digital ecosystem.</p>
 
   *Read this in other languages: [Tiếng Việt](README.vi.md).*
 
@@ -20,11 +20,11 @@
 
 ## 🚀 Overview
 
-**WebbiOS** is a **Next-Gen Business Growth Platform** created by **CBC GROUP** — a Free-first, Cloudflare-native, modular development platform for building websites, apps, CRM, ERP, and internal business systems with full control of your data and AGPLv3 open-source self-hosting freedom for WebbiOS Core.
+**WebbiOS** is an **AI-Native Business Growth Platform** created by **CBC GROUP** — an open-core platform designed to help businesses build, operate, automate, and grow with AI while retaining control of their data, infrastructure, and digital ecosystem.
 
-This repository hosts **WebbiOS Core** (`cbcgroupteam/WebbiOS`), the open-source (**AGPLv3**) kernel and shared platform foundation. WebbiOS Core is evolving incrementally from its current **As-Built** codebase toward the modular **Target Architecture** documented under [`architecture/`](architecture/CORE_ARCHITECTURE.md).
+This repository hosts **WebbiOS Core** (`cbcgroupteam/WebbiOS`), the open-source (**AGPLv3**) standalone kernel and shared platform foundation. WebbiOS follows **Cloudflare First, Not Cloudflare Only**: Cloudflare Edge is the preferred, optimized Free-first reference deployment environment today, while the long-term target architecture supports portable self-hosting on compatible Node.js infrastructure via capability-based provider adapters *(Target / Planned — not yet supported or verified)*.
 
-> **Open-Source Boundary:** **WebbiOS Core** is open source under **AGPLv3**. Independent Apps, Themes, and external ecosystem modules may use separate licenses.
+> **Open-Source & Ecosystem Boundary:** **WebbiOS Core** is open source under **AGPLv3**. Independent Apps and Themes (both first-party commercial portfolios and third-party community/enterprise extensions) may be developed in independent repositories and distributed under separate licenses, subject to applicable licensing obligations.
 
 ## 🏗️ Architecture (`As-Built` vs `Target`)
 
@@ -82,16 +82,16 @@ flowchart TB
     CP -.->|"Out-of-Band Signed Releases<br/>(100% Autonomous When Offline)"| Core
 ```
 
-> **Diagram Legend:** Green `[As-Built]` = implemented; Blue `[As-Built Foundation]` = foundation implemented in code (full live multi-app/MFE verification pending); Amber dashed `[Target / Planned]` = planned architecture, not yet implemented. Solid arrows (`-->`) = runtime request path; dashed arrows (`-.->`) = out-of-band release distribution or explicitly labeled `Planned:` paths.
+> **Diagram Legend:** Green `[As-Built]` = implemented; Blue `[As-Built Foundation]` = verified in code & private-pilot lifecycle (including Unified App Store, Dynamic App Navigation, Free/Custom Domain OAuth onboarding, and ES256 signed immutable artifact distribution; public self-service onboarding activation and full multi-app MFE independence remain deferred/pending); Amber dashed `[Target / Planned]` = planned architecture, not yet implemented (AI Foundation/Apps/Workflows, Hybrid Events, Open 3-Channel Distribution, Node.js Portability). Solid arrows (`-->`) = runtime request path; dashed arrows (`-.->`) = out-of-band release distribution or explicitly labeled `Planned:` paths.
 
 > **Public Architecture & Specifications:**
 > Start with **[`ARCHITECTURE.md`](ARCHITECTURE.md)** for the high-level overview (`As-Built` vs `Target / Planned`). Normative public technical specifications live in [`architecture/`](architecture/CORE_ARCHITECTURE.md) and [`AGENTS.md`](AGENTS.md):
 > - **`v2.0.0`:** [`APP_MANIFEST_AND_CONTRACT_SPEC.md`](architecture/APP_MANIFEST_AND_CONTRACT_SPEC.md)
-> - **`v1.2.0`:** [`CORE_UPDATE_AND_LIFECYCLE_SPEC.md`](architecture/CORE_UPDATE_AND_LIFECYCLE_SPEC.md)
-> - **`v1.1.1`:** [`CORE_ARCHITECTURE.md`](architecture/CORE_ARCHITECTURE.md) *(effective upon completed integration)*
-> - **`v1.1.0`:** [`APP_RUNTIME_GATEWAY_AND_TRANSPORT.md`](architecture/APP_RUNTIME_GATEWAY_AND_TRANSPORT.md), [`AUTH_RBAC_AND_DATA_ISOLATION.md`](architecture/AUTH_RBAC_AND_DATA_ISOLATION.md), [`AGENTS.md`](AGENTS.md)
+> - **`v1.2.1` (candidate) / `v1.2.0`:** [`CORE_UPDATE_AND_LIFECYCLE_SPEC.md`](architecture/CORE_UPDATE_AND_LIFECYCLE_SPEC.md)
+> - **`v1.1.2` (candidate) / `v1.1.1`:** [`CORE_ARCHITECTURE.md`](architecture/CORE_ARCHITECTURE.md)
+> - **`v1.1.1` (candidate) / `v1.1.0`:** [`APP_RUNTIME_GATEWAY_AND_TRANSPORT.md`](architecture/APP_RUNTIME_GATEWAY_AND_TRANSPORT.md), [`AUTH_RBAC_AND_DATA_ISOLATION.md`](architecture/AUTH_RBAC_AND_DATA_ISOLATION.md), [`AGENTS.md`](AGENTS.md)
 >
-> Specifications in `architecture/` define the **Target** modular architecture and do **not** claim full codebase compliance or production readiness for planned capabilities.
+> Specifications in `architecture/` distinguish **As-Built** reality from **Target** architecture and do **not** claim public production readiness for planned or deferred capabilities.
 
 ### Core Packages (`As-Built`)
 1. **Core Kernel**:
@@ -122,12 +122,11 @@ WebbiOS is structured around four independent pillars:
 
 ## ✨ Architectural Principles & Capabilities
 
-- **Open Source (Core)** — *Own your data. Self-host Core freely.* WebbiOS Core is open source under AGPLv3 and operates 100% standalone; independent Apps and Themes follow their respective licenses.
-- **Edge Native & Cost-Aware** — *Built for the Cloudflare Edge.* Designed to start lean on Cloudflare Free, scale predictably to Workers Paid, and surface transparent resource requirements without surprise billing *(cost disclosure & monitoring: Target)*.
-- **Extend Everything** — *Build beyond the Core.* Keep vertical business logic, custom fields, workflows, and independent AI services in decoupled Apps connected through open, versioned capability and event contracts *(Target)*.
+- **Open Core & Customer Ownership** — *Own your data, infrastructure, and ecosystem.* WebbiOS Core is open source under AGPLv3 and operates 100% standalone; customers retain control of their data and instances, while independent Apps and Themes follow their respective licenses.
+- **Cloudflare First, Not Cloudflare Only & Cost-Aware** — *Optimized for Cloudflare Edge, designed for portability.* Starts lean on Cloudflare Free, scales predictably to Workers Paid, and surfaces transparent resource requirements without surprise billing *(cost disclosure & monitoring: Target; portable Node.js self-hosting via capability adapters: Target / Roadmap — not yet supported or verified)*.
+- **AI-Native & Open Extension Ecosystem (Target)** — Keep Core minimal while enabling independent AI services/apps/workflows (with human oversight and customer provider choice: BYOK, commercial, or self-hosted), hybrid events, app-owned custom fields, and open three-channel signed distribution (voluntary Official Marketplace, external registries, or direct signed packages — zero unsigned bypasses).
 - **Global-Ready by Design (Target)** — International standards (`BCP 47`, `ISO 3166`, `ISO 4217`, `ISO 8601`, `IANA TZ`) with `User > Instance > en` language precedence and regional rules isolated in Apps rather than country-specific Core forks.
-- **Security & Data Isolation (As-Built Foundation / Target)** — Fail-closed authentication, deny-by-default RBAC, short-lived ES256 delegation tokens, and strict per-App D1 data ownership ([`architecture/AUTH_RBAC_AND_DATA_ISOLATION.md`](architecture/AUTH_RBAC_AND_DATA_ISOLATION.md)).
-- **Version Integrity (Target)** — SemVer 2.0.0 with immutable release descriptors and controlled update lifecycles ([`architecture/CORE_UPDATE_AND_LIFECYCLE_SPEC.md`](architecture/CORE_UPDATE_AND_LIFECYCLE_SPEC.md)).
+- **Security, Data Isolation & Lifecycle (As-Built Foundation / Target)** — Fail-closed authentication, deny-by-default RBAC, short-lived ES256 delegation tokens, strict per-App D1 isolation, Unified App Store, Dynamic App Navigation, per-instance Dedicated Executor, and SemVer 2.0.0 signed immutable release descriptors ([`architecture/AUTH_RBAC_AND_DATA_ISOLATION.md`](architecture/AUTH_RBAC_AND_DATA_ISOLATION.md), [`architecture/CORE_UPDATE_AND_LIFECYCLE_SPEC.md`](architecture/CORE_UPDATE_AND_LIFECYCLE_SPEC.md)).
 
 ## 📦 Getting Started (Local Development)
 

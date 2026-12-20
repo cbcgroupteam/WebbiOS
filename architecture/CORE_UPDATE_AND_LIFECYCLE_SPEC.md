@@ -1,8 +1,7 @@
 # WebbiOS Core Update & Ecosystem Lifecycle Specification
 
-> **STATUS: `v1.2.0 — OFFICIAL — EFFECTIVE UPON COMPLETED MAINTAINER ADOPTION`** *(Supersedes pinned `v1.1.0` `06/12/2026` commit `596340f275945f98b6cbceb7a1ba3367230a2584` / blob `4fcda90aa365d3267757355cb01f5a5bfb0c33d5` and `v1.0.0` `f6e87a5ff318e98adc673ee534510a2f3bb41325` upon completed adoption)*
-> Technical specification **`v1.2.0`** — adopted Target Architecture specification taking effect upon completed maintainer adoption (prior pinned `v1.1.0` `596340f2...` / blob `4fcda90a...` remains authoritative until adoption completes).
-> Defines target independent release lifecycles, Version Integrity (`SemVer 2.0.0`), rapid first-party delivery safeguards, and safe Core update/rollback architecture; does not claim current codebase compliance or implemented Version Integrity tooling.
+> **STATUS: `v1.2.1 — CANDIDATE`** *(Reconciles `v1.2.0 — OFFICIAL — EFFECTIVE` §2.1 As-Built summary with §2.3 implemented Dedicated Executor & signed OAuth lifecycle, and records the target three-channel Open Distribution trust direction without altering existing ES256/R2 invariants.)*
+> Defines independent release lifecycles, Version Integrity (`SemVer 2.0.0`), rapid delivery safeguards, dedicated per-instance Executor boundaries, and safe Core update/rollback architecture; does not claim public production readiness for deferred or planned capabilities.
 
 ---
 
@@ -39,8 +38,9 @@ Applies uniformly to Core, every App, every Theme, and any independently release
 
 ## 2. Core Update Architecture (`Target`)
 
-### 2.1. As-Built Gaps
-- Current update flows couple Core API updates with external CI webhook triggers, embed App-specific schema SQL inside Core migration handlers, implicitly provision auxiliary resources (such as vector indexes), lack signed release digests, and rely on frontend fallback version strings rather than authoritative runtime metadata.
+### 2.1. Reconciled As-Built Status & Remaining Gaps
+- **Implemented (`As-Built Foundation`, Private Pilot Verified):** Dedicated per-instance customer-hosted Executor (§2.3), asymmetric `v3` (`ECDH-ES+A256GCM`) OAuth bootstrap transfer, ES256 signed Deployment Manifests (`credentialAuthPolicy`), immutable Layer 2A/2B signed release descriptors, Free Domain (`workers-dev-account-bound`) and Custom Domain (`https-custom-domain`) parity, Unified App Store, and Dynamic App Navigation.
+- **Remaining Gaps & Deferred Scope (`Target` / `Deferred`):** Public self-service onboarding activation remains deferred (`NOT WAIVED`); `stable` channel promotion & automated rollback drills remain gated; multi-source open distribution (external/private registries and direct signed package installation alongside the voluntary Official Marketplace, governed by customer-trusted publisher keys, namespace identity, and revocation — zero unsigned bypasses) and portable Node.js deployment adapters remain **`Target / Planned`**.
 
 ### 2.2. Target Core Update Pipeline (7 Stages)
 1. **Release Discovery (Read-Only):**

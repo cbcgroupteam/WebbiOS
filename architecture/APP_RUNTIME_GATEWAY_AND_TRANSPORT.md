@@ -1,19 +1,17 @@
 # WebbiOS App Runtime, Gateway & Transport Specification
 
-> **BASELINE STATUS: `v1.1.0 — OFFICIAL — EFFECTIVE` (Effective `06/12/2026`)**
-> Technical specification **`v1.1.0`** — officially effective Target Architecture baseline (superseding `v1.0.0` preserved at `main` commit `f6e87a5ff318e98adc673ee534510a2f3bb41325`, `05/12/2026`).
-> **TRANSPORT ADDENDUM STATUS (`ADR-TRANSPORT-001 v1.1.0 — OFFICIAL — EFFECTIVE` upon Merge/Ratification):** Updates in Section 5 record both Foundation Custom-Domain HTTPS transport (`https-custom-domain`) and **Free-Domain Account-Scoped Transport (`workers-dev-account-bound`)** so instances operating in Free Domain Mode (`*.workers.dev` without a custom domain) achieve full dynamic App Store, Admin MFE, Core Broker, and Executor lifecycle support with zero per-App Core redeploy and strict account/host isolation. Ratifying this addendum takes effect upon merge into `main`, does **not** claim production SLA compliance, preserves active holds unless explicitly authorized, and keeps **As-Built** vs **Target** clearly separated.
+> **STATUS: `v1.1.1 — CANDIDATE`** *(Reconciles `v1.1.0 — OFFICIAL — EFFECTIVE` Section 1 As-Built summary with implemented Generic App Gateway, `https-custom-domain` + `workers-dev-account-bound` Free Domain transport, and Unified App Store / Dynamic App Navigation; adds `Cloudflare First, Not Cloudflare Only` provider-adapter target note. Does not claim production SLA compliance or Node.js runtime support.)*
 
 ---
 
 ## 1. As-Built vs Target Runtime Summary
 
-| Capability | As-Built (`@webbios/api` & `@webbios/dashboard` — Unchanged) | Target Architecture (`v1.1.0` + `ADR-TRANSPORT-001 v1.0.0`) |
+| Capability | As-Built Foundation (`@webbios/api` & `@webbios/dashboard`) | Target Architecture (`v1.1.1` + Open Ecosystem & Portability) |
 | :--- | :--- | :--- |
-| **Backend Routing** | App-specific gateway routes hardcoded in `apps/api/src/index.ts` forwarding via static `[[services]]` bindings in `wrangler.toml`. | Generic registry-driven Gateway (`/v1/apps/:slug/*`) using an `AppTransport` interface — **zero Core source changes and zero Core redeploy per App**. |
-| **App Installer** | Writes `active` state early in installation flow; embeds app-specific menu/migration branches. | 3-phase **Planner → Approval → Executor/Reconciler** with immutable plans, per-instance lock, operation journal, and readiness gate before activation. |
-| **Frontend Loading** | `RemoteAppLoader.tsx` dynamically loads Module Federation remote from stored `workerUrl`. | Registry-driven, version-pinned, first-party signed remote entry with explicit shared dependency compatibility and Error Boundary isolation. |
-| **Control Plane Coupling** | Dashboard and API routes call hardcoded central platform URLs. | Runtime reads **100% from Local Registry**; Control Plane offline never disrupts installed business operations. |
+| **Backend Routing** | Registry-driven Generic App Gateway (`/v1/apps/:slug/*`, `/v1/public/apps/:slug/*`, `/v1/broker/*`) supporting both `https-custom-domain` and `workers-dev-account-bound` Free Domain transport with zero static `[[services]]` App bindings. | Full `AppTransport` abstraction preserving Cloudflare as the preferred reference deployment while enabling future portable Node.js provider adapters (`Cloudflare First, Not Cloudflare Only` — `Target / Planned`, not yet supported). |
+| **App Installer** | 3-phase Planner → Approval → Customer-Hosted Dedicated Executor with immutable ES256 signed plans, operation journal, and readiness verification (verified in private pilot; public self-service onboarding activation deferred). | Multi-source signed extension lifecycle (voluntary Official Marketplace, independent external registries, direct signed packages) with explicit publisher trust, key rotation/revocation, and zero unsigned bypasses. |
+| **Frontend Loading** | `RemoteAppLoader.tsx` with Unified App Store and RBAC-gated Dynamic App Navigation (`menus.ts` + `navigation-builder.ts`). | Full multi-App MFE independence verification with complete Asset Integrity Manifest (`SHA-256`/SRI for `remoteEntry.js` and all JS/CSS chunks) and Error Boundary isolation. |
+| **Control Plane Coupling** | Runtime reads from Local Registry (`wb_local_installations`); offline Control Plane does not disrupt installed instance business traffic. | 100% standalone runtime autonomy across both Cloudflare and future portable Node.js deployments. |
 
 ---
 

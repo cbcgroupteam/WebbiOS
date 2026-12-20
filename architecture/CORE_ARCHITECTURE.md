@@ -1,17 +1,16 @@
 # WebbiOS Core Architecture Specification
 
-> **STATUS: `v1.1.1 — OFFICIAL — EFFECTIVE UPON COMPLETED MAINTAINER INTEGRATION & VERIFICATION`** *(Supersedes pinned `v1.1.0`, `06/12/2026`, commit `76d511a7b721fa1094ff13b14f6078f0ab69eb20` / blob `806da347...` upon completed integration & verification; historical `v1.0.0` preserved at `f6e87a5ff318e98adc673ee534510a2f3bb41325`, `05/12/2026`.)*
-> Core Technical Architecture **`v1.1.0`** remains the active effective baseline until integration and verification complete. Revision **`v1.1.1`** reconciles `As-Built` vs `Target` status without altering normative Core kernel contracts.
+> **STATUS: `v1.1.2 — CANDIDATE`** *(Evolves `v1.1.1 — OFFICIAL — EFFECTIVE` to reconcile As-Built lifecycle, Unified App Store, Dynamic App Navigation, Free Domain transport parity, official brand positioning, and Cloudflare-First portability direction without altering normative Core kernel contracts.)*
 > Does not claim target capabilities are already implemented in the current codebase, and does not authorize automatic deployments, releases, migrations, or breaking changes. Always distinguish **As-Built (Current Codebase)** from **Target Architecture** sections below.
 
 ---
 
 ## 1. Architectural Vision & Core Principles
 
-**WebbiOS** is a **Free-first, Cloudflare-native, Modular Development Platform** licensed under AGPLv3. Its target architecture enables independent applications (Apps) and framework-agnostic frontends (Themes) to run on a minimal Core kernel on Cloudflare Edge without coupling business domains into Core.
+**WebbiOS** — **AI-Native Business Growth Platform** — is *an open-core platform designed to help businesses build, operate, automate, and grow with AI while retaining control of their data, infrastructure, and digital ecosystem.* Its standalone Core kernel (`cbcgroupteam/WebbiOS`) is licensed under **AGPLv3**, optimized for Cloudflare Edge (**Cloudflare First, Not Cloudflare Only**), and enables independent Apps and framework-agnostic Themes to run without coupling business domains into Core.
 
 ### Target Core Principles
-1. **Cloudflare-Native & Free-First:** Designed to operate cleanly on Cloudflare Free and Workers Paid tiers using Workers, D1, R2, KV, Pages, Queues, AI, and Vectorize where needed; no default dependency on Workers for Platforms (WfP).
+1. **Cloudflare First, Not Cloudflare Only & Free-First:** Optimized for Cloudflare Free and Workers Paid tiers using Workers, D1, R2, KV, Pages, Queues, and Workflows where needed (zero default dependency on Workers for Platforms). Long-term target architecture separates portable business logic from provider-specific concerns via capability-based infrastructure contracts and provider adapters targeting portable Node.js self-hosting *(Target / Planned — not yet supported or verified)*.
 2. **Minimal Core & Zero Business Logic:** Core owns essential platform primitives only — identity, RBAC, local installation/resource registries, generic API gateway, App/Core lifecycle and update management, File Manager, Dashboard host shell, SDK, and shared UI kit. Domain-specific business logic belongs in external Apps, never hardcoded into Core.
 3. **Reuse-First, Rewrite-Last & Evolutionary Development:** Inherit existing Core capabilities (such as Admin UI, File Manager, Core Update, and App Update — *runtime quality subject to dedicated audit, not assumed verified*) through structured **`KEEP / FIX / REFACTOR / REMOVE`** assessment rather than defaulting to a full rewrite. Prioritize simplicity and anti-overengineering.
 4. **Admin UI Design Freeze:** Existing Admin UI visual design is frozen by default; scoped logic, API, and security fixes are allowed under approved tasks, while unsolicited UI redesigns are out of scope.
@@ -66,11 +65,11 @@ All public technical specifications for WebbiOS Core live under `architecture/` 
 
 | Document | Scope | Status |
 | :--- | :--- | :---: |
-| [`CORE_ARCHITECTURE.md`](CORE_ARCHITECTURE.md) | System overview, evolutionary principles, monorepo As-Built vs Target, component boundaries | `v1.1.0 — OFFICIAL — EFFECTIVE` (`06/12/2026`) |
+| [`CORE_ARCHITECTURE.md`](CORE_ARCHITECTURE.md) | System overview, evolutionary principles, monorepo As-Built vs Target, component boundaries | `v1.1.2` candidate (`v1.1.1 — OFFICIAL — EFFECTIVE`) |
 | [`APP_MANIFEST_AND_CONTRACT_SPEC.md`](APP_MANIFEST_AND_CONTRACT_SPEC.md) | 3-layer App Manifest, Signed Release Descriptor, Dependency DAG, Inter-App Service Contracts | `v2.0.0 — OFFICIAL — EFFECTIVE` (`07/12/2026`) |
-| [`APP_RUNTIME_GATEWAY_AND_TRANSPORT.md`](APP_RUNTIME_GATEWAY_AND_TRANSPORT.md) | Installer/Reconciler, Module Federation trust boundary, Single API Entry Point Gateway, `AppTransport` | `v1.1.0 — OFFICIAL — EFFECTIVE` (`06/12/2026`) |
+| [`APP_RUNTIME_GATEWAY_AND_TRANSPORT.md`](APP_RUNTIME_GATEWAY_AND_TRANSPORT.md) | Installer/Reconciler, Module Federation trust boundary, Single API Entry Point Gateway, `AppTransport` | `v1.1.1` candidate (`v1.1.0 — OFFICIAL — EFFECTIVE`) |
 | [`AUTH_RBAC_AND_DATA_ISOLATION.md`](AUTH_RBAC_AND_DATA_ISOLATION.md) | Fail-closed auth, Centralized Identity / Distributed Authorization, D1 isolation & Migration Engine | `v1.1.0 — OFFICIAL — EFFECTIVE` (`07/12/2026`) |
-| [`CORE_UPDATE_AND_LIFECYCLE_SPEC.md`](CORE_UPDATE_AND_LIFECYCLE_SPEC.md) | Signed Core releases, Version Integrity (SemVer 2.0.0), Rapid App/Theme loop, lifecycles & recovery | `v1.2.0 — OFFICIAL — EFFECTIVE` (`16/12/2026`) |
+| [`CORE_UPDATE_AND_LIFECYCLE_SPEC.md`](CORE_UPDATE_AND_LIFECYCLE_SPEC.md) | Signed Core releases, Version Integrity (SemVer 2.0.0), Rapid App/Theme loop, lifecycles & recovery | `v1.2.1` candidate (`v1.2.0 — OFFICIAL — EFFECTIVE`) |
 
 ---
 
@@ -78,7 +77,7 @@ All public technical specifications for WebbiOS Core live under `architecture/` 
 
 > For a high-level visual overview of the current system and planned open extension directions (independent AI services, hybrid events, app-owned custom fields, cost-aware resource disclosure, and global-ready contracts), see [`../ARCHITECTURE.md`](../ARCHITECTURE.md).
 
-1. **Routing & Transport (`As-Built` Foundation Implemented; Full Live Ecosystem `Target`):** As-Built Core API (`apps/api`) now implements the registry-driven Generic App Gateway (`/v1/apps/:slug/*`, `/v1/public/apps/:slug/*`, `/v1/public/jwks`), Core Inter-App Broker (`/v1/broker/*`), and `HttpsCustomDomainTransport` (`AppTransport`), with zero static Service Bindings in `apps/api/wrangler.toml`. Full live multi-App runtime verification and production SLA validation remain pending dedicated readiness gates.
+1. **Routing, Transport & Navigation (`As-Built Foundation` Verified in Private Pilot; Full Public Ecosystem `Target`):** As-Built Core API (`apps/api`) implements the registry-driven Generic App Gateway (`/v1/apps/:slug/*`, `/v1/public/apps/:slug/*`, `/v1/public/jwks`), Core Inter-App Broker (`/v1/broker/*`), both `https-custom-domain` and `workers-dev-account-bound` Free Domain transport profiles (zero static Service Bindings in `apps/api/wrangler.toml`), and RBAC-gated Dynamic App Navigation (`@webbios/dashboard` Unified App Store & sidebar builder). Full multi-App MFE independence verification and public onboarding activation remain deferred/pending.
 2. **Manifest & Integrity (`As-Built` v2 Validation Implemented; Full Ecosystem Adoption `Target`):** Core validates Source Manifest `v2.0.0` routes, scopes, and broker grants; legacy prototype Apps still require migration from v1/shared-D1 patterns to signed Layer 2A/2B immutable releases.
 3. **Database & Authorization Isolation (`As-Built` Foundation Implemented; Legacy Extraction Pending):** Core implements ES256 delegation tokens (`<= 60s`) and Local Registry tables (`foundation-schema.ts`) supporting isolated per-App D1 databases. Legacy SDK domain modules (`crm`, `products`) and legacy Core `ai` / `chatbot` / `rag` tables and routes still reside inside Core pending scheduled extraction into independent Apps.
 4. **Legacy Storefront & Theme Builder:** Legacy `apps/storefront-engine`, `packages/storefront-ui`, and empty `packages/config` have already been removed from Core. `apps/dashboard/src/pages/themes/ThemeBuilderPage.tsx` still remains in the Dashboard codebase and is scheduled for cleanup in favor of the minimal Theme Manager.
