@@ -4,8 +4,8 @@
     <source media="(prefers-color-scheme: light)" srcset="./.github/assets/logo-light.png">
     <img alt="WebbiOS Logo" src="./.github/assets/logo-light.png" height="80" style="margin-bottom: 20px;">
   </picture>
-  <p><strong>WebbiOS | Next-Gen Business Growth Platform</strong></p>
-  <p>Xây dựng website, ứng dụng và hệ thống vận hành doanh nghiệp trên nền tảng mô-đun Cloudflare-native. Lõi Core mã nguồn mở AGPLv3, làm chủ toàn diện dữ liệu và thiết kế theo định hướng Free-first.</p>
+  <p><strong>WebbiOS | AI-Native Business Growth Platform</strong></p>
+  <p>An open-core platform designed to help businesses build, operate, automate, and grow with AI while retaining control of their data, infrastructure, and digital ecosystem.</p>
 
   *Đọc tài liệu bằng ngôn ngữ khác: [English](README.md).*
 
@@ -20,11 +20,11 @@
 
 ## 🚀 Tổng quan
 
-**WebbiOS** là **Next-Gen Business Growth Platform** do **CBC GROUP** khởi tạo — nền tảng phát triển mô-đun theo định hướng **Free-first** và **Cloudflare-native** phục vụ xây dựng website, ứng dụng, CRM, ERP và hệ thống vận hành nội bộ với toàn quyền kiểm soát dữ liệu và quyền tự lưu trữ mã nguồn mở **AGPLv3** cho WebbiOS Core.
+**WebbiOS** là **AI-Native Business Growth Platform** do **CBC GROUP** khởi tạo — *An open-core platform designed to help businesses build, operate, automate, and grow with AI while retaining control of their data, infrastructure, and digital ecosystem.*
 
-Repository này lưu trữ **WebbiOS Core** (`cbcgroupteam/WebbiOS`) — phần lõi nền tảng mã nguồn mở (**AGPLv3**). Mã nguồn hiện tại (`As-Built`) đang được tiến hóa từng bước theo **Kiến trúc Mục tiêu** được đặc tả công khai tại thư mục [`architecture/`](architecture/CORE_ARCHITECTURE.md).
+Repository này lưu trữ **WebbiOS Core** (`cbcgroupteam/WebbiOS`) — phần lõi nền tảng mã nguồn mở (**AGPLv3**) hoạt động độc lập. WebbiOS áp dụng nguyên tắc **Cloudflare First, Not Cloudflare Only**: Cloudflare Edge là môi trường triển khai tham chiếu ưu tiên theo định hướng Free-first hiện tại, trong khi kiến trúc mục tiêu dài hạn hỗ trợ triển khai linh hoạt trên hạ tầng Node.js tương thích qua các adapter năng lực *(Target / Planned — chưa hỗ trợ hay kiểm chứng hiện tại)*.
 
-> **Ranh giới Mã nguồn mở:** **WebbiOS Core** được phát hành theo giấy phép mã nguồn mở **AGPLv3**. Các Apps, Themes độc lập hoặc mô-đun mở rộng ngoài Core có thể áp dụng giấy phép riêng.
+> **Ranh giới Mã nguồn mở & Hệ sinh thái:** **WebbiOS Core** được phát hành theo giấy phép mã nguồn mở **AGPLv3**. Các Apps và Themes độc lập (bao gồm cả danh mục thương mại của nhà phát triển thứ nhất và bên thứ ba) có thể phát triển ở repository độc lập và áp dụng giấy phép riêng theo quy định pháp lý hiện hành.
 
 ## 🏗️ Kiến trúc (`As-Built` vs `Target`)
 
