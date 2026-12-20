@@ -585,7 +585,6 @@ test('WP-P2-04 Legacy Platform polling disabled, stale cache cleared, 503 deferr
   for (const relPath of [
     'apps/dashboard/src/hooks/useUpdateChecker.ts',
     'apps/dashboard/src/pages/WebbiOS/UpdatesPage.tsx',
-    'apps/dashboard/src/pages/apps/AppsPage.tsx',
     'apps/dashboard/src/pages/apps/AppsStorePage.tsx',
   ]) {
     const src = readFileSync(resolve(relPath), 'utf8');
@@ -595,11 +594,12 @@ test('WP-P2-04 Legacy Platform polling disabled, stale cache cleared, 503 deferr
     assert.equal(src.includes('VITE_PLATFORM_API_URL'), false, `${relPath} must not poll VITE_PLATFORM_API_URL`);
   }
 
-  // 3. AppsPage truthful uninstall dataRetained & safe workerUrl link
-  const appsPageSrc = readFileSync(resolve('apps/dashboard/src/pages/apps/AppsPage.tsx'), 'utf8');
-  assert.equal(appsPageSrc.includes('dataRetained === true'), true);
-  assert.equal(appsPageSrc.includes('sanitizeSafeExternalUrl'), true);
-  assert.equal(appsPageSrc.includes('rel="noopener noreferrer"'), true);
+  // 3. Unified AppsStorePage & AppDetailModal truthful uninstall dataRetained & safe workerUrl link
+  const storePageSrc = readFileSync(resolve('apps/dashboard/src/pages/apps/AppsStorePage.tsx'), 'utf8');
+  const detailModalSrc = readFileSync(resolve('apps/dashboard/src/components/lifecycle/AppDetailModal.tsx'), 'utf8');
+  assert.equal(storePageSrc.includes('dataRetained === true'), true);
+  assert.equal(detailModalSrc.includes('sanitizeSafeExternalUrl'), true);
+  assert.equal(detailModalSrc.includes('rel="noopener noreferrer"'), true);
 
   // 4. ThemesPage real Core Themes API + CAS 409 + RBAC + honest registry vs live status + zero mocks
   const themesPageSrc = readFileSync(resolve('apps/dashboard/src/pages/themes/ThemesPage.tsx'), 'utf8');

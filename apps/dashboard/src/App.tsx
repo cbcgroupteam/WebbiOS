@@ -53,7 +53,6 @@ const PlatformModuleUnavailable = ({ moduleName }: { moduleName: string }) => (
   </div>
 );
 import MediaPage from './pages/media/MediaPage';
-import AppsPage from './pages/apps/AppsPage';
 import AppsStorePage from './pages/apps/AppsStorePage';
 import UsersPage from './pages/system/UsersPage';
 import UserFormPage from './pages/system/UserFormPage';
@@ -493,7 +492,9 @@ function App() {
             element={<ProtectedRoute requiredPermission="settings:view"><CloudflareQuotasPage /></ProtectedRoute>} 
           />
           <Route path="/media" element={<ProtectedRoute requiredPermission="media:view"><MediaPage /></ProtectedRoute>} />
-          <Route path="/apps" element={<ProtectedRoute requiredPermission="apps:view"><AppsPage /></ProtectedRoute>} />
+          <Route path="/apps" element={<ProtectedRoute requiredPermission="apps:view"><Navigate to="/apps/store?filter=installed" replace /></ProtectedRoute>} />
+          <Route path="/apps/installed" element={<ProtectedRoute requiredPermission="apps:view"><Navigate to="/apps/store?filter=installed" replace /></ProtectedRoute>} />
+          <Route path="/apps/updates" element={<ProtectedRoute requiredPermission="apps:view"><Navigate to="/apps/store?filter=updates" replace /></ProtectedRoute>} />
           <Route path="/apps/store" element={<ProtectedRoute requiredPermission="apps:view"><AppsStorePage /></ProtectedRoute>} />
           <Route path="/apps/:appSlug/*" element={<ProtectedRoute><AppContainer /></ProtectedRoute>} />
           <Route path="/users" element={<ProtectedRoute requiredPermission="users:view"><UsersPage /></ProtectedRoute>} />

@@ -978,7 +978,7 @@
       "installedTitle": "Ứng dụng đã cài đặt",
       "installedSubtitle": "Quản lý trạng thái, cập nhật và bảo trì các ứng dụng trên hệ thống của bạn.",
       "storeTitle": "Kho ứng dụng",
-      "storeSubtitle": "Khám phá, cài đặt và cập nhật các ứng dụng chính thức cho WebbiOS.",
+      "storeSubtitle": "Khám phá, cài đặt và quản lý ứng dụng cho WebbiOS.",
       "searchPlaceholder": "Tìm kiếm ứng dụng...",
       "emptyInstalled": "Chưa có ứng dụng nào được cài đặt.",
       "emptyStore": "Hiện chưa có ứng dụng khả dụng.",
@@ -989,10 +989,12 @@
       "journalTitle": "Lịch sử thao tác ứng dụng",
       "status": {
         "active": "Đang hoạt động",
-        "disabled": "Đã tạm tắt",
-        "installed_inactive": "Chưa kích hoạt",
-        "uninstalled": "Đã gỡ (giữ dữ liệu)",
-        "recovery_required": "Cần kiểm tra phục hồi"
+        "disabled": "Đang tạm tắt",
+        "updateAvailable": "Có bản cập nhật",
+        "inProgress": "Đang xử lý",
+        "recoveryRequired": "Cần khôi phục",
+        "uninstalled": "Đã gỡ cài đặt",
+        "available": "Sẵn sàng"
       },
       "actions": {
         "install": "Cài đặt v{{version}}",
@@ -1006,7 +1008,10 @@
         "disable": "Tạm tắt",
         "enable": "Bật lại",
         "uninstall": "Gỡ cài đặt",
-        "revoked": "Đã thu hồi"
+        "revoked": "Đã thu hồi",
+        "history": "Lịch sử",
+        "viewDetails": "Xem chi tiết",
+        "moreActions": "Thao tác khác cho {{name}}"
       },
       "confirm": {
         "disableTitle": "Tạm tắt ứng dụng {{name}}?",
@@ -1025,6 +1030,28 @@
         "disabled": "Đã tạm tắt ứng dụng {{name}}.",
         "uninstalled": "Đã gỡ cài đặt ứng dụng {{name}} (dữ liệu được giữ lại).",
         "operationQueued": "Đã gửi yêu cầu cho {{name}} (v{{version}}). Đang theo dõi tiến trình."
+      },
+      "noDescription": "Ứng dụng chính thức của WebbiOS.",
+      "historyTitle": "Lịch sử thao tác ứng dụng",
+      "historySubtitle": "Các thao tác cài đặt, cập nhật và quản lý vòng đời gần đây",
+      "appHistoryTitle": "Lịch sử thao tác {{name}}",
+      "appHistoryEmpty": "Chưa có thao tác vòng đời nào được ghi nhận cho ứng dụng này.",
+      "emptyUpdates": "Tất cả ứng dụng đã cài đặt đều đang ở phiên bản mới nhất.",
+      "emptyCatalog": "Không tìm thấy ứng dụng phù hợp.",
+      "filters": {
+        "ariaLabel": "Lọc ứng dụng",
+        "all": "Tất cả",
+        "installed": "Đã cài đặt",
+        "updates": "Có bản cập nhật"
+      },
+      "tabs": {
+        "ariaLabel": "Các mục chi tiết ứng dụng",
+        "overview": "Tổng quan",
+        "history": "Lịch sử ({{count}})",
+        "technical": "Thông số kỹ thuật"
+      },
+      "technical": {
+        "permissions": "Quyền đã đăng ký"
       }
     },
     "actions": {
@@ -1078,7 +1105,8 @@
     },
     "journal": {
       "empty": "Chưa có lịch sử cập nhật hoặc cài đặt nào.",
-      "count": "{{count}} bản ghi"
+      "count": "{{count}} bản ghi",
+      "loadMore": "Tải thêm (còn {{remaining}})"
     },
     "states": {
       "planned": "Chờ phê duyệt",

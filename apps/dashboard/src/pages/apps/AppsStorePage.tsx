@@ -1,89 +1,64 @@
-import { Box, CheckCircle, RefreshCw, Search } from 'lucide-react';
+import { Clock, RefreshCw, Search } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { webbios } from '../../api';
-import { PageHeader, Badge, Button, ModalConfirm } from '@webbios/ui';
+import { useAuth } from '../../App';
+import { PageHeader, Button, ModalConfirm } from '@webbios/ui';
 import {
   executeAppPlanFlow,
-  isMaterialPreviewActionable,
   isOperationActivelyPolling,
   resolveAuthorizedDiscoveryChannel,
   type ClientLifecycleStage,
   type LifecycleOperationRecord,
   type SanitizedMaterialSummary,
 } from '../../utils/lifecycle-policy';
-import { OperationProgressBanner } from '../../components/lifecycle/OperationProgressBanner';
+import {
+  computeAppStoreCounts,
+  filterUnifiedApps,
+  parseAppStoreFilterParam,
+  reconcileUnifiedApps,
+  type AppStoreFilter,
+  type CatalogAppRecord,
+  type InstalledAppRecord,
+  type UnifiedAppItem,
+} from '../../utils/app-store-view-model';
+import { AppStoreCard } from '../../components/lifecycle/AppStoreCard';
+import { AppDetailModal } from '../../components/lifecycle/AppDetailModal';
+import { OperationHistoryModal } from '../../components/lifecycle/OperationHistoryModal';
 import { PlanReviewModal } from '../../components/lifecycle/PlanReviewModal';
 import { MaterialEffectsSummary } from '../../components/lifecycle/MaterialEffectsSummary';
-import { AppDetailModal } from '../../components/lifecycle/AppDetailModal';
-
-interface CatalogAppItem {
-  slug: string;
-  name?: string;
-  version?: string;
-  latestVersion?: string;
-  publisher?: string;
-  description?: string;
-  status?: string;
-  availableVersions?: string[];
-  planReady?: boolean;
-  bundleSha256?: string | null;
-  materialPreview?: SanitizedMaterialSummary | null;
-}
-
-interface InstalledLite {
-  slug: string;
-  desiredVersion: string;
-  observedVersion: string | null;
-  status: string;
-}
 
 const MAX_APP_POLL_TICKS = 60;
 const POLL_INTERVAL_MS = 3500;
 
-function compareSemVerLite(a: string, b: string): number {
-  const parse = (raw: string) => {
-    const clean = raw.trim().replace(/^v/, '').split('+')[0];
-    const [core, pre] = clean.split('-', 2);
-    const nums = core.split('.').map((n) => Number.parseInt(n, 10) || 0);
-    return { major: nums[0] ?? 0, minor: nums[1] ?? 0, patch: nums[2] ?? 0, pre: pre ? pre.split('.') : [] };
-  };
-  const pa = parse(a);
-  const pb = parse(b);
-  if (pa.major !== pb.major) return pa.major > pb.major ? 1 : -1;
-  if (pa.minor !== pb.minor) return pa.minor > pb.minor ? 1 : -1;
-  if (pa.patch !== pb.patch) return pa.patch > pb.patch ? 1 : -1;
-  if (pa.pre.length === 0 && pb.pre.length === 0) return 0;
-  if (pa.pre.length === 0) return 1;
-  if (pb.pre.length === 0) return -1;
-  const len = Math.max(pa.pre.length, pb.pre.length);
-  for (let i = 0; i < len; i += 1) {
-    const ia = pa.pre[i];
-    const ib = pb.pre[i];
-    if (ia === undefined) return -1;
-    if (ib === undefined) return 1;
-    const na = /^\d+$/.test(ia) ? Number(ia) : null;
-    const nb = /^\d+$/.test(ib) ? Number(ib) : null;
-    if (na !== null && nb !== null && na !== nb) return na > nb ? 1 : -1;
-    if (ia !== ib) return ia > ib ? 1 : -1;
-  }
-  return 0;
-}
-
 const AppsStorePage = () => {
   const { t } = useTranslation();
+  const { user, permissions } = useAuth();
+  const [searchParams, setSearchParams] = useSearchParams();
   const channelResolution = resolveAuthorizedDiscoveryChannel();
   const authorizedChannel = channelResolution.ok ? channelResolution.channel : 'preview';
 
-  const [storeApps, setStoreApps] = useState<CatalogAppItem[]>([]);
-  const [installedApps, setInstalledApps] = useState<InstalledLite[]>([]);
+  const canManageApps =
+    user?.role === 'owner' ||
+    (Array.isArray(permissions) && permissions.includes('apps:manage'));
+
+  const [storeApps, setStoreApps] = useState<CatalogAppRecord[]>([]);
+  const [installedApps, setInstalledApps] = useState<InstalledAppRecord[]>([]);
   const [operations, setOperations] = useState<LifecycleOperationRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [busySlug, setBusySlug] = useState<string | null>(null);
+  const [busyOpId, setBusyOpId] = useState<string | null>(null);
   const [clientStage, setClientStage] = useState<ClientLifecycleStage>('idle');
   const [searchQuery, setSearchQuery] = useState('');
+  const [activeFilter, setActiveFilter] = useState<AppStoreFilter>(() =>
+    parseAppStoreFilterParam(searchParams.get('filter'))
+  );
   const [statusNotice, setStatusNotice] = useState<{ kind: 'info' | 'error'; text: string } | null>(null);
   const [pollingExhausted, setPollingExhausted] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [detailAppSlug, setDetailAppSlug] = useState<string | null>(null);
+
   const [confirmReinstall, setConfirmReinstall] = useState<{
     slug: string;
     name: string;
@@ -100,42 +75,58 @@ const AppsStorePage = () => {
     name: string;
     action: 'disable' | 'uninstall';
   } | null>(null);
-  const [detailAppSlug, setDetailAppSlug] = useState<string | null>(null);
 
-  const fetchData = useCallback(async (silent = false) => {
-    if (!silent) setLoading(true);
-    try {
-      const [storeRes, installedRes, opsRes] = await Promise.all([
-        webbios.client
-          .get(`/marketplace/apps?channel=${encodeURIComponent(authorizedChannel)}`)
-          .catch((err: unknown) => ({
-            success: false,
-            error: err instanceof Error ? err.message : t('lifecycle.common.controlPlaneUnavailable'),
-          })),
-        webbios.client.get('/apps').catch(() => ({ success: false, data: [] })),
-        webbios.client.get('/apps/operations').catch(() => ({ success: false, data: [] })),
-      ]);
+  // Sync URL ?filter= changes (e.g. legacy /apps -> /apps/store?filter=installed redirect)
+  useEffect(() => {
+    const paramFilter = parseAppStoreFilterParam(searchParams.get('filter'));
+    setActiveFilter(paramFilter);
+  }, [searchParams]);
 
-      if (storeRes?.success && Array.isArray(storeRes.data)) {
-        setStoreApps(storeRes.data);
-      } else if (!silent) {
-        setStoreApps([]);
-        setStatusNotice({
-          kind: 'error',
-          text: storeRes?.error || t('lifecycle.common.controlPlaneUnavailable'),
-        });
-      }
+  const selectFilter = (next: AppStoreFilter) => {
+    setActiveFilter(next);
+    const nextParams = new URLSearchParams(searchParams);
+    if (next === 'all') nextParams.delete('filter');
+    else nextParams.set('filter', next);
+    setSearchParams(nextParams, { replace: true });
+  };
 
-      if (installedRes?.success && Array.isArray(installedRes.data)) {
-        setInstalledApps(installedRes.data);
+  const fetchData = useCallback(
+    async (silent = false) => {
+      if (!silent) setLoading(true);
+      try {
+        const [storeRes, installedRes, opsRes] = await Promise.all([
+          webbios.client
+            .get(`/marketplace/apps?channel=${encodeURIComponent(authorizedChannel)}`)
+            .catch((err: unknown) => ({
+              success: false,
+              error: err instanceof Error ? err.message : t('lifecycle.common.controlPlaneUnavailable'),
+            })),
+          webbios.client.get('/apps').catch(() => ({ success: false, data: [] })),
+          webbios.client.get('/apps/operations').catch(() => ({ success: false, data: [] })),
+        ]);
+
+        if (storeRes?.success && Array.isArray(storeRes.data)) {
+          setStoreApps(storeRes.data as CatalogAppRecord[]);
+        } else if (!silent) {
+          setStoreApps([]);
+          setStatusNotice({
+            kind: 'error',
+            text: storeRes?.error || t('lifecycle.common.controlPlaneUnavailable'),
+          });
+        }
+
+        if (installedRes?.success && Array.isArray(installedRes.data)) {
+          setInstalledApps(installedRes.data as InstalledAppRecord[]);
+        }
+        if (opsRes?.success && Array.isArray(opsRes.data)) {
+          setOperations(opsRes.data as LifecycleOperationRecord[]);
+        }
+      } finally {
+        if (!silent) setLoading(false);
       }
-      if (opsRes?.success && Array.isArray(opsRes.data)) {
-        setOperations(opsRes.data as LifecycleOperationRecord[]);
-      }
-    } finally {
-      if (!silent) setLoading(false);
-    }
-  }, [authorizedChannel, t]);
+    },
+    [authorizedChannel, t]
+  );
 
   useEffect(() => {
     void fetchData(false);
@@ -160,8 +151,34 @@ const AppsStorePage = () => {
     return () => window.clearInterval(timer);
   }, [hasActiveOp, fetchData]);
 
+  const unifiedApps = useMemo(
+    () =>
+      reconcileUnifiedApps({
+        catalogApps: storeApps,
+        installedApps,
+        operations,
+        canManageApps,
+      }),
+    [storeApps, installedApps, operations, canManageApps]
+  );
+
+  const counts = useMemo(() => computeAppStoreCounts(unifiedApps), [unifiedApps]);
+  const visibleApps = useMemo(
+    () => filterUnifiedApps(unifiedApps, activeFilter, searchQuery),
+    [unifiedApps, activeFilter, searchQuery]
+  );
+
+  const productNamesMap = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const app of unifiedApps) {
+      map[app.slug] = app.name;
+    }
+    return map;
+  }, [unifiedApps]);
+
   const handleReconcileReadiness = async (op: LifecycleOperationRecord) => {
     setBusySlug(op.targetSlug);
+    setBusyOpId(op.opId);
     try {
       const res = (await webbios.client.post(`/apps/operations/${encodeURIComponent(op.opId)}/reconcile-readiness`, {})) as {
         success?: boolean;
@@ -175,11 +192,13 @@ const AppsStorePage = () => {
       await fetchData(true);
     } finally {
       setBusySlug(null);
+      setBusyOpId(null);
     }
   };
 
   const handleCancelUnclaimed = async (op: LifecycleOperationRecord) => {
     setBusySlug(op.targetSlug);
+    setBusyOpId(op.opId);
     try {
       const res = (await webbios.client.post(`/apps/plans/${encodeURIComponent(op.opId)}/cancel`, {})) as {
         success?: boolean;
@@ -191,6 +210,7 @@ const AppsStorePage = () => {
       await fetchData(true);
     } finally {
       setBusySlug(null);
+      setBusyOpId(null);
     }
   };
 
@@ -202,23 +222,35 @@ const AppsStorePage = () => {
         action === 'uninstall'
           ? await webbios.client.delete(`/apps/${encodeURIComponent(slug)}`)
           : await webbios.client.post(`/apps/${encodeURIComponent(slug)}/${action}`, {})
-      ) as { success?: boolean; error?: string };
+      ) as {
+        success?: boolean;
+        dataRetained?: boolean;
+        dependents?: string[];
+        error?: string;
+        error_code?: string;
+      };
       if (res?.success) {
         window.dispatchEvent(new Event('menusUpdated'));
+        const noticeKey =
+          action === 'uninstall'
+            ? res.dataRetained === true
+              ? 'lifecycle.apps.notices.uninstalled'
+              : 'lifecycle.apps.notices.disabled'
+            : action === 'disable'
+              ? 'lifecycle.apps.notices.disabled'
+              : 'lifecycle.apps.notices.enabled';
         setStatusNotice({
           kind: 'info',
-          text: t(
-            action === 'enable'
-              ? 'lifecycle.apps.notices.enabled'
-              : action === 'disable'
-                ? 'lifecycle.apps.notices.disabled'
-                : 'lifecycle.apps.notices.uninstalled',
-            { name }
-          ),
+          text: t(noticeKey, { name }),
         });
         await fetchData(true);
       } else {
-        setStatusNotice({ kind: 'error', text: res?.error || t('lifecycle.progress.failed') });
+        const depNote =
+          Array.isArray(res?.dependents) && res.dependents.length > 0 ? ` [${res.dependents.join(', ')}]` : '';
+        setStatusNotice({
+          kind: 'error',
+          text: `${res?.error_code ? `${res.error_code}: ` : ''}${res?.error || t('lifecycle.progress.failed')}${depNote}`,
+        });
       }
     } finally {
       setBusySlug(null);
@@ -231,24 +263,29 @@ const AppsStorePage = () => {
     appName: string,
     targetVersion: string | null
   ) => {
+    setBusyOpId(opId);
     setClientStage('approving');
-    const res = (await webbios.client.post(`/apps/plans/${encodeURIComponent(opId)}/approve`, {
-      expectedPlanHash,
-    })) as { success?: boolean; dispatch?: { accepted?: boolean }; error?: string; error_code?: string };
-    if (res?.success) {
-      setStatusNotice({
-        kind: res.dispatch?.accepted === false ? 'error' : 'info',
-        text:
-          res.dispatch?.accepted === false
-            ? t('lifecycle.updates.redispatchPending')
-            : t('lifecycle.apps.notices.operationQueued', { name: appName, version: targetVersion ?? '' }),
-      });
-      await fetchData();
-    } else {
-      setStatusNotice({
-        kind: 'error',
-        text: `${res?.error_code ? `${res.error_code}: ` : ''}${res?.error || t('lifecycle.progress.failed')}`,
-      });
+    try {
+      const res = (await webbios.client.post(`/apps/plans/${encodeURIComponent(opId)}/approve`, {
+        expectedPlanHash,
+      })) as { success?: boolean; dispatch?: { accepted?: boolean }; error?: string; error_code?: string };
+      if (res?.success) {
+        setStatusNotice({
+          kind: res.dispatch?.accepted === false ? 'error' : 'info',
+          text:
+            res.dispatch?.accepted === false
+              ? t('lifecycle.updates.redispatchPending')
+              : t('lifecycle.apps.notices.operationQueued', { name: appName, version: targetVersion ?? '' }),
+        });
+        await fetchData();
+      } else {
+        setStatusNotice({
+          kind: 'error',
+          text: `${res?.error_code ? `${res.error_code}: ` : ''}${res?.error || t('lifecycle.progress.failed')}`,
+        });
+      }
+    } finally {
+      setBusyOpId(null);
     }
   };
 
@@ -264,7 +301,7 @@ const AppsStorePage = () => {
     setClientStage('creating_plan');
     setStatusNotice(null);
     try {
-      const flow = await executeAppPlanFlow({
+      const outcome = await executeAppPlanFlow({
         reviewed: {
           slug,
           operationType,
@@ -275,109 +312,146 @@ const AppsStorePage = () => {
         channel: authorizedChannel,
         createPlan: async () =>
           (await webbios.client.post('/apps/plans/from-catalog', {
-            operationType,
             slug,
-            channel: authorizedChannel,
+            operationType,
             targetVersion,
-          })) as { success?: boolean; data?: LifecycleOperationRecord; error?: string; error_code?: string },
+            channel: authorizedChannel,
+          })) as {
+            success?: boolean;
+            data?: LifecycleOperationRecord;
+            error?: string;
+            error_code?: string;
+          },
         approvePlan: async (opId, expectedPlanHash) => {
           setClientStage('approving');
           return (await webbios.client.post(`/apps/plans/${encodeURIComponent(opId)}/approve`, {
             expectedPlanHash,
-          })) as { success?: boolean; dispatch?: { accepted?: boolean }; error?: string; error_code?: string };
+          })) as {
+            success?: boolean;
+            dispatch?: { accepted?: boolean };
+            error?: string;
+            error_code?: string;
+          };
         },
       });
 
-      if (flow.status === 'queued') {
-        setStatusNotice({
-          kind: 'info',
-          text: t('lifecycle.apps.notices.operationQueued', { name, version: targetVersion }),
-        });
-        await fetchData();
-      } else if (flow.status === 'dispatch_pending') {
-        setStatusNotice({ kind: 'error', text: t('lifecycle.updates.redispatchPending') });
-        await fetchData();
-      } else if (flow.status === 'requires_explicit_review' && flow.plan) {
-        setConfirmApprovePlan({ name, plan: flow.plan });
-        await fetchData();
-      } else {
-        setStatusNotice({
-          kind: 'error',
-          text: `${flow.reason ? `${flow.reason}: ` : ''}${flow.message || t('lifecycle.progress.failed')}`,
-        });
+      if (outcome.status === 'error') {
+        setStatusNotice({ kind: 'error', text: `${outcome.reason ?? 'ERROR'}: ${outcome.message ?? t('lifecycle.progress.failed')}` });
+        await fetchData(true);
+        return;
       }
+      if (outcome.status === 'requires_explicit_review' && outcome.plan) {
+        setConfirmApprovePlan({ name, plan: outcome.plan });
+        await fetchData(true);
+        return;
+      }
+      setStatusNotice({
+        kind: outcome.status === 'dispatch_pending' ? 'error' : 'info',
+        text:
+          outcome.status === 'dispatch_pending'
+            ? t('lifecycle.updates.redispatchPending')
+            : t('lifecycle.apps.notices.operationQueued', { name, version: targetVersion }),
+      });
+      await fetchData(true);
     } catch (err: unknown) {
-      setStatusNotice({ kind: 'error', text: err instanceof Error ? err.message : t('lifecycle.progress.failed') });
+      setStatusNotice({
+        kind: 'error',
+        text: err instanceof Error ? err.message : t('lifecycle.progress.failed'),
+      });
     } finally {
       setBusySlug(null);
       setClientStage('idle');
     }
   };
 
-  const handleApprovePendingOp = async (op: LifecycleOperationRecord, displayName: string) => {
+  const handleApproveFromHistory = async (op: LifecycleOperationRecord) => {
+    if (!op.planHash) return;
     setBusySlug(op.targetSlug);
-    setStatusNotice(null);
     try {
-      await approveAppOperation(op.opId, op.planHash, displayName, op.targetVersion);
-    } catch (err: unknown) {
-      setStatusNotice({ kind: 'error', text: err instanceof Error ? err.message : t('lifecycle.progress.failed') });
+      await approveAppOperation(op.opId, op.planHash, productNamesMap[op.targetSlug] || op.targetSlug, op.targetVersion);
     } finally {
       setBusySlug(null);
       setClientStage('idle');
     }
   };
 
-  const handleRedispatchOp = async (op: LifecycleOperationRecord) => {
+  const handleRetryDispatchFromHistory = async (op: LifecycleOperationRecord) => {
     setBusySlug(op.targetSlug);
-    setStatusNotice(null);
+    setBusyOpId(op.opId);
     try {
-      const res = (await webbios.client.post(`/apps/plans/${encodeURIComponent(op.opId)}/redispatch`, {})) as {
+      const res = (await webbios.client.post(`/apps/plans/${encodeURIComponent(op.opId)}/dispatch`, {})) as {
         success?: boolean;
-        dispatch?: { accepted?: boolean };
         error?: string;
-        error_code?: string;
       };
-      if (res?.success) {
-        setStatusNotice({
-          kind: res.dispatch?.accepted ? 'info' : 'error',
-          text: res.dispatch?.accepted
-            ? t('lifecycle.updates.redispatchSent')
-            : t('lifecycle.updates.redispatchPending'),
-        });
-        await fetchData();
-      } else {
-        setStatusNotice({
-          kind: 'error',
-          text: `${res?.error_code ? `${res.error_code}: ` : ''}${res?.error || t('lifecycle.progress.failed')}`,
-        });
+      if (!res?.success && res?.error) {
+        setStatusNotice({ kind: 'error', text: res.error });
       }
-    } catch (err: unknown) {
-      setStatusNotice({ kind: 'error', text: err instanceof Error ? err.message : t('lifecycle.progress.failed') });
+      await fetchData(true);
     } finally {
       setBusySlug(null);
+      setBusyOpId(null);
     }
   };
 
-  const filteredStoreApps = storeApps.filter((app) => {
-    if (!searchQuery.trim()) return true;
-    const q = searchQuery.toLowerCase();
-    return (
-      String(app.slug || '').toLowerCase().includes(q) ||
-      String(app.name || '').toLowerCase().includes(q) ||
-      String(app.description || '').toLowerCase().includes(q)
-    );
-  });
+  const triggerInstall = (item: UnifiedAppItem) => {
+    const ver = item.catalogVersion || item.displayVersion;
+    void handleOneClickStoreAction(item.slug, item.name, 'install', ver, item.bundleSha256, item.materialPreview);
+  };
+
+  const triggerUpdate = (item: UnifiedAppItem) => {
+    const ver = item.updateVersion || item.catalogVersion || item.displayVersion;
+    void handleOneClickStoreAction(item.slug, item.name, 'update', ver, item.bundleSha256, item.materialPreview);
+  };
+
+  const triggerReinstall = (item: UnifiedAppItem) => {
+    const ver = item.catalogVersion || item.displayVersion;
+    setConfirmReinstall({
+      slug: item.slug,
+      name: item.name,
+      version: ver,
+      bundleSha256: item.bundleSha256,
+      materialPreview: item.materialPreview,
+    });
+  };
+
+  const filterTabs: Array<{ id: AppStoreFilter; label: string; count: number }> = [
+    { id: 'all', label: t('lifecycle.apps.filters.all', 'All Apps'), count: counts.all },
+    { id: 'installed', label: t('lifecycle.apps.filters.installed', 'Installed'), count: counts.installed },
+    { id: 'updates', label: t('lifecycle.apps.filters.updates', 'Updates Available'), count: counts.updates },
+  ];
+
+  const detailApp = detailAppSlug ? unifiedApps.find((a) => a.slug === detailAppSlug) ?? null : null;
+  const detailAppOps = detailApp ? operations.filter((op) => op.targetSlug === detailApp.slug) : [];
 
   return (
     <div className="space-y-6">
       <PageHeader
-        title={t('lifecycle.apps.storeTitle')}
+        title={t('lifecycle.apps.storeTitle', 'App Store')}
         guideDocId={t('apps.storeGuideDocId')}
-        description={t('lifecycle.apps.storeSubtitle')}
+        description={t('lifecycle.apps.storeSubtitle', 'Discover, install and manage applications for WebbiOS.')}
         actions={
-          <Button type="button" variant="outline" onClick={() => void fetchData()} disabled={loading}>
-            <RefreshCw size={15} className={loading ? 'animate-spin' : ''} />
-          </Button>
+          <div className="flex items-center gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => setHistoryOpen(true)}
+              aria-label={t('lifecycle.apps.actions.history', 'History')}
+            >
+              <Clock size={14} className="mr-1.5" />
+              <span>{t('lifecycle.apps.actions.history', 'History')}</span>
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => void fetchData(false)}
+              disabled={loading}
+              aria-label={t('common.refresh', 'Refresh')}
+            >
+              <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />
+            </Button>
+          </div>
         }
       />
 
@@ -385,378 +459,295 @@ const AppsStorePage = () => {
         <div
           role="status"
           className={`rounded-lg border px-4 py-3 text-sm ${
-            statusNotice.kind === 'info'
-              ? 'border-blue-200 bg-blue-50 text-blue-900 dark:border-blue-800 dark:bg-blue-950/30 dark:text-blue-200'
-              : 'border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-300'
+            statusNotice.kind === 'error'
+              ? 'bg-red-50 dark:bg-red-950/30 border-red-200 dark:border-red-900 text-red-700 dark:text-red-300'
+              : 'bg-blue-50 dark:bg-blue-950/30 border-blue-200 dark:border-blue-900 text-blue-700 dark:text-blue-300'
           }`}
         >
           {statusNotice.text}
         </div>
       )}
 
-      <div className="flex relative">
-        <Search className="absolute left-4 top-1/2 -translate-y-1/2 text-gray-400 dark:text-gray-500" size={18} />
-        <input
-          type="text"
-          value={searchQuery}
-          onChange={(e) => setSearchQuery(e.target.value)}
-          placeholder={t('lifecycle.apps.searchPlaceholder')}
-          className="w-full pl-11 pr-4 py-2.5 bg-surface dark:bg-slate-900 border border-cf-border dark:border-slate-700 rounded-lg shadow-sm focus:outline-none focus:ring-2 focus:ring-blue-500 dark:text-slate-200 text-sm"
-        />
-      </div>
-
-      {loading ? (
-        <div className="p-6 text-center text-sm text-cf-gray-text dark:text-slate-400">
-          {t('common.loading', 'Loading...')}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="relative flex-1 max-w-md">
+          <Search
+            size={15}
+            className="absolute left-3 top-1/2 -translate-y-1/2 text-cf-gray-text dark:text-slate-400 pointer-events-none"
+          />
+          <input
+            type="search"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder={t('lifecycle.apps.searchPlaceholder', 'Search applications...')}
+            aria-label={t('lifecycle.apps.searchPlaceholder', 'Search applications...')}
+            className="w-full pl-9 pr-3 py-2 text-sm rounded-lg border border-cf-border dark:border-slate-700 bg-surface dark:bg-slate-900 text-cf-text dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500/40"
+          />
         </div>
-      ) : filteredStoreApps.length === 0 ? (
-        <div className="bg-surface dark:bg-slate-900 border border-cf-border dark:border-slate-800 rounded-xl p-10 text-center text-sm text-cf-gray-text dark:text-slate-400">
-          {t('lifecycle.apps.emptyStore')}
-        </div>
-      ) : (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
-          {filteredStoreApps.map((app) => {
-            const displayName = app.name || app.slug;
-            const installed = installedApps.find((a) => a.slug === app.slug);
-            const candidateVer = app.latestVersion || app.version || 'unknown';
-            const currentVer = installed ? installed.observedVersion ?? installed.desiredVersion : null;
-            const isRevoked = app.status === 'revoked';
-            const canReinstall = Boolean(installed && installed.status === 'uninstalled' && candidateVer !== 'unknown');
-            const hasNewerVersion = Boolean(
-              installed &&
-                installed.status !== 'uninstalled' &&
-                currentVer &&
-                candidateVer !== 'unknown' &&
-                compareSemVerLite(candidateVer, currentVer) > 0
-            );
-            const latestOp = operations.find((op) => op.targetSlug === app.slug) ?? null;
-            const isBusy = busySlug === app.slug;
-            const materialActionable = isMaterialPreviewActionable(app.materialPreview);
-            const showBanner =
-              (isBusy && clientStage !== 'idle') ||
-              (latestOp &&
-                (isOperationActivelyPolling(latestOp) ||
-                  latestOp.state === 'planned' ||
-                  latestOp.state === 'approved' ||
-                  latestOp.state === 'failed' ||
-                  latestOp.state === 'recovery_required'));
 
+        <div
+          role="tablist"
+          aria-label={t('lifecycle.apps.filters.ariaLabel', 'Filter applications')}
+          className="inline-flex items-center gap-1 p-1 rounded-lg bg-gray-100/80 dark:bg-slate-800/80 border border-cf-border/70 dark:border-slate-700/70 self-start sm:self-auto"
+        >
+          {filterTabs.map((tab) => {
+            const selected = activeFilter === tab.id;
             return (
-              <div
-                key={app.slug}
-                className="bg-surface dark:bg-slate-900 border border-cf-border dark:border-slate-800 rounded-xl p-4 flex flex-col justify-between gap-3 hover:border-blue-300 dark:hover:border-slate-600 transition-colors"
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                onClick={() => selectFilter(tab.id)}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+                  selected
+                    ? 'bg-surface dark:bg-slate-900 text-cf-text dark:text-slate-100 shadow-sm'
+                    : 'text-cf-gray-text dark:text-slate-400 hover:text-cf-text dark:hover:text-slate-200'
+                }`}
               >
-                <div className="space-y-2.5">
-                  <div className="flex items-start gap-3">
-                    <div className="w-10 h-10 bg-blue-50 dark:bg-slate-800 flex items-center justify-center rounded-lg border border-blue-100 dark:border-slate-700 text-blue-600 dark:text-blue-400 flex-shrink-0">
-                      <Box size={20} />
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <h3 className="text-sm font-semibold text-cf-text dark:text-slate-100 truncate">
-                        {displayName}
-                      </h3>
-                      <div className="flex items-center gap-1.5 mt-0.5">
-                        <span className="text-xs text-cf-gray-text dark:text-slate-400">v{candidateVer}</span>
-                        {isRevoked && <Badge variant="error">{t('lifecycle.apps.actions.revoked')}</Badge>}
-                        {installed && currentVer && installed.status !== 'uninstalled' && !hasNewerVersion && (
-                          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-green-700 dark:text-green-400">
-                            <CheckCircle size={12} />
-                            {t('lifecycle.apps.statusActive', 'Active')}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-
-                  {app.description && (
-                    <p className="text-xs text-gray-600 dark:text-slate-400 line-clamp-2 min-h-[2rem]">
-                      {app.description}
-                    </p>
-                  )}
-
-                  {showBanner && (
-                    <OperationProgressBanner
-                      operation={latestOp}
-                      clientStage={isBusy ? clientStage : 'idle'}
-                      pollingExhausted={pollingExhausted}
-                      onRefresh={() => void fetchData(true)}
-                      onApprovePending={(op) => setConfirmApprovePlan({ name: displayName, plan: op })}
-                      onRetryDispatch={(op) => void handleRedispatchOp(op)}
-                      onCancelPending={(op) => void handleCancelUnclaimed(op)}
-                      onReconcileReadiness={(op) => void handleReconcileReadiness(op)}
-                      actionBusy={isBusy}
-                    />
-                  )}
-                </div>
-
-                <div className="pt-2 border-t border-cf-border/60 dark:border-slate-800 flex items-center justify-between gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setDetailAppSlug(app.slug)}
-                    className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline"
-                  >
-                    {t('common.details', 'Details')}
-                  </button>
-
-                  <div className="flex items-center gap-1.5">
-                    {latestOp?.state === 'recovery_required' ? (
-                      <Button
-                        type="button"
-                        size="sm"
-                        disabled={isBusy}
-                        onClick={() => void handleReconcileReadiness(latestOp)}
-                      >
-                        {t('lifecycle.recovery.verifyAndActivate', 'Verify & Activate')}
-                      </Button>
-                    ) : (!latestOp || (!isOperationActivelyPolling(latestOp) && latestOp.state !== 'planned')) ? (
-                      <>
-                        {!installed ? (
-                          <Button
-                            type="button"
-                            size="sm"
-                            disabled={isBusy || isRevoked || candidateVer === 'unknown' || !materialActionable}
-                            onClick={() =>
-                              void handleOneClickStoreAction(
-                                app.slug,
-                                displayName,
-                                'install',
-                                candidateVer,
-                                app.bundleSha256,
-                                app.materialPreview
-                              )
-                            }
-                          >
-                            {isBusy
-                              ? t('lifecycle.apps.actions.installing')
-                              : t('lifecycle.apps.actions.installShort', 'Install')}
-                          </Button>
-                        ) : canReinstall ? (
-                          <Button
-                            type="button"
-                            size="sm"
-                            disabled={isBusy || isRevoked || !materialActionable}
-                            onClick={() =>
-                              setConfirmReinstall({
-                                slug: app.slug,
-                                name: displayName,
-                                version: candidateVer,
-                                bundleSha256: app.bundleSha256,
-                                materialPreview: app.materialPreview,
-                              })
-                            }
-                          >
-                            {isBusy ? t('lifecycle.apps.actions.reinstalling') : t('lifecycle.apps.actions.reinstall')}
-                          </Button>
-                        ) : hasNewerVersion ? (
-                          <Button
-                            type="button"
-                            size="sm"
-                            disabled={isBusy || isRevoked || !materialActionable}
-                            onClick={() =>
-                              void handleOneClickStoreAction(
-                                app.slug,
-                                displayName,
-                                'update',
-                                candidateVer,
-                                app.bundleSha256,
-                                app.materialPreview
-                              )
-                            }
-                          >
-                            {isBusy
-                              ? t('lifecycle.apps.actions.updating')
-                              : t('lifecycle.apps.actions.updateShort', 'Update')}
-                          </Button>
-                        ) : null}
-                      </>
-                    ) : null}
-                  </div>
-                </div>
-              </div>
+                <span>{tab.label}</span>
+                <span
+                  className={`px-1.5 py-0.5 rounded-full text-[11px] leading-none ${
+                    selected
+                      ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400'
+                      : 'bg-gray-200/70 dark:bg-slate-700/70 text-cf-gray-text dark:text-slate-300'
+                  }`}
+                >
+                  {tab.count}
+                </span>
+              </button>
             );
           })}
         </div>
+      </div>
+
+      {loading ? (
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
+          {[1, 2, 3, 4].map((idx) => (
+            <div
+              key={idx}
+              className="h-52 rounded-xl border border-cf-border dark:border-slate-800 bg-surface dark:bg-slate-900 animate-pulse"
+            />
+          ))}
+        </div>
+      ) : visibleApps.length === 0 ? (
+        <div className="rounded-xl border border-cf-border dark:border-slate-800 bg-surface dark:bg-slate-900 p-10 text-center space-y-2">
+          <p className="text-sm font-medium text-cf-text dark:text-slate-200">
+            {activeFilter === 'updates'
+              ? t('lifecycle.apps.emptyUpdates', 'All installed applications are up to date.')
+              : activeFilter === 'installed'
+                ? t('lifecycle.apps.emptyInstalled', 'No applications are installed yet.')
+                : t('lifecycle.apps.emptyCatalog', 'No matching applications found.')}
+          </p>
+          {activeFilter !== 'all' && (
+            <Button type="button" size="sm" variant="outline" onClick={() => selectFilter('all')}>
+              {t('lifecycle.apps.filters.all', 'All Apps')}
+            </Button>
+          )}
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
+          {visibleApps.map((item) => (
+            <AppStoreCard
+              key={item.slug}
+              item={item}
+              busy={busySlug === item.slug}
+              canManageApps={canManageApps}
+              clientStage={clientStage}
+              pollingExhausted={pollingExhausted}
+              onRefreshStatus={() => void fetchData(true)}
+              onOpenDetails={(slug) => setDetailAppSlug(slug)}
+              onInstall={triggerInstall}
+              onUpdate={triggerUpdate}
+              onReinstall={triggerReinstall}
+              onEnable={(app) => void handleAppLifecycleToggle(app.slug, app.name, 'enable')}
+              onDisable={(app) => setConfirmToggleAction({ slug: app.slug, name: app.name, action: 'disable' })}
+              onUninstall={(app) => setConfirmToggleAction({ slug: app.slug, name: app.name, action: 'uninstall' })}
+              onReconcileReadiness={(op) => void handleReconcileReadiness(op)}
+              onCancelPending={(op) => void handleCancelUnclaimed(op)}
+            />
+          ))}
+        </div>
       )}
 
-      <ModalConfirm
-        isOpen={Boolean(confirmReinstall)}
-        onClose={() => setConfirmReinstall(null)}
-        maxWidth="md"
-        onConfirm={() => {
-          if (!confirmReinstall) return;
-          const target = confirmReinstall;
-          setConfirmReinstall(null);
-          if (!isMaterialPreviewActionable(target.materialPreview)) return;
-          void handleOneClickStoreAction(
-            target.slug,
-            target.name,
-            'reinstall',
-            target.version,
-            target.bundleSha256,
-            target.materialPreview
-          );
-        }}
-        variant="info"
-        title={
-          confirmReinstall
-            ? t('lifecycle.apps.confirm.reinstallTitle', {
-                name: confirmReinstall.name,
-                version: confirmReinstall.version,
-              })
-            : ''
+      <AppDetailModal
+        open={Boolean(detailApp)}
+        onClose={() => setDetailAppSlug(null)}
+        slug={detailApp?.slug ?? ''}
+        name={detailApp?.name ?? ''}
+        publisher={detailApp?.publisher}
+        description={detailApp?.displayDescription}
+        version={detailApp?.displayVersion ?? 'unknown'}
+        installedVersion={detailApp?.installedVersion ?? null}
+        installedStatus={detailApp?.installedRecord?.status ?? null}
+        installedRecord={detailApp?.installedRecord ?? null}
+        materialPreview={detailApp?.materialPreview ?? null}
+        latestOp={detailApp?.latestOp ?? null}
+        appOperations={detailAppOps}
+        primaryActionLabel={
+          !detailApp || !canManageApps
+            ? null
+            : detailApp.primaryAction === 'install'
+              ? t('lifecycle.apps.actions.installShort', 'Install')
+              : detailApp.primaryAction === 'update'
+                ? t('lifecycle.apps.actions.updateShort', 'Update')
+                : detailApp.primaryAction === 'reinstall'
+                  ? t('lifecycle.apps.actions.reinstall', 'Reinstall')
+                  : detailApp.primaryAction === 'enable'
+                    ? t('lifecycle.apps.actions.enable', 'Enable')
+                    : null
         }
-        description={
-          confirmReinstall ? (
+        primaryActionDisabled={
+          !detailApp ||
+          busySlug === detailApp.slug ||
+          (detailApp.primaryAction !== 'enable' &&
+            (detailApp.catalogRevoked || detailApp.displayVersion === 'unknown' || !detailApp.materialActionable))
+        }
+        onPrimaryAction={
+          !detailApp
+            ? undefined
+            : () => {
+                const target = detailApp;
+                setDetailAppSlug(null);
+                if (target.primaryAction === 'install') triggerInstall(target);
+                else if (target.primaryAction === 'update') triggerUpdate(target);
+                else if (target.primaryAction === 'reinstall') triggerReinstall(target);
+                else if (target.primaryAction === 'enable') void handleAppLifecycleToggle(target.slug, target.name, 'enable');
+              }
+        }
+        onEnable={
+          detailApp && canManageApps
+            ? () => {
+                const target = detailApp;
+                setDetailAppSlug(null);
+                void handleAppLifecycleToggle(target.slug, target.name, 'enable');
+              }
+            : undefined
+        }
+        onDisable={
+          detailApp && canManageApps
+            ? () => {
+                const target = detailApp;
+                setDetailAppSlug(null);
+                setConfirmToggleAction({ slug: target.slug, name: target.name, action: 'disable' });
+              }
+            : undefined
+        }
+        onUninstall={
+          detailApp && canManageApps
+            ? () => {
+                const target = detailApp;
+                setDetailAppSlug(null);
+                setConfirmToggleAction({ slug: target.slug, name: target.name, action: 'uninstall' });
+              }
+            : undefined
+        }
+        onReinstall={
+          detailApp && canManageApps && detailApp.inCatalog && !detailApp.catalogRevoked
+            ? () => {
+                const target = detailApp;
+                setDetailAppSlug(null);
+                triggerReinstall(target);
+              }
+            : undefined
+        }
+        lifecycleActionBusy={Boolean(detailApp && busySlug === detailApp.slug)}
+        onReconcileReadiness={(op) => void handleReconcileReadiness(op)}
+        onCancelUnclaimed={(op) => void handleCancelUnclaimed(op)}
+        onApprovePending={(op) => void handleApproveFromHistory(op)}
+        onRetryDispatch={(op) => void handleRetryDispatchFromHistory(op)}
+        busyOpId={busyOpId}
+      />
+
+      <OperationHistoryModal
+        open={historyOpen}
+        onClose={() => setHistoryOpen(false)}
+        operations={operations}
+        productNames={productNamesMap}
+        busyOpId={busyOpId}
+        onApprove={(op) => void handleApproveFromHistory(op)}
+        onRetryDispatch={(op) => void handleRetryDispatchFromHistory(op)}
+      />
+
+      {confirmReinstall && (
+        <ModalConfirm
+          isOpen={true}
+          onClose={() => setConfirmReinstall(null)}
+          onConfirm={() => {
+            const target = confirmReinstall;
+            setConfirmReinstall(null);
+            void handleOneClickStoreAction(
+              target.slug,
+              target.name,
+              'reinstall',
+              target.version,
+              target.bundleSha256,
+              target.materialPreview
+            );
+          }}
+          title={t('lifecycle.apps.confirm.reinstallTitle', { name: confirmReinstall.name })}
+          description={
             <div className="space-y-3 text-left">
-              <p>{t('lifecycle.apps.confirm.reinstallDesc')}</p>
-              <MaterialEffectsSummary material={confirmReinstall.materialPreview} compact />
+              <p className="text-sm text-cf-gray-text dark:text-slate-300">
+                {t('lifecycle.apps.confirm.reinstallMessage', {
+                  name: confirmReinstall.name,
+                  version: confirmReinstall.version,
+                })}
+              </p>
+              {confirmReinstall.materialPreview && (
+                <MaterialEffectsSummary material={confirmReinstall.materialPreview} compact />
+              )}
             </div>
-          ) : (
-            ''
-          )
-        }
-        confirmText={t('lifecycle.apps.confirm.reinstallConfirm')}
-        cancelText={t('lifecycle.apps.confirm.cancel')}
-      />
-
-      <PlanReviewModal
-        plan={confirmApprovePlan?.plan ?? null}
-        displayName={confirmApprovePlan?.name ?? ''}
-        scopeKind="app"
-        loading={Boolean(busySlug) || clientStage !== 'idle'}
-        onClose={() => setConfirmApprovePlan(null)}
-        onConfirm={(op) => {
-          const targetName = confirmApprovePlan?.name ?? op.targetSlug;
-          setConfirmApprovePlan(null);
-          void handleApprovePendingOp(op, targetName);
-        }}
-      />
-
-      {(() => {
-        const detailApp = detailAppSlug ? storeApps.find((a) => a.slug === detailAppSlug) : null;
-        if (!detailApp) return null;
-        const inst = installedApps.find((a) => a.slug === detailApp.slug);
-        const ver = detailApp.latestVersion || detailApp.version || 'unknown';
-        const curVer = inst ? inst.observedVersion ?? inst.desiredVersion : null;
-        const op = operations.find((o) => o.targetSlug === detailApp.slug) ?? null;
-        const isRevoked = detailApp.status === 'revoked';
-        const canReinstall = Boolean(inst && inst.status === 'uninstalled' && ver !== 'unknown');
-        const hasNewer = Boolean(inst && inst.status !== 'uninstalled' && curVer && ver !== 'unknown' && compareSemVerLite(ver, curVer) > 0);
-        const materialOk = isMaterialPreviewActionable(detailApp.materialPreview);
-        const displayName = detailApp.name || detailApp.slug;
-        const canRunPlan = !op || (!isOperationActivelyPolling(op) && op.state !== 'planned' && op.state !== 'recovery_required');
-
-        let primaryActionLabel: string | null = null;
-        let onPrimaryAction: (() => void) | undefined = undefined;
-        if (canRunPlan && !isRevoked && ver !== 'unknown') {
-          if (!inst) {
-            primaryActionLabel = t('lifecycle.apps.actions.installShort', 'Install');
-            onPrimaryAction = () => {
-              setDetailAppSlug(null);
-              void handleOneClickStoreAction(detailApp.slug, displayName, 'install', ver, detailApp.bundleSha256, detailApp.materialPreview);
-            };
-          } else if (hasNewer) {
-            primaryActionLabel = t('lifecycle.apps.actions.updateShort', 'Update');
-            onPrimaryAction = () => {
-              setDetailAppSlug(null);
-              void handleOneClickStoreAction(detailApp.slug, displayName, 'update', ver, detailApp.bundleSha256, detailApp.materialPreview);
-            };
           }
-        }
+          confirmText={t('lifecycle.apps.actions.reinstall', 'Reinstall')}
+        />
+      )}
 
-        return (
-          <AppDetailModal
-            open
-            onClose={() => setDetailAppSlug(null)}
-            slug={detailApp.slug}
-            name={displayName}
-            description={detailApp.description}
-            version={ver}
-            installedVersion={curVer}
-            installedStatus={inst?.status ?? null}
-            materialPreview={detailApp.materialPreview}
-            latestOp={op}
-            lifecycleActionBusy={busySlug === detailApp.slug}
-            primaryActionLabel={primaryActionLabel}
-            primaryActionDisabled={!materialOk}
-            onPrimaryAction={onPrimaryAction}
-            onEnable={
-              inst?.status === 'disabled'
-                ? () => {
-                    setDetailAppSlug(null);
-                    void handleAppLifecycleToggle(detailApp.slug, displayName, 'enable');
-                  }
-                : undefined
-            }
-            onDisable={
-              inst?.status === 'active'
-                ? () => {
-                    setDetailAppSlug(null);
-                    setConfirmToggleAction({ slug: detailApp.slug, name: displayName, action: 'disable' });
-                  }
-                : undefined
-            }
-            onUninstall={
-              inst && inst.status !== 'uninstalled'
-                ? () => {
-                    setDetailAppSlug(null);
-                    setConfirmToggleAction({ slug: detailApp.slug, name: displayName, action: 'uninstall' });
-                  }
-                : undefined
-            }
-            onReinstall={
-              canReinstall && materialOk
-                ? () => {
-                    setDetailAppSlug(null);
-                    setConfirmReinstall({
-                      slug: detailApp.slug,
-                      name: displayName,
-                      version: ver,
-                      bundleSha256: detailApp.bundleSha256,
-                      materialPreview: detailApp.materialPreview,
-                    });
-                  }
-                : undefined
-            }
-            onReconcileReadiness={(o) => {
-              setDetailAppSlug(null);
-              void handleReconcileReadiness(o);
-            }}
-            onCancelUnclaimed={(o) => {
-              setDetailAppSlug(null);
-              void handleCancelUnclaimed(o);
-            }}
-          />
-        );
-      })()}
+      {confirmToggleAction && (
+        <ModalConfirm
+          isOpen={true}
+          onClose={() => setConfirmToggleAction(null)}
+          onConfirm={() => {
+            const target = confirmToggleAction;
+            setConfirmToggleAction(null);
+            void handleAppLifecycleToggle(target.slug, target.name, target.action);
+          }}
+          title={t(
+            confirmToggleAction.action === 'disable'
+              ? 'lifecycle.apps.confirm.disableTitle'
+              : 'lifecycle.apps.confirm.uninstallTitle',
+            { name: confirmToggleAction.name }
+          )}
+          description={t(
+            confirmToggleAction.action === 'disable'
+              ? 'lifecycle.apps.confirm.disableMessage'
+              : 'lifecycle.apps.confirm.uninstallMessage',
+            { name: confirmToggleAction.name }
+          )}
+          confirmText={t(
+            confirmToggleAction.action === 'disable'
+              ? 'lifecycle.apps.actions.disable'
+              : 'lifecycle.apps.actions.uninstall'
+          )}
+          variant={confirmToggleAction.action === 'uninstall' ? 'danger' : 'warning'}
+        />
+      )}
 
-      <ModalConfirm
-        isOpen={Boolean(confirmToggleAction)}
-        onClose={() => setConfirmToggleAction(null)}
-        title={
-          confirmToggleAction?.action === 'uninstall'
-            ? t('lifecycle.apps.confirm.uninstallTitle', { name: confirmToggleAction?.name ?? '' })
-            : t('lifecycle.apps.confirm.disableTitle', { name: confirmToggleAction?.name ?? '' })
-        }
-        description={
-          confirmToggleAction?.action === 'uninstall'
-            ? t('lifecycle.apps.confirm.uninstallDesc')
-            : t('lifecycle.apps.confirm.disableDesc')
-        }
-        variant={confirmToggleAction?.action === 'uninstall' ? 'danger' : 'warning'}
-        confirmText={
-          confirmToggleAction?.action === 'uninstall'
-            ? t('lifecycle.apps.confirm.uninstallConfirm')
-            : t('lifecycle.apps.confirm.disableConfirm')
-        }
-        cancelText={t('lifecycle.apps.confirm.cancel')}
-        onConfirm={() => {
-          if (!confirmToggleAction) return;
-          const { slug, name, action } = confirmToggleAction;
-          setConfirmToggleAction(null);
-          void handleAppLifecycleToggle(slug, name, action);
-        }}
-      />
+      {confirmApprovePlan && (
+        <PlanReviewModal
+          plan={confirmApprovePlan.plan}
+          displayName={confirmApprovePlan.name}
+          scopeKind="app"
+          loading={busySlug !== null}
+          onClose={() => setConfirmApprovePlan(null)}
+          onConfirm={(plan) => {
+            const name = confirmApprovePlan.name;
+            setConfirmApprovePlan(null);
+            if (plan.planHash) {
+              void approveAppOperation(plan.opId, plan.planHash, name, plan.targetVersion);
+            }
+          }}
+        />
+      )}
     </div>
   );
 };

@@ -425,8 +425,8 @@ test('6. VI and EN locale bundles have 100% key parity under lifecycle namespace
 
 test('7. Lifecycle pages render pre-click MaterialEffectsSummary, hide channel selectors, isolate diagnostics, and keep ModalConfirm/PlanReviewModal fail-closed', () => {
   const updatesSrc = fs.readFileSync(path.join(DASHBOARD_SRC, 'pages/WebbiOS/UpdatesPage.tsx'), 'utf8');
-  const appsSrc = fs.readFileSync(path.join(DASHBOARD_SRC, 'pages/apps/AppsPage.tsx'), 'utf8');
   const storeSrc = fs.readFileSync(path.join(DASHBOARD_SRC, 'pages/apps/AppsStorePage.tsx'), 'utf8');
+  const detailModalSrc = fs.readFileSync(path.join(DASHBOARD_SRC, 'components/lifecycle/AppDetailModal.tsx'), 'utf8');
   const planModalSrc = fs.readFileSync(path.join(DASHBOARD_SRC, 'components/lifecycle/PlanReviewModal.tsx'), 'utf8');
 
   // No customer-facing channel dropdowns
@@ -438,7 +438,7 @@ test('7. Lifecycle pages render pre-click MaterialEffectsSummary, hide channel s
 
   // Conditional diagnostics (not CSS display:none)
   assert.equal(updatesSrc.includes('{showDiagnostics && ('), true);
-  assert.equal(appsSrc.includes('{diagOpen && ('), true);
+  assert.equal(detailModalSrc.includes("activeTab === 'technical' && ("), true);
 
   // Pre-click MaterialEffectsSummary + True One-Click flows + PlanReviewModal + destructive ModalConfirm
   assert.equal(updatesSrc.includes('<MaterialEffectsSummary'), true);
@@ -446,11 +446,7 @@ test('7. Lifecycle pages render pre-click MaterialEffectsSummary, hide channel s
   assert.equal(updatesSrc.includes('expectedPlanHash'), true);
   assert.equal(updatesSrc.includes('<PlanReviewModal'), true);
 
-  assert.equal(appsSrc.includes('<MaterialEffectsSummary'), true);
-  assert.equal(appsSrc.includes('executeAppPlanFlow'), true);
-  assert.equal(appsSrc.includes('<PlanReviewModal'), true);
-  assert.equal(appsSrc.includes('<ModalConfirm'), true);
-
+  assert.equal(detailModalSrc.includes('<MaterialEffectsSummary'), true);
   assert.equal(storeSrc.includes('<MaterialEffectsSummary'), true);
   assert.equal(storeSrc.includes('executeAppPlanFlow'), true);
   assert.equal(storeSrc.includes('<PlanReviewModal'), true);
@@ -678,19 +674,13 @@ test('9. Behavioral True One-Click App Install & App Update flows: exact materia
   assert.equal(summaryEn.materialComplete, true);
 });
 
-test('10. IR39-R3-01 regression: Reinstall enforces full pre-confirmation Material Plan Review on AppsPage & AppsStorePage and fail-closed binding/reconnect', async () => {
-  const appsSrc = fs.readFileSync(path.join(DASHBOARD_SRC, 'pages/apps/AppsPage.tsx'), 'utf8');
+test('10. IR39-R3-01 regression: Reinstall enforces full pre-confirmation Material Plan Review on Unified AppsStorePage and fail-closed binding/reconnect', async () => {
   const storeSrc = fs.readFileSync(path.join(DASHBOARD_SRC, 'pages/apps/AppsStorePage.tsx'), 'utf8');
+  const vmSrc = fs.readFileSync(path.join(DASHBOARD_SRC, 'utils/app-store-view-model.ts'), 'utf8');
 
-  // AppsPage MUST render MaterialEffectsSummary for uninstalled reinstallInfo on card AND inside reinstall ModalConfirm
-  assert.equal(appsSrc.includes('material={reinstallInfo.materialPreview}'), true);
-  assert.equal(appsSrc.includes('material={pendingConfirm.info.materialPreview}'), true);
-  assert.equal(appsSrc.includes('isMaterialPreviewActionable(reinstallInfo.materialPreview)'), true);
-  assert.equal(appsSrc.includes('isMaterialPreviewActionable(current.info.materialPreview)'), true);
-
-  // AppsStorePage MUST also render MaterialEffectsSummary inside reinstall ModalConfirm and gate actions
+  // Unified AppsStorePage MUST render MaterialEffectsSummary inside reinstall ModalConfirm and gate actions via isMaterialPreviewActionable
   assert.equal(storeSrc.includes('material={confirmReinstall.materialPreview}'), true);
-  assert.equal(storeSrc.includes('isMaterialPreviewActionable(target.materialPreview)'), true);
+  assert.equal(vmSrc.includes('isMaterialPreviewActionable(cat?.materialPreview ?? null)'), true);
 
   // Behavioral Reinstall flow: complete reviewed material with retained resources approves once with exact expectedPlanHash
   const validHash = '7'.repeat(64);
@@ -911,8 +901,8 @@ test('12. IR39-R3-03 regression: MaterialEffectsSummary exposes component/host/c
     path.join(DASHBOARD_SRC, 'components/lifecycle/MaterialEffectsSummary.tsx'),
     'utf8'
   );
-  const appsSrc = fs.readFileSync(path.join(DASHBOARD_SRC, 'pages/apps/AppsPage.tsx'), 'utf8');
-  const storeSrc = fs.readFileSync(path.join(DASHBOARD_SRC, 'pages/apps/AppsStorePage.tsx'), 'utf8');
+  const vmSrc = fs.readFileSync(path.join(DASHBOARD_SRC, 'utils/app-store-view-model.ts'), 'utf8');
+  const cardSrc = fs.readFileSync(path.join(DASHBOARD_SRC, 'components/lifecycle/AppStoreCard.tsx'), 'utf8');
 
   // MaterialEffectsSummary renders Core component digests, overlay version, App targetOriginHost, activeCoreVersion & checks[]
   assert.equal(matCompSrc.includes('material.coreApiReleaseDigest'), true);
@@ -941,12 +931,10 @@ test('12. IR39-R3-03 regression: MaterialEffectsSummary exposes component/host/c
     false
   );
 
-  // AppsPage & AppsStorePage disable Update/Install/Reinstall when preview is not actionable
-  assert.equal(appsSrc.includes('disabled={isBusy || !isMaterialPreviewActionable(updateInfo.materialPreview)}'), true);
-  assert.equal(appsSrc.includes('disabled={isBusy || !isMaterialPreviewActionable(reinstallInfo.materialPreview)}'), true);
-  assert.equal(storeSrc.includes('const materialActionable = isMaterialPreviewActionable(app.materialPreview);'), true);
-  assert.equal(storeSrc.includes('disabled={isBusy || isRevoked || candidateVer === \'unknown\' || !materialActionable}'), true);
-  assert.equal(storeSrc.includes('disabled={isBusy || isRevoked || !materialActionable}'), true);
+  // Unified AppStoreCard & ViewModel disable Update/Install/Reinstall when preview is not actionable
+  assert.equal(vmSrc.includes('const materialActionable = isMaterialPreviewActionable(cat?.materialPreview ?? null);'), true);
+  assert.equal(cardSrc.includes('item.materialActionable'), true);
+  assert.equal(cardSrc.includes('disabled={!canInstallOrUpdate}'), true);
 });
 
 test('13. IR39-R3-04 regression: UpdatesPage evaluates selected-version compatibility independently of top-level candidateVersion and preserves rc.2 compatibility', async () => {

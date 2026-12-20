@@ -950,7 +950,7 @@
       "installedTitle": "Installed Applications",
       "installedSubtitle": "Manage status, updates, and maintenance for your installed applications.",
       "storeTitle": "App Store",
-      "storeSubtitle": "Discover, install, and update official applications for WebbiOS.",
+      "storeSubtitle": "Discover, install and manage applications for WebbiOS.",
       "searchPlaceholder": "Search applications...",
       "emptyInstalled": "No applications are installed yet.",
       "emptyStore": "No applications are available right now.",
@@ -962,9 +962,11 @@
       "status": {
         "active": "Active",
         "disabled": "Disabled",
-        "installed_inactive": "Inactive",
-        "uninstalled": "Uninstalled (data retained)",
-        "recovery_required": "Recovery required"
+        "updateAvailable": "Update available",
+        "inProgress": "In progress",
+        "recoveryRequired": "Recovery required",
+        "uninstalled": "Uninstalled",
+        "available": "Available"
       },
       "actions": {
         "install": "Install v{{version}}",
@@ -978,7 +980,10 @@
         "disable": "Disable",
         "enable": "Enable",
         "uninstall": "Uninstall",
-        "revoked": "Revoked"
+        "revoked": "Revoked",
+        "history": "History",
+        "viewDetails": "View Details",
+        "moreActions": "More actions for {{name}}"
       },
       "confirm": {
         "disableTitle": "Disable {{name}}?",
@@ -997,6 +1002,28 @@
         "disabled": "{{name}} has been disabled.",
         "uninstalled": "{{name}} has been uninstalled (data retained).",
         "operationQueued": "Operation started for {{name}} (v{{version}}). Tracking live progress."
+      },
+      "noDescription": "Official WebbiOS application.",
+      "historyTitle": "Application Operation History",
+      "historySubtitle": "Recent application installations, updates and lifecycle actions",
+      "appHistoryTitle": "{{name}} Operation History",
+      "appHistoryEmpty": "No lifecycle operations recorded for this application yet.",
+      "emptyUpdates": "All installed applications are up to date.",
+      "emptyCatalog": "No matching applications found.",
+      "filters": {
+        "ariaLabel": "Filter applications",
+        "all": "All Apps",
+        "installed": "Installed",
+        "updates": "Updates Available"
+      },
+      "tabs": {
+        "ariaLabel": "Application details sections",
+        "overview": "Overview",
+        "history": "History ({{count}})",
+        "technical": "Technical Details"
+      },
+      "technical": {
+        "permissions": "Registered Permissions"
       }
     },
     "actions": {
@@ -1050,7 +1077,8 @@
     },
     "journal": {
       "empty": "No update or installation history recorded yet.",
-      "count": "{{count}} entries"
+      "count": "{{count}} entries",
+      "loadMore": "Load more ({{remaining}} remaining)"
     },
     "states": {
       "planned": "Awaiting approval",
