@@ -305,12 +305,23 @@ test('Isolated local-dev API override only activates for isDev=true with loopbac
   assert.equal(prodRes.ok, false);
 });
 
-test('buildInstancePagesHeaders emits no-store for /webbios-config.json and exact connect-src CSP', () => {
-  const headers = buildInstancePagesHeaders('https://api.alpha.example');
-  assert.ok(headers.includes('/webbios-config.json'));
-  assert.ok(headers.includes('Cache-Control: no-store, must-revalidate'));
-  assert.ok(headers.includes("connect-src 'self' https://api.alpha.example;"));
+test('buildInstancePagesHeaders emits no-store for /webbios-config.json and exact script-src + connect-src CSP (IV-P1B-03)', () => {
+  const customHeaders = buildInstancePagesHeaders('https://api.alpha.example');
+  const customCsp = customHeaders.split('\n').find((l) => l.includes('Content-Security-Policy:')) || '';
+  assert.ok(customHeaders.includes('/webbios-config.json'));
+  assert.ok(customHeaders.includes('Cache-Control: no-store, must-revalidate'));
+  assert.ok(customCsp.includes("script-src 'self' https://api.alpha.example;"));
+  assert.ok(customCsp.includes("connect-src 'self' https://api.alpha.example;"));
+  assert.ok(!customCsp.includes('*'));
+
+  const freeHeaders = buildInstancePagesHeaders('https://wb-demo-core.acct.workers.dev');
+  const freeCsp = freeHeaders.split('\n').find((l) => l.includes('Content-Security-Policy:')) || '';
+  assert.ok(freeCsp.includes("script-src 'self' https://wb-demo-core.acct.workers.dev;"));
+  assert.ok(freeCsp.includes("connect-src 'self' https://wb-demo-core.acct.workers.dev;"));
+  assert.ok(!freeCsp.includes('*'));
+
   assert.throws(() => buildInstancePagesHeaders('http://api.alpha.example'));
+  assert.throws(() => buildInstancePagesHeaders('https://*.alpha.example'));
   assert.throws(() => buildInstancePagesHeaders('https://api.alpha.example/v1/admin'));
 });
 
