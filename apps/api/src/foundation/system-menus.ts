@@ -27,7 +27,7 @@ export interface CoreSystemMenuNode {
 }
 
 export const CORE_SYSTEM_MENUS: readonly CoreSystemMenuNode[] = Object.freeze([
-  // Top Level
+  // Top Level (WB-47-UX-01 Addendum: Dashboard #1, App Store #2 standalone)
   {
     id: 'sys_menu_dashboard',
     parentId: null,
@@ -40,8 +40,20 @@ export const CORE_SYSTEM_MENUS: readonly CoreSystemMenuNode[] = Object.freeze([
     position: 1,
     isCategory: 0,
   },
+  {
+    id: 'sys_menu_apps_store',
+    parentId: null,
+    key: 'apps_store',
+    labelVi: 'Kho ứng dụng',
+    labelEn: 'App Store',
+    icon: 'Grid',
+    path: '/apps/store',
+    permissionSlug: 'apps:view',
+    position: 2,
+    isCategory: 0,
+  },
 
-  // Storefront Category
+  // Storefront Category (preserved after dynamic Application Navigation, before System & WebbiOS)
   {
     id: 'sys_menu_cat_storefront',
     parentId: null,
@@ -51,7 +63,7 @@ export const CORE_SYSTEM_MENUS: readonly CoreSystemMenuNode[] = Object.freeze([
     icon: null,
     path: '',
     permissionSlug: null,
-    position: 2,
+    position: 8,
     isCategory: 1,
   },
   {
@@ -63,32 +75,6 @@ export const CORE_SYSTEM_MENUS: readonly CoreSystemMenuNode[] = Object.freeze([
     icon: 'Image',
     path: '/media',
     permissionSlug: 'media:view',
-    position: 1,
-    isCategory: 0,
-  },
-
-  // Apps Category (WB-47-UX-01: Single unified App Store navigation item)
-  {
-    id: 'sys_menu_cat_apps',
-    parentId: null,
-    key: 'apps_category',
-    labelVi: 'KHO ỨNG DỤNG',
-    labelEn: 'APP STORE',
-    icon: null,
-    path: '',
-    permissionSlug: null,
-    position: 5,
-    isCategory: 1,
-  },
-  {
-    id: 'sys_menu_apps_store',
-    parentId: 'sys_menu_cat_apps',
-    key: 'apps_store',
-    labelVi: 'Kho ứng dụng',
-    labelEn: 'App Store',
-    icon: 'Grid',
-    path: '/apps/store',
-    permissionSlug: 'apps:view',
     position: 1,
     isCategory: 0,
   },

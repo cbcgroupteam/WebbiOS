@@ -15,23 +15,25 @@ import { SupportDrawer } from '../components/SupportDrawer';
 import { DomainModeBanner } from '../components/DomainModeBanner';
 import { LifecycleActivityBar } from '../components/lifecycle/LifecycleActivityBar';
 import { buildSafeSupportUrl, resolveSafeMediaUrl } from '../utils/security';
+import {
+  findActiveAncestorIds,
+  isMenuItemRouteActive,
+  loadPersistedExpandedMenus,
+  normalizeSidebarMenuTree,
+  resolveLucideIconName,
+  savePersistedExpandedMenus,
+  type SidebarNavNode,
+} from '../utils/sidebar-navigation';
 
 interface LayoutProps {
   children: ReactNode;
 }
 
-type MenuItemType = {
-  id: string;
-  label: string;
+type MenuItemType = SidebarNavNode & {
   title?: string;
   icon?: any;
-  iconName?: string;
-  children?: MenuItemType[];
-  isCategory?: boolean;
   isActive?: boolean;
-  isBeta?: boolean;
-  path?: string;
-  permission?: string;
+  children?: MenuItemType[];
 };
 
 export const DashboardLayout = ({ children }: LayoutProps) => {
@@ -136,12 +138,13 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
     return () => window.removeEventListener('webbios:open-support', handleOpenSupport);
   }, [i18n.language]);
 
-  const [expandedMenus, setExpandedMenus] = useState<Record<string, boolean>>({
-    'investigate': true,
-    'logExplorer': true,
-    'commerce': true,
-    'webbios': true
-  });
+  const [expandedMenus, setExpandedMenus] = useState<Record<string, boolean>>(() => ({
+    investigate: true,
+    logExplorer: true,
+    commerce: true,
+    webbios: true,
+    ...loadPersistedExpandedMenus(typeof window !== 'undefined' ? window.localStorage : null),
+  }));
   const [dynamicMenus, setDynamicMenus] = useState<any[]>([]);
 
   useEffect(() => {
@@ -177,7 +180,11 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
       setIsSidebarCollapsed(false);
       setIsHoverExpanded(false);
     }
-    setExpandedMenus(prev => ({ ...prev, [id]: !prev[id] }));
+    setExpandedMenus((prev) => {
+      const next = { ...prev, [id]: !prev[id] };
+      savePersistedExpandedMenus(typeof window !== 'undefined' ? window.localStorage : null, next);
+      return next;
+    });
   };
 
   const hasPermission = (perm?: string) => {
@@ -188,8 +195,9 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
 
   // Map API menu format to MenuItemType
   const mapApiMenu = (apiItem: any): MenuItemType => {
-    // Determine icon component
-    const IconCmp = apiItem.icon ? (LucideIcons as any)[apiItem.icon] : null;
+    const isAppGroup = Boolean(apiItem.isAppGroup);
+    const resolvedIconName = resolveLucideIconName(apiItem.icon, isAppGroup ? 'Package' : undefined);
+    const IconCmp = resolvedIconName ? (LucideIcons as any)[resolvedIconName] : null;
 
     // Determine localized label
     const currentLang = i18n.language; // 'en' or 'vi'
@@ -231,19 +239,42 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
       id: apiItem.id,
       label: localizedLabel,
       icon: iconEl,
+      iconName: resolvedIconName,
       path: apiItem.path,
+      appSlug: apiItem.appSlug ?? apiItem.app_slug ?? null,
+      zone: apiItem.zone,
+      position: apiItem.position,
+      permission: apiItem.permissionSlug ?? apiItem.permission,
+      translations: translationsObj && typeof translationsObj === 'object' ? translationsObj : undefined,
       isBeta: apiItem.isBeta,
+      isAppGroup,
       children: filteredChildren,
-      isCategory
+      isCategory,
     };
   };
 
-  const menuData: MenuItemType[] = [
-    ...[...dynamicMenus]
-      .filter((item) => item.path !== '/apps' && item.id !== 'sys_menu_apps_installed')
-      .sort((a, b) => (a.position || 0) - (b.position || 0))
-      .map(mapApiMenu)
-  ];
+  const menuData: MenuItemType[] = normalizeSidebarMenuTree(
+    dynamicMenus.map(mapApiMenu)
+  );
+
+  // Auto-expand any collapsible parent group containing the currently active route
+  useEffect(() => {
+    const activeAncestors = findActiveAncestorIds(menuData, location.pathname);
+    if (activeAncestors.length === 0) return;
+    setExpandedMenus((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const id of activeAncestors) {
+        if (!next[id]) {
+          next[id] = true;
+          changed = true;
+        }
+      }
+      if (!changed) return prev;
+      savePersistedExpandedMenus(typeof window !== 'undefined' ? window.localStorage : null, next);
+      return next;
+    });
+  }, [location.pathname, dynamicMenus]);
 
   const renderMenuItem = (item: MenuItemType, level: number = 0) => {
     // Permission check
@@ -266,50 +297,57 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
 
     const visibleChildren = item.children?.filter(child => hasPermission(child.permission)) || [];
     const hasChildren = visibleChildren.length > 0;
-    const isExpanded = expandedMenus[item.id];
+    const isExpanded = Boolean(expandedMenus[item.id]);
 
-    const isActive = item.path ? location.pathname === item.path : item.isActive;
+    const isActive = item.path ? isMenuItemRouteActive(item.path, location.pathname) : Boolean(item.isActive);
+    const hasActiveDescendant = hasChildren && findActiveAncestorIds([item], location.pathname).includes(item.id);
 
     const activeStyle = isActive && !effectivelyCollapsed
-      ? 'bg-[#f3f4f6] text-[#1f2937] dark:bg-slate-800 dark:text-slate-200'
-      : effectivelyCollapsed && isActive
-        ? 'text-[#6b7280] bg-transparent dark:text-slate-200'
-        : 'text-[#6b7280] hover:bg-[#f9fafb] hover:text-[#1f2937] dark:hover:bg-slate-800 dark:hover:text-slate-200';
+      ? 'bg-[#f3f4f6] text-[#1f2937] font-semibold dark:bg-slate-800 dark:text-slate-100'
+      : hasActiveDescendant && !effectivelyCollapsed
+        ? 'text-[#1f2937] dark:text-slate-100 hover:bg-[#f9fafb] dark:hover:bg-slate-800'
+        : effectivelyCollapsed && (isActive || hasActiveDescendant)
+          ? 'text-[#1f2937] bg-[#f3f4f6] dark:bg-slate-800 dark:text-slate-100'
+          : 'text-[#6b7280] hover:bg-[#f9fafb] hover:text-[#1f2937] dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200';
 
-    const paddingClass = level === 0 ? 'px-3' : 'pl-2 pr-3';
+    const paddingClass = level === 0 ? 'px-3' : 'pl-2.5 pr-3';
 
     return (
       <div key={item.id} className="flex flex-col space-y-0.5">
         <button
+          type="button"
+          aria-expanded={hasChildren ? isExpanded : undefined}
+          aria-current={isActive ? 'page' : undefined}
           onClick={() => {
             if (hasChildren) toggleMenu(item.id);
             else if (item.path) {
               const navigatePath = item.path.startsWith('/') ? item.path : `/${item.path}`;
               navigate(navigatePath);
+              if (isMobile) setIsMobileMenuOpen(false);
             }
           }}
           className={`flex items-center justify-between py-1.5 rounded-md transition-colors w-full ${paddingClass} ${activeStyle} ${effectivelyCollapsed ? 'justify-center !px-0' : ''}`}
         >
           <div className={`flex items-center truncate ${effectivelyCollapsed ? 'w-full justify-center' : 'space-x-3'}`}>
-            {item.icon && <div className="flex-shrink-0 text-[#6b7280]">{item.icon}</div>}
-            {!item.icon && level > 0 && <div className="w-1.5 h-1.5 rounded-full bg-gray-400 flex-shrink-0 mx-[5px]"></div>}
+            {item.icon && <div className="flex-shrink-0 text-current opacity-80">{item.icon}</div>}
+            {!item.icon && level > 0 && <div className="w-1.5 h-1.5 rounded-full bg-gray-400 dark:bg-slate-500 flex-shrink-0 mx-[5px]"></div>}
 
             {!effectivelyCollapsed && (
               <span className="truncate text-[13px] font-medium">{item.label}</span>
             )}
             {!effectivelyCollapsed && item.isBeta && (
-              <span className="text-[10px] bg-gray-100 text-cf-gray-text px-1.5 py-0.5 rounded border border-gray-200">Beta</span>
+              <span className="text-[10px] bg-gray-100 text-cf-gray-text px-1.5 py-0.5 rounded border border-gray-200 dark:bg-slate-800 dark:border-slate-700 dark:text-slate-300">Beta</span>
             )}
           </div>
           {!effectivelyCollapsed && hasChildren && (
-            <div className="flex-shrink-0 text-cf-gray-text">
+            <div className="flex-shrink-0 text-cf-gray-text dark:text-slate-400">
               {isExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
             </div>
           )}
         </button>
 
         {!effectivelyCollapsed && hasChildren && isExpanded && (
-          <div className="flex flex-col space-y-0.5 mt-0.5 ml-[19px] border-l border-cf-border pl-2">
+          <div className="flex flex-col space-y-0.5 mt-0.5 ml-[19px] border-l border-cf-border dark:border-slate-800 pl-2">
             {visibleChildren.map(child => renderMenuItem(child, level + 1))}
           </div>
         )}

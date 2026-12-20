@@ -5992,7 +5992,7 @@ test('R14 combined local suite (signer role isolation, approved-plan reader, fro
 // WP-TDT-02 (Option M1): Additive Idempotent Core System Menu Bootstrap Tests
 // ============================================================================
 
-test('WP-TDT-02 M1-1: Authorized human Owner GET /menus seeds exact 23 system nodes, is idempotent on repeat/concurrent calls, and preserves unrelated tables', async () => {
+test('WP-TDT-02 M1-1: Authorized human Owner GET /menus seeds exact 22 system nodes, is idempotent on repeat/concurrent calls, and preserves unrelated tables', async () => {
   const fx = await setupFixture();
   const nowSec = Math.floor(Date.now() / 1000);
   // Seed an existing installed app & setting to prove zero unrelated mutations
@@ -6001,7 +6001,7 @@ test('WP-TDT-02 M1-1: Authorized human Owner GET /menus seeds exact 23 system no
 
   assert.equal((fx.raw.prepare(`SELECT COUNT(*) AS cnt FROM wb_menus`).get() as any).cnt, 0);
 
-  // Concurrent Owner GET calls must race-safely yield exact 23 nodes with 0 duplicates
+  // Concurrent Owner GET calls must race-safely yield exact 22 nodes with 0 duplicates
   const [r1, r2] = await Promise.all([
     menusApp.fetch(new Request('https://api.example.org/', { headers: { Authorization: `Bearer ${fx.ownerJwt}` } }), fx.env),
     menusApp.fetch(new Request('https://api.example.org/', { headers: { Authorization: `Bearer ${fx.ownerJwt}` } }), fx.env),
@@ -6013,9 +6013,9 @@ test('WP-TDT-02 M1-1: Authorized human Owner GET /menus seeds exact 23 system no
 
   const dbRows = fx.raw.prepare(`SELECT id, parent_id, label, path, is_system, is_category, permission_slug, translations FROM wb_menus`).all() as any[];
   assert.equal(dbRows.length, CORE_SYSTEM_MENUS.length);
-  assert.equal(dbRows.length, 23);
-  assert.equal(dbRows.filter((r) => r.is_system === 1).length, 23);
-  assert.equal(dbRows.filter((r) => r.is_category === 1).length, 4);
+  assert.equal(dbRows.length, 22);
+  assert.equal(dbRows.filter((r) => r.is_system === 1).length, 22);
+  assert.equal(dbRows.filter((r) => r.is_category === 1).length, 3);
 
   // Verify bilingual translations & exact parent graph
   const updatesRow = dbRows.find((r) => r.id === 'sys_menu_updates');
@@ -6121,13 +6121,13 @@ test('WP-TDT-02 M1-3: Complete legacy random-ULID tree preserved with 0 writes; 
   assert.equal(fxLegacy.executedSql.slice(sqlBeforeLegacy).filter((s) => /^\s*(INSERT|UPDATE|DELETE)/i.test(s)).length, 0);
   assert.equal((fxLegacy.raw.prepare(`SELECT label FROM wb_menus WHERE path='/'`).get() as any).label, 'Custom Home Label');
 
-  // B. Empty system tree + non-conflicting custom menu -> seeds 23 system nodes + preserves custom menu
+  // B. Empty system tree + non-conflicting custom menu -> seeds 22 system nodes + preserves custom menu
   const fxCustom = await setupFixture();
   fxCustom.raw.prepare(`INSERT INTO wb_menus (id, label, path, position, is_visible, is_system, is_category) VALUES ('custom_01', 'My Custom Link', '/custom/page', 99, 1, 0, 0)`).run();
   const customRes = await ensureCoreSystemMenus(fxCustom.db, 'u_owner');
   assert.equal(customRes.action, 'seeded');
-  assert.equal(customRes.inserted, 23);
-  assert.equal((fxCustom.raw.prepare(`SELECT COUNT(*) AS cnt FROM wb_menus`).get() as any).cnt, 24);
+  assert.equal(customRes.inserted, 22);
+  assert.equal((fxCustom.raw.prepare(`SELECT COUNT(*) AS cnt FROM wb_menus`).get() as any).cnt, 23);
   assert.equal((fxCustom.raw.prepare(`SELECT label FROM wb_menus WHERE id='custom_01'`).get() as any).label, 'My Custom Link');
 
   // C. Partial system tree (3 of 24) -> FAIL CLOSED, 0 writes
@@ -6194,7 +6194,7 @@ test('WP-TDT-02 M1-3: Complete legacy random-ULID tree preserved with 0 writes; 
   assert.equal((fxRetry.raw.prepare(`SELECT COUNT(*) AS cnt FROM wb_menus`).get() as any).cnt, 0);
   const retryGet = await menusApp.fetch(new Request('https://api.example.org/', { headers: { Authorization: `Bearer ${fxRetry.ownerJwt}` } }), flakyEnv);
   assert.equal(retryGet.status, 200);
-  assert.equal((fxRetry.raw.prepare(`SELECT COUNT(*) AS cnt FROM wb_menus`).get() as any).cnt, 23);
+  assert.equal((fxRetry.raw.prepare(`SELECT COUNT(*) AS cnt FROM wb_menus`).get() as any).cnt, 22);
 });
 
 test('WP-TDT-02 M1-4 (IR-TDT02-M1-01 P1 Regression): Intervening conflicting writer (reserved parent ID, app-owned reserved path, partial system row, or concurrent owner downgrade) between SELECT and atomic INSERT commits ZERO bootstrap rows', async () => {
@@ -6216,10 +6216,10 @@ test('WP-TDT-02 M1-4 (IR-TDT02-M1-01 P1 Regression): Intervening conflicting wri
     });
   };
 
-  // Case 1: Intervening custom row with reserved parent ID `sys_menu_cat_apps` (exact IR-TDT02-M1-01 reproducer!)
+  // Case 1: Intervening custom row with reserved parent ID `sys_menu_cat_system` (exact IR-TDT02-M1-01 reproducer!)
   const fx1 = await setupFixture();
   const db1 = makeInterveningDb(fx1, () => {
-    fx1.raw.prepare(`INSERT INTO wb_menus (id, label, path, position, is_visible, is_system, is_category) VALUES ('sys_menu_cat_apps', 'Intervening Custom', '/custom-apps', 1, 1, 0, 0)`).run();
+    fx1.raw.prepare(`INSERT INTO wb_menus (id, label, path, position, is_visible, is_system, is_category) VALUES ('sys_menu_cat_system', 'Intervening Custom', '/custom-system', 1, 1, 0, 0)`).run();
   });
   const res1 = await ensureCoreSystemMenus(db1, 'u_owner');
   assert.equal(res1.action, 'fail_closed');
@@ -6227,7 +6227,7 @@ test('WP-TDT-02 M1-4 (IR-TDT02-M1-01 P1 Regression): Intervening conflicting wri
   assert.equal(res1.reason, 'ATOMIC_GUARD_REJECTED_CONCURRENT_CONFLICT_OR_REVOCATION');
   const rows1 = fx1.raw.prepare(`SELECT id, is_system FROM wb_menus`).all() as any[];
   assert.equal(rows1.length, 1);
-  assert.equal(rows1[0].id, 'sys_menu_cat_apps');
+  assert.equal(rows1[0].id, 'sys_menu_cat_system');
   assert.equal(rows1[0].is_system, 0);
 
   // Case 2: Intervening app-owned row occupying reserved Core path `/apps/store`

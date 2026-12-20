@@ -7419,14 +7419,15 @@ export async function commitOperationReceipt(
           stmts.push(
             db
               .prepare(
-                `INSERT INTO wb_menus (id, label, icon, path, parent_id, permission_slug, app_slug, is_visible, translations)
-                 SELECT ?, ?, ?, ?, NULL, ?, ?, 1, ?
+                `INSERT INTO wb_menus (id, label, icon, path, parent_id, permission_slug, app_slug, position, is_visible, translations)
+                 SELECT ?, ?, ?, ?, NULL, ?, ?, ?, 1, ?
                  WHERE ${winnerGuardSql}
                  ON CONFLICT(id) DO UPDATE
                  SET label = excluded.label,
                      icon = excluded.icon,
                      path = excluded.path,
                      permission_slug = excluded.permission_slug,
+                     position = excluded.position,
                      translations = excluded.translations,
                      is_visible = 1
                  WHERE wb_menus.app_slug = excluded.app_slug AND ${winnerGuardSql}`
@@ -7438,6 +7439,7 @@ export async function commitOperationReceipt(
                 menu.route,
                 menu.permissionSlug,
                 plan.targetSlug,
+                idx + 1,
                 translationsJson,
                 ...winnerGuardArgs,
                 ...winnerGuardArgs

@@ -2,6 +2,7 @@ import { Hono } from 'hono'
 import { getDb } from '../../db'
 import { wbMenus, wbRolePermissions, wbRoles, wbUsers, wbPermissions } from '@webbios/db/src/schema'
 import { ensureCoreSystemMenus } from '../../foundation/system-menus'
+import { buildCanonicalNavigationTree, type InstalledAppNavMetadata } from '../../foundation/navigation-builder'
 import { authMiddleware } from '../../middlewares/auth'
 import { checkPermission } from '../../middlewares/rbac'
 import { eq, asc } from 'drizzle-orm'
@@ -96,17 +97,55 @@ menusApp.get('/', async (c) => {
     })
   }
 
-  // 4. Build Tree
-  const buildTree = (parentId: string | null): any[] => {
-    return allowedMenus
-      .filter(m => m.parentId === parentId)
-      .map(m => ({
-        ...m,
-        children: buildTree(m.id)
-      }))
+  // 3. Query authoritative local installation status so disabled/uninstalled/failed apps
+  //    never leak stale menu rows (fail-closed if table is present).
+  let installations: InstalledAppNavMetadata[] | undefined
+  try {
+    const instRes = await c.env.DB
+      .prepare(`SELECT slug, status, manifest_json FROM wb_local_installations`)
+      .all<{ slug: string; status: string; manifest_json?: string | null }>()
+    const rows = Array.isArray(instRes?.results) ? instRes.results : []
+    installations = rows.map((r) => {
+      let displayName: string | null = null
+      let icon: string | null = null
+      if (typeof r.manifest_json === 'string' && r.manifest_json.trim()) {
+        try {
+          const parsed = JSON.parse(r.manifest_json)
+          if (typeof parsed?.identity?.name === 'string' && parsed.identity.name.trim()) {
+            displayName = parsed.identity.name.trim()
+          }
+          if (typeof parsed?.identity?.icon === 'string' && parsed.identity.icon.trim()) {
+            icon = parsed.identity.icon.trim()
+          }
+        } catch {
+          // ignore malformed manifest metadata; fallback to slug formatting
+        }
+      }
+      return { slug: String(r.slug), status: String(r.status), displayName, icon }
+    })
+  } catch {
+    // Minimal test fixtures without wb_local_installations continue safely
+    installations = undefined
   }
 
-  const menuTree = buildTree(null)
+  // 4. Build authoritative zone-ordered navigation tree with dynamic app groups
+  const menuTree = buildCanonicalNavigationTree({
+    menus: allowedMenus.map((m) => ({
+      id: m.id,
+      label: m.label,
+      icon: m.icon,
+      path: m.path,
+      parentId: m.parentId,
+      permissionSlug: m.permissionSlug,
+      appSlug: m.appSlug,
+      position: m.position,
+      isVisible: m.isVisible,
+      isSystem: m.isSystem,
+      isCategory: m.isCategory,
+      translations: m.translations as string | Record<string, unknown> | null | undefined,
+    })),
+    installations,
+  })
 
   return c.json({ data: menuTree })
 })
