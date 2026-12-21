@@ -326,7 +326,7 @@ async function setupPublicPostGatewayFixture(params?: {
   };
 
   const corePrivateJwk = (await crypto.subtle.exportKey('jwk', coreKeys.privateKey)) as JsonWebKey;
-  const gateway = createGatewayApp({ transport, nowMs: () => nowMs });
+  const gateway = createGatewayApp({ transport, nowMs: () => nowMs, testClientIpFallback: '203.0.113.10' });
   const env = {
     DB: db,
     CORE_INSTANCE_ID: TEST_INSTANCE_ID,

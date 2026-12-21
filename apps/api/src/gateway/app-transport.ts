@@ -30,6 +30,7 @@ export const MAX_CANCEL_WAIT_MS = 25;
 export const GATEWAY_DELEGATION_HEADER = 'X-WebbiOS-Delegation';
 export const GATEWAY_INSTANCE_HEADER = 'X-WebbiOS-Instance';
 export const GATEWAY_CORRELATION_HEADER = 'X-Correlation-Id';
+export const GATEWAY_CLIENT_ID_HEADER = 'X-WebbiOS-Client-Id';
 
 const ALLOWED_OUTBOUND_REQUEST_HEADERS = new Set([
   'content-type',
@@ -424,6 +425,7 @@ export function buildSanitizedUpstreamRequestHeaders(params: {
   delegationJwt: string;
   instanceId: string;
   correlationId: string;
+  clientId?: string;
 }): Headers {
   const out = new Headers();
   for (const [key, value] of params.inboundHeaders.entries()) {
@@ -435,6 +437,9 @@ export function buildSanitizedUpstreamRequestHeaders(params: {
   out.set(GATEWAY_DELEGATION_HEADER, params.delegationJwt);
   out.set(GATEWAY_INSTANCE_HEADER, params.instanceId);
   out.set(GATEWAY_CORRELATION_HEADER, params.correlationId);
+  if (params.clientId) {
+    out.set(GATEWAY_CLIENT_ID_HEADER, params.clientId);
+  }
   return out;
 }
 

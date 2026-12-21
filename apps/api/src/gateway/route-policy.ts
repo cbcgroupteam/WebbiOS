@@ -42,6 +42,7 @@ const DOUBLE_ENCODED_PATH_AMBIGUITY_RE = /%25(?:2e|2f|5c|00)/i;
 const EXTRA_FORBIDDEN_GATEWAY_INBOUND_HEADERS = new Set([
   'x-webbios-delegation',
   'x-webbios-instance',
+  'x-webbios-client-id',
   'x-webbios-broker-assertion',
   'x-webbios-broker-proof',
   'x-webbios-principal',
@@ -478,6 +479,159 @@ export function matchGatewayRouteV2(params: {
   }
 
   return { ok: true, route: matches[0] };
+}
+
+export const RESERVED_CORE_ADMIN_APP_LIFECYCLE_SLUGS = new Set([
+  'install',
+  'update',
+  'check-updates',
+  'operations',
+  'plans',
+]);
+
+export const RESERVED_CORE_ADMIN_APP_LIFECYCLE_SUBPATHS = new Set([
+  '/runtime',
+  '/enable',
+  '/disable',
+  '/toggle-status',
+  '/resources',
+  '/client-keys',
+]);
+
+/**
+ * Canonical external-to-internal Gateway route resolver (Core 1.0.0-rc.12):
+ * - Canonical Public API:  /{apiVersion}/public/apps/{slug}/{resource}
+ *   Maps concise `/{resource}` explicitly to verified internal `/{apiVersion}/public/{resource}`
+ *   (or direct exact match such as `/_mfe/remoteEntry.js`).
+ * - Canonical Admin API:   /{apiVersion}/admin/apps/{slug}/{resource}
+ *   Maps concise `/{resource}` explicitly to verified internal `/{apiVersion}/{resource}`
+ *   (or direct exact match), while rejecting reserved Core lifecycle subpaths.
+ * - Legacy aliases (`/v1/public/apps/{slug}/v1/public/{resource}` and `/v1/apps/{slug}/...`)
+ *   resolve to the EXACT same verified manifest route and upstream path so auth, scopes,
+ *   body caps, audit, and rate-limit buckets are 100% shared (zero alias bypass).
+ * - Fails closed (`503 AMBIGUOUS_ROUTE_POLICY`) if both direct and mapped patterns match.
+ */
+export function resolveCanonicalGatewayRouteV2(params: {
+  policy: VerifiedGatewayPolicyV2;
+  group: 'admin' | 'public';
+  method: string;
+  apiVersion: 'v1';
+  canonicalPathname: string;
+  isLegacyMount: boolean;
+}):
+  | { ok: true; route: CompiledGatewayRoute; upstreamPathname: string; isLegacyAlias: boolean }
+  | { ok: false; status: 403 | 405 | 503; code: string; error: string } {
+  const { policy, group, method, apiVersion, canonicalPathname, isLegacyMount } = params;
+
+  if (group === 'public') {
+    const legacyPublicPrefix = `/${apiVersion}/public/`;
+    if (canonicalPathname.startsWith(legacyPublicPrefix)) {
+      const direct = matchGatewayRouteV2({ policy, group, method, canonicalPathname });
+      if (!direct.ok) return direct as { ok: false; status: 403 | 405 | 503; code: string; error: string };
+      return {
+        ok: true,
+        route: direct.route,
+        upstreamPathname: canonicalPathname,
+        isLegacyAlias: true,
+      };
+    }
+
+    const mappedPathname = canonicalPathname === '/'
+      ? `/${apiVersion}/public`
+      : `/${apiVersion}/public${canonicalPathname}`;
+    const directRes = matchGatewayRouteV2({ policy, group, method, canonicalPathname });
+    const mappedRes = matchGatewayRouteV2({ policy, group, method, canonicalPathname: mappedPathname });
+
+    if (directRes.ok && mappedRes.ok) {
+      return {
+        ok: false,
+        status: 503,
+        code: 'AMBIGUOUS_ROUTE_POLICY',
+        error: 'Ambiguous route policy: both direct and version-mapped public routes matched',
+      };
+    }
+    if (directRes.ok) {
+      return {
+        ok: true,
+        route: directRes.route,
+        upstreamPathname: canonicalPathname,
+        isLegacyAlias: false,
+      };
+    }
+    if (mappedRes.ok) {
+      return {
+        ok: true,
+        route: mappedRes.route,
+        upstreamPathname: mappedPathname,
+        isLegacyAlias: false,
+      };
+    }
+    return directRes as { ok: false; status: 403 | 405 | 503; code: string; error: string };
+  }
+
+  // Admin group
+  if (isLegacyMount) {
+    const direct = matchGatewayRouteV2({ policy, group, method, canonicalPathname });
+    if (!direct.ok) return direct as { ok: false; status: 403 | 405 | 503; code: string; error: string };
+    return {
+      ok: true,
+      route: direct.route,
+      upstreamPathname: canonicalPathname,
+      isLegacyAlias: true,
+    };
+  }
+
+  if (RESERVED_CORE_ADMIN_APP_LIFECYCLE_SUBPATHS.has(canonicalPathname)) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'ROUTE_NOT_ALLOWLISTED',
+      error: 'Reserved Core application lifecycle path cannot be proxied through App Gateway',
+    };
+  }
+
+  if (/^\/v[1-9]\d*\//.test(canonicalPathname)) {
+    const direct = matchGatewayRouteV2({ policy, group, method, canonicalPathname });
+    if (!direct.ok) return direct as { ok: false; status: 403 | 405 | 503; code: string; error: string };
+    return {
+      ok: true,
+      route: direct.route,
+      upstreamPathname: canonicalPathname,
+      isLegacyAlias: true,
+    };
+  }
+
+  const mappedPathname = canonicalPathname === '/'
+    ? `/${apiVersion}`
+    : `/${apiVersion}${canonicalPathname}`;
+  const directRes = matchGatewayRouteV2({ policy, group, method, canonicalPathname });
+  const mappedRes = matchGatewayRouteV2({ policy, group, method, canonicalPathname: mappedPathname });
+
+  if (directRes.ok && mappedRes.ok) {
+    return {
+      ok: false,
+      status: 503,
+      code: 'AMBIGUOUS_ROUTE_POLICY',
+      error: 'Ambiguous route policy: both direct and version-mapped admin routes matched',
+    };
+  }
+  if (directRes.ok) {
+    return {
+      ok: true,
+      route: directRes.route,
+      upstreamPathname: canonicalPathname,
+      isLegacyAlias: false,
+    };
+  }
+  if (mappedRes.ok) {
+    return {
+      ok: true,
+      route: mappedRes.route,
+      upstreamPathname: mappedPathname,
+      isLegacyAlias: false,
+    };
+  }
+  return directRes as { ok: false; status: 403 | 405 | 503; code: string; error: string };
 }
 
 /**

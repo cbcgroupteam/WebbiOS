@@ -51,13 +51,22 @@
 ## 4. Generic Backend API Gateway (`Single API Entry Point`)
 
 - **Single API Entry Point per Instance:** Each WebbiOS instance exposes **one official API hostname** (e.g., `api.example.com`) served by the Core API Gateway for both Core and installed Apps. Themes, Dashboard, and external/mobile clients call only this official hostname; per-App Worker technical hostnames are internal gateway targets and **never** client-facing API endpoints.
-- **Uniform Route Pattern:** Core exposes a registry-driven gateway (illustrative pattern: `/v1/apps/:slug/*` for authenticated admin/user APIs and an explicitly separated public allowlist `/v1/public/apps/:slug/*` for declared public endpoints).
+- **Canonical External API URL Convention (`Core >=1.0.0-rc.12`):**
+  - **Core Public API:** `/{api-version}/public/{resource}` (e.g., `/v1/public/instance-metadata`, `/v1/public/jwks`)
+  - **Core Admin API:** `/{api-version}/admin/{resource}` (e.g., `/v1/admin/apps`, `/v1/admin/menus`)
+  - **App Public API:** `/{api-version}/public/apps/{app-slug}/{resource}` (e.g., `/v1/public/apps/repair-service/lookup`, `/v1/public/apps/repair-service/requests`, `/v1/public/apps/repair-service/_mfe/remoteEntry.js`)
+  - **App Admin API:** `/{api-version}/admin/apps/{app-slug}/{resource}` (e.g., `/v1/admin/apps/catalog/groups`, `/v1/admin/apps/repair-service/tickets`)
+  - **Design Principles:** Zero duplicated API version or access scope in external URLs; stable lowercase hyphen-separated App slugs; API contract versioning independent of Core/App release versions; external contracts decoupled from internal runtime paths; Core Admin Lifecycle endpoints (`/v1/admin/apps`, `/plans/*`, `/operations/*`, `/:slug/runtime`, `/:slug/enable`, `/:slug/disable`, `/:slug/resources`, `/:slug/client-keys`) always take strict precedence over App Admin Gateway routes.
+- **Explicit External-to-Internal Gateway Mapping & Legacy Compatibility:**
+  - Core Gateway explicitly maps canonical external paths (`/{api-version}/public/apps/{slug}/{resource}` → internal `/{api-version}/public/{resource}` or direct exact manifest match; `/{api-version}/admin/apps/{slug}/{resource}` → internal `/{api-version}/{resource}` or direct exact manifest match). If both direct and version-mapped manifest routes match, Gateway fails closed (`503 AMBIGUOUS_ROUTE_POLICY`).
+  - **Legacy Aliases (Deprecated):** `/v1/public/apps/{slug}/v1/public/{resource}` and `/v1/apps/{slug}/*` remain temporarily supported for backward compatibility, resolving to the **exact same** verified manifest route, authorization scopes, payload limits, audit identity, and upstream rate-limit bucket (preventing alias-based security or quota bypass), and emit `Deprecation: true`. New consumers MUST use the canonical convention only; legacy aliases will be removed in a future major contract version after consumer migration.
 - **Mandatory Gateway Pipeline:**
   1. Resolve `slug` in Local Installation Registry; reject (`404`/`503`) if not installed or not `active`.
   2. Verify requested method and path against the App's declared **`backend.routes` (`public` vs `admin`) allowlist** (no blind wildcard forwarding of internal/admin paths).
   3. Enforce fail-closed authentication and mint a short-lived canonical delegation token (`iss`, `aud`, `inst`, `sub`, `caller_service`, `auth_ctx`, `scope`, `iat`, `exp`, `jti`) — never forwarding raw Core signing secrets or trusting client-spoofed identity headers.
   4. **Service-to-Service Auth on Public APIs:** Even for unauthenticated public routes (`/v1/public/apps/:slug/*`), Core Gateway **must still mint a signed service token** with `auth_ctx: "anonymous_public"`, `sub: null`, `caller_service: "core-gateway"`, and minimal explicit public scopes (e.g., `["<slug>.public.read"]`). App Workers verify this service token fail-closed (preventing direct internet bypass) and **never fabricate a user identity**.
-  5. Attach `X-Correlation-Id`, forward via `AppTransport`, and record structured PII-redacted audit telemetry.
+  5. **Trusted Client Rate-Limit Identity on Public POST (`Core >=1.0.0-rc.12`):** For rate-limited Public `POST` requests, Core Gateway derives a privacy-safe, instance-scoped SHA-256 client token (`X-WebbiOS-Client-Id`, 32 hex chars, zero raw IP PII) exclusively from the authoritative ingress IP header (`CF-Connecting-IP`), rejects any inbound client-supplied `X-WebbiOS-Client-Id` fail-closed (`400 UNTRUSTED_HEADER_REJECTED`), and fails closed (`503 CLIENT_IDENTITY_UNAVAILABLE`) if trusted ingress client identity is unavailable. Both canonical endpoints and legacy aliases propagate the identical `X-WebbiOS-Client-Id` so downstream App rate limiters share one atomic per-client bucket without trusting spoofable `X-Forwarded-For` or `User-Agent` headers.
+  6. Attach `X-Correlation-Id`, forward via `AppTransport`, and record structured PII-redacted audit telemetry.
 
 ---
 
