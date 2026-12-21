@@ -24,8 +24,35 @@ export const MANIFEST_SCHEMA_V2 = '2.0.0' as const;
 export const GATEWAY_ADMIN_HTTP_METHODS = ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'] as const;
 export type GatewayAdminHttpMethod = (typeof GATEWAY_ADMIN_HTTP_METHODS)[number];
 
-export const GATEWAY_PUBLIC_HTTP_METHODS = ['GET', 'HEAD'] as const;
+export const GATEWAY_PUBLIC_HTTP_METHODS = ['GET', 'HEAD', 'POST'] as const;
 export type GatewayPublicHttpMethod = (typeof GATEWAY_PUBLIC_HTTP_METHODS)[number];
+
+export const ALLOWED_APP_ICON_TOKENS = [
+  'box',
+  'boxes',
+  'users',
+  'wrench',
+  'layers',
+  'package',
+  'briefcase',
+  'globe',
+  'file-text',
+  'message-square',
+  'sparkles',
+  'shopping-cart',
+  'clipboard-list',
+  'calendar',
+  'book-open',
+  'cpu',
+  'database',
+  'shield',
+] as const;
+export type AllowedAppIconToken = (typeof ALLOWED_APP_ICON_TOKENS)[number];
+const ALLOWED_APP_ICON_TOKEN_SET = new Set<string>(ALLOWED_APP_ICON_TOKENS);
+export const APP_ICON_BG_COLOR_RE = /^#[0-9A-Fa-f]{6}$/;
+const LOCALE_KEY_RE = /^[a-z]{2}(?:-[A-Z]{2})?$/;
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+export const FIRST_PARTY_DEVELOPER_DISPLAY_NAME = 'WebbiOS Team';
 
 export const BROKER_AUTH_MODES = ['service_only', 'user_delegated'] as const;
 export type BrokerAuthMode = (typeof BROKER_AUTH_MODES)[number];
@@ -191,9 +218,130 @@ export interface ManifestDependencyV2 {
   serviceScopes?: string[];
 }
 
+export type AppIdentityMetadataV2 = AppManifestV1['identity'] & {
+  developerName?: string;
+  icon?: string;
+  iconBgColor?: string;
+  description?: string;
+  descriptions?: Record<string, string>;
+};
+
+export interface AppPresentationMetadata {
+  name?: string;
+  publisher?: string;
+  developerName?: string;
+  icon?: string;
+  iconBgColor?: string;
+  description?: string;
+  descriptions?: Record<string, string>;
+}
+
+/**
+ * Extracts strictly sanitized customer-facing presentation metadata from a verified
+ * application manifest. Preserves `identity.publisher` as the security trust classification
+ * and never lets self-declared `developerName` override or weaken publisher trust.
+ */
+export function extractVerifiedAppPresentationMetadata(
+  manifest: unknown,
+  fallback?: { name?: string; publisher?: string; description?: string }
+): AppPresentationMetadata {
+  const m = manifest && typeof manifest === 'object' && !Array.isArray(manifest)
+    ? (manifest as { identity?: Record<string, unknown> })
+    : null;
+  const id = m?.identity && typeof m.identity === 'object' && !Array.isArray(m.identity)
+    ? m.identity
+    : null;
+
+  const rawName = typeof id?.name === 'string' && id.name.trim() && !CONTROL_CHAR_RE.test(id.name)
+    ? id.name.trim().slice(0, 120)
+    : typeof fallback?.name === 'string' && fallback.name.trim()
+      ? fallback.name.trim().slice(0, 120)
+      : undefined;
+
+  const rawPublisher = typeof id?.publisher === 'string' && id.publisher.trim() && !CONTROL_CHAR_RE.test(id.publisher)
+    ? id.publisher.trim().slice(0, 100)
+    : typeof fallback?.publisher === 'string' && fallback.publisher.trim()
+      ? fallback.publisher.trim().slice(0, 100)
+      : undefined;
+
+  let developerName: string | undefined;
+  if (
+    typeof id?.developerName === 'string' &&
+    id.developerName.trim() &&
+    id.developerName.trim().length <= 100 &&
+    !CONTROL_CHAR_RE.test(id.developerName)
+  ) {
+    developerName = id.developerName.trim();
+  } else if (rawPublisher === 'first-party') {
+    developerName = FIRST_PARTY_DEVELOPER_DISPLAY_NAME;
+  } else if (rawPublisher && rawPublisher !== 'unknown') {
+    developerName = rawPublisher;
+  }
+
+  let icon: string | undefined;
+  if (typeof id?.icon === 'string') {
+    const cleanIcon = id.icon.trim().toLowerCase();
+    if (ALLOWED_APP_ICON_TOKEN_SET.has(cleanIcon)) {
+      icon = cleanIcon;
+    }
+  }
+
+  let iconBgColor: string | undefined;
+  if (typeof id?.iconBgColor === 'string') {
+    const cleanColor = id.iconBgColor.trim();
+    if (APP_ICON_BG_COLOR_RE.test(cleanColor)) {
+      iconBgColor = cleanColor.toUpperCase();
+    }
+  }
+
+  let description: string | undefined;
+  if (
+    typeof id?.description === 'string' &&
+    id.description.trim() &&
+    id.description.trim().length <= 280 &&
+    !CONTROL_CHAR_RE.test(id.description)
+  ) {
+    description = id.description.trim();
+  } else if (typeof fallback?.description === 'string' && fallback.description.trim()) {
+    description = fallback.description.trim().slice(0, 280);
+  }
+
+  let descriptions: Record<string, string> | undefined;
+  if (id?.descriptions && typeof id.descriptions === 'object' && !Array.isArray(id.descriptions)) {
+    const sanitized: Record<string, string> = {};
+    for (const [k, v] of Object.entries(id.descriptions as Record<string, unknown>).slice(0, 12)) {
+      if (
+        LOCALE_KEY_RE.test(k) &&
+        typeof v === 'string' &&
+        v.trim() &&
+        v.trim().length <= 280 &&
+        !CONTROL_CHAR_RE.test(v)
+      ) {
+        sanitized[k] = v.trim();
+      }
+    }
+    if (Object.keys(sanitized).length > 0) {
+      descriptions = sanitized;
+      if (!description && sanitized.en) {
+        description = sanitized.en;
+      }
+    }
+  }
+
+  return {
+    ...(rawName ? { name: rawName } : {}),
+    ...(rawPublisher ? { publisher: rawPublisher } : {}),
+    ...(developerName ? { developerName } : {}),
+    ...(icon ? { icon } : {}),
+    ...(iconBgColor ? { iconBgColor } : {}),
+    ...(description ? { description } : {}),
+    ...(descriptions ? { descriptions } : {}),
+  };
+}
+
 export interface AppManifestV2 {
   schemaVersion: '2.0.0';
-  identity: AppManifestV1['identity'];
+  identity: AppIdentityMetadataV2;
   compatibility: AppManifestV1['compatibility'];
   dependencies: {
     required: ManifestDependencyV2[];
@@ -797,6 +945,65 @@ export function validateAppManifestV2(
   }
   if (typeof m.identity?.license !== 'string' || !m.identity.license.trim()) {
     errors.push('identity.license is required');
+  }
+  if (m.identity?.developerName !== undefined) {
+    if (
+      typeof m.identity.developerName !== 'string' ||
+      !m.identity.developerName.trim() ||
+      m.identity.developerName.trim().length > 100 ||
+      CONTROL_CHAR_RE.test(m.identity.developerName)
+    ) {
+      errors.push('identity.developerName must be a non-empty string (<= 100 chars) without control characters');
+    }
+  }
+  if (m.identity?.icon !== undefined) {
+    if (
+      typeof m.identity.icon !== 'string' ||
+      !ALLOWED_APP_ICON_TOKEN_SET.has(m.identity.icon.trim().toLowerCase())
+    ) {
+      errors.push('identity.icon must be an allowlisted icon token');
+    }
+  }
+  if (m.identity?.iconBgColor !== undefined) {
+    if (
+      typeof m.identity.iconBgColor !== 'string' ||
+      !APP_ICON_BG_COLOR_RE.test(m.identity.iconBgColor.trim())
+    ) {
+      errors.push('identity.iconBgColor must be a valid 6-digit hex color (#RRGGBB)');
+    }
+  }
+  if (m.identity?.description !== undefined) {
+    if (
+      typeof m.identity.description !== 'string' ||
+      !m.identity.description.trim() ||
+      m.identity.description.trim().length > 280 ||
+      CONTROL_CHAR_RE.test(m.identity.description)
+    ) {
+      errors.push('identity.description must be a non-empty string (<= 280 chars) without control characters');
+    }
+  }
+  if (m.identity?.descriptions !== undefined) {
+    if (!m.identity.descriptions || typeof m.identity.descriptions !== 'object' || Array.isArray(m.identity.descriptions)) {
+      errors.push('identity.descriptions must be an object mapping locale codes to descriptions');
+    } else {
+      const entries = Object.entries(m.identity.descriptions as Record<string, unknown>);
+      if (entries.length === 0 || entries.length > 12) {
+        errors.push('identity.descriptions must contain between 1 and 12 locale entries');
+      }
+      for (const [localeKey, localeVal] of entries) {
+        if (!LOCALE_KEY_RE.test(localeKey)) {
+          errors.push(`identity.descriptions contains invalid locale key "${localeKey}"`);
+        }
+        if (
+          typeof localeVal !== 'string' ||
+          !localeVal.trim() ||
+          localeVal.trim().length > 280 ||
+          CONTROL_CHAR_RE.test(localeVal)
+        ) {
+          errors.push(`identity.descriptions["${localeKey}"] must be a non-empty string (<= 280 chars) without control characters`);
+        }
+      }
+    }
   }
 
   const profile = m.compatibility?.minInfraProfile;

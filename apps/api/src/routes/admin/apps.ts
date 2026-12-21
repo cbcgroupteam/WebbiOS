@@ -8,6 +8,7 @@ import { validatePublicEs256Jwk } from '../../foundation/delegation-jwt';
 import { activateAppClientKey, registerAppClientKey } from '../../foundation/key-lifecycle';
 import {
   compareSemVer,
+  extractVerifiedAppPresentationMetadata,
   isValidCanonicalReleaseSlug,
   satisfiesSemVerRange,
   verifySignedReleaseDescriptor,
@@ -571,12 +572,23 @@ app.get('/', checkPermission('apps:view'), async (c) => {
     >).map((row) => {
       let name = row.slug;
       let publisher = 'unknown';
+      let developerName: string | undefined;
+      let icon: string | undefined;
+      let iconBgColor: string | undefined;
+      let description: string | undefined;
+      let descriptions: Record<string, string> | undefined;
       let dependencies: unknown = { required: [], optional: [] };
       let metadataCorrupt = false;
       try {
-        const m = JSON.parse(row.manifest_json) as { identity?: { name?: string; publisher?: string } };
-        if (m.identity?.name) name = m.identity.name;
-        if (m.identity?.publisher) publisher = m.identity.publisher;
+        const m = JSON.parse(row.manifest_json) as Record<string, unknown>;
+        const presentation = extractVerifiedAppPresentationMetadata(m);
+        if (presentation.name) name = presentation.name;
+        if (presentation.publisher) publisher = presentation.publisher;
+        developerName = presentation.developerName;
+        icon = presentation.icon;
+        iconBgColor = presentation.iconBgColor;
+        description = presentation.description;
+        descriptions = presentation.descriptions;
       } catch {
         metadataCorrupt = true;
       }
@@ -598,6 +610,11 @@ app.get('/', checkPermission('apps:view'), async (c) => {
         slug: row.slug,
         name,
         publisher,
+        ...(developerName ? { developerName } : {}),
+        ...(icon ? { icon } : {}),
+        ...(iconBgColor ? { iconBgColor } : {}),
+        ...(description ? { description } : {}),
+        ...(descriptions ? { descriptions } : {}),
         metadataCorrupt,
         releaseId: row.release_id,
         desiredVersion: row.desired_version,

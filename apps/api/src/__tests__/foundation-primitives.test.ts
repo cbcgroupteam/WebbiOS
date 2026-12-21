@@ -2287,7 +2287,7 @@ test('Manifest Schema v2.0.0 (DRAFT) & Registry manifestJson projection: strict 
         backend: {
           ...v2Valid.backend,
           routes: {
-            public: [{ method: 'POST', path: '/v1/public/submit', requiredScopes: ['sample-app.public.read'] }],
+            public: [{ method: 'DELETE', path: '/v1/public/submit', requiredScopes: ['sample-app.public.read'] }],
             admin: [],
           },
         },

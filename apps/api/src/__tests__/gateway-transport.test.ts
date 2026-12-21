@@ -733,7 +733,7 @@ test('WP-P2-02A Public anonymous routes: GET/HEAD allowlist, no implicit HEAD fa
   assert.equal(explicitHead.status, 200);
   assert.equal(await explicitHead.text(), '');
 
-  // 4. Public mutation fails closed 405; admin route via public prefix fails closed 403
+  // 4. Undeclared public POST fails closed 403; disallowed public DELETE fails closed 405; admin route via public prefix fails closed 403
   const pubPost = await app.fetch(
     new Request('https://api.example.com/v1/public/apps/sample-app/v1/public/catalog', {
       method: 'POST',
@@ -741,7 +741,15 @@ test('WP-P2-02A Public anonymous routes: GET/HEAD allowlist, no implicit HEAD fa
     }),
     fx.baseEnv as any
   );
-  assert.equal(pubPost.status, 405);
+  assert.equal(pubPost.status, 403);
+
+  const pubDelete = await app.fetch(
+    new Request('https://api.example.com/v1/public/apps/sample-app/v1/public/catalog', {
+      method: 'DELETE',
+    }),
+    fx.baseEnv as any
+  );
+  assert.equal(pubDelete.status, 405);
 
   const adminViaPublic = await app.fetch(
     new Request('https://api.example.com/v1/public/apps/sample-app/v1/items'),

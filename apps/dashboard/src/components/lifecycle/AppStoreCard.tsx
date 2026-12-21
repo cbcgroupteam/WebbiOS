@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
-  Box,
   CheckCircle2,
   Loader2,
   MoreHorizontal,
@@ -11,6 +10,7 @@ import {
 import { Button } from '@webbios/ui';
 import { useTranslation } from 'react-i18next';
 import type { SecondaryActionKind, UnifiedAppItem } from '../../utils/app-store-view-model';
+import { AppIconBadge } from './AppIconBadge';
 import { OperationProgressBanner } from './OperationProgressBanner';
 import type { ClientLifecycleStage, LifecycleOperationRecord } from '../../utils/lifecycle-policy';
 
@@ -234,25 +234,12 @@ export function AppStoreCard({
 
   return (
     <article
-      className="bg-surface dark:bg-slate-900 border border-cf-border dark:border-slate-800 rounded-xl shadow-sm hover:shadow-md transition-shadow p-5 flex flex-col justify-between gap-4"
+      className="bg-surface dark:bg-slate-900 border border-cf-border dark:border-slate-800 rounded-xl shadow-sm hover:shadow-md transition-shadow p-5 flex flex-col justify-between gap-4 h-full"
       aria-label={item.name}
     >
       <div className="space-y-3">
         <div className="flex items-start justify-between gap-2">
-          <div className="flex items-start gap-3 min-w-0">
-            <div className="w-11 h-11 rounded-xl bg-blue-50 dark:bg-blue-950/50 border border-blue-100/80 dark:border-blue-900/60 flex items-center justify-center text-blue-600 dark:text-blue-400 flex-shrink-0">
-              <Box size={22} strokeWidth={1.75} />
-            </div>
-            <div className="min-w-0 pt-0.5">
-              <h3 className="text-[15px] font-semibold leading-snug text-cf-text dark:text-slate-100 break-words">
-                {item.name}
-              </h3>
-              <p className="text-xs text-cf-gray-text dark:text-slate-400 mt-0.5">
-                v{item.displayVersion}
-                {item.updateAvailable && item.updateVersion ? ` → v${item.updateVersion}` : ''}
-              </p>
-            </div>
-          </div>
+          <AppIconBadge icon={item.icon} iconBgColor={item.iconBgColor} size="md" />
 
           <div className="relative flex-shrink-0" ref={menuRef}>
             <button
@@ -290,6 +277,15 @@ export function AppStoreCard({
               </div>
             )}
           </div>
+        </div>
+
+        <div className="min-w-0 space-y-0.5">
+          <h3 className="text-[15px] font-semibold leading-snug text-cf-text dark:text-slate-100 break-words">
+            {item.name}
+          </h3>
+          <p className="text-xs text-cf-gray-text dark:text-slate-400 truncate">
+            {item.developerName}
+          </p>
         </div>
 
         <p className="text-[13px] leading-relaxed text-cf-gray-text dark:text-slate-400 line-clamp-2 min-h-[2.6rem]">
