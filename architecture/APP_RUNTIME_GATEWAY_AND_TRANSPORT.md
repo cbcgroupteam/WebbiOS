@@ -65,7 +65,8 @@
   2. Verify requested method and path against the App's declared **`backend.routes` (`public` vs `admin`) allowlist** (no blind wildcard forwarding of internal/admin paths).
   3. Enforce fail-closed authentication and mint a short-lived canonical delegation token (`iss`, `aud`, `inst`, `sub`, `caller_service`, `auth_ctx`, `scope`, `iat`, `exp`, `jti`) — never forwarding raw Core signing secrets or trusting client-spoofed identity headers.
   4. **Service-to-Service Auth on Public APIs:** Even for unauthenticated public routes (`/v1/public/apps/:slug/*`), Core Gateway **must still mint a signed service token** with `auth_ctx: "anonymous_public"`, `sub: null`, `caller_service: "core-gateway"`, and minimal explicit public scopes (e.g., `["<slug>.public.read"]`). App Workers verify this service token fail-closed (preventing direct internet bypass) and **never fabricate a user identity**.
-  5. Attach `X-Correlation-Id`, forward via `AppTransport`, and record structured PII-redacted audit telemetry.
+  5. **Trusted Client Rate-Limit Identity on Public POST (`Core >=1.0.0-rc.12`):** For rate-limited Public `POST` requests, Core Gateway derives a privacy-safe, instance-scoped SHA-256 client token (`X-WebbiOS-Client-Id`, 32 hex chars, zero raw IP PII) exclusively from the authoritative ingress IP header (`CF-Connecting-IP`), rejects any inbound client-supplied `X-WebbiOS-Client-Id` fail-closed (`400 UNTRUSTED_HEADER_REJECTED`), and fails closed (`503 CLIENT_IDENTITY_UNAVAILABLE`) if trusted ingress client identity is unavailable. Both canonical endpoints and legacy aliases propagate the identical `X-WebbiOS-Client-Id` so downstream App rate limiters share one atomic per-client bucket without trusting spoofable `X-Forwarded-For` or `User-Agent` headers.
+  6. Attach `X-Correlation-Id`, forward via `AppTransport`, and record structured PII-redacted audit telemetry.
 
 ---
 

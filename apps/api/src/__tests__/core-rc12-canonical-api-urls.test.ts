@@ -10,6 +10,7 @@ import {
   createGatewayApp,
 } from '../routes/gateway';
 import {
+  GATEWAY_CLIENT_ID_HEADER,
   GATEWAY_DELEGATION_HEADER,
   type AppTransport,
 } from '../gateway/app-transport';
@@ -308,10 +309,12 @@ test('RC.12-API-01: Canonical Public & Legacy Public alias map to exact same int
 
   const seenUrls: string[] = [];
   const seenJwts: string[] = [];
+  const seenClientIds: Array<string | null> = [];
   const transport: AppTransport = {
     invoke: async (_target, req) => {
       seenUrls.push(req.url);
       seenJwts.push(req.headers.get(GATEWAY_DELEGATION_HEADER) || '');
+      seenClientIds.push(req.headers.get(GATEWAY_CLIENT_ID_HEADER));
       return new Response(JSON.stringify({ success: true, upstream: new URL(req.url).pathname }), {
         status: 200,
         headers: { 'Content-Type': 'application/json; charset=utf-8' },
@@ -331,12 +334,12 @@ test('RC.12-API-01: Canonical Public & Legacy Public alias map to exact same int
     GATEWAY_ALLOWED_ZONE_SUFFIX: 'apps.example.com',
   };
 
-  // 1. Canonical Public POST: /v1/public/apps/repair-service/lookup -> upstream /v1/public/lookup
+  // 1. Canonical Public POST: /v1/public/apps/repair-service/lookup -> upstream /v1/public/lookup + trusted X-WebbiOS-Client-Id
   const canonPub = await publicAndLegacyGw.fetch(
     new Request('https://api.example.com/v1/public/apps/repair-service/lookup', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ code: 'RPK-1', phone: '4567' }),
+      headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.42' },
+      body: JSON.stringify({ code: 'RPK-1', phone: '0901234567' }),
     }),
     env
   );
@@ -344,6 +347,7 @@ test('RC.12-API-01: Canonical Public & Legacy Public alias map to exact same int
   assert.equal(canonPub.headers.get('deprecation'), null);
   assert.equal(canonPub.headers.get('cache-control'), 'no-store');
   assert.equal(seenUrls[0], 'https://repair-service.apps.example.com/v1/public/lookup');
+  assert.match(seenClientIds[0] || '', /^[a-f0-9]{32}$/);
 
   const verCanon = await verifyDelegationJwt({
     token: seenJwts[0],
@@ -361,18 +365,56 @@ test('RC.12-API-01: Canonical Public & Legacy Public alias map to exact same int
     assert.deepEqual(verCanon.claims.scope, ['repair-service.public.lookup']);
   }
 
-  // 2. Legacy Public POST alias: /v1/public/apps/repair-service/v1/public/lookup -> SAME upstream /v1/public/lookup + Deprecation: true
+  // 2. Legacy Public POST alias: SAME upstream + SAME X-WebbiOS-Client-Id for same IP + Deprecation: true
   const legacyPub = await publicAndLegacyGw.fetch(
     new Request('https://api.example.com/v1/public/apps/repair-service/v1/public/lookup', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ code: 'RPK-1', phone: '4567' }),
+      headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.42' },
+      body: JSON.stringify({ code: 'RPK-1', phone: '0901234567' }),
     }),
     env
   );
   assert.equal(legacyPub.status, 200);
   assert.equal(legacyPub.headers.get('deprecation'), 'true');
   assert.equal(seenUrls[1], 'https://repair-service.apps.example.com/v1/public/lookup');
+  assert.equal(seenClientIds[1], seenClientIds[0], 'Canonical and legacy aliases MUST share identical trusted client ID');
+
+  // 2b. F-1: Spoofed X-WebbiOS-Client-Id rejected fail-closed 400; missing CF-Connecting-IP fails closed 503
+  const spoofClientId = await publicAndLegacyGw.fetch(
+    new Request('https://api.example.com/v1/public/apps/repair-service/lookup', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'CF-Connecting-IP': '198.51.100.42',
+        'X-WebbiOS-Client-Id': 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      },
+      body: JSON.stringify({ code: 'RPK-1', phone: '0901234567' }),
+    }),
+    env
+  );
+  assert.equal(spoofClientId.status, 400);
+  const missingCfIp = await publicAndLegacyGw.fetch(
+    new Request('https://api.example.com/v1/public/apps/repair-service/lookup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '1.2.3.4' },
+      body: JSON.stringify({ code: 'RPK-1', phone: '0901234567' }),
+    }),
+    env
+  );
+  assert.equal(missingCfIp.status, 503);
+  assert.equal(((await missingCfIp.json()) as { error_code?: string }).error_code, 'CLIENT_IDENTITY_UNAVAILABLE');
+
+  // 2c. F-1: Different CF-Connecting-IP derives distinct X-WebbiOS-Client-Id (no shared-bucket collapse)
+  const otherClientPub = await publicAndLegacyGw.fetch(
+    new Request('https://api.example.com/v1/public/apps/repair-service/lookup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.99' },
+      body: JSON.stringify({ code: 'RPK-1', phone: '0901234567' }),
+    }),
+    env
+  );
+  assert.equal(otherClientPub.status, 200);
+  assert.notEqual(seenClientIds[2], seenClientIds[0]);
 
   // 3. Cross-scope isolation: admin route via public prefix fails closed 403
   const crossScope = await publicAndLegacyGw.fetch(
@@ -410,7 +452,7 @@ test('RC.12-API-01: Canonical Public & Legacy Public alias map to exact same int
   );
   assert.equal(canonAdmin.status, 200, `canonAdmin ${canonAdmin.status}: ${await canonAdmin.clone().text()}`);
   assert.equal(canonAdmin.headers.get('deprecation'), null);
-  assert.equal(seenUrls[2], 'https://repair-service.apps.example.com/v1/tickets/t1?limit=5');
+  assert.equal(seenUrls[3], 'https://repair-service.apps.example.com/v1/tickets/t1?limit=5');
 
   // 6. Reserved Core lifecycle slug/subpath rejected fail-closed on canonical Admin Gateway
   const reservedSlug = await canonicalAdminGw.fetch(
@@ -437,7 +479,7 @@ test('RC.12-API-01: Canonical Public & Legacy Public alias map to exact same int
   );
   assert.equal(legacyAdmin.status, 200);
   assert.equal(legacyAdmin.headers.get('deprecation'), 'true');
-  assert.equal(seenUrls[3], 'https://repair-service.apps.example.com/v1/tickets/t1');
+  assert.equal(seenUrls[4], 'https://repair-service.apps.example.com/v1/tickets/t1');
 });
 
 test('RC.12-API-02: resolveCanonicalGatewayRouteV2 fails closed 503 on ambiguous direct + version-mapped policy', () => {

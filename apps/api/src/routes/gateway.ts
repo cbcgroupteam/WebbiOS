@@ -77,7 +77,26 @@ export const MAX_PUBLIC_POST_REQUEST_BYTES = 32 * 1024; // 32 KiB strict cap on 
 
 const APP_SLUG_RE = /^[a-z][a-z0-9-]{1,31}$/;
 const CORRELATION_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
+const TRUSTED_IP_CHARS_RE = /^[0-9a-fA-F:.]{2,64}$/;
 const MFE_PUBLIC_ENTRY_PATH = '/_mfe/remoteEntry.js';
+
+async function deriveTrustedPublicClientId(
+  cfConnectingIp: string | undefined,
+  coreInstanceId: string
+): Promise<string | null> {
+  const normalizedIp = (cfConnectingIp ?? '').trim().toLowerCase();
+  if (!normalizedIp || !TRUSTED_IP_CHARS_RE.test(normalizedIp)) {
+    return null;
+  }
+  const digest = await crypto.subtle.digest(
+    'SHA-256',
+    new TextEncoder().encode(`wb-rl-v1:${coreInstanceId}:${normalizedIp}`)
+  );
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('')
+    .slice(0, 32);
+}
 const MFE_ENTRY_ASSET_PATH = 'frontend/remoteEntry.js';
 const MFE_MAX_SCRIPT_BYTES = 2 * 1024 * 1024;
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
@@ -130,6 +149,8 @@ export interface CreateGatewayAppOptions {
   maxRequestBytes?: number;
   maxResponseBytes?: number;
   includeCanonicalAdminMount?: boolean;
+  /** Test-only fallback IP when simulating Cloudflare ingress without CF-Connecting-IP header. */
+  testClientIpFallback?: string;
 }
 
 function resolveCorrelationId(rawHeader: string | undefined): string {
@@ -498,6 +519,7 @@ export function createGatewayApp(options: CreateGatewayAppOptions = {}) {
       : matchedOk.upstreamPathname;
 
     const isPublicPostRoute = !isAuthenticated && method === 'POST';
+    let trustedPublicClientId: string | undefined;
     if (isPublicPostRoute) {
       let publisher = '';
       try {
@@ -534,6 +556,18 @@ export function createGatewayApp(options: CreateGatewayAppOptions = {}) {
           false
         );
       }
+      const cfIp = c.req.header('CF-Connecting-IP') ?? options.testClientIpFallback;
+      const derivedClientId = await deriveTrustedPublicClientId(cfIp, coreInstanceId);
+      if (!derivedClientId) {
+        return sanitizedJsonError(
+          503,
+          'CLIENT_IDENTITY_UNAVAILABLE',
+          'Trusted ingress client identity is unavailable for rate-limited public POST request',
+          correlationId,
+          false
+        );
+      }
+      trustedPublicClientId = derivedClientId;
     }
 
     // Build sealed VerifiedCorePrincipal using real D1 authorization (no stubs)
@@ -742,6 +776,7 @@ export function createGatewayApp(options: CreateGatewayAppOptions = {}) {
         delegationJwt: mintedOk.token,
         instanceId: coreInstanceId,
         correlationId,
+        clientId: trustedPublicClientId,
       });
       if (brokerUserProofToken) {
         upstreamHeaders.set(BROKER_USER_PROOF_HEADER, brokerUserProofToken);

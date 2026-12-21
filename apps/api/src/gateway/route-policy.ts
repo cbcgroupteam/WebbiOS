@@ -42,6 +42,7 @@ const DOUBLE_ENCODED_PATH_AMBIGUITY_RE = /%25(?:2e|2f|5c|00)/i;
 const EXTRA_FORBIDDEN_GATEWAY_INBOUND_HEADERS = new Set([
   'x-webbios-delegation',
   'x-webbios-instance',
+  'x-webbios-client-id',
   'x-webbios-broker-assertion',
   'x-webbios-broker-proof',
   'x-webbios-principal',
