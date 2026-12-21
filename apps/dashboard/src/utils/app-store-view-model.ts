@@ -11,7 +11,11 @@ export interface CatalogAppRecord {
   version?: string;
   latestVersion?: string;
   publisher?: string;
+  developerName?: string;
+  icon?: string;
+  iconBgColor?: string;
   description?: string;
+  descriptions?: Record<string, string>;
   status?: string;
   availableVersions?: string[];
   planReady?: boolean;
@@ -23,7 +27,11 @@ export interface InstalledAppRecord {
   slug: string;
   name?: string;
   publisher?: string;
+  developerName?: string;
+  icon?: string;
+  iconBgColor?: string;
   description?: string;
+  descriptions?: Record<string, string>;
   desiredVersion: string;
   observedVersion: string | null;
   status: string;
@@ -56,7 +64,11 @@ export interface UnifiedAppItem {
   slug: string;
   name: string;
   publisher: string;
+  developerName: string;
+  icon: string | null;
+  iconBgColor: string | null;
   description: string;
+  descriptions: Record<string, string> | null;
   displayDescription: string;
   catalogVersion: string | null;
   installedVersion: string | null;
@@ -119,6 +131,48 @@ export function sanitizeCustomerDescription(raw?: string | null): string {
     .trim();
 }
 
+const SAFE_HEX_COLOR_RE = /^#[0-9A-Fa-f]{6}$/;
+export const FIRST_PARTY_DEVELOPER_NAME = 'WebbiOS Team';
+
+export function normalizeSafeHexColor(raw?: string | null): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return SAFE_HEX_COLOR_RE.test(trimmed) ? trimmed.toUpperCase() : null;
+}
+
+export function resolveDeveloperDisplayName(
+  developerName?: string | null,
+  publisher?: string | null
+): string {
+  const cleanDev = typeof developerName === 'string' ? developerName.trim() : '';
+  if (cleanDev) return cleanDev;
+  const cleanPub = typeof publisher === 'string' ? publisher.trim() : '';
+  if (!cleanPub || cleanPub === 'first-party' || cleanPub === 'WebbiOS') {
+    return FIRST_PARTY_DEVELOPER_NAME;
+  }
+  return cleanPub;
+}
+
+export function resolveLocalizedAppDescription(
+  descriptions: Record<string, string> | null | undefined,
+  fallbackDescription: string | null | undefined,
+  language?: string | null
+): string {
+  if (descriptions && typeof descriptions === 'object') {
+    const rawLang = typeof language === 'string' ? language.trim() : '';
+    const baseLang = rawLang.split('-')[0]?.toLowerCase() || 'en';
+    const candidates = [rawLang, baseLang, 'en'];
+    for (const key of candidates) {
+      if (key && typeof descriptions[key] === 'string' && descriptions[key].trim()) {
+        return descriptions[key].trim();
+      }
+    }
+    const firstNonEmpty = Object.values(descriptions).find((v) => typeof v === 'string' && v.trim());
+    if (firstNonEmpty) return firstNonEmpty.trim();
+  }
+  return typeof fallbackDescription === 'string' ? fallbackDescription.trim() : '';
+}
+
 export function resolveOperationDimension(op: LifecycleOperationRecord | null): OperationDimension {
   if (!op) return 'idle';
   if (op.state === 'recovery_required') return 'recovery_required';
@@ -133,8 +187,9 @@ export function reconcileUnifiedApps(params: {
   installedApps: readonly InstalledAppRecord[];
   operations: readonly LifecycleOperationRecord[];
   canManageApps: boolean;
+  language?: string;
 }): UnifiedAppItem[] {
-  const { catalogApps, installedApps, operations, canManageApps } = params;
+  const { catalogApps, installedApps, operations, canManageApps, language = 'en' } = params;
   const catalogMap = new Map<string, CatalogAppRecord>();
   for (const c of catalogApps) {
     if (c?.slug) catalogMap.set(c.slug, c);
@@ -221,12 +276,28 @@ export function reconcileUnifiedApps(params: {
       }
     }
 
-    const rawDesc = cat?.description || inst?.description || '';
+    const mergedDescriptions = cat?.descriptions ?? inst?.descriptions ?? null;
+    const rawDesc = resolveLocalizedAppDescription(
+      mergedDescriptions,
+      cat?.description || inst?.description || '',
+      language
+    );
+    const publisher = cat?.publisher || inst?.publisher || 'first-party';
+    const developerName = resolveDeveloperDisplayName(
+      cat?.developerName || inst?.developerName,
+      publisher
+    );
+    const icon = (cat?.icon || inst?.icon || '').trim().toLowerCase() || null;
+    const iconBgColor = normalizeSafeHexColor(cat?.iconBgColor || inst?.iconBgColor);
     items.push({
       slug,
       name: cat?.name || inst?.name || slug,
-      publisher: cat?.publisher || inst?.publisher || 'WebbiOS',
+      publisher,
+      developerName,
+      icon,
+      iconBgColor,
       description: rawDesc,
+      descriptions: mergedDescriptions,
       displayDescription: sanitizeCustomerDescription(rawDesc),
       catalogVersion,
       installedVersion,
@@ -280,6 +351,7 @@ export function filterUnifiedApps(
       item.name.toLowerCase().includes(q) ||
       item.slug.toLowerCase().includes(q) ||
       item.displayDescription.toLowerCase().includes(q) ||
+      item.developerName.toLowerCase().includes(q) ||
       item.publisher.toLowerCase().includes(q)
     );
   });

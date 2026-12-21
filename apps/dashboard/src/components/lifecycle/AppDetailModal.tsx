@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react';
-import { Box, Clock, ExternalLink, Info, ShieldCheck, Terminal, X } from 'lucide-react';
+import { Clock, ExternalLink, Info, ShieldCheck, Terminal, X } from 'lucide-react';
 import { Badge, Button } from '@webbios/ui';
 import { useTranslation } from 'react-i18next';
 import type { LifecycleOperationRecord, SanitizedMaterialSummary } from '../../utils/lifecycle-policy';
 import type { InstalledAppRecord } from '../../utils/app-store-view-model';
 import { sanitizeSafeExternalUrl } from '../../utils/security';
+import { AppIconBadge } from './AppIconBadge';
 import { ReleaseNotesCard } from './ReleaseNotesCard';
 import { MaterialEffectsSummary } from './MaterialEffectsSummary';
 import { OperationHistoryList } from './OperationHistoryList';
@@ -17,8 +18,12 @@ export interface AppDetailModalProps {
   slug: string;
   name: string;
   publisher?: string;
+  developerName?: string;
+  icon?: string | null;
+  iconBgColor?: string | null;
   description?: string;
   version: string;
+  updateVersion?: string | null;
   installedVersion?: string | null;
   installedStatus?: string | null;
   installedRecord?: InstalledAppRecord | null;
@@ -46,8 +51,12 @@ export function AppDetailModal({
   slug,
   name,
   publisher,
+  developerName,
+  icon,
+  iconBgColor,
   description,
   version,
+  updateVersion,
   installedVersion,
   installedStatus,
   installedRecord,
@@ -120,15 +129,16 @@ export function AppDetailModal({
       <div className="bg-surface dark:bg-slate-900 border border-cf-border dark:border-slate-700 rounded-xl shadow-xl w-full max-w-2xl max-h-[88vh] flex flex-col overflow-hidden">
         <div className="flex items-start justify-between gap-3 px-5 pt-5 pb-4 border-b border-cf-border dark:border-slate-800">
           <div className="flex items-center gap-3.5 min-w-0">
-            <div className="w-12 h-12 rounded-xl bg-blue-50 dark:bg-blue-950/50 border border-blue-100 dark:border-blue-900/60 flex items-center justify-center text-blue-600 dark:text-blue-400 flex-shrink-0">
-              <Box size={24} strokeWidth={1.75} />
-            </div>
+            <AppIconBadge icon={icon} iconBgColor={iconBgColor} size="lg" />
             <div className="min-w-0">
               <h2 className="text-lg font-semibold text-cf-text dark:text-slate-100 break-words">{name}</h2>
               <div className="flex flex-wrap items-center gap-2 mt-0.5 text-xs text-cf-gray-text dark:text-slate-400">
-                {publisher && <span>{publisher}</span>}
-                {publisher && <span>•</span>}
-                <span>v{version}</span>
+                {(developerName || publisher) && <span>{developerName || publisher}</span>}
+                {(developerName || publisher) && <span>•</span>}
+                <span>
+                  v{version}
+                  {updateVersion && updateVersion !== version ? ` → v${updateVersion}` : ''}
+                </span>
                 {installedVersion && (
                   <Badge variant={statusBadgeVariant}>
                     {t('lifecycle.apps.installedBadge', { version: installedVersion })}

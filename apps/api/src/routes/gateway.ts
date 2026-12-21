@@ -72,6 +72,7 @@ import {
 
 export const DEFAULT_DELEGATION_TTL_SECONDS = 45;
 export const JWKS_CACHE_MAX_AGE_SECONDS = 30;
+export const MAX_PUBLIC_POST_REQUEST_BYTES = 32 * 1024; // 32 KiB strict cap on anonymous public POST
 
 const APP_SLUG_RE = /^[a-z][a-z0-9-]{1,31}$/;
 const CORRELATION_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
@@ -137,7 +138,7 @@ function resolveCorrelationId(rawHeader: string | undefined): string {
 }
 
 function sanitizedJsonError(
-  status: 400 | 401 | 403 | 404 | 405 | 413 | 499 | 502 | 503 | 504,
+  status: 400 | 401 | 403 | 404 | 405 | 413 | 415 | 499 | 502 | 503 | 504,
   code: string,
   message: string,
   correlationId: string,
@@ -475,6 +476,45 @@ export function createGatewayApp(options: CreateGatewayAppOptions = {}) {
     }
     const matchedRoute = (matchRes as { ok: true; route: CompiledGatewayRoute }).route;
 
+    const isPublicPostRoute = !isAuthenticated && method === 'POST';
+    if (isPublicPostRoute) {
+      let publisher = '';
+      try {
+        const manifestParsed = JSON.parse(activeTarget.manifestJson) as {
+          identity?: { publisher?: string };
+        };
+        publisher = (manifestParsed?.identity?.publisher || '').trim();
+      } catch {
+        return sanitizedJsonError(
+          503,
+          'PUBLIC_POST_METADATA_CORRUPT',
+          'Application manifest metadata is corrupt',
+          correlationId,
+          false
+        );
+      }
+      if (publisher !== 'first-party') {
+        return sanitizedJsonError(
+          403,
+          'PUBLIC_POST_PUBLISHER_NOT_ALLOWED',
+          'Public POST gateway routes are restricted to verified first-party applications',
+          correlationId,
+          false
+        );
+      }
+      const rawContentType = (c.req.header('content-type') || '').trim().toLowerCase();
+      const baseContentType = rawContentType.split(';')[0]?.trim() || '';
+      if (baseContentType !== 'application/json') {
+        return sanitizedJsonError(
+          415,
+          'UNSUPPORTED_MEDIA_TYPE',
+          'Public POST gateway routes require Content-Type: application/json',
+          correlationId,
+          false
+        );
+      }
+    }
+
     // Build sealed VerifiedCorePrincipal using real D1 authorization (no stubs)
     let principal: VerifiedCorePrincipal;
     let grantedScopes: readonly string[];
@@ -538,14 +578,17 @@ export function createGatewayApp(options: CreateGatewayAppOptions = {}) {
     });
 
     try {
-      // Enforce bounded actual streamed request body bytes (256 KiB default) under shared I/O deadline
+      // Enforce bounded actual streamed request body bytes (256 KiB admin default; 32 KiB strict public POST cap)
       let requestBodyBytes: Uint8Array | undefined;
       if (method !== 'GET' && method !== 'HEAD') {
+        const effectiveMaxRequestBytes = isPublicPostRoute
+          ? Math.min(maxRequestBytes, MAX_PUBLIC_POST_REQUEST_BYTES)
+          : maxRequestBytes;
         try {
           requestBodyBytes = await readBoundedStreamBytes({
             stream: c.req.raw.body,
             declaredContentLength: c.req.header('content-length') ?? null,
-            maxBytes: maxRequestBytes,
+            maxBytes: effectiveMaxRequestBytes,
             overflowStatus: 413,
             overflowCode: 'PAYLOAD_TOO_LARGE',
             signal: budget.signal,
@@ -556,6 +599,15 @@ export function createGatewayApp(options: CreateGatewayAppOptions = {}) {
             return sanitizedJsonError(err.status, err.code, err.message, correlationId, isAuthenticated);
           }
           return sanitizedJsonError(400, 'INVALID_REQUEST_BODY', 'Failed to read request body', correlationId, isAuthenticated);
+        }
+        if (isPublicPostRoute && (!requestBodyBytes || requestBodyBytes.byteLength === 0)) {
+          return sanitizedJsonError(
+            400,
+            'INVALID_REQUEST_BODY',
+            'Public POST gateway routes require a non-empty JSON request body',
+            correlationId,
+            false
+          );
         }
       } else if (c.req.raw.body) {
         void bestEffortCancel(c.req.raw.body, 'safe_method_no_body', 0);

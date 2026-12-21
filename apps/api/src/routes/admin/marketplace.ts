@@ -7,7 +7,12 @@ import {
   fetchBoundedControlPlaneJson,
   parseTrustedJwksJson,
   resolveNormalizedHttpsBaseUrl,
+  verifySignedAppManifestSource,
 } from '../../foundation/registry-repo';
+import {
+  extractVerifiedAppPresentationMetadata,
+  verifySignedReleaseDescriptor,
+} from '../../foundation/manifest-validator';
 
 const NO_STORE_HEADERS = {
   'Cache-Control': 'private, no-store',
@@ -163,6 +168,8 @@ app.get('/apps', async (c) => {
           return rv === candidateVer && r.status !== 'revoked';
         })
       : undefined;
+    const matchedDescriptorJwt = typeof matchedRel?.descriptorJwt === 'string' ? matchedRel.descriptorJwt.trim() : '';
+    const matchedManifestJson = typeof matchedRel?.manifestJson === 'string' ? matchedRel.manifestJson : null;
     const materialPreview =
       candidateVer && rec.status !== 'revoked'
         ? await buildVerifiedAppMaterialPreview({
@@ -172,18 +179,59 @@ app.get('/apps', async (c) => {
             slug,
             targetVersion: candidateVer,
             operationType: opType,
-            descriptorJwt: typeof matchedRel?.descriptorJwt === 'string' ? matchedRel.descriptorJwt.trim() : '',
-            manifestJson: typeof matchedRel?.manifestJson === 'string' ? matchedRel.manifestJson : null,
+            descriptorJwt: matchedDescriptorJwt,
+            manifestJson: matchedManifestJson,
           })
         : null;
 
+    // Extract presentation metadata ONLY from cryptographically verified signed manifest bytes
+    // when available; otherwise fall back safely to sanitized catalog fields.
+    let verifiedManifestObj: unknown = null;
+    if (publisherKeys && matchedDescriptorJwt && matchedManifestJson && rec.status !== 'revoked') {
+      try {
+        const descRes = await verifySignedReleaseDescriptor({
+          descriptorJwt: matchedDescriptorJwt,
+          resolvePublisherKey: async (kid) => publisherKeys.get(kid) ?? null,
+        });
+        if (descRes.ok && descRes.descriptor.artifactType === 'app' && descRes.descriptor.slug === slug) {
+          const manifestRes = await verifySignedAppManifestSource({
+            manifestSource: matchedManifestJson,
+            descriptor: descRes.descriptor,
+          });
+          if (manifestRes.ok) {
+            verifiedManifestObj = manifestRes.manifest;
+          }
+        }
+      } catch {
+        verifiedManifestObj = null;
+      }
+    }
+
+    const presentation = extractVerifiedAppPresentationMetadata(verifiedManifestObj, {
+      name: typeof rec.name === 'string' ? rec.name : undefined,
+      publisher: typeof rec.publisher === 'string' ? rec.publisher : undefined,
+      description: typeof rec.description === 'string' ? rec.description : undefined,
+    });
+
     items.push({
       slug,
-      ...(typeof rec.name === 'string' ? { name: rec.name } : {}),
+      ...(presentation.name ? { name: presentation.name } : typeof rec.name === 'string' ? { name: rec.name } : {}),
       ...(version ? { version } : {}),
       ...(latestVersion ? { latestVersion } : {}),
-      ...(typeof rec.publisher === 'string' ? { publisher: rec.publisher } : {}),
-      ...(typeof rec.description === 'string' ? { description: rec.description } : {}),
+      ...(presentation.publisher
+        ? { publisher: presentation.publisher }
+        : typeof rec.publisher === 'string'
+          ? { publisher: rec.publisher }
+          : {}),
+      ...(presentation.developerName ? { developerName: presentation.developerName } : {}),
+      ...(presentation.icon ? { icon: presentation.icon } : {}),
+      ...(presentation.iconBgColor ? { iconBgColor: presentation.iconBgColor } : {}),
+      ...(presentation.description
+        ? { description: presentation.description }
+        : typeof rec.description === 'string'
+          ? { description: rec.description }
+          : {}),
+      ...(presentation.descriptions ? { descriptions: presentation.descriptions } : {}),
       ...(typeof rec.status === 'string' ? { status: rec.status } : {}),
       ...(typeof rec.releaseId === 'string' ? { releaseId: rec.releaseId } : {}),
       ...(typeof rec.bundleSha256 === 'string' ? { bundleSha256: rec.bundleSha256 } : {}),

@@ -33,7 +33,7 @@ const MAX_APP_POLL_TICKS = 60;
 const POLL_INTERVAL_MS = 3500;
 
 const AppsStorePage = () => {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const { user, permissions } = useAuth();
   const [searchParams, setSearchParams] = useSearchParams();
   const channelResolution = resolveAuthorizedDiscoveryChannel();
@@ -158,8 +158,9 @@ const AppsStorePage = () => {
         installedApps,
         operations,
         canManageApps,
+        language: i18n.language,
       }),
-    [storeApps, installedApps, operations, canManageApps]
+    [storeApps, installedApps, operations, canManageApps, i18n.language]
   );
 
   const counts = useMemo(() => computeAppStoreCounts(unifiedApps), [unifiedApps]);
@@ -575,8 +576,12 @@ const AppsStorePage = () => {
         slug={detailApp?.slug ?? ''}
         name={detailApp?.name ?? ''}
         publisher={detailApp?.publisher}
+        developerName={detailApp?.developerName}
+        icon={detailApp?.icon ?? null}
+        iconBgColor={detailApp?.iconBgColor ?? null}
         description={detailApp?.displayDescription}
         version={detailApp?.displayVersion ?? 'unknown'}
+        updateVersion={detailApp?.updateVersion ?? null}
         installedVersion={detailApp?.installedVersion ?? null}
         installedStatus={detailApp?.installedRecord?.status ?? null}
         installedRecord={detailApp?.installedRecord ?? null}
