@@ -152,7 +152,7 @@ import aiApp from './routes/admin/ai'
 import chatbotApp from './routes/admin/chatbot'
 import themesApp from './routes/admin/themes'
 
-import gatewayApp from './routes/gateway'
+import gatewayApp, { canonicalAdminGatewayApp } from './routes/gateway'
 import brokerApp from './routes/broker'
 import executorApp from './routes/executor'
 import publicApp from './routes/public'
@@ -173,6 +173,9 @@ app.route('/v1/admin/webhooks', webhooksApp)
 app.route('/v1/admin/media', mediaApp)
 app.route('/v1/admin/marketplace', marketplaceApp)
 app.route('/v1/admin/apps', appsApp)
+// Canonical App Admin Gateway (`/v1/admin/apps/:slug/{resource}`) mounted AFTER Core Lifecycle
+// `/v1/admin/apps` routes so Core Lifecycle endpoints always take strict precedence.
+app.route('/', canonicalAdminGatewayApp)
 app.route('/v1/admin/users', usersApp)
 app.route('/v1/admin/audit-logs', auditLogsApp)
 app.route('/v1/admin/api-keys', apiKeysApp)

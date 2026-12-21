@@ -62,12 +62,13 @@ import {
 import {
   CompiledGatewayRoute,
   GatewayAuthUserContext,
+  RESERVED_CORE_ADMIN_APP_LIFECYCLE_SLUGS,
   VerifiedGatewayPolicyV2,
   assertNoUntrustedGatewayHeaders,
   authorizeCallerScopesForRoute,
   canonicalizeGatewayRequestTarget,
   loadVerifiedGatewayPolicyV2,
-  matchGatewayRouteV2,
+  resolveCanonicalGatewayRouteV2,
 } from '../gateway/route-policy';
 
 export const DEFAULT_DELEGATION_TTL_SECONDS = 45;
@@ -128,6 +129,7 @@ export interface CreateGatewayAppOptions {
   delegationTtlSeconds?: number;
   maxRequestBytes?: number;
   maxResponseBytes?: number;
+  includeCanonicalAdminMount?: boolean;
 }
 
 function resolveCorrelationId(rawHeader: string | undefined): string {
@@ -286,13 +288,17 @@ export function createGatewayApp(options: CreateGatewayAppOptions = {}) {
   // ============================================================
   const handleGatewayDispatch = async (
     c: Context<{ Bindings: Env & Partial<GatewayRuntimeBindings> }>,
-    group: 'admin' | 'public'
+    group: 'admin' | 'public',
+    mountOpts: { isLegacyMount: boolean; apiVersion: 'v1' } = { isLegacyMount: group === 'admin', apiVersion: 'v1' }
   ): Promise<Response> => {
     const isAuthenticated = group === 'admin';
     const correlationId = resolveCorrelationId(c.req.header(GATEWAY_CORRELATION_HEADER));
     const slug = c.req.param('slug') || '';
 
-    if (!APP_SLUG_RE.test(slug)) {
+    if (
+      !APP_SLUG_RE.test(slug) ||
+      (isAuthenticated && !mountOpts.isLegacyMount && RESERVED_CORE_ADMIN_APP_LIFECYCLE_SLUGS.has(slug))
+    ) {
       return sanitizedJsonError(400, 'INVALID_APP_SLUG', 'Invalid app slug', correlationId, isAuthenticated);
     }
 
@@ -313,7 +319,11 @@ export function createGatewayApp(options: CreateGatewayAppOptions = {}) {
       return sanitizedJsonError(503, 'GATEWAY_MISCONFIGURED', 'Core Gateway is not configured', correlationId, isAuthenticated);
     }
 
-    const mountPrefix = isAuthenticated ? `/v1/apps/${slug}` : `/v1/public/apps/${slug}`;
+    const mountPrefix = isAuthenticated
+      ? mountOpts.isLegacyMount
+        ? `/${mountOpts.apiVersion}/apps/${slug}`
+        : `/${mountOpts.apiVersion}/admin/apps/${slug}`
+      : `/${mountOpts.apiVersion}/public/apps/${slug}`;
     const targetPathRes = canonicalizeGatewayRequestTarget({
       rawRequestUrl: c.req.url,
       mountPrefix,
@@ -327,7 +337,7 @@ export function createGatewayApp(options: CreateGatewayAppOptions = {}) {
         isAuthenticated
       );
     }
-    const { canonicalTarget, pathname } = targetPathRes as {
+    const { pathname, queryString } = targetPathRes as {
       ok: true;
       canonicalTarget: string;
       pathname: string;
@@ -464,17 +474,28 @@ export function createGatewayApp(options: CreateGatewayAppOptions = {}) {
       };
     }
 
-    const matchRes = matchGatewayRouteV2({
+    const matchRes = resolveCanonicalGatewayRouteV2({
       policy,
       group,
       method,
+      apiVersion: mountOpts.apiVersion,
       canonicalPathname: pathname,
+      isLegacyMount: mountOpts.isLegacyMount,
     });
     if (!matchRes.ok) {
       const fail = matchRes as { ok: false; status: 403 | 405 | 503; code: string; error: string };
       return sanitizedJsonError(fail.status, fail.code, fail.error, correlationId, isAuthenticated);
     }
-    const matchedRoute = (matchRes as { ok: true; route: CompiledGatewayRoute }).route;
+    const matchedOk = matchRes as {
+      ok: true;
+      route: CompiledGatewayRoute;
+      upstreamPathname: string;
+      isLegacyAlias: boolean;
+    };
+    const matchedRoute = matchedOk.route;
+    const upstreamTarget = queryString
+      ? `${matchedOk.upstreamPathname}?${queryString}`
+      : matchedOk.upstreamPathname;
 
     const isPublicPostRoute = !isAuthenticated && method === 'POST';
     if (isPublicPostRoute) {
@@ -726,7 +747,7 @@ export function createGatewayApp(options: CreateGatewayAppOptions = {}) {
         upstreamHeaders.set(BROKER_USER_PROOF_HEADER, brokerUserProofToken);
       }
 
-      const upstreamUrl = `https://${activeTarget.originHost}${canonicalTarget}`;
+      const upstreamUrl = `https://${activeTarget.originHost}${upstreamTarget}`;
       const upstreamInit: RequestInit = {
         method,
         headers: upstreamHeaders,
@@ -802,7 +823,7 @@ export function createGatewayApp(options: CreateGatewayAppOptions = {}) {
       const serverTiming = `reg;dur=${regDurMs.toFixed(1)}, jwt;dur=${jwtDurMs.toFixed(1)}, up;dur=${upDurMs.toFixed(1)}`;
 
       try {
-        return await sanitizeUpstreamResponse({
+        const sanitizedRes = await sanitizeUpstreamResponse({
           upstreamResponse,
           method,
           isAuthenticated,
@@ -815,6 +836,15 @@ export function createGatewayApp(options: CreateGatewayAppOptions = {}) {
           abortErrorFactory: () => budget.toAbortError(),
           verifiedMfeScript: verifiedMfeScriptConfig,
         });
+        if (matchedOk.isLegacyAlias) {
+          const outHeaders = new Headers(sanitizedRes.headers);
+          outHeaders.set('Deprecation', 'true');
+          return new Response(sanitizedRes.body, {
+            status: sanitizedRes.status,
+            headers: outHeaders,
+          });
+        }
+        return sanitizedRes;
       } catch (err: unknown) {
         if (err instanceof GatewayTransportError) {
           return sanitizedJsonError(err.status, err.code, err.message, correlationId, isAuthenticated);
@@ -850,23 +880,47 @@ export function createGatewayApp(options: CreateGatewayAppOptions = {}) {
   };
 
   // ============================================================
-  // 2. ALL /v1/apps/:slug & /v1/apps/:slug/* — Authenticated Gateway
+  // 2. ALL /v1/apps/:slug & /v1/apps/:slug/* — Legacy Authenticated Gateway Alias
   // ============================================================
   gateway.all('/v1/apps/:slug', rejectSpoofedGatewayHeaders, authMiddleware, (c) =>
-    handleGatewayDispatch(c, 'admin')
+    handleGatewayDispatch(c, 'admin', { isLegacyMount: true, apiVersion: 'v1' })
   );
   gateway.all('/v1/apps/:slug/*', rejectSpoofedGatewayHeaders, authMiddleware, (c) =>
-    handleGatewayDispatch(c, 'admin')
+    handleGatewayDispatch(c, 'admin', { isLegacyMount: true, apiVersion: 'v1' })
   );
 
   // ============================================================
-  // 3. ALL /v1/public/apps/:slug & /v1/public/apps/:slug/* — Public Gateway
+  // 3. ALL /v1/public/apps/:slug & /v1/public/apps/:slug/* — Canonical Public App Gateway
+  //    (Also maps legacy `/v1/public/apps/:slug/v1/public/*` aliases to identical route/limits)
   // ============================================================
-  gateway.all('/v1/public/apps/:slug', (c) => handleGatewayDispatch(c, 'public'));
-  gateway.all('/v1/public/apps/:slug/*', (c) => handleGatewayDispatch(c, 'public'));
+  gateway.all('/v1/public/apps/:slug', (c) =>
+    handleGatewayDispatch(c, 'public', { isLegacyMount: false, apiVersion: 'v1' })
+  );
+  gateway.all('/v1/public/apps/:slug/*', (c) =>
+    handleGatewayDispatch(c, 'public', { isLegacyMount: false, apiVersion: 'v1' })
+  );
+
+  // ============================================================
+  // 4. Optional Canonical Admin App Gateway mount (`/v1/admin/apps/:slug/*`)
+  //    NOTE: In `index.ts`, mounted AFTER `/v1/admin/apps` Core Lifecycle router via
+  //    `createCanonicalAdminGatewayApp()` so Core Lifecycle routes always take precedence.
+  // ============================================================
+  if (options.includeCanonicalAdminMount) {
+    gateway.all('/v1/admin/apps/:slug/*', rejectSpoofedGatewayHeaders, authMiddleware, (c) =>
+      handleGatewayDispatch(c, 'admin', { isLegacyMount: false, apiVersion: 'v1' })
+    );
+  }
 
   return gateway;
 }
 
+export function createCanonicalAdminGatewayApp(options: CreateGatewayAppOptions = {}) {
+  const adminGateway = new Hono<{ Bindings: Env & Partial<GatewayRuntimeBindings> }>();
+  const inner = createGatewayApp({ ...options, includeCanonicalAdminMount: true });
+  adminGateway.all('/v1/admin/apps/:slug/*', (c) => inner.fetch(c.req.raw, c.env));
+  return adminGateway;
+}
+
 const gatewayApp = createGatewayApp();
+export const canonicalAdminGatewayApp = createCanonicalAdminGatewayApp();
 export default gatewayApp;
