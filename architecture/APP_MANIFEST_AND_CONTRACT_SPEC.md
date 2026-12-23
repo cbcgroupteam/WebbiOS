@@ -401,9 +401,9 @@ interface ManifestDependencyV2 {
 
 ---
 
-## 9. Proposed Target Addendum — AI-Native Capability, Risk & Revision Metadata (`CANDIDATE — PENDING ADOPTION`)
+## 9. Target Addendum — AI-Native Capability, Risk & Revision Metadata (`OFFICIAL — EFFECTIVE UPON COMPLETED MAINTAINER INTEGRATION & VERIFICATION`)
 
-> **STATUS: `PROPOSED TARGET ADDENDUM — NOT ADOPTED / NOT IMPLEMENTED`.** Effective Sections 1–8 (`v2.0.0` / `v2.1.0`) remain unchanged. All fields below are **backward-compatible additive extensions** on top of `schemaVersion: "2.0.0"` — no new Manifest major version (`v3.0.0`) is required for headless or AI-ready Apps. Existing backend-only manifests (omitting `frontend` and declaring `menus: []`) already pass Core manifest validation (`As-Built`).
+> **STATUS: `TARGET ADDENDUM — EFFECTIVE UPON COMPLETED MAINTAINER INTEGRATION & VERIFICATION (NOT YET IMPLEMENTED)`.** Effective Sections 1–8 (`v2.0.0` / `v2.1.0`) remain authoritative until completed integration and verification. All fields below are **backward-compatible additive extensions** on top of `schemaVersion: "2.0.0"` — no new Manifest major version (`v3.0.0`) is required for headless or AI-ready Apps. Existing backend-only manifests (omitting `frontend` and declaring `menus: []`) already pass Core manifest validation (`As-Built`).
 
 ### 9.1. App UI Experience Modes (`Target`)
 Future business Apps select the lightest experience mode appropriate to their workflow (preserving existing full-page `single-bundle-sri` App screens):

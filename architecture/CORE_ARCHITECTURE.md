@@ -93,9 +93,9 @@ All public technical specifications for WebbiOS Core live under `architecture/` 
 
 ---
 
-## 6. Proposed Target Addendum — Minimum Core Support for AI Workspace (`CANDIDATE — PENDING ADOPTION`)
+## 6. Target Addendum — Minimum Core Support for AI Workspace (`OFFICIAL — EFFECTIVE UPON COMPLETED MAINTAINER INTEGRATION & VERIFICATION`)
 
-> **STATUS: `PROPOSED TARGET ADDENDUM — NOT ADOPTED / NOT IMPLEMENTED`.** The effective Core baseline (`v1.1.2`) in Sections 1–5 remains unchanged. This addendum specifies the **minimum** proposed Core extensions required to support a unified AI Workspace while preserving **Zero Mandatory Core AI**, **Minimal Core**, and **Admin UI Design Freeze**. No runtime implementation or UI Freeze exception is authorized by this section.
+> **STATUS: `TARGET ADDENDUM — EFFECTIVE UPON COMPLETED MAINTAINER INTEGRATION & VERIFICATION (NOT YET IMPLEMENTED)`.** The effective Core baseline (`v1.1.2`) in Sections 1–5 remains authoritative until completed integration and verification. This addendum specifies the **minimum** target Core extensions required to support a unified AI Workspace while preserving **Zero Mandatory Core AI**, **Minimal Core**, and **Admin UI Design Freeze**. No runtime implementation or UI Freeze exception is authorized by this section.
 
 ### 6.1. Reuse-First Foundation (Zero Core Rewrite Required)
 Existing `As-Built Foundation` primitives are reused directly without modification:
