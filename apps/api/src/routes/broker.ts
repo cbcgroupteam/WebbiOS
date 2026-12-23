@@ -82,6 +82,7 @@ import {
   resolveAuthoritativeUserScopesForTarget,
   revalidateExactCallerSourceGrant,
   validateIdempotencyKeyHeader,
+  hasAppDeclaredAttribution,
   validateStructuredAppAuditEvent,
   verifyAuthoritativeUserSessionInD1,
 } from '../gateway/broker-policy';
@@ -450,12 +451,14 @@ export function createBrokerApp(options: CreateBrokerAppOptions = {}) {
       }
 
       const eventId = ulid();
+      const hasAttribution = hasAppDeclaredAttribution(event.metadata);
       const changesEnvelope = JSON.stringify({
         event_source: 'app_declared',
         caller_service: callerSlug,
         auth_ctx: authCtx,
         correlation_id: correlationId,
         idempotency_key: idempotencyKey,
+        ...(hasAttribution ? { attribution_provenance: 'app_declared_assertion' } : {}),
         metadata: event.metadata,
       });
 

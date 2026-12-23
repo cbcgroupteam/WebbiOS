@@ -16,6 +16,7 @@ import { DomainModeBanner } from '../components/DomainModeBanner';
 import { LifecycleActivityBar } from '../components/lifecycle/LifecycleActivityBar';
 import { buildSafeSupportUrl, resolveSafeMediaUrl } from '../utils/security';
 import {
+  ensureWorkspaceNavItem,
   findActiveAncestorIds,
   isMenuItemRouteActive,
   loadPersistedExpandedMenus,
@@ -254,7 +255,11 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
   };
 
   const menuData: MenuItemType[] = normalizeSidebarMenuTree(
-    dynamicMenus.map(mapApiMenu)
+    ensureWorkspaceNavItem(
+      dynamicMenus.map(mapApiMenu),
+      t('workspace.title', 'Workspace'),
+      <LucideIcons.Sparkles size={16} strokeWidth={1.5} />
+    )
   );
 
   // Auto-expand any collapsible parent group containing the currently active route

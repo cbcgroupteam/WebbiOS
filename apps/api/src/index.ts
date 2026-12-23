@@ -141,6 +141,7 @@ import webhooksApp from './routes/admin/webhooks'
 import mediaApp from './routes/admin/media'
 import marketplaceApp from './routes/admin/marketplace'
 import appsApp from './routes/admin/apps'
+import workspaceApp from './routes/admin/workspace'
 import usersApp from './routes/admin/users'
 import auditLogsApp from './routes/admin/audit_logs'
 import apiKeysApp from './routes/admin/api_keys'
@@ -173,6 +174,7 @@ app.route('/v1/admin/webhooks', webhooksApp)
 app.route('/v1/admin/media', mediaApp)
 app.route('/v1/admin/marketplace', marketplaceApp)
 app.route('/v1/admin/apps', appsApp)
+app.route('/v1/admin/workspace', workspaceApp)
 // Canonical App Admin Gateway (`/v1/admin/apps/:slug/{resource}`) mounted AFTER Core Lifecycle
 // `/v1/admin/apps` routes so Core Lifecycle endpoints always take strict precedence.
 app.route('/', canonicalAdminGatewayApp)
