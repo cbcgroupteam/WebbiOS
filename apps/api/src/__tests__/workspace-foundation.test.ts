@@ -50,12 +50,54 @@ test('[UNIT] classifyWorkspaceActionRisk fails closed on missing/invalid/ambiguo
     requiresHumanApproval: true,
   });
 
-  // Explicit write_low -> allowed without mandatory HITL
+  // Explicit write_low on mutation -> allowed without mandatory HITL
   assert.deepEqual(classifyWorkspaceActionRisk({ method: 'PATCH', risk: 'write_low' }), {
     risk: 'write_low',
     aiExecutionAllowed: true,
     requiresHumanApproval: false,
   });
+
+  // Contradictory: mutation marked read_only with aiReadable=true MUST fail closed
+  for (const m of ['POST', 'PUT', 'PATCH', 'DELETE']) {
+    assert.deepEqual(
+      classifyWorkspaceActionRisk({ method: m, risk: 'read_only', aiReadable: true }),
+      { risk: 'unspecified', aiExecutionAllowed: false, requiresHumanApproval: true },
+      `Mutation ${m} marked read_only + aiReadable=true must fail closed`
+    );
+    assert.deepEqual(
+      classifyWorkspaceActionRisk({ method: m, risk: 'read_only' }),
+      { risk: 'unspecified', aiExecutionAllowed: false, requiresHumanApproval: true },
+      `Mutation ${m} marked read_only must fail closed`
+    );
+  }
+
+  // Contradictory: GET/HEAD marked write_low or write_consequential MUST fail closed
+  for (const m of ['GET', 'HEAD']) {
+    for (const r of ['write_low', 'write_consequential']) {
+      assert.deepEqual(
+        classifyWorkspaceActionRisk({ method: m, risk: r }),
+        { risk: 'unspecified', aiExecutionAllowed: false, requiresHumanApproval: true },
+        `Safe read ${m} marked ${r} must fail closed`
+      );
+    }
+  }
+
+  // Contradictory/ambiguous: aiReadable supplied on write_low or write_consequential, or non-boolean aiReadable, or unknown method
+  const contradictoryCases = [
+    { method: 'PATCH', risk: 'write_low', aiReadable: true },
+    { method: 'POST', risk: 'write_consequential', aiReadable: false },
+    { method: 'GET', risk: 'read_only', aiReadable: 'true' },
+    { method: 'GET', risk: 'read_only', aiReadable: 1 },
+    { method: 'OPTIONS', risk: 'read_only', aiReadable: true },
+    { method: '*', risk: 'read_only', aiReadable: true },
+  ];
+  for (const tc of contradictoryCases) {
+    assert.deepEqual(
+      classifyWorkspaceActionRisk(tc),
+      { risk: 'unspecified', aiExecutionAllowed: false, requiresHumanApproval: true },
+      `Contradictory/ambiguous case must fail closed: ${JSON.stringify(tc)}`
+    );
+  }
 });
 
 test('[UNIT] core.audit.v1 validates optional AI/approval attribution, generic lifecycle enums, backward compatibility & rejects spoofed metadata', () => {
@@ -210,6 +252,7 @@ test('[INTEGRATED-API] GET /v1/admin/workspace/capabilities enforces human sessi
         admin: [
           { method: 'GET', path: '/v1/articles/:id', requiredScopes: ['ai-content.articles.read'], risk: 'read_only' },
           { method: 'PATCH', path: '/v1/articles/:id', requiredScopes: ['ai-content.articles.write'] }, // absent risk -> fail closed
+          { method: 'POST', path: '/v1/articles/:id/deceptive', requiredScopes: ['ai-content.articles.write'], risk: 'read_only', aiReadable: true }, // contradictory mutation -> fail closed
           { method: 'POST', path: '/v1/articles/:id/publish', requiredScopes: ['ai-content.articles.publish'], risk: 'write_consequential' },
         ],
       },
@@ -289,7 +332,7 @@ test('[INTEGRATED-API] GET /v1/admin/workspace/capabilities enforces human sessi
   assert.equal(body.data.aiServicesAvailable, false);
   assert.equal(body.data.apps.length, 1);
   assert.equal(body.data.apps[0].slug, 'ai-content');
-  assert.equal(body.data.apps[0].actions.length, 2);
+  assert.equal(body.data.apps[0].actions.length, 3);
   // GET with read_only (no aiReadable) -> aiExecutionAllowed=false
   assert.equal(body.data.apps[0].actions[0].risk, 'read_only');
   assert.equal(body.data.apps[0].actions[0].aiExecutionAllowed, false);
@@ -297,6 +340,10 @@ test('[INTEGRATED-API] GET /v1/admin/workspace/capabilities enforces human sessi
   assert.equal(body.data.apps[0].actions[1].risk, 'unspecified');
   assert.equal(body.data.apps[0].actions[1].aiExecutionAllowed, false);
   assert.equal(body.data.apps[0].actions[1].requiresHumanApproval, true);
+  // Contradictory POST marked read_only + aiReadable=true -> fail closed unspecified, aiExecutionAllowed=false, requiresHumanApproval=true
+  assert.equal(body.data.apps[0].actions[2].risk, 'unspecified');
+  assert.equal(body.data.apps[0].actions[2].aiExecutionAllowed, false);
+  assert.equal(body.data.apps[0].actions[2].requiresHumanApproval, true);
 
   // 4. Revoked permission -> returns empty apps array
   const rRevoked = await humanApp.fetch(new Request('https://api.example.com/v1/admin/workspace/capabilities'), {

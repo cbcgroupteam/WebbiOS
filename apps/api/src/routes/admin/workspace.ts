@@ -43,7 +43,19 @@ export interface WorkspaceDiscoveredApp {
 }
 
 const VALID_RISKS = new Set<string>(['read_only', 'write_low', 'write_consequential']);
+const SAFE_READ_METHODS = new Set<string>(['GET', 'HEAD']);
+const MUTATION_METHODS = new Set<string>(['POST', 'PUT', 'PATCH', 'DELETE']);
 const VALID_EXPERIENCE_MODES = new Set<string>(['headless', 'shared-component', 'specialist-editor']);
+
+const FAIL_CLOSED_RISK: {
+  risk: WorkspaceActionRisk;
+  aiExecutionAllowed: boolean;
+  requiresHumanApproval: boolean;
+} = {
+  risk: 'unspecified',
+  aiExecutionAllowed: false,
+  requiresHumanApproval: true,
+};
 
 const SECURITY_HEADERS = {
   'Cache-Control': 'private, no-store',
@@ -68,11 +80,17 @@ function getHumanPrincipal(c: any): { sub: string; sid: string } | null {
 }
 
 /**
- * Strictly classify declared action risk metadata fail-closed for AI execution.
- * - Missing, invalid, or ambiguous risk metadata -> `unspecified`, `aiExecutionAllowed: false`, `requiresHumanApproval: true`.
- * - Never infers `write_low` from mutation methods.
- * - Never infers `aiExecutionAllowed: true` from `GET`/`HEAD` alone (requires explicit `risk === "read_only"` AND `aiReadable === true`).
- * - `write_consequential` always requires human approval (`aiExecutionAllowed: false`, `requiresHumanApproval: true`).
+ * Strictly classify declared action risk metadata fail-closed for AI execution,
+ * validating consistency across HTTP method, declared risk, and `aiReadable`:
+ * - Missing, invalid, ambiguous, or contradictory declarations always fail closed
+ *   (`risk: "unspecified"`, `aiExecutionAllowed: false`, `requiresHumanApproval: true`).
+ * - Mutation methods (`POST`/`PUT`/`PATCH`/`DELETE`) marked `read_only` (with or without
+ *   `aiReadable`) are contradictory and fail closed.
+ * - Safe read methods (`GET`/`HEAD`) marked `write_low` or `write_consequential` are
+ *   contradictory and fail closed.
+ * - `aiReadable` must be an explicit boolean and is valid only with `read_only` on safe
+ *   read methods; any non-boolean value or use on write risks fails closed.
+ * - An HTTP method alone never grants AI execution or read permission.
  */
 export function classifyWorkspaceActionRisk(rawRoute: {
   method?: unknown;
@@ -83,16 +101,37 @@ export function classifyWorkspaceActionRisk(rawRoute: {
   aiExecutionAllowed: boolean;
   requiresHumanApproval: boolean;
 } {
+  const method = typeof rawRoute.method === 'string' ? rawRoute.method.trim().toUpperCase() : '';
+  const isSafeRead = SAFE_READ_METHODS.has(method);
+  const isMutation = MUTATION_METHODS.has(method);
+  if (!isSafeRead && !isMutation) {
+    return { ...FAIL_CLOSED_RISK };
+  }
+
+  if (rawRoute.aiReadable !== undefined && typeof rawRoute.aiReadable !== 'boolean') {
+    return { ...FAIL_CLOSED_RISK };
+  }
+
   const rawRisk = typeof rawRoute.risk === 'string' ? rawRoute.risk.trim() : '';
   if (!VALID_RISKS.has(rawRisk)) {
-    return {
-      risk: 'unspecified',
-      aiExecutionAllowed: false,
-      requiresHumanApproval: true,
-    };
+    return { ...FAIL_CLOSED_RISK };
   }
 
   const risk = rawRisk as Exclude<WorkspaceActionRisk, 'unspecified'>;
+
+  // Reject contradictory method <-> risk combinations fail-closed
+  if (isMutation && risk === 'read_only') {
+    return { ...FAIL_CLOSED_RISK };
+  }
+  if (isSafeRead && (risk === 'write_low' || risk === 'write_consequential')) {
+    return { ...FAIL_CLOSED_RISK };
+  }
+
+  // `aiReadable` is only meaningful on consistent `read_only` safe-read operations
+  if (rawRoute.aiReadable !== undefined && risk !== 'read_only') {
+    return { ...FAIL_CLOSED_RISK };
+  }
+
   if (risk === 'write_consequential') {
     return {
       risk,
@@ -107,11 +146,10 @@ export function classifyWorkspaceActionRisk(rawRoute: {
       requiresHumanApproval: false,
     };
   }
-  // `read_only`: still fail closed for AI execution unless explicitly opted in as non-sensitive (`aiReadable === true`)
-  const aiReadable = rawRoute.aiReadable === true;
+  // Consistent `GET`/`HEAD` + `read_only`: still fail closed for AI unless `aiReadable === true`
   return {
     risk: 'read_only',
-    aiExecutionAllowed: aiReadable,
+    aiExecutionAllowed: rawRoute.aiReadable === true,
     requiresHumanApproval: false,
   };
 }
