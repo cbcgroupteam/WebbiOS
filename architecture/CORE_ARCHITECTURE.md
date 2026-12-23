@@ -90,3 +90,30 @@ All public technical specifications for WebbiOS Core live under `architecture/` 
 
 - **No Automatic Production Deployment:** Merging documentation or source code does not authorize automatic production deployment, database migration, or service provisioning.
 - **No Unverified Claims:** Live multi-App runtime performance under Free-tier CPU limits, production SLA behavior, and full end-to-end MFE independence remain **unverified** until dedicated readiness and verification gates are completed.
+
+---
+
+## 6. Target Addendum — Minimum Core Support for AI Workspace (`OFFICIAL — EFFECTIVE UPON COMPLETED MAINTAINER INTEGRATION & VERIFICATION`)
+
+> **STATUS: `TARGET ADDENDUM — EFFECTIVE UPON COMPLETED MAINTAINER INTEGRATION & VERIFICATION (NOT YET IMPLEMENTED)`.** The effective Core baseline (`v1.1.2`) in Sections 1–5 remains authoritative until completed integration and verification. This addendum specifies the **minimum** target Core extensions required to support a unified AI Workspace while preserving **Zero Mandatory Core AI**, **Minimal Core**, and **Admin UI Design Freeze**. No runtime implementation or UI Freeze exception is authorized by this section.
+
+### 6.1. Reuse-First Foundation (Zero Core Rewrite Required)
+Existing `As-Built Foundation` primitives are reused directly without modification:
+- Fail-closed authentication, RBAC, Local Registry, Generic App Gateway (`/v1/apps/:slug/*`, `/v1/public/apps/:slug/*`), and Inter-App Broker (`/v1/broker/*`).
+- Short-lived `ES256` delegation JWTs (`<= 60s`), `core.audit.v1` audit sink, and isolated per-App D1 databases.
+- Manifest `v2.0.0` optional `frontend` declaration and empty `menus: []` support for headless/API-first Apps (no Manifest `v3.0.0` bump required).
+
+### 6.2. Minimum Proposed Core Extensions (Strictly Bounded)
+1. **Read-Only Capability Discovery Endpoint (`GET /v1/admin/workspace/capabilities` — Proposed):**
+   - Returns installed, active Apps' declared routes, permissions, and optional UI/capability metadata **pre-filtered by the caller's fail-closed RBAC permissions**.
+   - Enables the Workspace and optional Independent AI Services to discover allowed capabilities without hardcoding App routes or escalating privileges.
+2. **Optional Audit Attribution Metadata on `core.audit.v1` (Proposed):**
+   - Extends `core.audit.v1` event metadata with optional attribution fields (`ai_assisted?: boolean`, `agent_service_slug?: string`, `approval_revision_id?: string`, `approval_content_sha256?: string`) while keeping the authenticated human principal (`sub`) mandatory and unchanged.
+3. **Thin Workspace Shell Entry Point in `@webbios/dashboard` (Proposed — Requires Separate `Admin UI Design Freeze` Exception):**
+   - Hosts a small shared component set (conversation pane, deterministic diff/compare card, explicit approval confirmation card) and hands off to specialist editors or existing App screens.
+   - **Direct Operation Without Inference:** Essential administration, record editing, saving, reopening, previewing, approving, publishing, correcting, and withdrawing must remain fully operable with zero AI inference.
+   - **Agent Runtime & Model Logic Strictly Outside Core:** Model Gateway, prompt assembly, token/cost limits, provider credentials, and agent orchestration belong strictly in optional Independent AI Services — never inside `@webbios/api` or `@webbios/db`.
+
+### 6.3. Explicitly Deferred Beyond Minimum Phase 1
+- Embedded multi-App third-party MFE component views (`MfeHostBridgeV2`; current `single-bundle-sri v1.0.0` mounts full-page first-party App roots only).
+- Full MCP server/client protocol surface, realtime voice streaming, general workflow automation engine, and full visual workspace builders.

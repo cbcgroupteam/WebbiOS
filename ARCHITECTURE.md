@@ -12,20 +12,22 @@
 
 ---
 
-## 1. High-Level System Architecture
+## 1. High-Level System Architecture (`As-Built Foundation` vs `Target / Planned`)
+
+### 1.1. Current System Architecture (`As-Built Foundation`)
+
+Today, WebbiOS Core provides a standalone open-core runtime: fail-closed authentication, RBAC, Local Registry, Single API Entry Point Gateway, Inter-App Broker, isolated per-App D1 databases, and the Universal Dashboard host shell with optional single-bundle SRI micro-frontends.
 
 ```mermaid
 flowchart TB
     classDef asbuilt fill:#e8f5e9,stroke:#2e7d32,stroke-width:1.5px,color:#1b5e20
     classDef foundation fill:#e3f2fd,stroke:#1565c0,stroke-width:1.5px,color:#0d47a1
-    classDef planned fill:#fff8e1,stroke:#ef6c00,stroke-width:1.5px,stroke-dasharray:5 5,color:#e65100
 
     subgraph Clients["Clients & Independent Frontends (API-Only)"]
         direction LR
         Themes["Independent Themes<br/>(Astro / React / Pages)<br/>[As-Built]"]:::asbuilt
         AdminUI["Universal Dashboard<br/>(@webbios/dashboard + MFE Host)<br/>[As-Built Foundation]"]:::foundation
         ExtClients["Mobile / External Clients<br/>[As-Built]"]:::asbuilt
-        AIClients["AI / MCP Clients<br/>[Target / Planned]"]:::planned
     end
 
     subgraph Core["WebbiOS Core — Standalone Runtime (AGPLv3 · Cloudflare Edge)"]
@@ -37,13 +39,12 @@ flowchart TB
         Gateway --- CoreR2
     end
 
-    subgraph Apps["Independent Business Apps (Zero Core Redeploy Target)"]
+    subgraph Apps["Independent Business Apps (Isolated Per-App D1)"]
         direction LR
-        AppA["Stateful App Worker + MFE<br/>(e.g., CRM)<br/>[As-Built Foundation]"]:::foundation
+        AppA["Stateful App Worker + Optional MFE<br/>(e.g., Catalog / CRM)<br/>[As-Built Foundation]"]:::foundation
         AppAD1[("App A D1 (Isolated)<br/>[As-Built Foundation]")]:::foundation
-        AppB["Stateful App Worker + MFE<br/>(e.g., Service Ops)<br/>[As-Built Foundation]"]:::foundation
+        AppB["Stateful App Worker + Optional MFE<br/>(e.g., Service Ops)<br/>[As-Built Foundation]"]:::foundation
         AppBD1[("App B D1 (Isolated)<br/>[As-Built Foundation]")]:::foundation
-        AppExt["Optional Independent Extensions<br/>AI Services · Workflows · Event Delivery · MCP<br/>[Target / Planned]"]:::planned
         AppA --- AppAD1
         AppB --- AppBD1
     end
@@ -55,15 +56,52 @@ flowchart TB
     Themes -->|"Runtime HTTPS (Single API)"| Gateway
     AdminUI -->|"Runtime HTTPS + MFE"| Gateway
     ExtClients -->|"Runtime HTTPS / Scoped Tokens"| Gateway
-    AIClients -.->|"Planned: MCP / Scoped API"| Gateway
 
     Gateway -->|"Runtime: Authenticated HTTPS<br/>+ Short-Lived ES256 Delegation JWT"| AppA
     Gateway -->|"Runtime: Authenticated HTTPS<br/>+ Short-Lived ES256 Delegation JWT"| AppB
-    Gateway -.->|"Planned: Capability Contracts<br/>& CloudEvents"| AppExt
     AppA <-->|"Runtime: Brokered Contracts<br/>(core.audit.v1 / Service APIs)"| Gateway
     AppB <-->|"Runtime: Brokered Contracts"| Gateway
 
     CP -.->|"Out-of-Band Signed Releases<br/>(100% Autonomous When Offline)"| Core
+```
+
+### 1.2. Planned AI-Native Workspace & User Journey (`Target / Planned`)
+
+The planned experience centers on **one workspace for everyday tasks** while keeping **Independent AI Services** optional and decoupled from Core. Business Apps remain the authoritative owners of canonical records, revisions, permissions, and publication rules — a chat transcript is never the authoritative business record. Essential administration, direct record editing, and existing App screens remain usable without AI inference.
+
+```mermaid
+flowchart TB
+    classDef foundation fill:#e3f2fd,stroke:#1565c0,stroke-width:1.5px,color:#0d47a1
+    classDef planned fill:#fff8e1,stroke:#ef6c00,stroke-width:1.5px,stroke-dasharray:5 5,color:#e65100
+
+    subgraph Experience["Planned Workspace & Client Layer [Target / Planned]"]
+        direction LR
+        Workspace["AI Workspace<br/>Conversation · Reusable Views ·<br/>Specialist Editors · Direct Actions<br/>(Works Without AI Inference)"]:::planned
+        ExtAI["External AI / MCP Clients<br/>(Scoped Tools & Resources)"]:::planned
+    end
+
+    subgraph CoreLayer["WebbiOS Core — Minimal Standalone Kernel [As-Built Foundation]"]
+        Gateway["Core API Gateway & Broker<br/>Fail-Closed Auth · RBAC · Local Registry · Audit<br/>(Zero Mandatory Core AI)"]:::foundation
+    end
+
+    subgraph OptionalAI["Optional Independent AI Services [Target / Planned]"]
+        AIServices["Model Gateway · Context · Agent Runtime · MCP<br/>Provider Choice (BYOK / Commercial / Self-Hosted)<br/>Cost Limits · Typed Action Suggestions"]:::planned
+    end
+
+    subgraph DomainApps["Business Apps (Authoritative Domain Owners)"]
+        ContentApp["Business Apps (e.g., Content / CRM / Ops)<br/>Canonical Records · Revisions · Validation ·<br/>Explicit Human Approval · Isolated D1"]:::foundation
+    end
+
+    subgraph Delivery["Independent Frontends & Themes"]
+        WebSite["Public Websites / Themes<br/>(Reads Published Revisions Only)"]:::foundation
+    end
+
+    Workspace -.->|"Planned: Direct API &<br/>Confirmed Actions"| Gateway
+    ExtAI -.->|"Planned: MCP / Scoped API"| Gateway
+    Gateway -.->|"Planned: Optional AI<br/>Drafting & Suggestions"| AIServices
+    AIServices -.->|"Planned: Authorized Broker<br/>Queries & Typed Proposals"| Gateway
+    Gateway -->|"Runtime: Authenticated HTTPS +<br/>ES256 Delegation JWT"| ContentApp
+    WebSite -->|"Published-Only Public API"| Gateway
 ```
 
 > **Diagram Legend:**
@@ -148,6 +186,7 @@ flowchart LR
 | **3-Layer App Manifest & Isolated Per-App D1** | `As-Built Foundation` / `Target` | Normative specification in [`APP_MANIFEST_AND_CONTRACT_SPEC.md`](architecture/APP_MANIFEST_AND_CONTRACT_SPEC.md); Manifest v2 gateway and broker validation implemented in Core; full multi-app MFE independence verification remains open. |
 | **Hybrid Event Architecture (CloudEvents, AsyncAPI, Transactional Outbox, Signed Webhooks)** | `Target / Planned` | Current Core `webhooks` route is CRUD-only; event envelope, namespace authorization, outbox, and signed delivery are planned target extensions. |
 | **Independent AI Services, Conceptual AI Foundation & MCP Integration** | `Target / Planned` | Current Core still holds legacy `ai` and `chatbot` routes; target direction distinguishes AI Capabilities, Services, Apps, Workflows, and Agents with multi-provider customer choice (BYOK, optional commercial services, compatible self-hosted models), least-privilege RBAC, and mandatory human-in-the-loop approval for consequential actions. |
+| **AI Workspace, Reusable Views & Specialist Editors** | `Target / Planned` | Planned unified workspace for everyday tasks with direct editing without AI inference, review/diff flows, and explicit publication approval. Current verified single-bundle SRI MFE mounts full-page App screens and does not by itself establish embedded workspace component views; voice input and full workspace builders remain planned/deferred. |
 | **App-Owned Custom Fields (JSON Schema)** | `Target / Planned` | Planned per-App JSON Schema-validated extension pattern preserving strict per-App D1 isolation (no global Core EAV engine). |
 | **Cost-Aware Resource Disclosure & Usage Monitoring** | `Target / Planned` | Planned Core/App/Theme Manifest resource/cost disclosure contract, pre-install/pre-update transparency, customer consent, and honest separation between technical limits, included allowances, overages, estimates, and locally enforceable controls. |
 | **Global-Ready Architecture (Locale, Currency, Time Zone, Calendars, Units, Regional Rules)** | `Target / Planned` | Planned international standards contracts (`BCP 47`, `ISO 3166`, `ISO 4217`, `ISO 8601`, `IANA TZ`, `ECMA-402 Intl`, `SI`/`UCUM`, `E.164`) with `User > Instance > en` precedence and regional rules isolated in Apps. |

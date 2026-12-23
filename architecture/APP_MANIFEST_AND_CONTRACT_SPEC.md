@@ -398,3 +398,30 @@ interface ManifestDependencyV2 {
      - `user` exposes read-only `{ id, role, permissions }` for UI visibility only (server remains the sole authorization enforcement boundary).
    - **Honest Boundary & Bounded Lifecycle:** First-party MFE code executes in the host origin/DOM and is **trusted code, not a security sandbox**. Mount execution is bounded (`10s` mount deadline -> `MFE_MOUNT_TIMEOUT`), per-generation DOM scopes isolate delayed/late-resolving stale mounts from active mounts, async cleanup is bounded (`2s`, absorbing errors), initial/retry/heartbeat runtime checks enforce an `8s` bounded deadline (`MFE_RUNTIME_CHECK_TIMEOUT`) and never reuse a revoked/stale descriptor on remount when the runtime check is unavailable. Active-tab revocation is **bounded** (`30s` heartbeat + `visibilitychange` + `401/403/503` trap aborting `host.signal`, invoking bounded `unmount()`, and clearing DOM), **not** instant revocation and **not** an isolation guarantee against arbitrary script side effects.
    - **Styling & CSP:** MFE UI uses documented stable host Tailwind style primitives/classes without inline `<style>` tags or broad CSP relaxation (`style-src 'self'`; live `script-src 'self' <apiOrigin>` signer policy update remains gated separately outside local contract scope).
+
+---
+
+## 9. Target Addendum — AI-Native Capability, Risk & Revision Metadata (`OFFICIAL — EFFECTIVE UPON COMPLETED MAINTAINER INTEGRATION & VERIFICATION`)
+
+> **STATUS: `TARGET ADDENDUM — EFFECTIVE UPON COMPLETED MAINTAINER INTEGRATION & VERIFICATION (NOT YET IMPLEMENTED)`.** Effective Sections 1–8 (`v2.0.0` / `v2.1.0`) remain authoritative until completed integration and verification. All fields below are **backward-compatible additive extensions** on top of `schemaVersion: "2.0.0"` — no new Manifest major version (`v3.0.0`) is required for headless or AI-ready Apps. Existing backend-only manifests (omitting `frontend` and declaring `menus: []`) already pass Core manifest validation (`As-Built`).
+
+### 9.1. App UI Experience Modes (`Target`)
+Future business Apps select the lightest experience mode appropriate to their workflow (preserving existing full-page `single-bundle-sri` App screens):
+- **`headless`:** Omits `frontend` and declares `menus: []`; exposes scoped OpenAPI/JSON Schema APIs consumed by the Workspace, shared components, or external clients.
+- **`shared-component`:** Exposes APIs plus lightweight view/schema hints rendered by the Workspace's approved shared component set (lists, forms, diffs, approval cards) without bundling a custom full-page MFE.
+- **`specialist-editor`:** Declares an explicit dedicated editor route/MFE (e.g., rich long-form article editor) for high-density workflows where generic views are insufficient.
+
+### 9.2. Optional Admin Capability & Action Risk Metadata (`Target`)
+To reuse existing OpenAPI 3.1 + JSON Schema contracts without inventing a parallel schema format:
+1. **Admin Contract Pointer (`backend.adminSchemaRef` — Optional):** Points to an archive-packaged OpenAPI 3.1 JSON file (`contracts/*.admin.openapi.json`) describing admin routes alongside existing `exports[].schemaRef` broker contracts.
+2. **Action Risk Classification (`x-webbios-risk` on OpenAPI operations — Optional):**
+   - `read_only`: Side-effect-free query.
+   - `write_low`: Routine bounded mutation with `Idempotency-Key`.
+   - `write_consequential`: High-impact or externally visible mutation (e.g., publishing, withdrawing, financial or PII-export actions) requiring **explicit human confirmation** before execution.
+
+### 9.3. Revision-Bound Approval & Optimistic Concurrency Contract (`Target`)
+For content or stateful workflows supporting AI-assisted drafting and human publication approval:
+1. **Authoritative Revision Identity & Strong ETag:** Stateful domain reads and mutations return an immutable `revision_id`, a server-computed `content_sha256` digest, and an **RFC 9110-compatible strong entity-tag** (`ETag: "<revision_id>"`; quoted strong ETag syntax, never weak `W/` tags for conditional writes). A conversation transcript is never the authoritative record.
+2. **HTTP Optimistic Concurrency (`If-Match` — RFC 9110):** Conditional draft updates require `If-Match` using RFC 9110 entity-tag syntax (`If-Match: "<etag>"` matching the current strong `ETag`), failing closed with **`412 Precondition Failed`** when the `If-Match` precondition fails, alongside `Idempotency-Key` on retries.
+3. **Application-Level Stale Approval Protection (`409 STALE_REVISION`):** Consequential approval and publication commands must carry `expected_revision_id` and `expected_content_sha256`; if the canonical record changed after preview, the App rejects the request fail-closed with **`409 STALE_REVISION`** rather than publishing unreviewed state.
+4. **Published-Only Public Reads & Isolated Preview:** Public read endpoints serve explicitly published revisions only (`404`/`410` for drafts or withdrawn items); private preview requires short-lived, revision-bound verification with `Cache-Control: private, no-store` and `X-Robots-Tag: noindex, nofollow`.

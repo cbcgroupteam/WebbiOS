@@ -26,22 +26,24 @@ This repository hosts **WebbiOS Core** (`cbcgroupteam/WebbiOS`), the open-source
 
 > **Open-Source & Ecosystem Boundary:** **WebbiOS Core** is open source under **AGPLv3**. Independent Apps and Themes (both first-party commercial portfolios and third-party community/enterprise extensions) may be developed in independent repositories and distributed under separate licenses, subject to applicable licensing obligations.
 
-## 🏗️ Architecture (`As-Built` vs `Target`)
+## 🏗️ Architecture (`As-Built Foundation` vs `Target / Planned`)
 
-WebbiOS Core is organized as a **Monorepo** (`pnpm` + `Turborepo`) separating Core platform primitives from independent Apps and framework-agnostic Themes. For a full architectural walkthrough, sequence diagrams, and planned extensibility contracts, see **[`ARCHITECTURE.md`](ARCHITECTURE.md)**.
+WebbiOS Core is organized as a **Monorepo** (`pnpm` + `Turborepo`) separating Core platform primitives from independent Apps and framework-agnostic Themes. For the full architectural walkthrough, sequence diagrams, and planned extensibility contracts, see **[`ARCHITECTURE.md`](ARCHITECTURE.md)**.
+
+### Current Architecture (`As-Built Foundation`)
+
+WebbiOS Core provides the standalone open-core foundation today: fail-closed authentication, RBAC, Local Registry, Single API Entry Point Gateway, Inter-App Broker, isolated per-App D1 databases, and an admin host shell with optional single-bundle SRI micro-frontends.
 
 ```mermaid
 flowchart TB
     classDef asbuilt fill:#e8f5e9,stroke:#2e7d32,stroke-width:1.5px,color:#1b5e20
     classDef foundation fill:#e3f2fd,stroke:#1565c0,stroke-width:1.5px,color:#0d47a1
-    classDef planned fill:#fff8e1,stroke:#ef6c00,stroke-width:1.5px,stroke-dasharray:5 5,color:#e65100
 
     subgraph Clients["Clients & Independent Frontends (API-Only)"]
         direction LR
         Themes["Independent Themes<br/>(Astro / React / Pages)<br/>[As-Built]"]:::asbuilt
         AdminUI["Universal Dashboard<br/>(@webbios/dashboard + MFE Host)<br/>[As-Built Foundation]"]:::foundation
         ExtClients["Mobile / External Clients<br/>[As-Built]"]:::asbuilt
-        AIClients["AI / MCP Clients<br/>[Target / Planned]"]:::planned
     end
 
     subgraph Core["WebbiOS Core — Standalone Runtime (AGPLv3 · Cloudflare Edge)"]
@@ -53,13 +55,12 @@ flowchart TB
         Gateway --- CoreR2
     end
 
-    subgraph Apps["Independent Business Apps (Zero Core Redeploy Target)"]
+    subgraph Apps["Independent Business Apps (Isolated Per-App D1)"]
         direction LR
-        AppA["Stateful App Worker + MFE<br/>(e.g., CRM)<br/>[As-Built Foundation]"]:::foundation
+        AppA["Business App Worker + Optional MFE<br/>(e.g., Catalog / CRM)<br/>[As-Built Foundation]"]:::foundation
         AppAD1[("App A D1 (Isolated)<br/>[As-Built Foundation]")]:::foundation
-        AppB["Stateful App Worker + MFE<br/>(e.g., Service Ops)<br/>[As-Built Foundation]"]:::foundation
+        AppB["Business App Worker + Optional MFE<br/>(e.g., Service Ops)<br/>[As-Built Foundation]"]:::foundation
         AppBD1[("App B D1 (Isolated)<br/>[As-Built Foundation]")]:::foundation
-        AppExt["Optional Extensions<br/>AI Services · Workflows ·<br/>Event Delivery · MCP<br/>[Target / Planned]"]:::planned
         AppA --- AppAD1
         AppB --- AppBD1
     end
@@ -71,18 +72,41 @@ flowchart TB
     Themes -->|"Runtime HTTPS (Single API)"| Gateway
     AdminUI -->|"Runtime HTTPS + MFE"| Gateway
     ExtClients -->|"Runtime HTTPS / Scoped Tokens"| Gateway
-    AIClients -.->|"Planned: MCP / Scoped API"| Gateway
 
     Gateway -->|"Runtime: Authenticated HTTPS +<br/>Short-Lived ES256 JWT"| AppA
     Gateway -->|"Runtime: Authenticated HTTPS +<br/>Short-Lived ES256 JWT"| AppB
-    Gateway -.->|"Planned: Capability Contracts<br/>& CloudEvents"| AppExt
     AppA <-->|"Runtime: Brokered Contracts"| Gateway
     AppB <-->|"Runtime: Brokered Contracts"| Gateway
 
     CP -.->|"Out-of-Band Signed Releases<br/>(100% Autonomous When Offline)"| Core
 ```
 
-> **Diagram Legend:** Green `[As-Built]` = implemented; Blue `[As-Built Foundation]` = verified in code & private-pilot lifecycle (including Unified App Store, Dynamic App Navigation, Free/Custom Domain OAuth onboarding, and ES256 signed immutable artifact distribution; public self-service onboarding activation and full multi-app MFE independence remain deferred/pending); Amber dashed `[Target / Planned]` = planned architecture, not yet implemented (AI Foundation/Apps/Workflows, Hybrid Events, Open 3-Channel Distribution, Node.js Portability). Solid arrows (`-->`) = runtime request path; dashed arrows (`-.->`) = out-of-band release distribution or explicitly labeled `Planned:` paths.
+### Planned Experience (`Target / Planned`) — One Workspace for Everyday Tasks
+
+In the planned AI-native experience, users describe the outcome they want in one workspace that brings relevant records and tools into the conversation. Users can always edit directly without AI inference, compare proposed changes, and explicitly decide when to publish.
+
+For example, from draft to published article: ask for a first draft, select a paragraph to revise and compare the suggested wording, save the article, reopen it later without AI, preview the exact revision, and explicitly approve before publishing.
+
+```mermaid
+flowchart LR
+    classDef foundation fill:#e3f2fd,stroke:#1565c0,stroke-width:1.5px,color:#0d47a1
+    classDef planned fill:#fff8e1,stroke:#ef6c00,stroke-width:1.5px,stroke-dasharray:5 5,color:#e65100
+
+    User["User<br/>(Chat · Direct Edit · Review)<br/>[Target / Planned]"]:::planned
+    Workspace["AI Workspace + Reusable Views<br/>& Specialist Editors<br/>(Direct Actions Without AI)<br/>[Target / Planned]"]:::planned
+    CoreGW["WebbiOS Core Gateway & Broker<br/>Fail-Closed Auth · RBAC · Audit<br/>[As-Built Foundation]"]:::foundation
+    AISvc["Optional Independent AI Services<br/>Provider Choice · Cost Limits · MCP<br/>(Zero Mandatory Core AI)<br/>[Target / Planned]"]:::planned
+    Apps["Business Apps (Source of Truth)<br/>Canonical Records · Revisions · Approval<br/>[As-Built Foundation + Planned]"]:::foundation
+    PublicSite["Independent Websites / Themes<br/>(Published Revisions Only)<br/>[As-Built + Planned]"]:::foundation
+
+    User --> Workspace
+    Workspace -.->|"Planned: Direct API &<br/>Scoped Actions"| CoreGW
+    CoreGW -.->|"Planned: Optional AI<br/>Interpretation & Suggestions"| AISvc
+    CoreGW -->|"Authorized HTTPS +<br/>ES256 Delegation JWT"| Apps
+    PublicSite -->|"Published-Only Public API"| CoreGW
+```
+
+> **Diagram Legend:** Green `[As-Built]` = implemented; Blue `[As-Built Foundation]` = verified in code and controlled lifecycle (public self-service onboarding activation and full multi-app MFE independence remain deferred/pending); Amber dashed `[Target / Planned]` = planned architecture, not yet implemented (AI Workspace, Independent AI Services, reusable embedded views, provider choice, voice, MCP, Hybrid Events, Open 3-Channel Distribution, Node.js Portability). Solid arrows (`-->`) = runtime request path; dashed arrows (`-.->`) = out-of-band release distribution or planned future paths.
 
 > **Public Architecture & Specifications:**
 > Start with **[`ARCHITECTURE.md`](ARCHITECTURE.md)** for the high-level overview (`As-Built` vs `Target / Planned`). Normative public technical specifications live in [`architecture/`](architecture/CORE_ARCHITECTURE.md) and [`AGENTS.md`](AGENTS.md):
