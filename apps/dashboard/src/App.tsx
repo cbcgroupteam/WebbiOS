@@ -4,6 +4,7 @@ import Login from './pages/Login';
 import ForgotPassword from './pages/ForgotPassword';
 import SetupOwnerPage from './pages/SetupOwnerPage';
 import Dashboard from './pages/Dashboard';
+import WorkspacePage from './pages/workspace/WorkspacePage';
 import ProductsPage from './pages/products/ProductsPage';
 import { webbios, resolveApiUrl } from './api';
 import { resolveSafeMediaUrl } from './utils/security';
@@ -496,6 +497,7 @@ function App() {
           <Route path="/apps/installed" element={<ProtectedRoute requiredPermission="apps:view"><Navigate to="/apps/store?filter=installed" replace /></ProtectedRoute>} />
           <Route path="/apps/updates" element={<ProtectedRoute requiredPermission="apps:view"><Navigate to="/apps/store?filter=updates" replace /></ProtectedRoute>} />
           <Route path="/apps/store" element={<ProtectedRoute requiredPermission="apps:view"><AppsStorePage /></ProtectedRoute>} />
+          <Route path="/workspace" element={<ProtectedRoute><WorkspacePage /></ProtectedRoute>} />
           <Route path="/apps/:appSlug/*" element={<ProtectedRoute><AppContainer /></ProtectedRoute>} />
           <Route path="/users" element={<ProtectedRoute requiredPermission="users:view"><UsersPage /></ProtectedRoute>} />
           <Route path="/users/create" element={<ProtectedRoute requiredPermission="users:manage"><UserFormPage /></ProtectedRoute>} />

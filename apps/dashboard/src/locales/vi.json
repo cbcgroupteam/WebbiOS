@@ -1183,5 +1183,47 @@
     "subtitle": "Tài liệu hướng dẫn & Bot WebbiOS",
     "openNewTab": "Mở trong tab mới",
     "loading": "Đang tải trung tâm hỗ trợ..."
+  },
+  "workspace": {
+    "title": "Không gian làm việc",
+    "subtitle": "Điểm truy cập thống nhất cho các khả năng App được cấp quyền, chỉnh sửa trực tiếp, so sánh phiên bản và phê duyệt rõ ràng.",
+    "refresh": "Làm mới",
+    "loading": "Đang tải danh sách khả năng được cấp quyền...",
+    "errors": {
+      "loadFailed": "Không thể tải danh sách khả năng của không gian làm việc."
+    },
+    "conversation": {
+      "title": "Hội thoại Không gian làm việc AI",
+      "statusAvailable": "Dịch vụ AI đang hoạt động",
+      "statusUnavailable": "Chưa cài đặt Dịch vụ AI",
+      "unavailableHeadline": "Chế độ vận hành trực tiếp — chưa cài đặt Dịch vụ AI",
+      "unavailableBody": "WebbiOS Core vận hành độc lập không phụ thuộc AI bắt buộc. Bạn vẫn có thể mở App đã cài đặt, chỉnh sửa bản ghi trực tiếp, so sánh phiên bản và thực hiện mọi thao tác được cấp quyền mà không cần suy luận AI.",
+      "readyBody": "Dịch vụ AI độc lập đang sẵn sàng. Mọi đề xuất chỉ mang tính tham khảo cho đến khi bạn xem xét và xác nhận rõ ràng."
+    },
+    "capabilities": {
+      "title": "Khả năng App được cấp quyền",
+      "advisoryNote": "Khám phá tham khảo · Kiểm tra lại khi thực thi",
+      "empty": "Chưa có App đang hoạt động nào cung cấp khả năng phù hợp với quyền tài khoản của bạn.",
+      "openDirect": "Mở App"
+    },
+    "diff": {
+      "title": "So sánh phiên bản",
+      "deterministicBadge": "Xác định · Không dùng AI",
+      "noChanges": "Không có khác biệt giữa văn bản hiện tại và đề xuất.",
+      "accept": "Chấp nhận nội dung đề xuất",
+      "reject": "Từ chối"
+    },
+    "approval": {
+      "title": "Xác nhận trực tiếp từ người dùng",
+      "notice": "Phê duyệt chỉ áp dụng cho đúng phiên bản bên dưới. Nếu bản ghi thay đổi trước khi gửi, App sở hữu sẽ từ chối phê duyệt cũ.",
+      "revisionId": "Mã phiên bản",
+      "contentDigest": "Mã băm nội dung SHA-256",
+      "checkbox": "Tôi đã xem xét đúng phiên bản này và xác nhận thao tác.",
+      "openEditor": "Mở trong trình soạn thảo chuyên biệt",
+      "confirmAction": "Xác nhận thao tác"
+    },
+    "preview": {
+      "sampleOriginal": "Chọn một bản ghi để so sánh phiên bản."
+    }
   }
 }

@@ -57,6 +57,7 @@ const ICON_ALIASES: Record<string, string> = {
   menu: 'Menu',
   clock: 'Clock',
   activity: 'Activity',
+  sparkles: 'Sparkles',
 };
 
 export function resolveLucideIconName(
@@ -140,6 +141,7 @@ export function findActiveAncestorIds<T extends { id: string; path?: string; chi
 function getZoneRank(node: SidebarNavNode): number {
   const p = normalizeSidebarPath(node.path);
   if (node.zone === 'dashboard' || node.id === 'sys_menu_dashboard' || p === '/') return 1;
+  if (node.zone === 'workspace' || node.id === 'sys_menu_workspace' || p === '/workspace') return 1.5;
   if (node.zone === 'app_store' || node.id === 'sys_menu_apps_store' || p === '/apps/store') return 2;
   if (node.zone === 'applications' || node.isAppGroup || (node.appSlug && !node.isCategory)) return 3;
 
@@ -236,4 +238,36 @@ export function savePersistedExpandedMenus(
   } catch {
     // ignore storage quota errors
   }
+}
+
+/**
+ * Ensures the thin `/workspace` entry is present once alongside existing menus
+ * without altering any locked system menu IDs or existing App menus.
+ */
+export function ensureWorkspaceNavItem<T extends SidebarNavNode>(
+  items: readonly T[],
+  workspaceLabel: string,
+  iconNode?: unknown
+): T[] {
+  const exists = items.some(
+    (n) => n.id === 'sys_menu_workspace' || normalizeSidebarPath(n.path) === '/workspace'
+  );
+  if (exists) return [...items];
+  return [
+    ...items,
+    {
+      id: 'sys_menu_workspace',
+      label: workspaceLabel,
+      path: '/workspace',
+      iconName: 'Sparkles',
+      ...(iconNode !== undefined ? { icon: iconNode } : {}),
+      zone: 'workspace',
+      position: 1,
+      translations: {
+        en: 'Workspace',
+        vi: 'Không gian làm việc',
+      },
+      children: [],
+    } as unknown as T,
+  ];
 }

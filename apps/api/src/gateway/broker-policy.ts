@@ -51,6 +51,8 @@ const SCOPE_TOKEN_RE = /^[a-z][a-z0-9-]{1,31}\.[a-z0-9._-]{1,96}$/;
 // F-R9-03: Opaque technical identifier only (alphanumeric + hyphen/underscore, max 48 chars; no spaces, dots, @, slashes, =, +)
 const OPAQUE_AUDIT_RESOURCE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$/;
 const FORBIDDEN_RESOURCE_ID_PREFIX_RE = /^(?:wb_sk_|eyJ)/i;
+const AGENT_SERVICE_SLUG_RE = /^[a-z][a-z0-9-]{1,31}$/;
+const SHA256_LOWER_HEX_RE = /^[a-f0-9]{64}$/;
 
 export const ALLOWED_APP_AUDIT_ACTIONS = [
   'record.created',
@@ -59,6 +61,8 @@ export const ALLOWED_APP_AUDIT_ACTIONS = [
   'record.archived',
   'record.restored',
   'record.exported',
+  'record.published',
+  'record.withdrawn',
   'job.started',
   'job.completed',
   'job.failed',
@@ -103,6 +107,8 @@ export const ALLOWED_APP_AUDIT_REASON_CODES = [
   'UPSTREAM_ERROR',
   'TIMEOUT',
   'POLICY_DENIED',
+  'STALE_REVISION',
+  'PRECONDITION_FAILED',
 ] as const;
 
 export type AppAuditAction = (typeof ALLOWED_APP_AUDIT_ACTIONS)[number];
@@ -147,6 +153,10 @@ const ALLOWED_AUDIT_METADATA_KEYS = new Set([
   'itemCount',
   'retryCount',
   'dryRun',
+  'ai_assisted',
+  'agent_service_slug',
+  'approval_revision_id',
+  'approval_content_sha256',
 ]);
 
 const RESERVED_SECURITY_AUDIT_PREFIXES = [
@@ -199,6 +209,24 @@ export interface StructuredAppAuditMetadata {
   itemCount?: number;
   retryCount?: number;
   dryRun?: boolean;
+  ai_assisted?: boolean;
+  agent_service_slug?: string;
+  approval_revision_id?: string;
+  approval_content_sha256?: string;
+}
+
+/**
+ * Returns true when an App audit payload includes any optional AI or revision-approval
+ * attribution fields. These fields are strictly App-declared assertions and never
+ * authenticate an agent or replace Core-verified human principal evidence.
+ */
+export function hasAppDeclaredAttribution(metadata: StructuredAppAuditMetadata): boolean {
+  return (
+    metadata.ai_assisted !== undefined ||
+    metadata.agent_service_slug !== undefined ||
+    metadata.approval_revision_id !== undefined ||
+    metadata.approval_content_sha256 !== undefined
+  );
 }
 
 export interface ValidatedAppAuditEvent {
@@ -966,10 +994,65 @@ export function validateStructuredAppAuditEvent(params: {
           metadata.dryRun = v;
           break;
         }
+        case 'ai_assisted': {
+          if (typeof v !== 'boolean') {
+            return { ok: false, status: 400, code: 'INVALID_AUDIT_METADATA', error: 'metadata.ai_assisted must be a boolean' };
+          }
+          metadata.ai_assisted = v;
+          break;
+        }
+        case 'agent_service_slug': {
+          if (typeof v !== 'string' || !AGENT_SERVICE_SLUG_RE.test(v)) {
+            return {
+              ok: false,
+              status: 400,
+              code: 'INVALID_AUDIT_METADATA',
+              error: 'metadata.agent_service_slug must be a valid lowercase App slug (2-32 chars)',
+            };
+          }
+          metadata.agent_service_slug = v;
+          break;
+        }
+        case 'approval_revision_id': {
+          if (
+            typeof v !== 'string' ||
+            !OPAQUE_AUDIT_RESOURCE_ID_RE.test(v) ||
+            FORBIDDEN_RESOURCE_ID_PREFIX_RE.test(v)
+          ) {
+            return {
+              ok: false,
+              status: 400,
+              code: 'INVALID_AUDIT_METADATA',
+              error: 'metadata.approval_revision_id must be an opaque technical identifier (1-48 chars)',
+            };
+          }
+          metadata.approval_revision_id = v;
+          break;
+        }
+        case 'approval_content_sha256': {
+          if (typeof v !== 'string' || !SHA256_LOWER_HEX_RE.test(v)) {
+            return {
+              ok: false,
+              status: 400,
+              code: 'INVALID_AUDIT_METADATA',
+              error: 'metadata.approval_content_sha256 must be a 64-character lowercase hex SHA-256 digest',
+            };
+          }
+          metadata.approval_content_sha256 = v;
+          break;
+        }
         default: {
           return { ok: false, status: 400, code: 'INVALID_AUDIT_METADATA', error: `Unsupported metadata key "${k}"` };
         }
       }
+    }
+    if (metadata.agent_service_slug !== undefined && metadata.ai_assisted !== true) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'INVALID_AUDIT_METADATA',
+        error: 'metadata.agent_service_slug requires metadata.ai_assisted=true',
+      };
     }
   }
 

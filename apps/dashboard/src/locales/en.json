@@ -1155,5 +1155,47 @@
     "subtitle": "Guides & WebbiOS Assistant",
     "openNewTab": "Open in new tab",
     "loading": "Loading support center..."
+  },
+  "workspace": {
+    "title": "Workspace",
+    "subtitle": "Unified entry point for authorized App capabilities, direct editing, revision review, and explicit approvals.",
+    "refresh": "Refresh",
+    "loading": "Loading authorized capabilities...",
+    "errors": {
+      "loadFailed": "Unable to load workspace capabilities."
+    },
+    "conversation": {
+      "title": "AI Workspace conversation",
+      "statusAvailable": "AI Services active",
+      "statusUnavailable": "AI Services not installed",
+      "unavailableHeadline": "Direct operation mode — no AI Services installed",
+      "unavailableBody": "WebbiOS Core operates without mandatory AI dependencies. You can open installed Apps, edit records directly, compare revisions, and perform all authorized actions without AI inference.",
+      "readyBody": "Independent AI Services are available. Proposals remain advisory until you review and explicitly confirm."
+    },
+    "capabilities": {
+      "title": "Authorized App capabilities",
+      "advisoryNote": "Advisory discovery · Rechecked on execution",
+      "empty": "No active installed Apps expose capabilities permitted for your account.",
+      "openDirect": "Open App"
+    },
+    "diff": {
+      "title": "Revision comparison",
+      "deterministicBadge": "Deterministic · No AI",
+      "noChanges": "No differences between current and proposed text.",
+      "accept": "Accept proposed wording",
+      "reject": "Reject"
+    },
+    "approval": {
+      "title": "Explicit human confirmation",
+      "notice": "Approval applies strictly to the exact revision below. If the record changes before submission, the owning App rejects stale approvals.",
+      "revisionId": "Revision ID",
+      "contentDigest": "Content SHA-256",
+      "checkbox": "I have reviewed this exact revision and confirm this action.",
+      "openEditor": "Open in specialist editor",
+      "confirmAction": "Confirm action"
+    },
+    "preview": {
+      "sampleOriginal": "Select a record to compare revisions."
+    }
   }
 }
