@@ -597,6 +597,7 @@ export function createGatewayApp(options: CreateGatewayAppOptions = {}) {
         user: userCtx,
         policy,
         requiredScopes: matchedRoute.requiredScopes,
+        ownerOnly: matchedRoute.ownerOnly === true,
       });
       if (!authzRes.ok) {
         const fail = authzRes as { ok: false; status: 401 | 403; code: string; error: string };

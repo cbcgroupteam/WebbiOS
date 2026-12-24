@@ -64,6 +64,7 @@ export interface CompiledGatewayRoute {
   segments: readonly ParsedRoutePatternSegment[];
   requiredScopes: readonly string[];
   responseMode?: GatewayAdminResponseMode;
+  ownerOnly?: boolean;
   delegatedBrokerGrants?: readonly DelegatedBrokerGrantV2[];
 }
 
@@ -291,6 +292,7 @@ export function loadVerifiedGatewayPolicyV2(target: {
       path: string;
       requiredScopes: readonly string[];
       responseMode?: GatewayAdminResponseMode;
+      ownerOnly?: boolean;
       delegatedBrokerGrants?: readonly DelegatedBrokerGrantV2[];
     }>
   ): CompiledGatewayRoute[] | null => {
@@ -304,6 +306,7 @@ export function loadVerifiedGatewayPolicyV2(target: {
         segments: parsed.segments,
         requiredScopes: Object.freeze([...entry.requiredScopes]),
         ...(entry.responseMode ? { responseMode: entry.responseMode } : {}),
+        ...(entry.ownerOnly ? { ownerOnly: true } : {}),
         ...(entry.delegatedBrokerGrants
           ? { delegatedBrokerGrants: Object.freeze(entry.delegatedBrokerGrants.map((g) => Object.freeze({ ...g, scopes: [...g.scopes] }))) }
           : {}),
@@ -652,11 +655,12 @@ export async function authorizeCallerScopesForRoute(params: {
   user: GatewayAuthUserContext;
   policy: VerifiedGatewayPolicyV2;
   requiredScopes: readonly string[];
+  ownerOnly?: boolean;
 }): Promise<
   | { ok: true; grantedScopes: readonly string[]; authSource: 'core-session-jwt' | 'core-api-key' }
   | { ok: false; status: 401 | 403; code: string; error: string }
 > {
-  const { db, user, policy, requiredScopes } = params;
+  const { db, user, policy, requiredScopes, ownerOnly } = params;
 
   if (!user || typeof user.sub !== 'string' || !user.sub.trim()) {
     return { ok: false, status: 401, code: 'UNAUTHORIZED', error: 'Missing authenticated caller identity' };
@@ -669,6 +673,14 @@ export async function authorizeCallerScopesForRoute(params: {
   let authSource: 'core-session-jwt' | 'core-api-key';
 
   if (user.authType === 'api_key') {
+    if (ownerOnly === true) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'OWNER_SESSION_REQUIRED',
+        error: 'API keys are forbidden on Owner-only routes',
+      };
+    }
     authSource = 'core-api-key';
     const rawScopes = Array.isArray(user.scopes) ? user.scopes : [];
     for (const s of rawScopes) {
@@ -694,6 +706,15 @@ export async function authorizeCallerScopesForRoute(params: {
 
     if (!callerRow || callerRow.status !== 'active') {
       return { ok: false, status: 401, code: 'ACCOUNT_INACTIVE', error: 'Authenticated account is inactive or revoked' };
+    }
+
+    if (ownerOnly === true && callerRow.roleSlug !== 'owner') {
+      return {
+        ok: false,
+        status: 403,
+        code: 'OWNER_ONLY_ROUTE',
+        error: 'This route requires an active instance Owner session',
+      };
     }
 
     if (callerRow.roleSlug === 'owner') {

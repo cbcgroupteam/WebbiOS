@@ -193,6 +193,7 @@ export interface ManifestRoutePolicyV2 {
   path: string;
   requiredScopes: string[];
   responseMode?: GatewayAdminResponseMode;
+  ownerOnly?: boolean;
   delegatedBrokerGrants?: DelegatedBrokerGrantV2[];
 }
 
@@ -763,6 +764,7 @@ export function validateRoutesAllowlistV2(
       path: string;
       requiredScopes: string[];
       responseMode?: GatewayAdminResponseMode;
+      ownerOnly?: boolean;
       authModes?: BrokerAuthMode[];
       delegatedBrokerGrants?: DelegatedBrokerGrantV2[];
     }> = [];
@@ -849,6 +851,21 @@ export function validateRoutesAllowlistV2(
         responseMode = rec.responseMode;
       }
 
+      let ownerOnly: boolean | undefined;
+      if (rec.ownerOnly !== undefined) {
+        if (groupName !== 'admin') {
+          errors.push(`${label}.ownerOnly is only permitted on authenticated admin routes`);
+          return;
+        }
+        if (typeof rec.ownerOnly !== 'boolean') {
+          errors.push(`${label}.ownerOnly must be a boolean`);
+          return;
+        }
+        if (rec.ownerOnly) {
+          ownerOnly = true;
+        }
+      }
+
       let delegatedBrokerGrants: DelegatedBrokerGrantV2[] | undefined;
       if (groupName === 'admin' && rec.delegatedBrokerGrants !== undefined) {
         delegatedBrokerGrants = validateDelegatedGrants(rec.delegatedBrokerGrants, label);
@@ -874,6 +891,7 @@ export function validateRoutesAllowlistV2(
         path: parsedPath.canonicalPath,
         requiredScopes: scopes,
         ...(responseMode ? { responseMode } : {}),
+        ...(ownerOnly ? { ownerOnly } : {}),
         ...(authModes ? { authModes } : {}),
         ...(delegatedBrokerGrants ? { delegatedBrokerGrants } : {}),
       });
@@ -914,6 +932,7 @@ function canonicalRouteRuleSignature(rule: {
   path: string;
   requiredScopes: readonly string[];
   responseMode?: GatewayAdminResponseMode;
+  ownerOnly?: boolean;
   authModes?: readonly BrokerAuthMode[];
   delegatedBrokerGrants?: readonly DelegatedBrokerGrantV2[];
 }): string {
@@ -921,7 +940,8 @@ function canonicalRouteRuleSignature(rule: {
   const sortedModes = rule.authModes ? [...rule.authModes].sort().join(',') : '';
   const grantsSig = canonicalGrantsSignature(rule.delegatedBrokerGrants);
   const responseMode = rule.responseMode ?? 'buffered';
-  return `${rule.method} ${rule.path} [${sortedScopes.join(',')}] resp=${responseMode} modes=[${sortedModes}] grants=[${grantsSig}]`;
+  const ownerOnly = rule.ownerOnly === true ? '1' : '0';
+  return `${rule.method} ${rule.path} [${sortedScopes.join(',')}] resp=${responseMode} owner=${ownerOnly} modes=[${sortedModes}] grants=[${grantsSig}]`;
 }
 
 export function areRoutesAllowlistsEqualV2(a: ManifestRoutesAllowlistV2, b: ManifestRoutesAllowlistV2): boolean {

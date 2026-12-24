@@ -5,6 +5,10 @@ import {
   validateAppManifestV2,
 } from '../foundation/manifest-validator';
 import {
+  authorizeCallerScopesForRoute,
+  type VerifiedGatewayPolicyV2,
+} from '../gateway/route-policy';
+import {
   createBoundedSsePassthroughResponse,
   GatewayTransportError,
   HttpsCustomDomainTransport,
@@ -399,5 +403,117 @@ test('[UNIT] SDK ApiClient.streamAppGatewaySse parses incremental frames and nev
     assert.equal(errorResult.errorCode, 'STREAM_IDLE_TIMEOUT');
   } finally {
     globalThis.fetch = originalFetch;
+  }
+});
+
+test('[F-01] Core Gateway authorizeCallerScopesForRoute enforces ownerOnly routes against non-owners (even with chat/pilot scopes), API keys, and inactive owners', async () => {
+  const manifest = makeBaseAiServicesManifest();
+  manifest.permissions.push({ slug: 'ai-services.owner.pilot', description: 'Owner-only pilot gate' });
+  (manifest.backend.routes.admin[0] as Record<string, unknown>).requiredScopes = [
+    'ai-services.owner.pilot',
+    'ai-services.chat.use',
+  ];
+  (manifest.backend.routes.admin[0] as Record<string, unknown>).ownerOnly = true;
+
+  const validated = validateAppManifestV2(manifest);
+  assert.equal(validated.ok, true);
+
+  // Public route declaring ownerOnly MUST fail closed
+  const badPublic = makeBaseAiServicesManifest({ publicResponseMode: undefined });
+  (badPublic.backend.routes.public as Array<Record<string, unknown>>).push({
+    method: 'GET',
+    path: '/v1/public/ping',
+    requiredScopes: ['ai-services.public.ping'],
+    ownerOnly: true,
+  });
+  badPublic.permissions.push({ slug: 'ai-services.public.ping', description: 'Public ping' });
+  assert.equal(validateAppManifestV2(badPublic).ok, false);
+
+  const policy = {
+    slug: 'ai-services',
+    manifest: validated.ok ? validated.manifest : ({} as never),
+    declaredPermissions: new Set(['ai-services.owner.pilot', 'ai-services.chat.use']),
+    publicRoutes: [],
+    adminRoutes: [],
+    brokerRoutes: [],
+  } as VerifiedGatewayPolicyV2;
+
+  const makeMockDb = (caller: { id: string; status: string; roleSlug: string } | null, grantedPerms: string[] = []) =>
+    ({
+      prepare(sql: string) {
+        return {
+          bind() {
+            return {
+              async first() {
+                if (sql.includes('FROM wb_users u')) return caller;
+                return null;
+              },
+              async all() {
+                if (sql.includes('wb_role_permissions')) {
+                  return { results: grantedPerms.map((slug) => ({ slug })) };
+                }
+                return { results: [] };
+              },
+            };
+          },
+        };
+      },
+    }) as unknown as D1Database;
+
+  const requiredScopes = ['ai-services.owner.pilot', 'ai-services.chat.use'];
+
+  // 1. Active Owner human session succeeds and receives exact route requiredScopes
+  const ownerRes = await authorizeCallerScopesForRoute({
+    db: makeMockDb({ id: 'u_owner', status: 'active', roleSlug: 'owner' }),
+    user: { sub: 'u_owner', authType: 'jwt' },
+    policy,
+    requiredScopes,
+    ownerOnly: true,
+  });
+  assert.equal(ownerRes.ok, true);
+  if (ownerRes.ok) {
+    assert.deepEqual([...ownerRes.grantedScopes], requiredScopes);
+  }
+
+  // 2. Non-Owner human user DENIED 403 OWNER_ONLY_ROUTE even if granted BOTH chat & pilot scopes
+  const staffRes = await authorizeCallerScopesForRoute({
+    db: makeMockDb({ id: 'u_staff', status: 'active', roleSlug: 'editor' }, requiredScopes),
+    user: { sub: 'u_staff', authType: 'jwt' },
+    policy,
+    requiredScopes,
+    ownerOnly: true,
+  });
+  assert.equal(staffRes.ok, false);
+  if (!staffRes.ok) {
+    assert.equal(staffRes.status, 403);
+    assert.equal(staffRes.code, 'OWNER_ONLY_ROUTE');
+  }
+
+  // 3. API key DENIED 403 OWNER_SESSION_REQUIRED even if carrying BOTH chat & pilot scopes
+  const apiKeyRes = await authorizeCallerScopesForRoute({
+    db: makeMockDb(null),
+    user: { sub: 'key_1', authType: 'api_key', scopes: requiredScopes },
+    policy,
+    requiredScopes,
+    ownerOnly: true,
+  });
+  assert.equal(apiKeyRes.ok, false);
+  if (!apiKeyRes.ok) {
+    assert.equal(apiKeyRes.status, 403);
+    assert.equal(apiKeyRes.code, 'OWNER_SESSION_REQUIRED');
+  }
+
+  // 4. Inactive Owner DENIED 401 ACCOUNT_INACTIVE
+  const inactiveRes = await authorizeCallerScopesForRoute({
+    db: makeMockDb({ id: 'u_owner', status: 'suspended', roleSlug: 'owner' }),
+    user: { sub: 'u_owner', authType: 'jwt' },
+    policy,
+    requiredScopes,
+    ownerOnly: true,
+  });
+  assert.equal(inactiveRes.ok, false);
+  if (!inactiveRes.ok) {
+    assert.equal(inactiveRes.status, 401);
+    assert.equal(inactiveRes.code, 'ACCOUNT_INACTIVE');
   }
 });
