@@ -14,6 +14,12 @@ import {
   verifySignedReleaseDescriptor,
 } from '../../foundation/manifest-validator';
 import {
+  deriveMinExecutorVersion,
+  evaluateExecutorPrerequisite,
+  probeExecutorHealth,
+  type ExecutorPrerequisiteEvaluation,
+} from '../../foundation/executor-prerequisite';
+import {
   LocalInstallationRecord,
   MaterialCompatibilityItem,
   OperationJournalRow,
@@ -749,6 +755,44 @@ app.get('/check-updates', checkPermission('apps:view'), async (c) => {
       : `SELECT slug, desired_version, observed_version, status FROM wb_local_installations WHERE status != 'uninstalled'`
   ).all();
 
+  const executorHealth = c.env.EXECUTOR_DISPATCH_URL
+    ? await probeExecutorHealth(c.env.EXECUTOR_DISPATCH_URL)
+    : null;
+  const adminReturnOrigin = c.req.header('origin') ?? undefined;
+  const resolveAppExecutorPrereq = (
+    opType: 'install' | 'update' | 'reinstall',
+    manifestRaw: string | Record<string, unknown> | null | undefined
+  ): ExecutorPrerequisiteEvaluation | null => {
+    if (!c.env.EXECUTOR_DISPATCH_URL) return null;
+    let manifestJson: Record<string, unknown> | null = null;
+    if (typeof manifestRaw === 'string' && manifestRaw.trim()) {
+      try {
+        manifestJson = JSON.parse(manifestRaw) as Record<string, unknown>;
+      } catch {
+        manifestJson = null;
+      }
+    } else if (manifestRaw && typeof manifestRaw === 'object') {
+      manifestJson = manifestRaw;
+    }
+    const resources = manifestJson?.resources as Record<string, unknown> | undefined;
+    const requiresAi = Boolean(resources && resources.ai);
+    const minReq = deriveMinExecutorVersion({
+      operationType: opType,
+      manifestRequiresAiBinding: requiresAi,
+      explicitMinExecutorVersion:
+        typeof (manifestJson?.compatibility as Record<string, unknown> | undefined)?.minExecutorVersion === 'string'
+          ? String((manifestJson?.compatibility as Record<string, unknown>).minExecutorVersion)
+          : null,
+    });
+    return evaluateExecutorPrerequisite({
+      instanceId: (c.env.CORE_INSTANCE_ID ?? '').trim() || 'unknown',
+      minRequiredVersion: minReq,
+      executorHealth,
+      platformBootstrapOrigin: 'https://api.webbios.dev',
+      adminReturnOrigin,
+    });
+  };
+
   const updates: Array<{
     slug: string;
     currentVersion: string;
@@ -756,6 +800,7 @@ app.get('/check-updates', checkPermission('apps:view'), async (c) => {
     availableVersions: string[];
     channel: string;
     materialPreview: SanitizedMaterialSummary;
+    executorPrerequisite: ExecutorPrerequisiteEvaluation | null;
   }> = [];
   const reinstallCandidates: Array<{
     slug: string;
@@ -764,6 +809,7 @@ app.get('/check-updates', checkPermission('apps:view'), async (c) => {
     availableVersions: string[];
     channel: string;
     materialPreview: SanitizedMaterialSummary;
+    executorPrerequisite: ExecutorPrerequisiteEvaluation | null;
   }> = [];
   for (const row of (installedRows.results ?? []) as Array<{
     slug: string;
@@ -804,6 +850,7 @@ app.get('/check-updates', checkPermission('apps:view'), async (c) => {
             availableVersions: eligible,
             channel: rawChannel,
             materialPreview,
+            executorPrerequisite: resolveAppExecutorPrereq('reinstall', signedMeta.manifestJson),
           });
         }
       } else if (compareSemVer(candidate, current) > 0) {
@@ -832,6 +879,7 @@ app.get('/check-updates', checkPermission('apps:view'), async (c) => {
           availableVersions: eligible,
           channel: rawChannel,
           materialPreview,
+          executorPrerequisite: resolveAppExecutorPrereq('update', signedMeta.manifestJson),
         });
       }
     } catch {

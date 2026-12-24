@@ -44,6 +44,12 @@ import {
   verifyAdminMutationOrigin,
 } from '../../foundation/registry-repo';
 import { generateToken } from '../../utils/crypto';
+import {
+  deriveMinExecutorVersion,
+  dispatchExecutorSelfUpdate,
+  evaluateExecutorPrerequisite,
+  probeExecutorHealth,
+} from '../../foundation/executor-prerequisite';
 
 const MAX_INSTALL_BODY_BYTES = 8 * 1024; // 8 KiB
 const MAX_UPGRADE_DB_BODY_BYTES = 4 * 1024; // 4 KiB
@@ -497,6 +503,19 @@ app.get('/check', authMiddleware, checkPermission('settings:view'), async (c) =>
     }
   });
 
+  const executorHealth = c.env.EXECUTOR_DISPATCH_URL
+    ? await probeExecutorHealth(c.env.EXECUTOR_DISPATCH_URL)
+    : null;
+  const executorPrerequisite = c.env.EXECUTOR_DISPATCH_URL
+    ? evaluateExecutorPrerequisite({
+        instanceId: (c.env.CORE_INSTANCE_ID ?? '').trim() || 'unknown',
+        minRequiredVersion: deriveMinExecutorVersion({ operationType: 'core_update' }),
+        executorHealth,
+        platformBootstrapOrigin: 'https://api.webbios.dev',
+        adminReturnOrigin: c.req.header('origin') ?? undefined,
+      })
+    : null;
+
   return jsonResponse(200, {
     success: true,
     data: {
@@ -514,8 +533,71 @@ app.get('/check', authMiddleware, checkPermission('settings:view'), async (c) =>
       allAppsCompatible,
       appCompatibility,
       materialPreview: primaryMaterialPreview,
+      executorPrerequisite,
       availableReleases,
     },
+  });
+});
+
+// Authenticated prerequisite Executor self-update dispatch (`WP-EX-03`, `F-EX-01`).
+// Checks for conflicting active lifecycle operations before calling Executor `/v1/executor/self-update`.
+app.post('/executor/prerequisite-upgrade', authMiddleware, checkPermission('settings:edit'), async (c) => {
+  const dispatchUrl = (c.env.EXECUTOR_DISPATCH_URL ?? '').trim();
+  const dispatchToken = (c.env.EXECUTOR_DISPATCH_TOKEN ?? '').trim();
+  if (!dispatchUrl || !dispatchToken) {
+    return jsonResponse(503, {
+      success: false,
+      error_code: 'EXECUTOR_DISPATCH_UNCONFIGURED',
+      error: 'Executor dispatch URL or token is not configured.',
+    });
+  }
+  const activeOp = await c.env.DB.prepare(
+    `SELECT id FROM wb_lifecycle_operations WHERE status IN ('approved', 'locked_executing', 'verifying') LIMIT 1`
+  ).first<{ id: string }>();
+  if (activeOp) {
+    return jsonResponse(409, {
+      success: false,
+      error_code: 'CONFLICTING_LIFECYCLE_OPERATION',
+      error: 'Cannot upgrade Executor while another lifecycle operation is active.',
+    });
+  }
+  let body: Record<string, unknown>;
+  try {
+    body = (await c.req.json()) as Record<string, unknown>;
+  } catch {
+    return jsonResponse(400, { success: false, error_code: 'INVALID_JSON', error: 'Invalid JSON body.' });
+  }
+  const signedDescriptorJwt = typeof body.signedDescriptorJwt === 'string' ? body.signedDescriptorJwt.trim() : '';
+  const signedDeployIndexJwt = typeof body.signedDeployIndexJwt === 'string' ? body.signedDeployIndexJwt.trim() : '';
+  const artifactBaseUrl = typeof body.artifactBaseUrl === 'string' ? body.artifactBaseUrl.trim() : '';
+  if (!signedDescriptorJwt || !signedDeployIndexJwt || !artifactBaseUrl) {
+    return jsonResponse(400, {
+      success: false,
+      error_code: 'MISSING_SIGNED_EXECUTOR_ARTIFACTS',
+      error: 'signedDescriptorJwt, signedDeployIndexJwt, and artifactBaseUrl are required.',
+    });
+  }
+  const res = await dispatchExecutorSelfUpdate({
+    executorDispatchUrl: dispatchUrl,
+    executorDispatchToken: dispatchToken,
+    signedDescriptorJwt,
+    signedDeployIndexJwt,
+    artifactBaseUrl,
+    allowRecoveryReapply: body.allowRecoveryReapply === true,
+  });
+  const mappedStatus = res.ok
+    ? 200
+    : res.status === 400 ||
+        res.status === 401 ||
+        res.status === 403 ||
+        res.status === 404 ||
+        res.status === 409 ||
+        res.status === 503
+      ? res.status
+      : 502;
+  return jsonResponse(mappedStatus, {
+    success: res.ok,
+    data: res.data,
   });
 });
 

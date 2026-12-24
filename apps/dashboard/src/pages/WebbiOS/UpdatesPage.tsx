@@ -444,7 +444,12 @@ export const UpdatesPage = () => {
                 )}
               </div>
 
-              {eligibleVersion && <MaterialEffectsSummary material={activeMaterialPreview} />}
+              {eligibleVersion && (
+                <MaterialEffectsSummary
+                  material={activeMaterialPreview}
+                  executorPrerequisite={(checkResult as { executorPrerequisite?: any } | null)?.executorPrerequisite ?? null}
+                />
+              )}
 
               <ReleaseNotesCard productSlug="webbios-core" version={notesVersion} />
             </div>

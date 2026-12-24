@@ -76,6 +76,35 @@ const AppsStorePage = () => {
     action: 'disable' | 'uninstall';
   } | null>(null);
 
+  // Handle automatic return from one-time customer-initiated Executor OAuth bootstrap (`F-EX-01` / `F-EX-02`)
+  useEffect(() => {
+    const upgraded = searchParams.get('executorUpgraded');
+    const upgradeErr = searchParams.get('executorUpgradeError');
+    const resumeInstall = searchParams.get('resumeInstall');
+    if (!upgraded && !upgradeErr) return;
+
+    if (upgraded) {
+      setStatusNotice({
+        kind: 'info',
+        text: t('lifecycle.material.executorSelfUpdateTitle', { version: upgraded }),
+      });
+      if (resumeInstall && /^[a-z][a-z0-9-]{1,31}$/.test(resumeInstall)) {
+        setDetailAppSlug(resumeInstall);
+      }
+    } else if (upgradeErr) {
+      setStatusNotice({
+        kind: 'error',
+        text: `${t('lifecycle.material.executorUnreachableTitle')} (${upgradeErr})`,
+      });
+    }
+
+    const cleaned = new URLSearchParams(searchParams);
+    cleaned.delete('executorUpgraded');
+    cleaned.delete('executorUpgradeError');
+    cleaned.delete('resumeInstall');
+    setSearchParams(cleaned, { replace: true });
+  }, [searchParams, setSearchParams, t]);
+
   // Sync URL ?filter= changes (e.g. legacy /apps -> /apps/store?filter=installed redirect)
   useEffect(() => {
     const paramFilter = parseAppStoreFilterParam(searchParams.get('filter'));
@@ -699,7 +728,11 @@ const AppsStorePage = () => {
                 })}
               </p>
               {confirmReinstall.materialPreview && (
-                <MaterialEffectsSummary material={confirmReinstall.materialPreview} compact />
+                <MaterialEffectsSummary
+                  material={confirmReinstall.materialPreview}
+                  executorPrerequisite={(confirmReinstall as { executorPrerequisite?: any }).executorPrerequisite ?? null}
+                  compact
+                />
               )}
             </div>
           }

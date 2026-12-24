@@ -176,3 +176,94 @@ export function evaluateExecutorPrerequisite(params: {
     reason: 'LEGACY_EXECUTOR_BOOTSTRAP_REQUIRED',
   };
 }
+
+/**
+ * Bounded, read-only Executor `/v1/health` probe for Core lifecycle preflight (`WP-EX-03`, `F-EX-01`).
+ * Never throws; returns `null` fail-closed on timeout, redirect, network error, or malformed JSON.
+ */
+export async function probeExecutorHealth(
+  executorDispatchUrl: string | undefined,
+  options: { readonly fetchImpl?: typeof fetch; readonly timeoutMs?: number } = {}
+): Promise<ExecutorHealthSnapshot | null> {
+  const raw = (executorDispatchUrl ?? '').trim();
+  if (!raw) return null;
+  let origin: string;
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== 'https:' && u.hostname !== '127.0.0.1' && u.hostname !== 'localhost') {
+      return null;
+    }
+    origin = u.origin;
+  } catch {
+    return null;
+  }
+
+  const fetchFn = options.fetchImpl ?? fetch;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.min(8000, Math.max(500, options.timeoutMs ?? 4000)));
+  try {
+    const res = await fetchFn(`${origin}/v1/health`, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      redirect: 'manual',
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as Record<string, unknown>;
+    if (typeof data?.ok !== 'boolean' || typeof data?.version !== 'string') return null;
+    const capabilities = Array.isArray(data.capabilities)
+      ? data.capabilities.filter((x): x is string => typeof x === 'string')
+      : undefined;
+    return {
+      ok: data.ok,
+      version: data.version,
+      ...(capabilities ? { capabilities } : {}),
+      oauthVaultBound: data.oauthVaultBound === true,
+      workflowBound: data.workflowBound === true,
+    };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Authenticated dispatch from Core API to Executor's `POST /v1/executor/self-update` (`F-EX-01`).
+ * Uses Core's `EXECUTOR_DISPATCH_TOKEN` (never browser tokens or operator vault tokens).
+ */
+export async function dispatchExecutorSelfUpdate(params: {
+  readonly executorDispatchUrl: string;
+  readonly executorDispatchToken: string;
+  readonly signedDescriptorJwt: string;
+  readonly signedDeployIndexJwt: string;
+  readonly artifactBaseUrl: string;
+  readonly artifactReadToken?: string;
+  readonly allowRecoveryReapply?: boolean;
+  readonly fetchImpl?: typeof fetch;
+}): Promise<{ ok: boolean; status: number; data: Record<string, unknown> }> {
+  const u = new URL(params.executorDispatchUrl);
+  const fetchFn = params.fetchImpl ?? fetch;
+  const res = await fetchFn(`${u.origin}/v1/executor/self-update`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${params.executorDispatchToken}`,
+    },
+    body: JSON.stringify({
+      signedDescriptorJwt: params.signedDescriptorJwt,
+      signedDeployIndexJwt: params.signedDeployIndexJwt,
+      artifactBaseUrl: params.artifactBaseUrl,
+      ...(params.artifactReadToken ? { artifactReadToken: params.artifactReadToken } : {}),
+      ...(params.allowRecoveryReapply ? { allowRecoveryReapply: true } : {}),
+    }),
+    redirect: 'manual',
+  });
+  let data: Record<string, unknown> = {};
+  try {
+    data = (await res.json()) as Record<string, unknown>;
+  } catch {
+    data = { error: `HTTP ${res.status}` };
+  }
+  return { ok: res.ok && data.ok === true, status: res.status, data };
+}
