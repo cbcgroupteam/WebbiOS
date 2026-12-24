@@ -157,6 +157,7 @@ export class WorkspaceStore {
   private threadEpoch = 0;
   private refreshSeq = 0;
   private generationSeq = 0;
+  private pendingSelectionEpoch: number | null = null;
   private activeGenerationToken: number | null = null;
   private activeAbortController: AbortController | null = null;
 
@@ -211,6 +212,8 @@ export class WorkspaceStore {
     this.sessionEpoch += 1;
     this.threadEpoch += 1;
     this.refreshSeq += 1;
+    this.generationSeq += 1;
+    this.pendingSelectionEpoch = null;
     this.abortActiveGeneration();
     this.state = createInitialWorkspaceState();
     for (const listener of this.listeners) {
@@ -221,6 +224,8 @@ export class WorkspaceStore {
   dispose(): void {
     this.sessionEpoch += 1;
     this.threadEpoch += 1;
+    this.generationSeq += 1;
+    this.pendingSelectionEpoch = null;
     this.abortActiveGeneration();
     this.listeners.clear();
   }
@@ -357,6 +362,8 @@ export class WorkspaceStore {
 
   startNewChat(): void {
     this.threadEpoch += 1;
+    this.generationSeq += 1;
+    this.pendingSelectionEpoch = null;
     this.abortActiveGeneration();
     this.setState((prev) => ({
       ...prev,
@@ -371,26 +378,52 @@ export class WorkspaceStore {
     if (!this.enabled || !this.sessionKey) return;
     const mySessionEpoch = this.sessionEpoch;
     this.threadEpoch += 1;
+    this.generationSeq += 1;
     const myThreadEpoch = this.threadEpoch;
+    this.pendingSelectionEpoch = myThreadEpoch;
 
     this.abortActiveGeneration();
+    // Immediately clear previous activeConversation/messages so no send/regenerate can
+    // target the previous conversation while the new selection is pending; preserve draft.
     this.setState((prev) => ({
       ...prev,
       isGenerating: false,
+      activeConversation: null,
+      messages: [],
       lastStreamError: null,
     }));
 
-    const data = await this.service.getConversation(conversationId);
-    if (!this.enabled || mySessionEpoch !== this.sessionEpoch || myThreadEpoch !== this.threadEpoch) {
-      return;
-    }
+    try {
+      const data = await this.service.getConversation(conversationId);
+      if (!this.enabled || mySessionEpoch !== this.sessionEpoch || myThreadEpoch !== this.threadEpoch) {
+        return;
+      }
 
-    this.setState((prev) => ({
-      ...prev,
-      activeConversation: data.conversation,
-      messages: data.messages,
-      selectedModel: data.conversation.model_id || prev.selectedModel,
-    }));
+      this.setState((prev) => ({
+        ...prev,
+        activeConversation: data.conversation,
+        messages: data.messages,
+        selectedModel: data.conversation.model_id || prev.selectedModel,
+      }));
+    } catch (err) {
+      if (!this.enabled || mySessionEpoch !== this.sessionEpoch || myThreadEpoch !== this.threadEpoch) {
+        return;
+      }
+      const parsed = extractApiError(err);
+      this.setState((prev) => ({
+        ...prev,
+        activeConversation: null,
+        messages: [],
+        lastStreamError: {
+          code: parsed.errorCode ?? 'CONVERSATION_LOAD_FAILED',
+          message: parsed.message || 'Failed to load selected conversation.',
+        },
+      }));
+    } finally {
+      if (this.pendingSelectionEpoch === myThreadEpoch) {
+        this.pendingSelectionEpoch = null;
+      }
+    }
   }
 
   stopGeneration(): void {
@@ -399,6 +432,7 @@ export class WorkspaceStore {
 
   async sendMessage(contentOverride?: string): Promise<void> {
     if (!this.enabled || !this.sessionKey) return;
+    if (this.pendingSelectionEpoch !== null) return;
     const text = (contentOverride ?? this.state.draft).trim();
     if (!text || this.activeGenerationToken !== null) return;
 
@@ -424,6 +458,7 @@ export class WorkspaceStore {
     const isSameSession = () => this.enabled && mySessionEpoch === this.sessionEpoch;
     const isSameThread = () => isSameSession() && myThreadEpoch === this.threadEpoch;
     const isCurrentGeneration = () => isSameThread() && this.activeGenerationToken === myGenToken;
+    const isLatestGenerationForThread = () => isSameThread() && myGenToken === this.generationSeq;
 
     const previousDraft = contentOverride === undefined ? this.state.draft : null;
     const modelForTurn = this.state.selectedModel;
@@ -595,14 +630,10 @@ export class WorkspaceStore {
         },
       });
 
-      // Even if user clicked Stop on the same thread (which cleared activeGenerationToken
-      // without changing threadEpoch), mark partial streaming message truthfully as interrupted
-      // strictly when we are still on the same session & thread and no newer generation started.
-      const canFinalizeSameThread =
-        isSameThread() &&
-        (this.activeGenerationToken === myGenToken || this.activeGenerationToken === null);
-
-      if (!canFinalizeSameThread) {
+      // Only the latest generation on this session & thread may reconcile state (including after
+      // Stop). If a newer generation B started (and even if B already finished, making
+      // activeGenerationToken null), `myGenToken !== this.generationSeq` fences stale A out.
+      if (!isLatestGenerationForThread()) {
         return;
       }
 
@@ -629,10 +660,7 @@ export class WorkspaceStore {
 
       try {
         const fresh = await this.service.getConversation(conv.id);
-        if (
-          isSameThread() &&
-          (this.activeGenerationToken === myGenToken || this.activeGenerationToken === null)
-        ) {
+        if (isLatestGenerationForThread()) {
           this.setState((prev) => ({
             ...prev,
             activeConversation: fresh.conversation,
@@ -643,12 +671,11 @@ export class WorkspaceStore {
         // Keep local partial state truthfully visible
       }
 
-      await this.refreshUsageAndConversations(mySessionEpoch);
-    } catch (err) {
-      if (!isSameThread()) return;
-      if (this.activeGenerationToken !== myGenToken && this.activeGenerationToken !== null) {
-        return;
+      if (isLatestGenerationForThread()) {
+        await this.refreshUsageAndConversations(mySessionEpoch);
       }
+    } catch (err) {
+      if (!isLatestGenerationForThread()) return;
       const parsed = extractApiError(err);
       const errCode = parsed.errorCode ?? 'REQUEST_FAILED';
       const errMsg = parsed.message || 'Failed to send message.';
@@ -675,6 +702,7 @@ export class WorkspaceStore {
 
   async regenerateResponse(userMessageId: string): Promise<void> {
     if (!this.enabled || !this.sessionKey) return;
+    if (this.pendingSelectionEpoch !== null) return;
     const conv = this.state.activeConversation;
     if (!conv || this.activeGenerationToken !== null) return;
 
@@ -689,6 +717,7 @@ export class WorkspaceStore {
     const isSameSession = () => this.enabled && mySessionEpoch === this.sessionEpoch;
     const isSameThread = () => isSameSession() && myThreadEpoch === this.threadEpoch;
     const isCurrentGeneration = () => isSameThread() && this.activeGenerationToken === myGenToken;
+    const isLatestGenerationForThread = () => isSameThread() && myGenToken === this.generationSeq;
 
     const modelForTurn = this.state.selectedModel;
     const tempAssistantId = `regen_asst_${Date.now()}_${myGenToken}`;
@@ -745,10 +774,7 @@ export class WorkspaceStore {
         },
       });
 
-      const canFinalizeSameThread =
-        isSameThread() &&
-        (this.activeGenerationToken === myGenToken || this.activeGenerationToken === null);
-      if (!canFinalizeSameThread) return;
+      if (!isLatestGenerationForThread()) return;
 
       if (!result.completed) {
         this.setState((prev) => ({
@@ -773,10 +799,7 @@ export class WorkspaceStore {
 
       try {
         const fresh = await this.service.getConversation(conv.id);
-        if (
-          isSameThread() &&
-          (this.activeGenerationToken === myGenToken || this.activeGenerationToken === null)
-        ) {
+        if (isLatestGenerationForThread()) {
           this.setState((prev) => ({
             ...prev,
             activeConversation: fresh.conversation,
@@ -787,12 +810,11 @@ export class WorkspaceStore {
         // Keep partial state truthfully visible
       }
 
-      await this.refreshUsageAndConversations(mySessionEpoch);
-    } catch (err) {
-      if (!isSameThread()) return;
-      if (this.activeGenerationToken !== myGenToken && this.activeGenerationToken !== null) {
-        return;
+      if (isLatestGenerationForThread()) {
+        await this.refreshUsageAndConversations(mySessionEpoch);
       }
+    } catch (err) {
+      if (!isLatestGenerationForThread()) return;
       const parsed = extractApiError(err);
       const errCode = parsed.errorCode ?? 'REGENERATE_FAILED';
       this.setState((prev) => ({
@@ -837,6 +859,8 @@ export class WorkspaceStore {
     const wasActive = this.state.activeConversation?.id === conversationId;
     if (wasActive) {
       this.threadEpoch += 1;
+      this.generationSeq += 1;
+      this.pendingSelectionEpoch = null;
       this.abortActiveGeneration();
       this.setState((prev) => ({
         ...prev,

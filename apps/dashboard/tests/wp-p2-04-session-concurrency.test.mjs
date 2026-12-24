@@ -470,6 +470,170 @@ test('[F-07] Active deleteConversation aborts in-flight stream and prevents resu
   assert.equal(store2.getState().lastStreamError?.code, 'SERVICE_UNAVAILABLE');
 });
 
+test('[F-07A] Pending conversation selection blocks sending/regenerating against previous thread, handles failed selection & rapid switches, and preserves unsent draft', async () => {
+  const convBDeferred = deferred();
+  const convCDeferred = deferred();
+  let streamCalls = 0;
+  let regenCalls = 0;
+
+  const service = createBaseMockService({
+    getConversation(id) {
+      if (id === 'conv_a') {
+        return Promise.resolve({
+          conversation: makeConv('conv_a', 'Thread A'),
+          messages: [makeMsg('ma1', 'conv_a', 'user', 'Question A')],
+        });
+      }
+      if (id === 'conv_b') return convBDeferred.promise;
+      if (id === 'conv_c') return convCDeferred.promise;
+      if (id === 'conv_fail') {
+        return Promise.reject(new ApiHttpError('Conversation not found', 404, 'CONVERSATION_NOT_FOUND'));
+      }
+      throw new Error(`Unexpected id ${id}`);
+    },
+    async streamMessage() {
+      streamCalls += 1;
+      return { completed: true };
+    },
+    async regenerateMessage() {
+      regenCalls += 1;
+      return { completed: true };
+    },
+  });
+
+  const store = new WorkspaceStore(service);
+  store.setSession(true, 'inst-alpha:owner-a:1');
+  await store.refreshWorkspace();
+  await store.selectConversation('conv_a');
+  store.setDraft('Unsent draft preserved across switch');
+
+  assert.equal(store.getState().activeConversation?.id, 'conv_a');
+
+  // Begin delayed switch to conv_b
+  const pSelectB = store.selectConversation('conv_b');
+  assert.equal(store.getState().activeConversation, null, 'Previous conversation must be cleared during pending selection');
+  assert.equal(store.getState().draft, 'Unsent draft preserved across switch', 'Unsent draft must be preserved');
+
+  // Attempt to send or regenerate while conv_b is pending -> must be blocked and NOT target conv_a
+  await store.sendMessage();
+  await store.regenerateResponse('ma1');
+  assert.equal(streamCalls, 0, 'sendMessage must be blocked while selection is pending');
+  assert.equal(regenCalls, 0, 'regenerateResponse must be blocked while selection is pending');
+  assert.equal(store.getState().draft, 'Unsent draft preserved across switch', 'Unsent draft must remain intact');
+
+  // Rapid consecutive switch to conv_c before conv_b settles
+  const pSelectC = store.selectConversation('conv_c');
+  convBDeferred.resolve({
+    conversation: makeConv('conv_b', 'Stale B'),
+    messages: [makeMsg('mb1', 'conv_b', 'user', 'Stale B msg')],
+  });
+  await pSelectB;
+
+  // Even after B settled, C is still pending -> sendMessage must STILL be blocked
+  await store.sendMessage();
+  assert.equal(streamCalls, 0, 'Stale B finally must not clear C pending selection lock');
+
+  // Resolve C -> C becomes active and draft is still preserved
+  convCDeferred.resolve({
+    conversation: makeConv('conv_c', 'Thread C'),
+    messages: [makeMsg('mc1', 'conv_c', 'user', 'Question C')],
+  });
+  await pSelectC;
+  assert.equal(store.getState().activeConversation?.id, 'conv_c');
+  assert.equal(store.getState().draft, 'Unsent draft preserved across switch');
+
+  // Failed selection clears pending lock, surfaces truthful error, and preserves unsent draft
+  await store.selectConversation('conv_fail');
+  assert.equal(store.getState().activeConversation, null);
+  assert.equal(store.getState().lastStreamError?.code, 'CONVERSATION_NOT_FOUND');
+  assert.equal(store.getState().draft, 'Unsent draft preserved across switch');
+});
+
+test('[F-07B] Stale generation A after Stop cannot overwrite newer generation B after B finishes and activeGenerationToken returns to null', async () => {
+  const streamADeferred = deferred();
+  const streamBDeferred = deferred();
+  const reconcileADeferred = deferred();
+  let streamCall = 0;
+  let getConvCall = 0;
+
+  const authoritativeBMessages = [
+    makeMsg('u1', 'conv_a', 'user', 'Prompt A'),
+    makeMsg('u2', 'conv_a', 'user', 'Prompt B'),
+    makeMsg('b_asst', 'conv_a', 'assistant', 'Authoritative Answer B', 'completed'),
+  ];
+
+  const staleAMessages = [
+    makeMsg('u1', 'conv_a', 'user', 'Prompt A'),
+    makeMsg('a_asst', 'conv_a', 'assistant', 'Stale Partial A', 'interrupted'),
+  ];
+
+  const service = createBaseMockService({
+    getConversation(id) {
+      getConvCall += 1;
+      if (getConvCall === 1) {
+        return Promise.resolve({
+          conversation: makeConv(id, 'Thread A'),
+          messages: [makeMsg('u0', id, 'user', 'Initial')],
+        });
+      }
+      if (getConvCall === 2) {
+        // B's post-stream reconciliation
+        return Promise.resolve({
+          conversation: makeConv(id, 'Thread A — B authoritative'),
+          messages: authoritativeBMessages,
+        });
+      }
+      // Stale A reconciliation if it ever ran
+      return reconcileADeferred.promise;
+    },
+    async streamMessage({ onEvent }) {
+      streamCall += 1;
+      if (streamCall === 1) {
+        onEvent?.({ event: 'delta', data: JSON.stringify({ text: 'Partial A' }) });
+        return streamADeferred.promise;
+      }
+      onEvent?.({ event: 'delta', data: JSON.stringify({ text: 'Authoritative Answer B' }) });
+      onEvent?.({ event: 'done', data: JSON.stringify({ messageId: 'b_asst' }) });
+      return streamBDeferred.promise;
+    },
+  });
+
+  const store = new WorkspaceStore(service);
+  store.setSession(true, 'inst-alpha:owner-a:1');
+  await store.refreshWorkspace();
+  await store.selectConversation('conv_a');
+
+  // 1. Start Generation A, then user clicks Stop (activeGenerationToken becomes null)
+  const pA = store.sendMessage('Prompt A');
+  await Promise.resolve();
+  store.stopGeneration();
+  assert.equal(store.getState().isGenerating, false);
+
+  // 2. Start Generation B on the same thread and let B complete (activeGenerationToken returns to null)
+  const pB = store.sendMessage('Prompt B');
+  streamBDeferred.resolve({ completed: true });
+  await pB;
+
+  assert.equal(store.getState().isGenerating, false);
+  assert.equal(store.getState().activeConversation?.title, 'Thread A — B authoritative');
+  assert.equal(store.getState().messages[store.getState().messages.length - 1].content, 'Authoritative Answer B');
+  assert.equal(store.getState().lastStreamError, null);
+
+  // 3. Delayed Generation A now finishes (incomplete/interrupted) and tries to reconcile
+  streamADeferred.resolve({ completed: false, errorCode: 'ABORTED', errorMessage: 'Stale A aborted' });
+  reconcileADeferred.resolve({
+    conversation: makeConv('conv_a', 'STALE A OVERWRITE'),
+    messages: staleAMessages,
+  });
+  await pA;
+
+  // 4. Generation B state MUST remain authoritative; stale A must not overwrite messages, title, or lastStreamError
+  assert.equal(store.getState().activeConversation?.title, 'Thread A — B authoritative');
+  assert.equal(store.getState().messages.length, authoritativeBMessages.length);
+  assert.equal(store.getState().messages[store.getState().messages.length - 1].content, 'Authoritative Answer B');
+  assert.equal(store.getState().lastStreamError, null, 'Stale A must not inject lastStreamError over completed B');
+});
+
 test('[F-06] App.tsx passes instance+user+authGeneration sessionKey to WorkspaceProvider and preserves Dashboard.tsx in place', () => {
   const appSrc = readFileSync(resolve(DASHBOARD_ROOT, 'src/App.tsx'), 'utf8');
   assert.ok(appSrc.includes('sessionKey='), 'App.tsx must pass explicit sessionKey to WorkspaceProvider');
