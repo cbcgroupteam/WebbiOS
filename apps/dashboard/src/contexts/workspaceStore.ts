@@ -1,0 +1,874 @@
+/**
+ * Pure, deterministic state and concurrency controller for the Unified AI Workspace.
+ *
+ * Enforces:
+ * - F-06 (Workspace session isolation): Every logout, session expiration, auth change,
+ *   user switch, or instance change increments `sessionEpoch`, aborts any active stream,
+ *   clears all state atomically, and fences every outstanding async response from
+ *   repopulating state across an identity boundary.
+ * - F-07 (Conversation concurrency): Every thread switch (`selectConversation`,
+ *   `startNewChat`, active `deleteConversation`) increments `threadEpoch` and aborts any
+ *   older generation. Every active generation owns a unique `generationToken` so stale
+ *   `finally` handlers can never clear a newer request's controller or lock, duplicate
+ *   inference is rejected synchronously, and unsent drafts / partial responses are
+ *   handled safely.
+ */
+
+import { ApiHttpError } from '@webbios/sdk';
+import type {
+  AiAvailabilityState,
+  AiConversation,
+  AiMessage,
+  AiModelItem,
+  AiProviderHealth,
+  AiSettingsData,
+  AiUsageSummary,
+  WorkspaceCapabilitiesPayload,
+} from '../services/aiWorkspaceService';
+import type { AppGatewaySseEvent, AppGatewaySseResult } from '@webbios/sdk';
+
+const DEFAULT_AI_MODEL_ID = '@cf/google/gemma-4-26b-a4b-it';
+const ALT_AI_MODEL_ID = '@cf/aisingapore/gemma-sea-lion-v4-27b-it';
+
+function createIdempotencyKey(prefix = 'ai'): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}_${crypto.randomUUID()}`;
+  }
+  return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export interface WorkspaceServiceAdapter {
+  getCapabilities(): Promise<WorkspaceCapabilitiesPayload>;
+  getProviderHealth(): Promise<AiProviderHealth>;
+  getModels(): Promise<{ defaultModel: string; models: AiModelItem[] }>;
+  getSettings(): Promise<AiSettingsData>;
+  updateSettings(patch: Partial<AiSettingsData>): Promise<AiSettingsData>;
+  getUsage(): Promise<AiUsageSummary>;
+  listConversations(query?: string): Promise<AiConversation[]>;
+  createConversation(input: { title?: string; modelId?: string }): Promise<AiConversation>;
+  getConversation(conversationId: string): Promise<{ conversation: AiConversation; messages: AiMessage[] }>;
+  updateConversation(conversationId: string, patch: { title: string }): Promise<AiConversation>;
+  deleteConversation(conversationId: string): Promise<void | { deleted: boolean; id: string }>;
+  streamMessage(params: {
+    conversationId: string;
+    content: string;
+    modelId?: string;
+    idempotencyKey: string;
+    signal?: AbortSignal;
+    onEvent?: (event: AppGatewaySseEvent) => void;
+  }): Promise<AppGatewaySseResult>;
+  regenerateMessage(params: {
+    conversationId: string;
+    userMessageId: string;
+    modelId?: string;
+    idempotencyKey: string;
+    signal?: AbortSignal;
+    onEvent?: (event: AppGatewaySseEvent) => void;
+  }): Promise<AppGatewaySseResult>;
+}
+
+export interface WorkspaceStateSnapshot {
+  capabilities: WorkspaceCapabilitiesPayload | null;
+  availability: AiAvailabilityState;
+  availabilityError: string | null;
+  providerHealth: AiProviderHealth | null;
+  models: AiModelItem[];
+  selectedModel: string;
+  settings: AiSettingsData | null;
+  usage: AiUsageSummary | null;
+  conversations: AiConversation[];
+  activeConversation: AiConversation | null;
+  messages: AiMessage[];
+  draft: string;
+  isGenerating: boolean;
+  lastStreamError: { code: string; message: string; interrupted?: boolean } | null;
+}
+
+export const FALLBACK_MODELS: AiModelItem[] = [
+  {
+    id: DEFAULT_AI_MODEL_ID,
+    providerId: 'cloudflare-workers-ai',
+    displayName: 'Gemma 4 26B',
+    isDefault: true,
+    contextWindow: 256_000,
+    maxOutputTokens: 16_384,
+    inputNeuronsPerMillion: 9_091,
+    outputNeuronsPerMillion: 27_273,
+    supportsStreaming: true,
+    supportsVietnamese: true,
+    notes: 'Default Free-first model on Cloudflare Workers AI.',
+  },
+  {
+    id: ALT_AI_MODEL_ID,
+    providerId: 'cloudflare-workers-ai',
+    displayName: 'SEA-LION v4 27B',
+    isDefault: false,
+    contextWindow: 128_000,
+    maxOutputTokens: 8_192,
+    inputNeuronsPerMillion: 31_876,
+    outputNeuronsPerMillion: 50_488,
+    supportsStreaming: true,
+    supportsVietnamese: true,
+    notes: 'Southeast Asian language-specialised alternative.',
+  },
+];
+
+export function createInitialWorkspaceState(): WorkspaceStateSnapshot {
+  return {
+    capabilities: null,
+    availability: 'loading',
+    availabilityError: null,
+    providerHealth: null,
+    models: [...FALLBACK_MODELS],
+    selectedModel: DEFAULT_AI_MODEL_ID,
+    settings: null,
+    usage: null,
+    conversations: [],
+    activeConversation: null,
+    messages: [],
+    draft: '',
+    isGenerating: false,
+    lastStreamError: null,
+  };
+}
+
+function extractApiError(err: unknown): { status?: number; errorCode?: string; message: string } {
+  if (err instanceof ApiHttpError) {
+    return { status: err.status, errorCode: err.errorCode, message: err.message };
+  }
+  if (err && typeof err === 'object') {
+    const rec = err as Record<string, unknown>;
+    const status = typeof rec.status === 'number' ? rec.status : undefined;
+    const errorCode = typeof rec.errorCode === 'string' ? rec.errorCode : undefined;
+    const message = typeof rec.message === 'string' ? rec.message : 'Request failed.';
+    return { status, errorCode, message };
+  }
+  return { message: err instanceof Error ? err.message : 'Request failed.' };
+}
+
+export class WorkspaceStore {
+  private readonly service: WorkspaceServiceAdapter;
+  private readonly listeners = new Set<() => void>();
+  private state: WorkspaceStateSnapshot = createInitialWorkspaceState();
+
+  private enabled = false;
+  private sessionKey: string | null = null;
+  private sessionEpoch = 0;
+  private threadEpoch = 0;
+  private refreshSeq = 0;
+  private generationSeq = 0;
+  private activeGenerationToken: number | null = null;
+  private activeAbortController: AbortController | null = null;
+
+  constructor(service: WorkspaceServiceAdapter) {
+    this.service = service;
+  }
+
+  getState(): WorkspaceStateSnapshot {
+    return this.state;
+  }
+
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private setState(updater: (prev: WorkspaceStateSnapshot) => WorkspaceStateSnapshot): void {
+    this.state = updater(this.state);
+    for (const listener of this.listeners) {
+      listener();
+    }
+  }
+
+  private abortActiveGeneration(options: { clearState?: boolean } = {}): void {
+    if (this.activeAbortController) {
+      try {
+        this.activeAbortController.abort();
+      } catch {
+        // ignore abort errors
+      }
+      this.activeAbortController = null;
+    }
+    this.activeGenerationToken = null;
+    if (options.clearState && this.state.isGenerating) {
+      this.setState((prev) => ({ ...prev, isGenerating: false }));
+    }
+  }
+
+  /**
+   * Synchronize identity/session boundary. Any change in `enabled` or `sessionKey`
+   * immediately fences all in-flight work, aborts active generation, and clears state.
+   */
+  setSession(enabled: boolean, sessionKey: string | null): void {
+    const normalizedKey = enabled ? sessionKey : null;
+    if (this.enabled === enabled && this.sessionKey === normalizedKey) {
+      return;
+    }
+    this.enabled = enabled;
+    this.sessionKey = normalizedKey;
+    this.sessionEpoch += 1;
+    this.threadEpoch += 1;
+    this.refreshSeq += 1;
+    this.abortActiveGeneration();
+    this.state = createInitialWorkspaceState();
+    for (const listener of this.listeners) {
+      listener();
+    }
+  }
+
+  dispose(): void {
+    this.sessionEpoch += 1;
+    this.threadEpoch += 1;
+    this.abortActiveGeneration();
+    this.listeners.clear();
+  }
+
+  setSelectedModel(modelId: string): void {
+    this.setState((prev) => ({ ...prev, selectedModel: modelId }));
+  }
+
+  setDraft(value: string): void {
+    this.setState((prev) => ({ ...prev, draft: value }));
+  }
+
+  private async refreshUsageAndConversations(expectedSessionEpoch: number): Promise<void> {
+    if (!this.enabled || expectedSessionEpoch !== this.sessionEpoch) return;
+    try {
+      const [convList, usageData] = await Promise.all([
+        this.service.listConversations(),
+        this.service.getUsage(),
+      ]);
+      if (!this.enabled || expectedSessionEpoch !== this.sessionEpoch) return;
+      this.setState((prev) => ({
+        ...prev,
+        conversations: convList,
+        usage: usageData,
+      }));
+    } catch {
+      // Non-fatal background refresh error
+    }
+  }
+
+  async refreshWorkspace(): Promise<void> {
+    if (!this.enabled || !this.sessionKey) return;
+    const mySessionEpoch = this.sessionEpoch;
+    const myRefreshSeq = ++this.refreshSeq;
+    const isStale = () =>
+      !this.enabled || mySessionEpoch !== this.sessionEpoch || myRefreshSeq !== this.refreshSeq;
+
+    this.setState((prev) => ({ ...prev, availabilityError: null }));
+    try {
+      const caps = await this.service.getCapabilities();
+      if (isStale()) return;
+
+      if (!caps.aiServicesAvailable) {
+        this.setState((prev) => ({
+          ...prev,
+          capabilities: caps,
+          availability: 'not_installed',
+          providerHealth: null,
+          conversations: [],
+          activeConversation: null,
+          messages: [],
+        }));
+        return;
+      }
+
+      this.setState((prev) => ({ ...prev, capabilities: caps }));
+
+      try {
+        const [health, modelCatalog, convList, usageData] = await Promise.all([
+          this.service.getProviderHealth(),
+          this.service.getModels(),
+          this.service.listConversations(),
+          this.service.getUsage(),
+        ]);
+        if (isStale()) return;
+
+        const nextAvailability: AiAvailabilityState = !health.bindingAvailable
+          ? 'binding_unavailable'
+          : health.status === 'ready'
+            ? 'ready'
+            : 'ready_unverified_live';
+
+        this.setState((prev) => ({
+          ...prev,
+          providerHealth: health,
+          models: modelCatalog.models.length > 0 ? modelCatalog.models : prev.models,
+          selectedModel: prev.selectedModel || modelCatalog.defaultModel || DEFAULT_AI_MODEL_ID,
+          conversations: convList,
+          usage: usageData,
+          availability: nextAvailability,
+        }));
+
+        try {
+          const settingsData = await this.service.getSettings();
+          if (isStale()) return;
+          this.setState((prev) => ({
+            ...prev,
+            settings: settingsData,
+            selectedModel: settingsData.defaultModel || prev.selectedModel,
+          }));
+        } catch {
+          // Settings endpoint optional if caller lacks settings.manage
+        }
+      } catch (err) {
+        if (isStale()) return;
+        const parsed = extractApiError(err);
+        if (
+          parsed.status === 403 &&
+          (parsed.errorCode === 'OWNER_ONLY_PILOT' ||
+            parsed.errorCode === 'OWNER_ONLY_ROUTE' ||
+            parsed.errorCode === 'OWNER_SESSION_REQUIRED' ||
+            parsed.errorCode === 'INSUFFICIENT_SCOPE')
+        ) {
+          this.setState((prev) => ({
+            ...prev,
+            availability: 'owner_only_denied',
+            availabilityError: parsed.message,
+          }));
+          return;
+        }
+        if (parsed.status === 404 || parsed.status === 503) {
+          this.setState((prev) => ({
+            ...prev,
+            availability: 'disabled_or_unavailable',
+            availabilityError: parsed.message,
+          }));
+          return;
+        }
+        this.setState((prev) => ({
+          ...prev,
+          availability: 'provider_outage',
+          availabilityError: parsed.message || 'Unable to reach AI Services.',
+        }));
+      }
+    } catch (err) {
+      if (isStale()) return;
+      this.setState((prev) => ({
+        ...prev,
+        availability: 'disabled_or_unavailable',
+        availabilityError: err instanceof Error ? err.message : 'Failed to load workspace capabilities.',
+      }));
+    }
+  }
+
+  startNewChat(): void {
+    this.threadEpoch += 1;
+    this.abortActiveGeneration();
+    this.setState((prev) => ({
+      ...prev,
+      isGenerating: false,
+      activeConversation: null,
+      messages: [],
+      lastStreamError: null,
+    }));
+  }
+
+  async selectConversation(conversationId: string): Promise<void> {
+    if (!this.enabled || !this.sessionKey) return;
+    const mySessionEpoch = this.sessionEpoch;
+    this.threadEpoch += 1;
+    const myThreadEpoch = this.threadEpoch;
+
+    this.abortActiveGeneration();
+    this.setState((prev) => ({
+      ...prev,
+      isGenerating: false,
+      lastStreamError: null,
+    }));
+
+    const data = await this.service.getConversation(conversationId);
+    if (!this.enabled || mySessionEpoch !== this.sessionEpoch || myThreadEpoch !== this.threadEpoch) {
+      return;
+    }
+
+    this.setState((prev) => ({
+      ...prev,
+      activeConversation: data.conversation,
+      messages: data.messages,
+      selectedModel: data.conversation.model_id || prev.selectedModel,
+    }));
+  }
+
+  stopGeneration(): void {
+    this.abortActiveGeneration({ clearState: true });
+  }
+
+  async sendMessage(contentOverride?: string): Promise<void> {
+    if (!this.enabled || !this.sessionKey) return;
+    const text = (contentOverride ?? this.state.draft).trim();
+    if (!text || this.activeGenerationToken !== null) return;
+
+    if (this.state.availability !== 'ready' && this.state.availability !== 'ready_unverified_live') {
+      this.setState((prev) => ({
+        ...prev,
+        lastStreamError: {
+          code: 'AI_UNAVAILABLE',
+          message: prev.availabilityError ?? 'AI Services is not ready to process messages.',
+        },
+      }));
+      return;
+    }
+
+    const mySessionEpoch = this.sessionEpoch;
+    const myThreadEpoch = this.threadEpoch;
+    const myGenToken = ++this.generationSeq;
+    const controller = new AbortController();
+
+    this.activeGenerationToken = myGenToken;
+    this.activeAbortController = controller;
+
+    const isSameSession = () => this.enabled && mySessionEpoch === this.sessionEpoch;
+    const isSameThread = () => isSameSession() && myThreadEpoch === this.threadEpoch;
+    const isCurrentGeneration = () => isSameThread() && this.activeGenerationToken === myGenToken;
+
+    const previousDraft = contentOverride === undefined ? this.state.draft : null;
+    const modelForTurn = this.state.selectedModel;
+    let conv = this.state.activeConversation;
+    let streamStarted = false;
+
+    this.setState((prev) => ({
+      ...prev,
+      isGenerating: true,
+      lastStreamError: null,
+      draft: contentOverride === undefined ? '' : prev.draft,
+    }));
+
+    try {
+      if (!conv) {
+        const created = await this.service.createConversation({
+          title: text.slice(0, 60),
+          modelId: modelForTurn,
+        });
+        if (!isSameSession()) return;
+        this.setState((prev) => ({
+          ...prev,
+          conversations: [created, ...prev.conversations.filter((c) => c.id !== created.id)],
+        }));
+        if (!isCurrentGeneration() || controller.signal.aborted) {
+          return;
+        }
+        conv = created;
+        this.setState((prev) => ({
+          ...prev,
+          activeConversation: created,
+        }));
+      }
+
+      if (!isCurrentGeneration() || controller.signal.aborted) {
+        return;
+      }
+
+      const tempUserId = `pending_user_${Date.now()}_${myGenToken}`;
+      const tempAssistantId = `pending_asst_${Date.now()}_${myGenToken}`;
+      const nowIso = new Date().toISOString();
+      streamStarted = true;
+
+      this.setState((prev) => ({
+        ...prev,
+        messages: [
+          ...prev.messages,
+          {
+            id: tempUserId,
+            conversation_id: conv!.id,
+            role: 'user',
+            content: text,
+            status: 'completed',
+            input_tokens: 0,
+            output_tokens: 0,
+            neurons_est: 0,
+            usage_source: 'pending',
+            created_at: nowIso,
+          },
+          {
+            id: tempAssistantId,
+            conversation_id: conv!.id,
+            role: 'assistant',
+            content: '',
+            status: 'streaming',
+            model_id: modelForTurn,
+            input_tokens: 0,
+            output_tokens: 0,
+            neurons_est: 0,
+            usage_source: 'reserved',
+            created_at: nowIso,
+          },
+        ],
+      }));
+
+      const idempKey = createIdempotencyKey('msg');
+
+      const result = await this.service.streamMessage({
+        conversationId: conv.id,
+        content: text,
+        modelId: modelForTurn,
+        idempotencyKey: idempKey,
+        signal: controller.signal,
+        onEvent: (ev) => {
+          if (!isCurrentGeneration()) return;
+          if (ev.event === 'delta') {
+            try {
+              const payload = JSON.parse(ev.data) as { text?: string; messageId?: string };
+              if (typeof payload.text === 'string' && payload.text.length > 0) {
+                this.setState((prev) => ({
+                  ...prev,
+                  messages: prev.messages.map((m) =>
+                    m.id === tempAssistantId || (payload.messageId && m.id === payload.messageId)
+                      ? {
+                          ...m,
+                          id: payload.messageId ?? m.id,
+                          content: m.content + payload.text,
+                        }
+                      : m
+                  ),
+                }));
+              }
+            } catch {
+              // ignore malformed delta
+            }
+          } else if (ev.event === 'done') {
+            try {
+              const payload = JSON.parse(ev.data) as {
+                messageId?: string;
+                usage?: {
+                  inputTokens?: number;
+                  outputTokens?: number;
+                  neuronsEst?: number;
+                  usageAccuracy?: string;
+                };
+              };
+              this.setState((prev) => ({
+                ...prev,
+                availability: 'ready',
+                messages: prev.messages.map((m) =>
+                  m.id === tempAssistantId || (payload.messageId && m.id === payload.messageId)
+                    ? {
+                        ...m,
+                        id: payload.messageId ?? m.id,
+                        status: 'completed',
+                        input_tokens: payload.usage?.inputTokens ?? m.input_tokens,
+                        output_tokens: payload.usage?.outputTokens ?? m.output_tokens,
+                        neurons_est: payload.usage?.neuronsEst ?? m.neurons_est,
+                        usage_source: payload.usage?.usageAccuracy ?? m.usage_source,
+                      }
+                    : m
+                ),
+              }));
+            } catch {
+              // ignore
+            }
+          } else if (ev.event === 'error') {
+            try {
+              const payload = JSON.parse(ev.data) as {
+                code?: string;
+                message?: string;
+                interrupted?: boolean;
+                messageId?: string;
+                usageAccuracy?: string;
+              };
+              this.setState((prev) => ({
+                ...prev,
+                lastStreamError: {
+                  code: payload.code ?? 'STREAM_INTERRUPTED',
+                  message: payload.message ?? 'Generation interrupted.',
+                  interrupted: true,
+                },
+                messages: prev.messages.map((m) =>
+                  m.id === tempAssistantId || (payload.messageId && m.id === payload.messageId)
+                    ? {
+                        ...m,
+                        id: payload.messageId ?? m.id,
+                        status: 'interrupted',
+                        error_code: payload.code ?? 'STREAM_INTERRUPTED',
+                        usage_source: payload.usageAccuracy ?? 'estimated_interrupted',
+                      }
+                    : m
+                ),
+              }));
+            } catch {
+              // ignore
+            }
+          }
+        },
+      });
+
+      // Even if user clicked Stop on the same thread (which cleared activeGenerationToken
+      // without changing threadEpoch), mark partial streaming message truthfully as interrupted
+      // strictly when we are still on the same session & thread and no newer generation started.
+      const canFinalizeSameThread =
+        isSameThread() &&
+        (this.activeGenerationToken === myGenToken || this.activeGenerationToken === null);
+
+      if (!canFinalizeSameThread) {
+        return;
+      }
+
+      if (!result.completed) {
+        this.setState((prev) => ({
+          ...prev,
+          lastStreamError: prev.lastStreamError ?? {
+            code: result.errorCode ?? 'STREAM_INCOMPLETE',
+            message: result.errorMessage ?? 'Stream ended before verified completion.',
+            interrupted: true,
+          },
+          messages: prev.messages.map((m) =>
+            m.id === tempAssistantId && m.status === 'streaming'
+              ? {
+                  ...m,
+                  status: 'interrupted',
+                  error_code: result.errorCode ?? 'STREAM_INCOMPLETE',
+                  usage_source: 'estimated_interrupted',
+                }
+              : m
+          ),
+        }));
+      }
+
+      try {
+        const fresh = await this.service.getConversation(conv.id);
+        if (
+          isSameThread() &&
+          (this.activeGenerationToken === myGenToken || this.activeGenerationToken === null)
+        ) {
+          this.setState((prev) => ({
+            ...prev,
+            activeConversation: fresh.conversation,
+            messages: fresh.messages,
+          }));
+        }
+      } catch {
+        // Keep local partial state truthfully visible
+      }
+
+      await this.refreshUsageAndConversations(mySessionEpoch);
+    } catch (err) {
+      if (!isSameThread()) return;
+      if (this.activeGenerationToken !== myGenToken && this.activeGenerationToken !== null) {
+        return;
+      }
+      const parsed = extractApiError(err);
+      const errCode = parsed.errorCode ?? 'REQUEST_FAILED';
+      const errMsg = parsed.message || 'Failed to send message.';
+      this.setState((prev) => ({
+        ...prev,
+        // Restore unsent draft only if failure occurred before streaming started and user hasn't typed a new draft
+        draft: !streamStarted && previousDraft !== null && prev.draft === '' ? previousDraft : prev.draft,
+        lastStreamError: { code: errCode, message: errMsg, interrupted: true },
+        messages: prev.messages.map((m) =>
+          m.status === 'streaming' ? { ...m, status: 'failed', error_code: errCode } : m
+        ),
+      }));
+    } finally {
+      // Strictly fenced: a stale request can NEVER clear a newer generation's controller or lock
+      if (this.activeGenerationToken === myGenToken) {
+        this.activeAbortController = null;
+        this.activeGenerationToken = null;
+        if (isSameSession()) {
+          this.setState((prev) => ({ ...prev, isGenerating: false }));
+        }
+      }
+    }
+  }
+
+  async regenerateResponse(userMessageId: string): Promise<void> {
+    if (!this.enabled || !this.sessionKey) return;
+    const conv = this.state.activeConversation;
+    if (!conv || this.activeGenerationToken !== null) return;
+
+    const mySessionEpoch = this.sessionEpoch;
+    const myThreadEpoch = this.threadEpoch;
+    const myGenToken = ++this.generationSeq;
+    const controller = new AbortController();
+
+    this.activeGenerationToken = myGenToken;
+    this.activeAbortController = controller;
+
+    const isSameSession = () => this.enabled && mySessionEpoch === this.sessionEpoch;
+    const isSameThread = () => isSameSession() && myThreadEpoch === this.threadEpoch;
+    const isCurrentGeneration = () => isSameThread() && this.activeGenerationToken === myGenToken;
+
+    const modelForTurn = this.state.selectedModel;
+    const tempAssistantId = `regen_asst_${Date.now()}_${myGenToken}`;
+
+    this.setState((prev) => ({
+      ...prev,
+      isGenerating: true,
+      lastStreamError: null,
+      messages: [
+        ...prev.messages,
+        {
+          id: tempAssistantId,
+          conversation_id: conv.id,
+          role: 'assistant',
+          content: '',
+          status: 'streaming',
+          model_id: modelForTurn,
+          input_tokens: 0,
+          output_tokens: 0,
+          neurons_est: 0,
+          usage_source: 'reserved',
+          parent_message_id: userMessageId,
+          created_at: new Date().toISOString(),
+        },
+      ],
+    }));
+
+    try {
+      const result = await this.service.regenerateMessage({
+        conversationId: conv.id,
+        userMessageId,
+        modelId: modelForTurn,
+        idempotencyKey: createIdempotencyKey('regen'),
+        signal: controller.signal,
+        onEvent: (ev) => {
+          if (!isCurrentGeneration()) return;
+          if (ev.event === 'delta') {
+            try {
+              const payload = JSON.parse(ev.data) as { text?: string; messageId?: string };
+              if (payload.text) {
+                this.setState((prev) => ({
+                  ...prev,
+                  messages: prev.messages.map((m) =>
+                    m.id === tempAssistantId || (payload.messageId && m.id === payload.messageId)
+                      ? { ...m, id: payload.messageId ?? m.id, content: m.content + payload.text }
+                      : m
+                  ),
+                }));
+              }
+            } catch {
+              // ignore
+            }
+          }
+        },
+      });
+
+      const canFinalizeSameThread =
+        isSameThread() &&
+        (this.activeGenerationToken === myGenToken || this.activeGenerationToken === null);
+      if (!canFinalizeSameThread) return;
+
+      if (!result.completed) {
+        this.setState((prev) => ({
+          ...prev,
+          lastStreamError: {
+            code: result.errorCode ?? 'STREAM_INCOMPLETE',
+            message: result.errorMessage ?? 'Regeneration interrupted.',
+            interrupted: true,
+          },
+          messages: prev.messages.map((m) =>
+            m.id === tempAssistantId && m.status === 'streaming'
+              ? {
+                  ...m,
+                  status: 'interrupted',
+                  error_code: result.errorCode ?? 'STREAM_INCOMPLETE',
+                  usage_source: 'estimated_interrupted',
+                }
+              : m
+          ),
+        }));
+      }
+
+      try {
+        const fresh = await this.service.getConversation(conv.id);
+        if (
+          isSameThread() &&
+          (this.activeGenerationToken === myGenToken || this.activeGenerationToken === null)
+        ) {
+          this.setState((prev) => ({
+            ...prev,
+            activeConversation: fresh.conversation,
+            messages: fresh.messages,
+          }));
+        }
+      } catch {
+        // Keep partial state truthfully visible
+      }
+
+      await this.refreshUsageAndConversations(mySessionEpoch);
+    } catch (err) {
+      if (!isSameThread()) return;
+      if (this.activeGenerationToken !== myGenToken && this.activeGenerationToken !== null) {
+        return;
+      }
+      const parsed = extractApiError(err);
+      const errCode = parsed.errorCode ?? 'REGENERATE_FAILED';
+      this.setState((prev) => ({
+        ...prev,
+        lastStreamError: {
+          code: errCode,
+          message: parsed.message || 'Failed to regenerate response.',
+          interrupted: true,
+        },
+        messages: prev.messages.map((m) =>
+          m.id === tempAssistantId && m.status === 'streaming'
+            ? { ...m, status: 'failed', error_code: errCode }
+            : m
+        ),
+      }));
+    } finally {
+      if (this.activeGenerationToken === myGenToken) {
+        this.activeAbortController = null;
+        this.activeGenerationToken = null;
+        if (isSameSession()) {
+          this.setState((prev) => ({ ...prev, isGenerating: false }));
+        }
+      }
+    }
+  }
+
+  async renameConversation(conversationId: string, title: string): Promise<void> {
+    if (!this.enabled || !this.sessionKey) return;
+    const mySessionEpoch = this.sessionEpoch;
+    const updated = await this.service.updateConversation(conversationId, { title });
+    if (!this.enabled || mySessionEpoch !== this.sessionEpoch) return;
+    this.setState((prev) => ({
+      ...prev,
+      conversations: prev.conversations.map((c) => (c.id === conversationId ? updated : c)),
+      activeConversation: prev.activeConversation?.id === conversationId ? updated : prev.activeConversation,
+    }));
+  }
+
+  async deleteConversation(conversationId: string): Promise<void> {
+    if (!this.enabled || !this.sessionKey) return;
+    const mySessionEpoch = this.sessionEpoch;
+    const wasActive = this.state.activeConversation?.id === conversationId;
+    if (wasActive) {
+      this.threadEpoch += 1;
+      this.abortActiveGeneration();
+      this.setState((prev) => ({
+        ...prev,
+        isGenerating: false,
+        activeConversation: null,
+        messages: [],
+        lastStreamError: null,
+      }));
+    }
+    await this.service.deleteConversation(conversationId);
+    if (!this.enabled || mySessionEpoch !== this.sessionEpoch) return;
+    this.setState((prev) => ({
+      ...prev,
+      conversations: prev.conversations.filter((c) => c.id !== conversationId),
+      activeConversation: prev.activeConversation?.id === conversationId ? null : prev.activeConversation,
+      messages: prev.activeConversation?.id === conversationId ? [] : prev.messages,
+    }));
+  }
+
+  async saveSettings(patch: Partial<AiSettingsData>): Promise<AiSettingsData> {
+    if (!this.enabled || !this.sessionKey) {
+      throw new Error('Workspace session is not active.');
+    }
+    const mySessionEpoch = this.sessionEpoch;
+    const updated = await this.service.updateSettings(patch);
+    if (this.enabled && mySessionEpoch === this.sessionEpoch) {
+      this.setState((prev) => ({
+        ...prev,
+        settings: updated,
+        selectedModel: updated.defaultModel || prev.selectedModel,
+      }));
+    }
+    return updated;
+  }
+}
