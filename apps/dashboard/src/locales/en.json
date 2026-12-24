@@ -1125,6 +1125,10 @@
       "resourcesLabel": "Resource effects ({{count}})",
       "migrationsZero": "D1 migrations: 0 schema changes (verified)",
       "migrationsCount": "Verified D1 migrations ({{count}})",
+      "executorSelfUpdateTitle": "Includes automatic prerequisite Executor upgrade to {{version}} (no extra action required)",
+      "executorBootstrapTitle": "One-time Executor upgrade to {{version}} is required before this operation",
+      "executorBootstrapAction": "Authorize One-Time Executor Upgrade",
+      "executorUnreachableTitle": "Executor is currently unreachable; verify Executor health before continuing",
       "resourceActions": {
         "create": "Create",
         "update": "Update",

@@ -7,7 +7,7 @@ import type { InstalledAppRecord } from '../../utils/app-store-view-model';
 import { sanitizeSafeExternalUrl } from '../../utils/security';
 import { AppIconBadge } from './AppIconBadge';
 import { ReleaseNotesCard } from './ReleaseNotesCard';
-import { MaterialEffectsSummary } from './MaterialEffectsSummary';
+import { MaterialEffectsSummary, type ExecutorPrerequisiteSummary } from './MaterialEffectsSummary';
 import { OperationHistoryList } from './OperationHistoryList';
 
 export type AppDetailTab = 'overview' | 'history' | 'technical';
@@ -28,6 +28,7 @@ export interface AppDetailModalProps {
   installedStatus?: string | null;
   installedRecord?: InstalledAppRecord | null;
   materialPreview?: SanitizedMaterialSummary | null;
+  executorPrerequisite?: ExecutorPrerequisiteSummary | null;
   latestOp?: LifecycleOperationRecord | null;
   appOperations?: readonly LifecycleOperationRecord[];
   primaryActionLabel?: string | null;
@@ -61,6 +62,7 @@ export function AppDetailModal({
   installedStatus,
   installedRecord,
   materialPreview,
+  executorPrerequisite,
   latestOp,
   appOperations = [],
   primaryActionLabel,
@@ -194,6 +196,14 @@ export function AppDetailModal({
                 <p className="text-sm text-cf-text dark:text-slate-200 leading-relaxed">{description}</p>
               )}
 
+              {executorPrerequisite?.required && materialPreview && (
+                <MaterialEffectsSummary
+                  material={materialPreview}
+                  executorPrerequisite={executorPrerequisite}
+                  compact
+                />
+              )}
+
               {version !== 'unknown' && <ReleaseNotesCard productSlug={slug} version={version} compact />}
 
               {latestOp?.state === 'recovery_required' && onReconcileReadiness && (
@@ -242,7 +252,13 @@ export function AppDetailModal({
 
           {activeTab === 'technical' && (
             <div role="tabpanel" id="app-detail-panel-technical" aria-labelledby="app-detail-tab-technical" className="space-y-4">
-              {materialPreview && <MaterialEffectsSummary material={materialPreview} compact />}
+              {materialPreview && (
+                <MaterialEffectsSummary
+                  material={materialPreview}
+                  executorPrerequisite={executorPrerequisite}
+                  compact
+                />
+              )}
 
               <div className="rounded-lg bg-gray-50 dark:bg-slate-950 border border-cf-border dark:border-slate-800 p-3.5 text-xs font-mono space-y-1.5 text-cf-gray-text dark:text-slate-400">
                 <div>slug: {slug}</div>

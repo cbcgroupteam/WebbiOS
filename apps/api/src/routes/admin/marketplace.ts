@@ -13,6 +13,11 @@ import {
   extractVerifiedAppPresentationMetadata,
   verifySignedReleaseDescriptor,
 } from '../../foundation/manifest-validator';
+import {
+  deriveMinExecutorVersion,
+  evaluateExecutorPrerequisite,
+  probeExecutorHealth,
+} from '../../foundation/executor-prerequisite';
 
 const NO_STORE_HEADERS = {
   'Cache-Control': 'private, no-store',
@@ -111,7 +116,12 @@ app.get('/apps', async (c) => {
       : [];
 
   const publisherKeys = parseTrustedJwksJson(c.env.RELEASE_PUBLISHER_JWKS_JSON);
-  const installedRows = await c.env.DB.prepare(`SELECT slug, status FROM wb_local_installations`).all().catch(() => ({ results: [] }));
+  const [installedRows, executorHealth] = await Promise.all([
+    c.env.DB.prepare(`SELECT slug, status FROM wb_local_installations`).all().catch(() => ({ results: [] })),
+    c.env.EXECUTOR_DISPATCH_URL ? probeExecutorHealth(c.env.EXECUTOR_DISPATCH_URL) : Promise.resolve(null),
+  ]);
+  const adminReturnOrigin = c.req.header('origin') ?? ((c.env.CORE_ADMIN_ORIGIN || '').trim() || undefined);
+  const platformBootstrapOrigin = resolveNormalizedHttpsBaseUrl(c.env.PLATFORM_CONTROL_PLANE_URL) ?? 'https://api.webbios.dev';
   const installedStatusBySlug = new Map<string, string>();
   for (const r of (installedRows.results ?? []) as Array<{ slug?: string; status?: string }>) {
     if (typeof r?.slug === 'string' && typeof r?.status === 'string') {
@@ -213,6 +223,39 @@ app.get('/apps', async (c) => {
       description: typeof rec.description === 'string' ? rec.description : undefined,
     });
 
+    let manifestForPrereq: Record<string, unknown> | null =
+      verifiedManifestObj && typeof verifiedManifestObj === 'object'
+        ? (verifiedManifestObj as Record<string, unknown>)
+        : null;
+    if (!manifestForPrereq && matchedManifestJson) {
+      try {
+        manifestForPrereq = JSON.parse(matchedManifestJson) as Record<string, unknown>;
+      } catch {
+        manifestForPrereq = null;
+      }
+    }
+    const executorPrerequisite =
+      c.env.EXECUTOR_DISPATCH_URL && candidateVer && rec.status !== 'revoked'
+        ? evaluateExecutorPrerequisite({
+            instanceId: (c.env.CORE_INSTANCE_ID ?? '').trim() || 'unknown',
+            minRequiredVersion: deriveMinExecutorVersion({
+              operationType: opType,
+              manifestRequiresAiBinding: Boolean(
+                (manifestForPrereq?.resources as Record<string, unknown> | undefined)?.ai
+              ),
+              explicitMinExecutorVersion:
+                typeof (manifestForPrereq?.compatibility as Record<string, unknown> | undefined)?.minExecutorVersion === 'string'
+                  ? String((manifestForPrereq?.compatibility as Record<string, unknown>).minExecutorVersion)
+                  : null,
+            }),
+            executorHealth,
+            platformBootstrapOrigin,
+            adminReturnOrigin,
+            resumeSlug: slug,
+            resumeOperationType: opType,
+          })
+        : null;
+
     items.push({
       slug,
       ...(presentation.name ? { name: presentation.name } : typeof rec.name === 'string' ? { name: rec.name } : {}),
@@ -238,6 +281,7 @@ app.get('/apps', async (c) => {
       availableVersions: Array.from(versionSet),
       planReady: rec.status !== 'revoked' && (hasSignedTop || hasSignedNested),
       ...(materialPreview ? { materialPreview } : {}),
+      ...(executorPrerequisite ? { executorPrerequisite } : {}),
     });
   }
 

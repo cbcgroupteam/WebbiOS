@@ -5,6 +5,7 @@ import {
   type AuthorizedDiscoveryChannel,
   type SanitizedMaterialSummary,
 } from '../utils/lifecycle-policy';
+import type { MaterialExecutorPrerequisite } from '../components/lifecycle/MaterialEffectsSummary';
 import { webbios } from '../api';
 
 export type DiscoveryChannel = AuthorizedDiscoveryChannel;
@@ -60,6 +61,7 @@ export interface CoreUpdateCheckData {
   hasSignedComponentDigests?: boolean;
   planEligible?: boolean;
   allAppsCompatible: boolean;
+  executorPrerequisite?: MaterialExecutorPrerequisite | null;
   appCompatibility: Array<{
     slug: string;
     status: string;

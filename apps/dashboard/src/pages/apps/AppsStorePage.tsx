@@ -1,6 +1,6 @@
 import { Clock, RefreshCw, Search } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { webbios } from '../../api';
 import { useAuth } from '../../App';
@@ -27,10 +27,52 @@ import { AppStoreCard } from '../../components/lifecycle/AppStoreCard';
 import { AppDetailModal } from '../../components/lifecycle/AppDetailModal';
 import { OperationHistoryModal } from '../../components/lifecycle/OperationHistoryModal';
 import { PlanReviewModal } from '../../components/lifecycle/PlanReviewModal';
-import { MaterialEffectsSummary } from '../../components/lifecycle/MaterialEffectsSummary';
+import { MaterialEffectsSummary, type ExecutorPrerequisiteSummary } from '../../components/lifecycle/MaterialEffectsSummary';
 
 const MAX_APP_POLL_TICKS = 60;
 const POLL_INTERVAL_MS = 3500;
+const WEBBIOS_EXU_RESUME_KEY = 'webbios_executor_upgrade_resume_v1';
+
+interface ExecutorResumeContinuation {
+  readonly opId: string;
+  readonly expectedPlanHash: string;
+  readonly targetSlug: string;
+  readonly targetVersion: string;
+  readonly operationType: 'install' | 'update' | 'reinstall';
+  readonly actorSub: string;
+  readonly adminOrigin: string;
+  readonly targetDigest: string;
+  readonly manifestSha256: string;
+  readonly createdAt: string;
+  readonly expiresAt: string;
+}
+
+function consumeResumeContinuation(): ExecutorResumeContinuation | null {
+  try {
+    const raw = window.sessionStorage.getItem(WEBBIOS_EXU_RESUME_KEY);
+    window.sessionStorage.removeItem(WEBBIOS_EXU_RESUME_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<ExecutorResumeContinuation>;
+    if (
+      !parsed ||
+      typeof parsed.opId !== 'string' ||
+      typeof parsed.expectedPlanHash !== 'string' ||
+      typeof parsed.targetSlug !== 'string' ||
+      typeof parsed.targetVersion !== 'string' ||
+      (parsed.operationType !== 'install' && parsed.operationType !== 'update' && parsed.operationType !== 'reinstall') ||
+      typeof parsed.actorSub !== 'string' ||
+      typeof parsed.adminOrigin !== 'string' ||
+      typeof parsed.targetDigest !== 'string' ||
+      typeof parsed.manifestSha256 !== 'string' ||
+      typeof parsed.expiresAt !== 'string'
+    ) {
+      return null;
+    }
+    return parsed as ExecutorResumeContinuation;
+  } catch {
+    return null;
+  }
+}
 
 const AppsStorePage = () => {
   const { t, i18n } = useTranslation();
@@ -65,7 +107,18 @@ const AppsStorePage = () => {
     version: string;
     bundleSha256?: string | null;
     materialPreview?: SanitizedMaterialSummary | null;
+    executorPrerequisite?: ExecutorPrerequisiteSummary | null;
   } | null>(null);
+  const [confirmPrerequisiteAction, setConfirmPrerequisiteAction] = useState<{
+    slug: string;
+    name: string;
+    operationType: 'install' | 'update';
+    version: string;
+    bundleSha256?: string | null;
+    materialPreview?: SanitizedMaterialSummary | null;
+    executorPrerequisite: ExecutorPrerequisiteSummary;
+  } | null>(null);
+  const resumedOpIdsRef = useRef<Set<string>>(new Set());
   const [confirmApprovePlan, setConfirmApprovePlan] = useState<{
     name: string;
     plan: LifecycleOperationRecord;
@@ -131,6 +184,148 @@ const AppsStorePage = () => {
   useEffect(() => {
     void fetchData(false);
   }, [fetchData]);
+
+  // Handle automatic return from one-time customer-initiated Executor OAuth bootstrap (`F-EX-01`, `F-EX-02`, `F-EX-07`, `F-EX-09`).
+  // SECURITY INVARIANT (`F-EX-09`): URL parameters alone NEVER authorise an installation or update.
+  // Continuation requires a single-use same-origin browser-session continuation record written when the
+  // authenticated Owner explicitly confirmed the prerequisite modal, bound to exact (actorSub, adminOrigin,
+  // opId, expectedPlanHash, targetSlug, targetVersion, operationType, targetDigest, manifestSha256, expiresAt).
+  useEffect(() => {
+    const upgraded = searchParams.get('executorUpgraded');
+    const upgradeErr = searchParams.get('executorUpgradeError');
+    const resumeInstall = searchParams.get('resumeInstall');
+    const resumeOpId = searchParams.get('resumeOpId');
+    if (!upgraded && !upgradeErr) return;
+
+    const cleaned = new URLSearchParams(searchParams);
+    cleaned.delete('executorUpgraded');
+    cleaned.delete('executorUpgradeError');
+    cleaned.delete('resumeInstall');
+    cleaned.delete('resumeOpId');
+    cleaned.delete('resumeOpType');
+    setSearchParams(cleaned, { replace: true });
+
+    // Consume single-use continuation record immediately so replay / refresh can never reuse it.
+    const continuation = consumeResumeContinuation();
+
+    if (upgradeErr) {
+      setStatusNotice({
+        kind: 'error',
+        text: `${t('lifecycle.material.executorUnreachableTitle')} (${upgradeErr})`,
+      });
+      return;
+    }
+
+    if (!upgraded) return;
+    setStatusNotice({
+      kind: 'info',
+      text: t('lifecycle.material.executorSelfUpdateTitle', { version: upgraded }),
+    });
+
+    const validSlug = resumeInstall && /^[a-z][a-z0-9-]{1,31}$/.test(resumeInstall) ? resumeInstall : null;
+    const validOpId = resumeOpId && /^op_[A-Za-z0-9_-]{8,48}$/.test(resumeOpId) ? resumeOpId : null;
+    if (!validSlug) return;
+
+    if (!validOpId || !canManageApps) {
+      setDetailAppSlug(validSlug);
+      return;
+    }
+    if (resumedOpIdsRef.current.has(validOpId)) return;
+    resumedOpIdsRef.current.add(validOpId);
+
+    void (async () => {
+      setBusySlug(validSlug);
+      setClientStage('approving');
+      try {
+        const [opRes, freshCatalogRes] = await Promise.all([
+          webbios.client.get(`/apps/operations/${encodeURIComponent(validOpId)}`).catch(() => null) as Promise<{
+            success?: boolean;
+            data?: LifecycleOperationRecord;
+          } | null>,
+          webbios.client
+            .get(`/marketplace/apps?channel=${encodeURIComponent(authorizedChannel)}`)
+            .catch(() => null) as Promise<{
+            success?: boolean;
+            data?: CatalogAppRecord[];
+          } | null>,
+        ]);
+
+        const op = opRes?.success ? opRes.data : null;
+        const freshCatalog = freshCatalogRes?.success && Array.isArray(freshCatalogRes.data) ? freshCatalogRes.data : [];
+        const freshItem = freshCatalog.find((item) => item.slug === validSlug) ?? null;
+
+        const nowMs = Date.now();
+        const continuationValid = Boolean(
+          continuation &&
+            user?.id &&
+            continuation.actorSub === user.id &&
+            continuation.adminOrigin === window.location.origin &&
+            continuation.opId === validOpId &&
+            continuation.targetSlug === validSlug &&
+            Number.isFinite(Date.parse(continuation.expiresAt)) &&
+            Date.parse(continuation.expiresAt) > nowMs
+        );
+        const notExpired = !op?.expiresAt || (Number.isFinite(Date.parse(op.expiresAt)) && Date.parse(op.expiresAt) > nowMs);
+        const executorNowReady = Boolean(freshItem && !freshItem.executorPrerequisite?.required);
+        const materialUnchanged = Boolean(
+          continuationValid &&
+            continuation &&
+            op &&
+            op.state === 'planned' &&
+            op.opId === continuation.opId &&
+            op.planHash === continuation.expectedPlanHash &&
+            op.targetSlug === continuation.targetSlug &&
+            op.targetVersion === continuation.targetVersion &&
+            op.operationType === continuation.operationType &&
+            notExpired &&
+            op.materialSummary?.complete &&
+            op.materialSummary?.compatibilityReport?.allCompatible &&
+            op.materialSummary.targetDigest === continuation.targetDigest &&
+            op.materialSummary.manifestSha256 === continuation.manifestSha256 &&
+            freshItem?.materialPreview?.complete &&
+            freshItem.materialPreview.targetDigest === continuation.targetDigest &&
+            freshItem.materialPreview.manifestSha256 === continuation.manifestSha256
+        );
+
+        if (op && continuation && executorNowReady && materialUnchanged) {
+          const approveRes = (await webbios.client.post(`/apps/plans/${encodeURIComponent(op.opId)}/approve`, {
+            expectedPlanHash: continuation.expectedPlanHash,
+            requireOriginalCreator: true,
+          })) as { success?: boolean; dispatch?: { accepted?: boolean }; error?: string; error_code?: string };
+          if (approveRes?.success) {
+            setStatusNotice({
+              kind: approveRes.dispatch?.accepted === false ? 'error' : 'info',
+              text:
+                approveRes.dispatch?.accepted === false
+                  ? t('lifecycle.updates.redispatchPending')
+                  : t('lifecycle.apps.notices.operationQueued', {
+                      name: freshItem?.name || validSlug,
+                      version: op.targetVersion ?? '',
+                    }),
+            });
+          } else {
+            setStatusNotice({
+              kind: 'error',
+              text: `${approveRes?.error_code ? `${approveRes.error_code}: ` : ''}${approveRes?.error || t('lifecycle.progress.failed')}`,
+            });
+          }
+          await fetchData(true);
+          return;
+        }
+
+        // No valid bound continuation, material effects changed, plan expired, or actor mismatch -> require renewed confirmation
+        if (op && op.state === 'planned') {
+          setConfirmApprovePlan({ name: freshItem?.name || validSlug, plan: op });
+        } else {
+          setDetailAppSlug(validSlug);
+        }
+        await fetchData(true);
+      } finally {
+        setBusySlug(null);
+        setClientStage('idle');
+      }
+    })();
+  }, [searchParams, setSearchParams, canManageApps, user?.id, authorizedChannel, fetchData, t]);
 
   const hasActiveOp = operations.some((op) => isOperationActivelyPolling(op));
   useEffect(() => {
@@ -302,6 +497,9 @@ const AppsStorePage = () => {
     setClientStage('creating_plan');
     setStatusNotice(null);
     try {
+      let planExecutorPrereq: ExecutorPrerequisiteSummary | null = null;
+      let createdPlanRecord: LifecycleOperationRecord | null = null;
+      let redirectedForBootstrap = false;
       const outcome = await executeAppPlanFlow({
         reviewed: {
           slug,
@@ -311,8 +509,8 @@ const AppsStorePage = () => {
           materialPreview: materialPreview ?? null,
         },
         channel: authorizedChannel,
-        createPlan: async () =>
-          (await webbios.client.post('/apps/plans/from-catalog', {
+        createPlan: async () => {
+          const res = (await webbios.client.post('/apps/plans/from-catalog', {
             slug,
             operationType,
             targetVersion,
@@ -320,10 +518,74 @@ const AppsStorePage = () => {
           })) as {
             success?: boolean;
             data?: LifecycleOperationRecord;
+            executorPrerequisite?: ExecutorPrerequisiteSummary | null;
             error?: string;
             error_code?: string;
-          },
+          };
+          planExecutorPrereq = res?.executorPrerequisite ?? null;
+          createdPlanRecord = res?.data ?? null;
+          return res;
+        },
         approvePlan: async (opId, expectedPlanHash) => {
+          if (planExecutorPrereq?.required) {
+            if (planExecutorPrereq.mode === 'legacy_oauth_bootstrap') {
+              if (planExecutorPrereq.bootstrapUrl) {
+                if (
+                  user?.id &&
+                  createdPlanRecord?.materialSummary?.targetDigest &&
+                  createdPlanRecord?.materialSummary?.manifestSha256
+                ) {
+                  const nowIso = new Date().toISOString();
+                  const maxExpiryMs = Date.now() + 10 * 60_000;
+                  const planExpiryMs = createdPlanRecord.expiresAt ? Date.parse(createdPlanRecord.expiresAt) : maxExpiryMs;
+                  const boundedExpiryIso = new Date(
+                    Number.isFinite(planExpiryMs) ? Math.min(planExpiryMs, maxExpiryMs) : maxExpiryMs
+                  ).toISOString();
+                  const continuation: ExecutorResumeContinuation = {
+                    opId,
+                    expectedPlanHash,
+                    targetSlug: slug,
+                    targetVersion,
+                    operationType,
+                    actorSub: user.id,
+                    adminOrigin: window.location.origin,
+                    targetDigest: createdPlanRecord.materialSummary.targetDigest,
+                    manifestSha256: createdPlanRecord.materialSummary.manifestSha256,
+                    createdAt: nowIso,
+                    expiresAt: boundedExpiryIso,
+                  };
+                  try {
+                    window.sessionStorage.setItem(WEBBIOS_EXU_RESUME_KEY, JSON.stringify(continuation));
+                  } catch {
+                    // Fail closed: without sessionStorage continuation, post-OAuth return will require explicit confirmation.
+                  }
+                }
+                redirectedForBootstrap = true;
+                window.location.assign(planExecutorPrereq.bootstrapUrl);
+                return { success: false, error_code: 'LEGACY_EXECUTOR_BOOTSTRAP_REDIRECT', error: 'Redirecting for one-time Executor upgrade authorization.' };
+              }
+              return { success: false, error_code: 'LEGACY_EXECUTOR_BOOTSTRAP_UNAVAILABLE', error: t('lifecycle.material.executorUnreachableTitle') };
+            }
+            if (planExecutorPrereq.mode === 'self_update') {
+              const upgradeRes = (await webbios.client.post('/updates/executor/prerequisite-upgrade', {
+                channel: authorizedChannel,
+                targetVersion: planExecutorPrereq.minRequiredVersion ?? undefined,
+              })) as { success?: boolean; error?: string; error_code?: string };
+              if (!upgradeRes?.success) {
+                return {
+                  success: false,
+                  error_code: upgradeRes?.error_code || 'EXECUTOR_SELF_UPDATE_FAILED',
+                  error: upgradeRes?.error || t('lifecycle.material.executorUnreachableTitle'),
+                };
+              }
+            } else if (planExecutorPrereq.mode === 'unreachable') {
+              return {
+                success: false,
+                error_code: 'EXECUTOR_HEALTH_UNREACHABLE',
+                error: t('lifecycle.material.executorUnreachableTitle'),
+              };
+            }
+          }
           setClientStage('approving');
           return (await webbios.client.post(`/apps/plans/${encodeURIComponent(opId)}/approve`, {
             expectedPlanHash,
@@ -335,6 +597,8 @@ const AppsStorePage = () => {
           };
         },
       });
+
+      if (redirectedForBootstrap) return;
 
       if (outcome.status === 'error') {
         setStatusNotice({ kind: 'error', text: `${outcome.reason ?? 'ERROR'}: ${outcome.message ?? t('lifecycle.progress.failed')}` });
@@ -396,11 +660,35 @@ const AppsStorePage = () => {
 
   const triggerInstall = (item: UnifiedAppItem) => {
     const ver = item.catalogVersion || item.displayVersion;
+    if (item.executorPrerequisite?.required) {
+      setConfirmPrerequisiteAction({
+        slug: item.slug,
+        name: item.name,
+        operationType: 'install',
+        version: ver,
+        bundleSha256: item.bundleSha256,
+        materialPreview: item.materialPreview,
+        executorPrerequisite: item.executorPrerequisite,
+      });
+      return;
+    }
     void handleOneClickStoreAction(item.slug, item.name, 'install', ver, item.bundleSha256, item.materialPreview);
   };
 
   const triggerUpdate = (item: UnifiedAppItem) => {
     const ver = item.updateVersion || item.catalogVersion || item.displayVersion;
+    if (item.executorPrerequisite?.required) {
+      setConfirmPrerequisiteAction({
+        slug: item.slug,
+        name: item.name,
+        operationType: 'update',
+        version: ver,
+        bundleSha256: item.bundleSha256,
+        materialPreview: item.materialPreview,
+        executorPrerequisite: item.executorPrerequisite,
+      });
+      return;
+    }
     void handleOneClickStoreAction(item.slug, item.name, 'update', ver, item.bundleSha256, item.materialPreview);
   };
 
@@ -412,6 +700,7 @@ const AppsStorePage = () => {
       version: ver,
       bundleSha256: item.bundleSha256,
       materialPreview: item.materialPreview,
+      executorPrerequisite: item.executorPrerequisite ?? null,
     });
   };
 
@@ -586,6 +875,7 @@ const AppsStorePage = () => {
         installedStatus={detailApp?.installedRecord?.status ?? null}
         installedRecord={detailApp?.installedRecord ?? null}
         materialPreview={detailApp?.materialPreview ?? null}
+        executorPrerequisite={detailApp?.executorPrerequisite ?? null}
         latestOp={detailApp?.latestOp ?? null}
         appOperations={detailAppOps}
         primaryActionLabel={
@@ -673,6 +963,46 @@ const AppsStorePage = () => {
         onRetryDispatch={(op) => void handleRetryDispatchFromHistory(op)}
       />
 
+      {confirmPrerequisiteAction && (
+        <ModalConfirm
+          isOpen={true}
+          onClose={() => setConfirmPrerequisiteAction(null)}
+          onConfirm={() => {
+            const target = confirmPrerequisiteAction;
+            setConfirmPrerequisiteAction(null);
+            void handleOneClickStoreAction(
+              target.slug,
+              target.name,
+              target.operationType,
+              target.version,
+              target.bundleSha256,
+              target.materialPreview
+            );
+          }}
+          title={
+            confirmPrerequisiteAction.operationType === 'install'
+              ? `${t('lifecycle.apps.actions.install', 'Install')} ${confirmPrerequisiteAction.name}`
+              : `${t('lifecycle.apps.actions.update', 'Update')} ${confirmPrerequisiteAction.name}`
+          }
+          description={
+            <div className="space-y-3 text-left">
+              {confirmPrerequisiteAction.materialPreview && (
+                <MaterialEffectsSummary
+                  material={confirmPrerequisiteAction.materialPreview}
+                  executorPrerequisite={confirmPrerequisiteAction.executorPrerequisite}
+                  compact
+                />
+              )}
+            </div>
+          }
+          confirmText={
+            confirmPrerequisiteAction.operationType === 'install'
+              ? t('lifecycle.apps.actions.install', 'Install')
+              : t('lifecycle.apps.actions.update', 'Update')
+          }
+        />
+      )}
+
       {confirmReinstall && (
         <ModalConfirm
           isOpen={true}
@@ -699,7 +1029,11 @@ const AppsStorePage = () => {
                 })}
               </p>
               {confirmReinstall.materialPreview && (
-                <MaterialEffectsSummary material={confirmReinstall.materialPreview} compact />
+                <MaterialEffectsSummary
+                  material={confirmReinstall.materialPreview}
+                  executorPrerequisite={(confirmReinstall as { executorPrerequisite?: any }).executorPrerequisite ?? null}
+                  compact
+                />
               )}
             </div>
           }

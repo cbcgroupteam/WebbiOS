@@ -1153,6 +1153,10 @@
       "resourcesLabel": "Tác động tài nguyên ({{count}})",
       "migrationsZero": "Migration D1: 0 thay đổi lược đồ (đã xác minh)",
       "migrationsCount": "Migration D1 đã xác minh ({{count}})",
+      "executorSelfUpdateTitle": "Bao gồm nâng cấp tự động Executor lên {{version}} (không cần thao tác thêm)",
+      "executorBootstrapTitle": "Cần nâng cấp Executor một lần lên {{version}} trước khi thực hiện thao tác này",
+      "executorBootstrapAction": "Ủy quyền nâng cấp Executor một lần",
+      "executorUnreachableTitle": "Không thể kết nối Executor; vui lòng kiểm tra trạng thái Executor trước khi tiếp tục",
       "resourceActions": {
         "create": "Tạo mới",
         "update": "Cập nhật",
