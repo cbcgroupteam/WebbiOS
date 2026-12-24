@@ -11,6 +11,8 @@ export interface MaterialExecutorPrerequisite {
   readonly bootstrapUrl?: string;
 }
 
+export type ExecutorPrerequisiteSummary = MaterialExecutorPrerequisite;
+
 function isSafeHttpsUrl(raw?: string): boolean {
   if (!raw) return false;
   try {

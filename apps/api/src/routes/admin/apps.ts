@@ -761,6 +761,7 @@ app.get('/check-updates', checkPermission('apps:view'), async (c) => {
   const adminReturnOrigin = c.req.header('origin') ?? undefined;
   const resolveAppExecutorPrereq = (
     opType: 'install' | 'update' | 'reinstall',
+    slug: string,
     manifestRaw: string | Record<string, unknown> | null | undefined
   ): ExecutorPrerequisiteEvaluation | null => {
     if (!c.env.EXECUTOR_DISPATCH_URL) return null;
@@ -788,8 +789,10 @@ app.get('/check-updates', checkPermission('apps:view'), async (c) => {
       instanceId: (c.env.CORE_INSTANCE_ID ?? '').trim() || 'unknown',
       minRequiredVersion: minReq,
       executorHealth,
-      platformBootstrapOrigin: 'https://api.webbios.dev',
-      adminReturnOrigin,
+      platformBootstrapOrigin: resolveNormalizedHttpsBaseUrl(c.env.PLATFORM_CONTROL_PLANE_URL) ?? 'https://api.webbios.dev',
+      adminReturnOrigin: adminReturnOrigin ?? ((c.env.CORE_ADMIN_ORIGIN || '').trim() || undefined),
+      resumeSlug: slug,
+      resumeOperationType: opType,
     });
   };
 
@@ -850,7 +853,7 @@ app.get('/check-updates', checkPermission('apps:view'), async (c) => {
             availableVersions: eligible,
             channel: rawChannel,
             materialPreview,
-            executorPrerequisite: resolveAppExecutorPrereq('reinstall', signedMeta.manifestJson),
+            executorPrerequisite: resolveAppExecutorPrereq('reinstall', row.slug, signedMeta.manifestJson),
           });
         }
       } else if (compareSemVer(candidate, current) > 0) {
@@ -879,7 +882,7 @@ app.get('/check-updates', checkPermission('apps:view'), async (c) => {
           availableVersions: eligible,
           channel: rawChannel,
           materialPreview,
-          executorPrerequisite: resolveAppExecutorPrereq('update', signedMeta.manifestJson),
+          executorPrerequisite: resolveAppExecutorPrereq('update', row.slug, signedMeta.manifestJson),
         });
       }
     } catch {
@@ -1260,11 +1263,38 @@ async function createVerifiedAppLifecyclePlan(
     return c.json({ success: false, error_code: err.code, error: err.error }, err.status, SECURITY_HEADERS);
   }
 
+  const planExecutorHealth = c.env.EXECUTOR_DISPATCH_URL
+    ? await probeExecutorHealth(c.env.EXECUTOR_DISPATCH_URL)
+    : null;
+  const manifestObj = manifest as unknown as Record<string, unknown>;
+  const planExecutorPrerequisite = c.env.EXECUTOR_DISPATCH_URL
+    ? evaluateExecutorPrerequisite({
+        instanceId: identity.instanceId,
+        minRequiredVersion: deriveMinExecutorVersion({
+          operationType,
+          manifestRequiresAiBinding: Boolean(
+            (manifestObj.resources as Record<string, unknown> | undefined)?.ai
+          ),
+          explicitMinExecutorVersion:
+            typeof (manifestObj.compatibility as Record<string, unknown> | undefined)?.minExecutorVersion === 'string'
+              ? String((manifestObj.compatibility as Record<string, unknown>).minExecutorVersion)
+              : null,
+        }),
+        executorHealth: planExecutorHealth,
+        platformBootstrapOrigin: resolveNormalizedHttpsBaseUrl(c.env.PLATFORM_CONTROL_PLANE_URL) ?? 'https://api.webbios.dev',
+        adminReturnOrigin: c.req.header('origin') ?? ((c.env.CORE_ADMIN_ORIGIN || '').trim() || undefined),
+        resumeSlug: descriptor.slug,
+        resumeOpId: opId,
+        resumeOperationType: operationType,
+      })
+    : null;
+
   return c.json(
     {
       success: true,
       data: sanitizeOperationForAdmin(planRes.row),
       retainedResources,
+      ...(planExecutorPrerequisite ? { executorPrerequisite: planExecutorPrerequisite } : {}),
       note: 'Plan created in "planned" state (zero deployment executed). Approve and execute via an authorized executor.',
     },
     201,

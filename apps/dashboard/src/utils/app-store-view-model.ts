@@ -4,6 +4,7 @@ import {
   type LifecycleOperationRecord,
   type SanitizedMaterialSummary,
 } from './lifecycle-policy';
+import type { ExecutorPrerequisiteSummary } from '../components/lifecycle/MaterialEffectsSummary';
 
 export interface CatalogAppRecord {
   slug: string;
@@ -21,6 +22,7 @@ export interface CatalogAppRecord {
   planReady?: boolean;
   bundleSha256?: string | null;
   materialPreview?: SanitizedMaterialSummary | null;
+  executorPrerequisite?: ExecutorPrerequisiteSummary | null;
 }
 
 export interface InstalledAppRecord {
@@ -83,6 +85,7 @@ export interface UnifiedAppItem {
   latestOp: LifecycleOperationRecord | null;
   bundleSha256: string | null;
   materialPreview: SanitizedMaterialSummary | null;
+  executorPrerequisite: ExecutorPrerequisiteSummary | null;
   materialActionable: boolean;
   installedRecord: InstalledAppRecord | null;
   catalogRecord: CatalogAppRecord | null;
@@ -312,6 +315,7 @@ export function reconcileUnifiedApps(params: {
       latestOp,
       bundleSha256: cat?.bundleSha256 ?? null,
       materialPreview: cat?.materialPreview ?? null,
+      executorPrerequisite: cat?.executorPrerequisite ?? null,
       materialActionable,
       installedRecord: inst,
       catalogRecord: cat,

@@ -539,9 +539,32 @@ app.get('/check', authMiddleware, checkPermission('settings:view'), async (c) =>
   });
 });
 
-// Authenticated prerequisite Executor self-update dispatch (`WP-EX-03`, `F-EX-01`).
-// Checks for conflicting active lifecycle operations before calling Executor `/v1/executor/self-update`.
+// Authenticated prerequisite Executor self-update dispatch (`WP-EX-03`, `F-EX-01`, `F-EX-05`, `F-EX-07`).
+// Uses the authoritative `wb_operation_journal` table and atomic `uq_wb_op_journal_active_lock` concurrency
+// guard before dispatching `POST /v1/executor/self-update` to the customer Executor.
+// Resolves signed `webbios-executor` artifacts server-side from the Control Plane when omitted by the browser.
 app.post('/executor/prerequisite-upgrade', authMiddleware, checkPermission('settings:edit'), async (c) => {
+  const originCheck = verifyAdminMutationOrigin(c.req.header('origin'), c.env.CORE_ADMIN_ORIGIN, c.req.url);
+  if (!originCheck.ok) {
+    const err = originCheck as { ok: false; status: 403; code: string; error: string };
+    return jsonResponse(err.status, { success: false, error_code: err.code, error: err.error });
+  }
+  const actor = getHumanPrincipal(c);
+  if (!actor) {
+    return jsonResponse(403, {
+      success: false,
+      error_code: 'HUMAN_SESSION_REQUIRED',
+      error: 'Prerequisite Executor upgrades require an authenticated human session.',
+    });
+  }
+  const identity = getInstanceIdentity(c.env);
+  if (!identity) {
+    return jsonResponse(503, {
+      success: false,
+      error_code: 'INSTANCE_UNCONFIGURED',
+      error: 'CORE_INSTANCE_ID must be configured.',
+    });
+  }
   const dispatchUrl = (c.env.EXECUTOR_DISPATCH_URL ?? '').trim();
   const dispatchToken = (c.env.EXECUTOR_DISPATCH_TOKEN ?? '').trim();
   if (!dispatchUrl || !dispatchToken) {
@@ -551,54 +574,190 @@ app.post('/executor/prerequisite-upgrade', authMiddleware, checkPermission('sett
       error: 'Executor dispatch URL or token is not configured.',
     });
   }
-  const activeOp = await c.env.DB.prepare(
-    `SELECT id FROM wb_lifecycle_operations WHERE status IN ('approved', 'locked_executing', 'verifying') LIMIT 1`
-  ).first<{ id: string }>();
-  if (activeOp) {
-    return jsonResponse(409, {
-      success: false,
-      error_code: 'CONFLICTING_LIFECYCLE_OPERATION',
-      error: 'Cannot upgrade Executor while another lifecycle operation is active.',
-    });
-  }
-  let body: Record<string, unknown>;
+
+  let body: Record<string, unknown> = {};
   try {
-    body = (await c.req.json()) as Record<string, unknown>;
+    const raw = await c.req.text();
+    if (raw.trim()) {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return jsonResponse(400, { success: false, error_code: 'INVALID_JSON', error: 'Body must be a JSON object.' });
+      }
+      body = parsed as Record<string, unknown>;
+    }
   } catch {
     return jsonResponse(400, { success: false, error_code: 'INVALID_JSON', error: 'Invalid JSON body.' });
   }
-  const signedDescriptorJwt = typeof body.signedDescriptorJwt === 'string' ? body.signedDescriptorJwt.trim() : '';
-  const signedDeployIndexJwt = typeof body.signedDeployIndexJwt === 'string' ? body.signedDeployIndexJwt.trim() : '';
-  const artifactBaseUrl = typeof body.artifactBaseUrl === 'string' ? body.artifactBaseUrl.trim() : '';
+
+  let signedDescriptorJwt = typeof body.signedDescriptorJwt === 'string' ? body.signedDescriptorJwt.trim() : '';
+  let signedDeployIndexJwt = typeof body.signedDeployIndexJwt === 'string' ? body.signedDeployIndexJwt.trim() : '';
+  let artifactBaseUrl = typeof body.artifactBaseUrl === 'string' ? body.artifactBaseUrl.trim() : '';
+
   if (!signedDescriptorJwt || !signedDeployIndexJwt || !artifactBaseUrl) {
-    return jsonResponse(400, {
+    const rawChannel = typeof body.channel === 'string' ? body.channel.trim().toLowerCase() : 'preview';
+    if (rawChannel !== 'preview' && rawChannel !== 'dev') {
+      return jsonResponse(400, {
+        success: false,
+        error_code: 'INVALID_CHANNEL',
+        error: 'Channel must be preview or dev.',
+      });
+    }
+    const baseUrl = resolveNormalizedHttpsBaseUrl(c.env.PLATFORM_CONTROL_PLANE_URL);
+    const readToken = (c.env.PLATFORM_RELEASE_READ_TOKEN || '').trim();
+    if (!baseUrl || !readToken) {
+      return jsonResponse(503, {
+        success: false,
+        error_code: 'CONTROL_PLANE_UNCONFIGURED',
+        error: 'Control Plane URL or release:read token is not configured for Executor release discovery.',
+      });
+    }
+    const catalogRes = await fetchBoundedControlPlaneJson({
+      baseUrl,
+      pathWithQuery: `/api/v1/control-plane/catalog?artifactType=executor&channel=${encodeURIComponent(rawChannel)}&limit=10`,
+      bearerToken: readToken,
+      maxBytes: 512 * 1024,
+    });
+    if (!catalogRes.ok) {
+      return jsonResponse(502, {
+        success: false,
+        error_code: 'EXECUTOR_CATALOG_UNAVAILABLE',
+        error: 'Failed to retrieve signed Executor release metadata from Control Plane.',
+      });
+    }
+    const items = (Array.isArray(catalogRes.data.items)
+      ? catalogRes.data.items
+      : Array.isArray(catalogRes.data.data)
+        ? catalogRes.data.data
+        : []) as Array<Record<string, unknown>>;
+    const targetVer = typeof body.targetVersion === 'string' ? body.targetVersion.trim() : '';
+    const matched =
+      items.find(
+        (it) =>
+          it &&
+          typeof it === 'object' &&
+          it.status !== 'revoked' &&
+          (!targetVer || it.version === targetVer || it.latestVersion === targetVer)
+      ) ?? null;
+    signedDescriptorJwt = typeof matched?.descriptorJwt === 'string' ? matched.descriptorJwt.trim() : '';
+    signedDeployIndexJwt = typeof matched?.deployIndexJwt === 'string' ? matched.deployIndexJwt.trim() : '';
+    artifactBaseUrl = typeof matched?.artifactBaseUrl === 'string' ? matched.artifactBaseUrl.trim() : '';
+    if (!signedDescriptorJwt || !signedDeployIndexJwt || !artifactBaseUrl) {
+      return jsonResponse(502, {
+        success: false,
+        error_code: 'MISSING_SIGNED_EXECUTOR_ARTIFACTS',
+        error: 'Control Plane did not supply signedDescriptorJwt, signedDeployIndexJwt, and artifactBaseUrl for webbios-executor.',
+      });
+    }
+  }
+
+  // Expire any stale unclaimed `approved` operation on this instance before checking concurrency
+  const nowIso = new Date().toISOString();
+  const approvedRows = await c.env.DB.prepare(
+    `SELECT * FROM wb_operation_journal WHERE instance_lock_key = ?1 AND state = 'approved' LIMIT 10`
+  )
+    .bind(identity.lockKey)
+    .all();
+  for (const r of (approvedRows.results ?? []) as unknown as OperationJournalRow[]) {
+    await expireUnclaimedApprovedOperationIfNeeded(c.env.DB, r, nowIso);
+  }
+
+  // Atomically acquire the canonical per-instance lock in `wb_operation_journal` (`uq_wb_op_journal_active_lock`).
+  const execOpId = `op_${ulid()}`;
+  const planHash = await sha256HexString(`executor_self_update:${identity.instanceId}:${execOpId}:${signedDescriptorJwt}`);
+  const initialSteps = JSON.stringify([
+    {
+      at: nowIso,
+      state: 'locked_executing',
+      event: 'executor_prerequisite_upgrade_started',
+      detail: `actor=${actor.sub}`,
+    },
+  ]);
+
+  let acquired = false;
+  try {
+    const insertRes = await c.env.DB.prepare(
+      `INSERT INTO wb_operation_journal
+        (op_id, instance_lock_key, operation_type, target_slug, plan_hash, state, steps_json, created_at, updated_at)
+       SELECT ?1, ?2, 'core_update', 'webbios-executor', ?3, 'locked_executing', ?4, ?5, ?5
+       WHERE NOT EXISTS (
+         SELECT 1 FROM wb_operation_journal
+         WHERE instance_lock_key = ?2
+           AND state IN ('approved', 'locked_executing', 'verifying', 'recovery_required')
+       )`
+    )
+      .bind(execOpId, identity.lockKey, planHash, initialSteps, nowIso)
+      .run();
+    acquired = Number(insertRes.meta?.changes ?? 0) === 1;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '';
+    if (msg.includes('UNIQUE') || msg.includes('uq_wb_op_journal_active_lock')) {
+      acquired = false;
+    } else {
+      throw err;
+    }
+  }
+
+  if (!acquired) {
+    return jsonResponse(409, {
       success: false,
-      error_code: 'MISSING_SIGNED_EXECUTOR_ARTIFACTS',
-      error: 'signedDescriptorJwt, signedDeployIndexJwt, and artifactBaseUrl are required.',
+      error_code: 'CONFLICTING_LIFECYCLE_OPERATION',
+      error: 'Cannot upgrade Executor while another lifecycle operation is active or awaiting recovery.',
     });
   }
-  const res = await dispatchExecutorSelfUpdate({
-    executorDispatchUrl: dispatchUrl,
-    executorDispatchToken: dispatchToken,
-    signedDescriptorJwt,
-    signedDeployIndexJwt,
-    artifactBaseUrl,
-    allowRecoveryReapply: body.allowRecoveryReapply === true,
-  });
-  const mappedStatus = res.ok
-    ? 200
-    : res.status === 400 ||
-        res.status === 401 ||
-        res.status === 403 ||
-        res.status === 404 ||
-        res.status === 409 ||
-        res.status === 503
-      ? res.status
-      : 502;
-  return jsonResponse(mappedStatus, {
-    success: res.ok,
-    data: res.data,
-  });
+
+  let finalState: 'succeeded' | 'failed' = 'failed';
+  let finalDetail = 'unexpected_error';
+  try {
+    const res = await dispatchExecutorSelfUpdate({
+      executorDispatchUrl: dispatchUrl,
+      executorDispatchToken: dispatchToken,
+      signedDescriptorJwt,
+      signedDeployIndexJwt,
+      artifactBaseUrl,
+      allowRecoveryReapply: body.allowRecoveryReapply === true,
+    });
+    finalState = res.ok ? 'succeeded' : 'failed';
+    finalDetail = res.ok
+      ? `upgraded_status=${res.status}`
+      : `failed_status=${res.status}`;
+    const mappedStatus = res.ok
+      ? 200
+      : res.status === 400 ||
+          res.status === 401 ||
+          res.status === 403 ||
+          res.status === 404 ||
+          res.status === 409 ||
+          res.status === 503
+        ? res.status
+        : 502;
+    return jsonResponse(mappedStatus, {
+      success: res.ok,
+      opId: execOpId,
+      data: res.data,
+    });
+  } finally {
+    const doneIso = new Date().toISOString();
+    const updatedSteps = JSON.stringify([
+      {
+        at: nowIso,
+        state: 'locked_executing',
+        event: 'executor_prerequisite_upgrade_started',
+        detail: `actor=${actor.sub}`,
+      },
+      {
+        at: doneIso,
+        state: finalState,
+        event: finalState === 'succeeded' ? 'executor_prerequisite_upgrade_succeeded' : 'executor_prerequisite_upgrade_failed',
+        detail: finalDetail,
+      },
+    ]);
+    await c.env.DB.prepare(
+      `UPDATE wb_operation_journal SET state = ?1, steps_json = ?2, updated_at = ?3 WHERE op_id = ?4`
+    )
+      .bind(finalState, updatedSteps, doneIso, execOpId)
+      .run()
+      .catch(() => {});
+  }
 });
 
 app.get('/operations', authMiddleware, checkPermission('settings:view'), async (c) => {

@@ -186,6 +186,26 @@ export const UpdatesPage = () => {
         };
       },
       approvePlan: async (opId, expectedPlanHash) => {
+        const prereq = checkResult.executorPrerequisite;
+        if (prereq?.required) {
+          if (prereq.mode === 'self_update') {
+            const upgradeRes = (await webbios.client.post('/updates/executor/prerequisite-upgrade', {
+              channel: checkResult.channel,
+              targetVersion: prereq.minRequiredVersion ?? undefined,
+            })) as { success?: boolean; error?: string; error_code?: string };
+            if (!upgradeRes?.success) {
+              return {
+                success: false,
+                error: upgradeRes?.error || t('lifecycle.material.executorUnreachableTitle'),
+              };
+            }
+          } else if (prereq.mode === 'legacy_oauth_bootstrap' && prereq.bootstrapUrl) {
+            window.location.assign(prereq.bootstrapUrl);
+            return { success: false, error: 'Redirecting for one-time Executor upgrade authorization.' };
+          } else if (prereq.mode === 'unreachable') {
+            return { success: false, error: t('lifecycle.material.executorUnreachableTitle') };
+          }
+        }
         setBusyOpId(opId);
         setClientStage('approving');
         return (await webbios.client.post(`/updates/plans/${encodeURIComponent(opId)}/approve`, {

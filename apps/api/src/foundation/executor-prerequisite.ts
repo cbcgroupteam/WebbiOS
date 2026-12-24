@@ -92,6 +92,9 @@ export function evaluateExecutorPrerequisite(params: {
   readonly executorHealth: ExecutorHealthSnapshot | null;
   readonly platformBootstrapOrigin?: string;
   readonly adminReturnOrigin?: string;
+  readonly resumeSlug?: string;
+  readonly resumeOpId?: string;
+  readonly resumeOperationType?: 'install' | 'update' | 'reinstall' | 'core_update';
 }): ExecutorPrerequisiteEvaluation {
   const health = params.executorHealth;
   const currentVersion = health && typeof health.version === 'string' ? health.version.trim() : null;
@@ -163,6 +166,15 @@ export function evaluateExecutorPrerequisite(params: {
     const u = new URL('/v1/onboarding/executor-upgrade/start', params.platformBootstrapOrigin);
     u.searchParams.set('instanceId', params.instanceId);
     u.searchParams.set('returnOrigin', params.adminReturnOrigin);
+    if (params.resumeSlug && /^[a-z][a-z0-9-]{1,31}$/.test(params.resumeSlug)) {
+      u.searchParams.set('resumeSlug', params.resumeSlug);
+    }
+    if (params.resumeOpId && /^op_[A-Za-z0-9_-]{8,48}$/.test(params.resumeOpId)) {
+      u.searchParams.set('resumeOpId', params.resumeOpId);
+    }
+    if (params.resumeOperationType) {
+      u.searchParams.set('resumeOpType', params.resumeOperationType);
+    }
     bootstrapUrl = u.toString();
   }
 
