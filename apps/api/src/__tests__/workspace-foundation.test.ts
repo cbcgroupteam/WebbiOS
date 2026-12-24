@@ -210,9 +210,16 @@ function createMockDb(opts: {
                 return { results: (opts.userPerms ?? []).map((slug) => ({ slug })) };
               }
               if (sql.includes('FROM wb_local_installations')) {
+                assert.ok(
+                  sql.includes("h.status = 'provisioned'"),
+                  'SQL must filter wb_provisioned_hosts by status = provisioned'
+                );
                 const instanceId = args[0];
                 const filtered = (opts.installations ?? []).filter(
-                  (r) => r.status === 'active' && r.host_status === 'active' && r.host_instance_id === instanceId
+                  (r) =>
+                    r.status === 'active' &&
+                    (r.host_status === 'provisioned' || r._bypassSqlFilter === true) &&
+                    r.host_instance_id === instanceId
                 );
                 return { results: filtered };
               }
@@ -260,7 +267,7 @@ test('[INTEGRATED-API] GET /v1/admin/workspace/capabilities enforces human sessi
   });
 
   const installations = [
-    // Active in-sync app on inst_A
+    // Active in-sync app on inst_A with real wb_provisioned_hosts status='provisioned'
     {
       slug: 'ai-content',
       status: 'active',
@@ -270,7 +277,32 @@ test('[INTEGRATED-API] GET /v1/admin/workspace/capabilities enforces human sessi
       observed_digest: 'd1',
       manifest_json: aiContentManifest,
       host_instance_id: 'inst_A',
-      host_status: 'active',
+      host_status: 'provisioned',
+    },
+    // Revoked host on inst_A -> excluded
+    {
+      slug: 'revoked-host-app',
+      status: 'active',
+      desired_version: '1.0.0',
+      observed_version: '1.0.0',
+      desired_digest: 'd1b',
+      observed_digest: 'd1b',
+      manifest_json: aiContentManifest,
+      host_instance_id: 'inst_A',
+      host_status: 'revoked',
+      _bypassSqlFilter: true, // Also verifies post-query row.host_status === 'provisioned' guard
+    },
+    // Stale installation (observed_digest !== desired_digest) -> excluded
+    {
+      slug: 'stale-app',
+      status: 'active',
+      desired_version: '1.0.1',
+      observed_version: '1.0.0',
+      desired_digest: 'd_new',
+      observed_digest: 'd_old',
+      manifest_json: aiContentManifest,
+      host_instance_id: 'inst_A',
+      host_status: 'provisioned',
     },
     // Disabled app on inst_A -> excluded
     {
@@ -282,7 +314,7 @@ test('[INTEGRATED-API] GET /v1/admin/workspace/capabilities enforces human sessi
       observed_digest: 'd2',
       manifest_json: aiContentManifest,
       host_instance_id: 'inst_A',
-      host_status: 'active',
+      host_status: 'provisioned',
     },
     // Cross-instance app on inst_B -> excluded
     {
@@ -294,7 +326,7 @@ test('[INTEGRATED-API] GET /v1/admin/workspace/capabilities enforces human sessi
       observed_digest: 'd3',
       manifest_json: aiContentManifest,
       host_instance_id: 'inst_B',
-      host_status: 'active',
+      host_status: 'provisioned',
     },
   ];
 

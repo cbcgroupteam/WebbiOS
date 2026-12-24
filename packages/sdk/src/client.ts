@@ -386,6 +386,29 @@ interface BoundedRawResponsePayload {
  * This class wraps the native `fetch` API, injects authentication headers,
  * and handles global 401 Unauthorized responses.
  */
+export interface AppGatewaySseEvent {
+  event: string;
+  data: string;
+  id?: string;
+}
+
+export interface AppGatewaySseResult {
+  completed: boolean;
+  interrupted: boolean;
+  bytesRead: number;
+  eventsCount: number;
+  errorCode?: string;
+  errorMessage?: string;
+}
+
+export interface StreamAppGatewaySseOptions extends Omit<RequestInit, 'signal'> {
+  signal?: AbortSignal;
+  maxBytes?: number;
+  firstByteTimeoutMs?: number;
+  idleTimeoutMs?: number;
+  onEvent: (event: AppGatewaySseEvent) => void;
+}
+
 export class ApiClient {
   private endpoint: string;
   private token?: string;
@@ -912,6 +935,282 @@ export class ApiClient {
       throw err;
     } finally {
       clearTimeout(timer);
+      if (callerSignal) {
+        callerSignal.removeEventListener('abort', onCallerAbort);
+      }
+    }
+  }
+
+  /**
+   * Bounded SSE streaming client for authenticated App Gateway routes declaring
+   * `responseMode: "stream-sse"` (`/v1/admin/apps/:slug/*`).
+   * Never labels interrupted, aborted, or incomplete streams as `completed: true`.
+   */
+  async streamAppGatewaySse(
+    slug: string,
+    path: string,
+    options: StreamAppGatewaySseOptions,
+    _retried = false
+  ): Promise<AppGatewaySseResult> {
+    if (typeof slug !== 'string' || !/^[a-z][a-z0-9-]{1,31}$/.test(slug)) {
+      throw new ApiHttpError('Invalid application slug', 400, 'INVALID_APP_SLUG');
+    }
+    let endpointUrl: URL;
+    try {
+      endpointUrl = new URL(this.endpoint);
+    } catch {
+      throw new ApiHttpError('Invalid Core API endpoint configuration', 500, 'INVALID_ENDPOINT');
+    }
+    const normalizedEndpointPath = endpointUrl.pathname.replace(/\/+$/, '');
+    if (!normalizedEndpointPath.endsWith('/v1/admin')) {
+      throw new ApiHttpError(
+        'App Gateway SSE requests require a Core API endpoint ending in /v1/admin',
+        400,
+        'INVALID_GATEWAY_BASE'
+      );
+    }
+    const appGatewayEndpoint = `${endpointUrl.origin}${normalizedEndpointPath}/apps/${slug}`;
+    const targetUrl = resolveTrustedCoreRequestUrl(appGatewayEndpoint, path);
+
+    const callerSignal = options.signal;
+    if (callerSignal?.aborted) {
+      return { completed: false, interrupted: true, bytesRead: 0, eventsCount: 0, errorCode: 'CLIENT_ABORTED' };
+    }
+
+    const maxBytes = normalizePositiveByteLimit(options.maxBytes, 512 * 1024, 512 * 1024);
+    const firstByteTimeoutMs = normalizePositiveTimeoutMs(options.firstByteTimeoutMs, 15_000);
+    const idleTimeoutMs = normalizePositiveTimeoutMs(options.idleTimeoutMs, 20_000);
+    const reqGeneration = this.authGeneration;
+
+    const headers = new Headers(options.headers || {});
+    for (const forbidden of [
+      'authorization',
+      'x-webbios-delegation',
+      'x-webbios-broker-proof',
+      'x-webbios-broker-assertion',
+      'x-webbios-instance-id',
+    ]) {
+      headers.delete(forbidden);
+    }
+    const authToken = this.resolveAuthToken();
+    if (authToken) {
+      headers.set('Authorization', `Bearer ${authToken}`);
+    }
+    headers.set('Accept', 'text/event-stream');
+    if (!headers.has('Content-Type') && options.body !== undefined && !(options.body instanceof FormData)) {
+      headers.set('Content-Type', 'application/json');
+    }
+
+    const controller = new AbortController();
+    const onCallerAbort = () => controller.abort();
+    if (callerSignal) {
+      callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+    }
+
+    let timer: ReturnType<typeof setTimeout> | undefined = setTimeout(() => controller.abort(), firstByteTimeoutMs);
+    unrefTimer(timer);
+
+    const { onEvent, maxBytes: _mb, firstByteTimeoutMs: _fb, idleTimeoutMs: _it, signal: _s, ...fetchInit } = options;
+
+    try {
+      const response = await fetch(targetUrl, {
+        ...fetchInit,
+        headers,
+        redirect: 'manual',
+        credentials: 'omit',
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+
+      if (timer) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+
+      if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+        await cancelSafely(response.body);
+        throw new ApiHttpError('Redirect blocked on App Gateway SSE request', 502, 'API_REDIRECT_BLOCKED');
+      }
+
+      if (response.status === 401) {
+        if (this.authGeneration !== reqGeneration) {
+          await cancelSafely(response.body);
+          throw new ApiHttpError('Unauthorized', 401, 'UNAUTHORIZED');
+        }
+        if (!_retried && this.refreshToken) {
+          await cancelSafely(response.body);
+          const refreshOutcome = await this.awaitRefreshForCaller(callerSignal, reqGeneration);
+          if (refreshOutcome === 'aborted') {
+            return { completed: false, interrupted: true, bytesRead: 0, eventsCount: 0, errorCode: 'CLIENT_ABORTED' };
+          }
+          if (this.authGeneration !== reqGeneration) {
+            throw new ApiHttpError('Unauthorized', 401, 'UNAUTHORIZED');
+          }
+          if (refreshOutcome === 'refreshed') {
+            return this.streamAppGatewaySse(slug, path, options, true);
+          }
+          if (this.authGeneration === reqGeneration) {
+            this.triggerLogout();
+          }
+          throw new ApiHttpError('Unauthorized', 401, 'UNAUTHORIZED');
+        }
+        if (this.authGeneration === reqGeneration) {
+          this.triggerLogout();
+        }
+      }
+
+      if (!response.ok) {
+        const errBytes = await readBoundedResponseBody(response, 64 * 1024, controller.signal);
+        let data: any = {};
+        if (errBytes.byteLength > 0) {
+          try {
+            data = JSON.parse(new TextDecoder().decode(errBytes));
+          } catch {
+            data = {};
+          }
+        }
+        const errMsg =
+          typeof data?.error === 'string' && data.error
+            ? data.error
+            : typeof data?.message === 'string' && data.message
+              ? data.message
+              : `HTTP error! status: ${response.status}`;
+        const errCode = typeof data?.error_code === 'string' ? data.error_code : undefined;
+        throw new ApiHttpError(errMsg, response.status, errCode, data);
+      }
+
+      const contentType = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+      if (contentType !== 'text/event-stream' || !response.body) {
+        await cancelSafely(response.body);
+        throw new ApiHttpError('Expected text/event-stream response', 502, 'INVALID_STREAM_CONTENT_TYPE');
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let bytesRead = 0;
+      let eventsCount = 0;
+      let sawDone = false;
+      let terminalErrorCode: string | undefined;
+      let terminalErrorMessage: string | undefined;
+
+      const resetIdleTimer = () => {
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(() => controller.abort(), idleTimeoutMs);
+        unrefTimer(timer);
+      };
+
+      const dispatchFrame = (rawFrame: string) => {
+        const lines = rawFrame.split(/\r?\n/);
+        let eventName = 'message';
+        let eventId: string | undefined;
+        const dataLines: string[] = [];
+        for (const line of lines) {
+          if (!line || line.startsWith(':')) continue;
+          const colonIdx = line.indexOf(':');
+          const field = colonIdx === -1 ? line : line.slice(0, colonIdx);
+          const rawVal = colonIdx === -1 ? '' : line.slice(colonIdx + 1);
+          const val = rawVal.startsWith(' ') ? rawVal.slice(1) : rawVal;
+          if (field === 'event') eventName = val || 'message';
+          else if (field === 'data') dataLines.push(val);
+          else if (field === 'id') eventId = val;
+        }
+        if (dataLines.length === 0) return;
+        const data = dataLines.join('\n');
+        eventsCount += 1;
+        if (eventName === 'done' || data === '[DONE]') {
+          sawDone = true;
+        } else if (eventName === 'error') {
+          try {
+            const parsed = JSON.parse(data);
+            if (typeof parsed?.code === 'string') terminalErrorCode = parsed.code;
+            if (typeof parsed?.message === 'string') terminalErrorMessage = parsed.message;
+          } catch {
+            terminalErrorCode = 'STREAM_ERROR';
+          }
+        }
+        onEvent({ event: eventName, data, ...(eventId !== undefined ? { id: eventId } : {}) });
+      };
+
+      resetIdleTimer();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value || value.byteLength === 0) continue;
+          bytesRead += value.byteLength;
+          if (bytesRead > maxBytes) {
+            await cancelSafely(response.body);
+            return {
+              completed: false,
+              interrupted: true,
+              bytesRead,
+              eventsCount,
+              errorCode: 'STREAM_BYTE_LIMIT_EXCEEDED',
+              errorMessage: 'SSE response exceeded client byte limit',
+            };
+          }
+          resetIdleTimer();
+          buffer += decoder.decode(value, { stream: true });
+          const frames = buffer.split(/\r?\n\r?\n/);
+          buffer = frames.pop() ?? '';
+          for (const frame of frames) {
+            if (frame.trim()) dispatchFrame(frame);
+          }
+        }
+        buffer += decoder.decode();
+        if (buffer.trim()) {
+          dispatchFrame(buffer);
+        }
+      } catch {
+        return {
+          completed: false,
+          interrupted: true,
+          bytesRead,
+          eventsCount,
+          errorCode: callerSignal?.aborted ? 'CLIENT_ABORTED' : 'STREAM_INTERRUPTED',
+        };
+      } finally {
+        if (timer) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+      }
+
+      if (terminalErrorCode) {
+        return {
+          completed: false,
+          interrupted: true,
+          bytesRead,
+          eventsCount,
+          errorCode: terminalErrorCode,
+          errorMessage: terminalErrorMessage,
+        };
+      }
+
+      return {
+        completed: sawDone,
+        interrupted: !sawDone,
+        bytesRead,
+        eventsCount,
+        ...(!sawDone ? { errorCode: 'STREAM_INCOMPLETE' } : {}),
+      };
+    } catch (err) {
+      if (err instanceof ApiHttpError) {
+        throw err;
+      }
+      if (controller.signal.aborted) {
+        return {
+          completed: false,
+          interrupted: true,
+          bytesRead: 0,
+          eventsCount: 0,
+          errorCode: callerSignal?.aborted ? 'CLIENT_ABORTED' : 'STREAM_TIMEOUT',
+        };
+      }
+      throw err;
+    } finally {
+      if (timer) clearTimeout(timer);
       if (callerSignal) {
         callerSignal.removeEventListener('abort', onCallerAbort);
       }

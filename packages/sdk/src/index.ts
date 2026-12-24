@@ -1,4 +1,11 @@
-import { ApiClient, WebbiSDKOptions } from './client';
+import {
+  ApiClient,
+  WebbiSDKOptions,
+  type AppGatewaySseEvent,
+  type AppGatewaySseResult,
+  type StreamAppGatewaySseOptions,
+} from './client';
+export type { AppGatewaySseEvent, AppGatewaySseResult, StreamAppGatewaySseOptions };
 import { AuthModule } from './modules/auth';
 import { DashboardModule } from './modules/dashboard';
 import { ProductsModule } from './modules/products';

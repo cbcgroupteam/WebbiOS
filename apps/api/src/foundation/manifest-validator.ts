@@ -159,6 +159,7 @@ export interface AppManifestV1 {
     r2: Array<{ logicalName: string; access: 'public' | 'private' }>;
     kv: Array<{ logicalName: string }>;
     queues: Array<{ logicalName: string }>;
+    ai?: { binding: 'AI'; required: boolean } | null;
   };
   migrations: {
     engine: 'd1-sqlite';
@@ -185,10 +186,13 @@ export interface DelegatedBrokerGrantV2 {
   scopes: string[];
 }
 
+export type GatewayAdminResponseMode = 'buffered' | 'stream-sse';
+
 export interface ManifestRoutePolicyV2 {
   method: GatewayAdminHttpMethod;
   path: string;
   requiredScopes: string[];
+  responseMode?: GatewayAdminResponseMode;
   delegatedBrokerGrants?: DelegatedBrokerGrantV2[];
 }
 
@@ -487,8 +491,30 @@ export function validateAppManifestV1(
   if (!Array.isArray(m.menus)) {
     errors.push('menus must be an array');
   }
-  if (!m.resources || typeof m.resources !== 'object') {
+  if (!m.resources || typeof m.resources !== 'object' || Array.isArray(m.resources)) {
     errors.push('resources object is required');
+  } else {
+    const rawAi = (m.resources as Record<string, unknown>).ai;
+    if (rawAi !== undefined && rawAi !== null) {
+      if (typeof rawAi !== 'object' || Array.isArray(rawAi)) {
+        errors.push('resources.ai must be an object or null when declared');
+      } else {
+        const aiObj = rawAi as Record<string, unknown>;
+        const aiKeys = Object.keys(aiObj);
+        const allowedAiKeys = new Set(['binding', 'required']);
+        for (const k of aiKeys) {
+          if (!allowedAiKeys.has(k)) {
+            errors.push(`resources.ai contains unsupported property "${k}"`);
+          }
+        }
+        if (aiObj.binding !== 'AI') {
+          errors.push('resources.ai.binding must equal "AI"');
+        }
+        if (typeof aiObj.required !== 'boolean') {
+          errors.push('resources.ai.required must be a boolean');
+        }
+      }
+    }
   }
   if (!m.migrations || m.migrations.engine !== 'd1-sqlite' || !Array.isArray(m.migrations.ordered)) {
     errors.push('migrations must declare engine "d1-sqlite" and ordered array');
@@ -736,6 +762,7 @@ export function validateRoutesAllowlistV2(
       method: M;
       path: string;
       requiredScopes: string[];
+      responseMode?: GatewayAdminResponseMode;
       authModes?: BrokerAuthMode[];
       delegatedBrokerGrants?: DelegatedBrokerGrantV2[];
     }> = [];
@@ -809,6 +836,19 @@ export function validateRoutesAllowlistV2(
         authModes = modes;
       }
 
+      let responseMode: GatewayAdminResponseMode | undefined;
+      if (rec.responseMode !== undefined) {
+        if (groupName !== 'admin') {
+          errors.push(`${label}.responseMode is only permitted on authenticated admin routes`);
+          return;
+        }
+        if (rec.responseMode !== 'buffered' && rec.responseMode !== 'stream-sse') {
+          errors.push(`${label}.responseMode must be "buffered" or "stream-sse"`);
+          return;
+        }
+        responseMode = rec.responseMode;
+      }
+
       let delegatedBrokerGrants: DelegatedBrokerGrantV2[] | undefined;
       if (groupName === 'admin' && rec.delegatedBrokerGrants !== undefined) {
         delegatedBrokerGrants = validateDelegatedGrants(rec.delegatedBrokerGrants, label);
@@ -833,6 +873,7 @@ export function validateRoutesAllowlistV2(
         method: method as M,
         path: parsedPath.canonicalPath,
         requiredScopes: scopes,
+        ...(responseMode ? { responseMode } : {}),
         ...(authModes ? { authModes } : {}),
         ...(delegatedBrokerGrants ? { delegatedBrokerGrants } : {}),
       });
@@ -872,13 +913,15 @@ function canonicalRouteRuleSignature(rule: {
   method: string;
   path: string;
   requiredScopes: readonly string[];
+  responseMode?: GatewayAdminResponseMode;
   authModes?: readonly BrokerAuthMode[];
   delegatedBrokerGrants?: readonly DelegatedBrokerGrantV2[];
 }): string {
   const sortedScopes = [...rule.requiredScopes].sort();
   const sortedModes = rule.authModes ? [...rule.authModes].sort().join(',') : '';
   const grantsSig = canonicalGrantsSignature(rule.delegatedBrokerGrants);
-  return `${rule.method} ${rule.path} [${sortedScopes.join(',')}] modes=[${sortedModes}] grants=[${grantsSig}]`;
+  const responseMode = rule.responseMode ?? 'buffered';
+  return `${rule.method} ${rule.path} [${sortedScopes.join(',')}] resp=${responseMode} modes=[${sortedModes}] grants=[${grantsSig}]`;
 }
 
 export function areRoutesAllowlistsEqualV2(a: ManifestRoutesAllowlistV2, b: ManifestRoutesAllowlistV2): boolean {
@@ -1190,8 +1233,30 @@ export function validateAppManifestV2(
       }
     }
   }
-  if (!m.resources || typeof m.resources !== 'object') {
+  if (!m.resources || typeof m.resources !== 'object' || Array.isArray(m.resources)) {
     errors.push('resources object is required');
+  } else {
+    const rawAi = (m.resources as Record<string, unknown>).ai;
+    if (rawAi !== undefined && rawAi !== null) {
+      if (typeof rawAi !== 'object' || Array.isArray(rawAi)) {
+        errors.push('resources.ai must be an object or null when declared');
+      } else {
+        const aiObj = rawAi as Record<string, unknown>;
+        const aiKeys = Object.keys(aiObj);
+        const allowedAiKeys = new Set(['binding', 'required']);
+        for (const k of aiKeys) {
+          if (!allowedAiKeys.has(k)) {
+            errors.push(`resources.ai contains unsupported property "${k}"`);
+          }
+        }
+        if (aiObj.binding !== 'AI') {
+          errors.push('resources.ai.binding must equal "AI"');
+        }
+        if (typeof aiObj.required !== 'boolean') {
+          errors.push('resources.ai.required must be a boolean');
+        }
+      }
+    }
   }
   if (!m.migrations || m.migrations.engine !== 'd1-sqlite' || !Array.isArray(m.migrations.ordered)) {
     errors.push('migrations must declare engine "d1-sqlite" and ordered array');

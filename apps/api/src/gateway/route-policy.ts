@@ -23,6 +23,7 @@ import {
   GATEWAY_ADMIN_HTTP_METHODS,
   GATEWAY_PUBLIC_HTTP_METHODS,
   GatewayAdminHttpMethod,
+  GatewayAdminResponseMode,
   GatewayPublicHttpMethod,
   MANIFEST_SCHEMA_V2,
   ManifestRoutesAllowlistV2,
@@ -62,6 +63,7 @@ export interface CompiledGatewayRoute {
   path: string;
   segments: readonly ParsedRoutePatternSegment[];
   requiredScopes: readonly string[];
+  responseMode?: GatewayAdminResponseMode;
   delegatedBrokerGrants?: readonly DelegatedBrokerGrantV2[];
 }
 
@@ -288,6 +290,7 @@ export function loadVerifiedGatewayPolicyV2(target: {
       method: GatewayAdminHttpMethod | GatewayPublicHttpMethod;
       path: string;
       requiredScopes: readonly string[];
+      responseMode?: GatewayAdminResponseMode;
       delegatedBrokerGrants?: readonly DelegatedBrokerGrantV2[];
     }>
   ): CompiledGatewayRoute[] | null => {
@@ -300,6 +303,7 @@ export function loadVerifiedGatewayPolicyV2(target: {
         path: parsed.canonicalPath,
         segments: parsed.segments,
         requiredScopes: Object.freeze([...entry.requiredScopes]),
+        ...(entry.responseMode ? { responseMode: entry.responseMode } : {}),
         ...(entry.delegatedBrokerGrants
           ? { delegatedBrokerGrants: Object.freeze(entry.delegatedBrokerGrants.map((g) => Object.freeze({ ...g, scopes: [...g.scopes] }))) }
           : {}),

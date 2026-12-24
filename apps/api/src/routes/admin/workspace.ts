@@ -283,7 +283,7 @@ workspaceApp.get('/capabilities', async (c) => {
        FROM wb_local_installations i
        INNER JOIN wb_provisioned_hosts h ON h.slug = i.slug
        WHERE i.status = 'active'
-         AND h.status = 'active'
+         AND h.status = 'provisioned'
          AND h.instance_id = ?1
        ORDER BY i.slug ASC`
     )
@@ -304,7 +304,7 @@ workspaceApp.get('/capabilities', async (c) => {
       host_instance_id: string;
       host_status: string;
     }>) {
-      if (row.host_instance_id !== instanceId || row.status !== 'active' || row.host_status !== 'active') {
+      if (row.host_instance_id !== instanceId || row.status !== 'active' || row.host_status !== 'provisioned') {
         continue;
       }
       const inSync =
