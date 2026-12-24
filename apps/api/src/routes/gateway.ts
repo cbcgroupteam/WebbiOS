@@ -39,10 +39,15 @@ import {
   MAX_GATEWAY_RESPONSE_BYTES,
   bestEffortCancel,
   buildSanitizedUpstreamRequestHeaders,
+  createBoundedSsePassthroughResponse,
   createGatewayDeadlineBudget,
   readBoundedStreamBytes,
   resolveGatewayTimeoutMs,
   sanitizeUpstreamResponse,
+  SSE_FIRST_BYTE_TIMEOUT_MS,
+  SSE_IDLE_CHUNK_TIMEOUT_MS,
+  SSE_MAX_RESPONSE_BYTES,
+  SSE_MAX_TOTAL_DURATION_MS,
 } from '../gateway/app-transport';
 import {
   GATEWAY_ADMIN_HTTP_METHODS,
@@ -148,6 +153,12 @@ export interface CreateGatewayAppOptions {
   delegationTtlSeconds?: number;
   maxRequestBytes?: number;
   maxResponseBytes?: number;
+  sseLimits?: {
+    firstByteTimeoutMs?: number;
+    idleTimeoutMs?: number;
+    maxTotalDurationMs?: number;
+    maxResponseBytes?: number;
+  };
   includeCanonicalAdminMount?: boolean;
   /** Test-only fallback IP when simulating Cloudflare ingress without CF-Connecting-IP header. */
   testClientIpFallback?: string;
@@ -586,6 +597,7 @@ export function createGatewayApp(options: CreateGatewayAppOptions = {}) {
         user: userCtx,
         policy,
         requiredScopes: matchedRoute.requiredScopes,
+        ownerOnly: matchedRoute.ownerOnly === true,
       });
       if (!authzRes.ok) {
         const fail = authzRes as { ok: false; status: 401 | 403; code: string; error: string };
@@ -803,6 +815,83 @@ export function createGatewayApp(options: CreateGatewayAppOptions = {}) {
       };
 
       const transport = getTransport(c.env);
+
+      // Explicit route-level bounded SSE opt-in (authenticated admin routes only; ordinary routes stay buffered)
+      if (isAuthenticated && matchedRoute.responseMode === 'stream-sse') {
+        const sseFirstByteTimeoutMs = options.sseLimits?.firstByteTimeoutMs ?? SSE_FIRST_BYTE_TIMEOUT_MS;
+        const sseIdleTimeoutMs = options.sseLimits?.idleTimeoutMs ?? SSE_IDLE_CHUNK_TIMEOUT_MS;
+        const sseMaxTotalDurationMs = options.sseLimits?.maxTotalDurationMs ?? SSE_MAX_TOTAL_DURATION_MS;
+        const sseMaxBytes = options.sseLimits?.maxResponseBytes ?? SSE_MAX_RESPONSE_BYTES;
+
+        const streamAbortController = new AbortController();
+        const clientSignal = c.req.raw.signal;
+        if (clientSignal?.aborted) {
+          return sanitizedJsonError(499, 'CLIENT_ABORTED', 'Client disconnected', correlationId, true);
+        }
+        const onClientDisconnect = () => {
+          if (!streamAbortController.signal.aborted) {
+            streamAbortController.abort(new GatewayTransportError(499, 'CLIENT_ABORTED', 'Client disconnected'));
+          }
+        };
+        if (clientSignal) {
+          clientSignal.addEventListener('abort', onClientDisconnect, { once: true });
+        }
+
+        const tUpStart = nowMs();
+        let upstreamStreamRes: Response;
+        try {
+          upstreamStreamRes = transport.invokeStreamSse
+            ? await transport.invokeStreamSse(
+                transportTarget,
+                upstreamRequest,
+                sseFirstByteTimeoutMs,
+                streamAbortController.signal
+              )
+            : await transport.invoke(
+                transportTarget,
+                upstreamRequest,
+                sseFirstByteTimeoutMs,
+                streamAbortController.signal
+              );
+        } catch (err: unknown) {
+          if (clientSignal) {
+            clientSignal.removeEventListener('abort', onClientDisconnect);
+          }
+          if (err instanceof GatewayTransportError) {
+            return sanitizedJsonError(err.status, err.code, err.message, correlationId, true);
+          }
+          if (streamAbortController.signal.aborted) {
+            return sanitizedJsonError(499, 'CLIENT_ABORTED', 'Client disconnected', correlationId, true);
+          }
+          return sanitizedJsonError(502, 'BAD_GATEWAY', 'Upstream stream transport error', correlationId, true);
+        }
+
+        const upDurMs = Math.max(0, nowMs() - tUpStart);
+        const serverTiming = `reg;dur=${regDurMs.toFixed(1)}, jwt;dur=${jwtDurMs.toFixed(1)}, up;dur=${upDurMs.toFixed(1)}`;
+
+        try {
+          return await createBoundedSsePassthroughResponse({
+            upstreamResponse: upstreamStreamRes,
+            method,
+            correlationId,
+            serverTiming,
+            maxBytes: sseMaxBytes,
+            idleTimeoutMs: sseIdleTimeoutMs,
+            maxTotalDurationMs: sseMaxTotalDurationMs,
+            clientSignal,
+            upstreamAbortController: streamAbortController,
+            isLegacyAlias: matchedOk.isLegacyAlias,
+          });
+        } catch (err: unknown) {
+          if (clientSignal) {
+            clientSignal.removeEventListener('abort', onClientDisconnect);
+          }
+          if (err instanceof GatewayTransportError) {
+            return sanitizedJsonError(err.status, err.code, err.message, correlationId, true);
+          }
+          return sanitizedJsonError(502, 'BAD_GATEWAY', 'Invalid upstream streaming response', correlationId, true);
+        }
+      }
 
       // Invoke transport under shared budget.signal (also guards injectable transports ignoring signal/timeout)
       const tUpStart = nowMs();

@@ -27,6 +27,12 @@ export const MIN_GATEWAY_TIMEOUT_MS = 1_000;
 export const MAX_GATEWAY_TIMEOUT_MS = 15_000;
 export const MAX_CANCEL_WAIT_MS = 25;
 
+// Bounded SSE streaming limits (explicit opt-in for authenticated admin routes only)
+export const SSE_FIRST_BYTE_TIMEOUT_MS = 15_000;
+export const SSE_IDLE_CHUNK_TIMEOUT_MS = 20_000;
+export const SSE_MAX_TOTAL_DURATION_MS = 120_000;
+export const SSE_MAX_RESPONSE_BYTES = 512 * 1024; // 512 KiB cumulative cap
+
 export const GATEWAY_DELEGATION_HEADER = 'X-WebbiOS-Delegation';
 export const GATEWAY_INSTANCE_HEADER = 'X-WebbiOS-Instance';
 export const GATEWAY_CORRELATION_HEADER = 'X-Correlation-Id';
@@ -103,6 +109,12 @@ export interface AppTransport {
     target: AppTransportTarget,
     request: Request,
     timeoutMs: number,
+    signal?: AbortSignal
+  ): Promise<Response>;
+  invokeStreamSse?(
+    target: AppTransportTarget,
+    request: Request,
+    firstByteTimeoutMs: number,
     signal?: AbortSignal
   ): Promise<Response>;
 }
@@ -1349,4 +1361,380 @@ export class HttpsCustomDomainTransport implements AppTransport {
       }
     }
   }
+
+  /**
+   * Bounded opt-in SSE streaming transport (authenticated admin routes declaring responseMode="stream-sse").
+   * Enforces first-byte timeout to upstream headers without buffering the response stream.
+   * Subsequent idle/total-duration/byte limits and abort cleanup are enforced by createBoundedSsePassthroughResponse.
+   */
+  async invokeStreamSse(
+    target: AppTransportTarget,
+    request: Request,
+    firstByteTimeoutMs: number,
+    externalSignal?: AbortSignal
+  ): Promise<Response> {
+    if (target.transportType !== 'https-custom-domain' && target.transportType !== 'workers-dev-account-bound') {
+      throw new GatewayTransportError(502, 'UNSUPPORTED_TRANSPORT', 'Unsupported AppTransport type');
+    }
+
+    if (externalSignal?.aborted) {
+      throw resolveAbortError(externalSignal);
+    }
+
+    const hostCheck = isValidProvisionedOriginHost(target.endpoint, this.allowedZoneSuffix);
+    if (!hostCheck.ok) {
+      throw new GatewayTransportError(502, 'INVALID_UPSTREAM_HOST', 'Provisioned target host failed validation');
+    }
+    const expectedHost = (hostCheck as { ok: true; normalizedHost: string }).normalizedHost;
+
+    let upstreamUrl: URL;
+    try {
+      upstreamUrl = new URL(request.url);
+    } catch {
+      throw new GatewayTransportError(502, 'INVALID_UPSTREAM_URL', 'Upstream URL is invalid');
+    }
+
+    if (upstreamUrl.protocol !== 'https:' || upstreamUrl.hostname.toLowerCase() !== expectedHost) {
+      throw new GatewayTransportError(502, 'UPSTREAM_HOST_MISMATCH', 'Upstream URL host mismatch');
+    }
+
+    const effectiveFirstByteMs = Math.max(
+      1,
+      Math.min(
+        SSE_FIRST_BYTE_TIMEOUT_MS,
+        Number.isFinite(firstByteTimeoutMs) ? Math.floor(firstByteTimeoutMs) : SSE_FIRST_BYTE_TIMEOUT_MS
+      )
+    );
+
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onExternalAbort: (() => void) | null = null;
+    let onFetchAbort: (() => void) | null = null;
+
+    if (externalSignal) {
+      onExternalAbort = () => {
+        if (!controller.signal.aborted) {
+          controller.abort(resolveAbortError(externalSignal));
+        }
+      };
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+
+    timer = setTimeout(() => {
+      timer = undefined;
+      if (!controller.signal.aborted) {
+        controller.abort(
+          new GatewayTransportError(504, 'GATEWAY_STREAM_FIRST_BYTE_TIMEOUT', 'Upstream stream first-byte timed out')
+        );
+      }
+    }, effectiveFirstByteMs);
+
+    try {
+      let outboundBody: Uint8Array | undefined;
+      if (request.method !== 'GET' && request.method !== 'HEAD' && request.body !== null) {
+        outboundBody = await readBoundedStreamBytes({
+          stream: request.body,
+          declaredContentLength: request.headers.get('content-length'),
+          maxBytes: MAX_GATEWAY_REQUEST_BYTES,
+          overflowStatus: 413,
+          overflowCode: 'PAYLOAD_TOO_LARGE',
+          signal: controller.signal,
+        });
+      }
+
+      if (controller.signal.aborted) {
+        throw resolveAbortError(controller.signal);
+      }
+
+      let settledByAbort = false;
+      const fetchAbortPromise = new Promise<never>((_, reject) => {
+        if (controller.signal.aborted) {
+          settledByAbort = true;
+          reject(resolveAbortError(controller.signal));
+          return;
+        }
+        onFetchAbort = () => {
+          settledByAbort = true;
+          reject(resolveAbortError(controller.signal));
+        };
+        controller.signal.addEventListener('abort', onFetchAbort, { once: true });
+      });
+
+      const init: RequestInit = {
+        method: request.method,
+        headers: request.headers,
+        redirect: 'manual',
+        signal: controller.signal,
+      };
+      if (outboundBody !== undefined && outboundBody.byteLength > 0) {
+        init.body = outboundBody as BodyInit;
+      }
+
+      const fetchPromise = Promise.resolve().then(() => this.fetchImpl(upstreamUrl.toString(), init));
+      fetchPromise.then(
+        (lateRes) => {
+          if (settledByAbort || controller.signal.aborted) {
+            void bestEffortCancel(lateRes?.body, 'late_sse_fetch_after_abort', 0);
+          }
+        },
+        () => undefined
+      );
+
+      let upstreamResponse: Response;
+      try {
+        upstreamResponse = await Promise.race([fetchPromise, fetchAbortPromise]);
+      } catch (err: unknown) {
+        if (err instanceof GatewayTransportError) {
+          throw err;
+        }
+        if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+          throw resolveAbortError(controller.signal);
+        }
+        throw new GatewayTransportError(502, 'UPSTREAM_FETCH_FAILED', 'Upstream stream transport error');
+      } finally {
+        if (onFetchAbort) {
+          controller.signal.removeEventListener('abort', onFetchAbort);
+          onFetchAbort = null;
+        }
+      }
+
+      if (upstreamResponse.status >= 300 && upstreamResponse.status <= 399) {
+        await bestEffortCancel(upstreamResponse.body, 'redirect_blocked');
+        throw new GatewayTransportError(502, 'GATEWAY_REDIRECT_BLOCKED', 'Upstream redirect response blocked');
+      }
+
+      return upstreamResponse;
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+      if (externalSignal && onExternalAbort) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
+    }
+  }
+}
+
+export interface BoundedSsePassthroughOptions {
+  upstreamResponse: Response;
+  method: string;
+  correlationId: string;
+  serverTiming: string;
+  maxBytes?: number;
+  idleTimeoutMs?: number;
+  maxTotalDurationMs?: number;
+  clientSignal?: AbortSignal;
+  upstreamAbortController?: AbortController;
+  isLegacyAlias?: boolean;
+}
+
+function encodeTerminalSseErrorFrame(code: string, message: string): Uint8Array {
+  const payload = JSON.stringify({ code, message, interrupted: true });
+  return new TextEncoder().encode(`event: error\ndata: ${payload}\n\n`);
+}
+
+/**
+ * Validates and wraps an upstream SSE Response into a strictly bounded passthrough stream.
+ * - Non-2xx upstream responses are buffered & sanitized through sanitizeUpstreamResponse.
+ * - 2xx responses MUST carry Content-Type: text/event-stream (fail closed 502 otherwise).
+ * - Enforces cumulative byte cap (default 512 KiB), idle chunk timeout (default 20s),
+ *   total wall-clock cap (default 120s), client disconnect/abort propagation, and clean
+ *   terminal error framing (never labels interrupted output as complete).
+ */
+export async function createBoundedSsePassthroughResponse(
+  options: BoundedSsePassthroughOptions
+): Promise<Response> {
+  const {
+    upstreamResponse,
+    method,
+    correlationId,
+    serverTiming,
+    clientSignal,
+    upstreamAbortController,
+    isLegacyAlias,
+  } = options;
+  const maxBytes = options.maxBytes ?? SSE_MAX_RESPONSE_BYTES;
+  const idleTimeoutMs = options.idleTimeoutMs ?? SSE_IDLE_CHUNK_TIMEOUT_MS;
+  const maxTotalDurationMs = options.maxTotalDurationMs ?? SSE_MAX_TOTAL_DURATION_MS;
+
+  if (upstreamResponse.status >= 300 && upstreamResponse.status <= 399) {
+    await bestEffortCancel(upstreamResponse.body, 'redirect_blocked');
+    throw new GatewayTransportError(502, 'GATEWAY_REDIRECT_BLOCKED', 'Upstream redirect response blocked');
+  }
+
+  // Non-2xx error responses (400/401/403/409/429/502/503) are sanitized as normal bounded responses
+  if (upstreamResponse.status < 200 || upstreamResponse.status >= 300) {
+    const sanitized = await sanitizeUpstreamResponse({
+      upstreamResponse,
+      method,
+      isAuthenticated: true,
+      correlationId,
+      serverTiming,
+      maxResponseBytes: Math.min(maxBytes, 256 * 1024),
+      signal: clientSignal,
+    });
+    if (isLegacyAlias) {
+      const h = new Headers(sanitized.headers);
+      h.set('Deprecation', 'true');
+      return new Response(sanitized.body, { status: sanitized.status, headers: h });
+    }
+    return sanitized;
+  }
+
+  const rawContentType = upstreamResponse.headers.get('content-type') ?? '';
+  const normalizedMime = rawContentType.split(';')[0].trim().toLowerCase();
+  if (normalizedMime !== 'text/event-stream') {
+    await bestEffortCancel(upstreamResponse.body, 'invalid_sse_content_type');
+    throw new GatewayTransportError(
+      502,
+      'INVALID_STREAM_CONTENT_TYPE',
+      'Upstream streaming route must return text/event-stream'
+    );
+  }
+
+  if (!upstreamResponse.body) {
+    throw new GatewayTransportError(502, 'EMPTY_STREAM_BODY', 'Upstream streaming response had no body');
+  }
+
+  const outHeaders = new Headers({
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'private, no-store, no-transform',
+    'X-Content-Type-Options': 'nosniff',
+    'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'",
+    'X-Correlation-Id': correlationId,
+    'X-Accel-Buffering': 'no',
+    'Server-Timing': serverTiming,
+  });
+  if (isLegacyAlias) {
+    outHeaders.set('Deprecation', 'true');
+  }
+
+  const reader = upstreamResponse.body.getReader();
+  let totalBytes = 0;
+  let closed = false;
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  let totalTimer: ReturnType<typeof setTimeout> | undefined;
+  let onClientAbort: (() => void) | null = null;
+
+  const clearTimersAndListeners = () => {
+    if (idleTimer !== undefined) {
+      clearTimeout(idleTimer);
+      idleTimer = undefined;
+    }
+    if (totalTimer !== undefined) {
+      clearTimeout(totalTimer);
+      totalTimer = undefined;
+    }
+    if (clientSignal && onClientAbort) {
+      clientSignal.removeEventListener('abort', onClientAbort);
+      onClientAbort = null;
+    }
+  };
+
+  const abortUpstream = (reason: string) => {
+    try {
+      upstreamAbortController?.abort(new GatewayTransportError(499, 'CLIENT_ABORTED', reason));
+    } catch {
+      // ignore
+    }
+    try {
+      void reader.cancel(reason).catch(() => undefined);
+    } catch {
+      // ignore
+    }
+  };
+
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      const terminateWithErrorFrame = (code: string, message: string, emitFrame: boolean) => {
+        if (closed) return;
+        closed = true;
+        clearTimersAndListeners();
+        abortUpstream(code);
+        if (emitFrame) {
+          try {
+            controller.enqueue(encodeTerminalSseErrorFrame(code, message));
+          } catch {
+            // ignore if downstream already closed
+          }
+        }
+        try {
+          controller.close();
+        } catch {
+          // ignore
+        }
+      };
+
+      const resetIdleTimer = () => {
+        if (idleTimer !== undefined) clearTimeout(idleTimer);
+        idleTimer = setTimeout(() => {
+          terminateWithErrorFrame('STREAM_IDLE_TIMEOUT', 'Upstream SSE stream idle timeout exceeded', true);
+        }, idleTimeoutMs);
+      };
+
+      totalTimer = setTimeout(() => {
+        terminateWithErrorFrame('STREAM_DURATION_EXCEEDED', 'Upstream SSE stream max duration exceeded', true);
+      }, maxTotalDurationMs);
+
+      if (clientSignal) {
+        if (clientSignal.aborted) {
+          terminateWithErrorFrame('CLIENT_ABORTED', 'Client disconnected', false);
+          return;
+        }
+        onClientAbort = () => {
+          terminateWithErrorFrame('CLIENT_ABORTED', 'Client disconnected', false);
+        };
+        clientSignal.addEventListener('abort', onClientAbort, { once: true });
+      }
+
+      const pump = async () => {
+        try {
+          resetIdleTimer();
+          while (!closed) {
+            const { done, value } = await reader.read();
+            if (closed) break;
+            if (done) {
+              closed = true;
+              clearTimersAndListeners();
+              try {
+                controller.close();
+              } catch {
+                // ignore
+              }
+              return;
+            }
+            if (!value || value.byteLength === 0) {
+              continue;
+            }
+            totalBytes += value.byteLength;
+            if (totalBytes > maxBytes) {
+              terminateWithErrorFrame(
+                'STREAM_BYTE_LIMIT_EXCEEDED',
+                'Upstream SSE stream exceeded maximum byte limit',
+                true
+              );
+              return;
+            }
+            resetIdleTimer();
+            controller.enqueue(value);
+          }
+        } catch {
+          terminateWithErrorFrame('STREAM_UPSTREAM_INTERRUPTED', 'Upstream SSE stream interrupted', true);
+        }
+      };
+
+      void pump();
+    },
+    cancel(reason) {
+      if (closed) return;
+      closed = true;
+      clearTimersAndListeners();
+      abortUpstream(typeof reason === 'string' ? reason : 'downstream_cancelled');
+    },
+  });
+
+  return new Response(stream, {
+    status: 200,
+    headers: outHeaders,
+  });
 }
