@@ -31,6 +31,48 @@ import { MaterialEffectsSummary, type ExecutorPrerequisiteSummary } from '../../
 
 const MAX_APP_POLL_TICKS = 60;
 const POLL_INTERVAL_MS = 3500;
+const WEBBIOS_EXU_RESUME_KEY = 'webbios_executor_upgrade_resume_v1';
+
+interface ExecutorResumeContinuation {
+  readonly opId: string;
+  readonly expectedPlanHash: string;
+  readonly targetSlug: string;
+  readonly targetVersion: string;
+  readonly operationType: 'install' | 'update' | 'reinstall';
+  readonly actorSub: string;
+  readonly adminOrigin: string;
+  readonly targetDigest: string;
+  readonly manifestSha256: string;
+  readonly createdAt: string;
+  readonly expiresAt: string;
+}
+
+function consumeResumeContinuation(): ExecutorResumeContinuation | null {
+  try {
+    const raw = window.sessionStorage.getItem(WEBBIOS_EXU_RESUME_KEY);
+    window.sessionStorage.removeItem(WEBBIOS_EXU_RESUME_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<ExecutorResumeContinuation>;
+    if (
+      !parsed ||
+      typeof parsed.opId !== 'string' ||
+      typeof parsed.expectedPlanHash !== 'string' ||
+      typeof parsed.targetSlug !== 'string' ||
+      typeof parsed.targetVersion !== 'string' ||
+      (parsed.operationType !== 'install' && parsed.operationType !== 'update' && parsed.operationType !== 'reinstall') ||
+      typeof parsed.actorSub !== 'string' ||
+      typeof parsed.adminOrigin !== 'string' ||
+      typeof parsed.targetDigest !== 'string' ||
+      typeof parsed.manifestSha256 !== 'string' ||
+      typeof parsed.expiresAt !== 'string'
+    ) {
+      return null;
+    }
+    return parsed as ExecutorResumeContinuation;
+  } catch {
+    return null;
+  }
+}
 
 const AppsStorePage = () => {
   const { t, i18n } = useTranslation();
@@ -143,9 +185,11 @@ const AppsStorePage = () => {
     void fetchData(false);
   }, [fetchData]);
 
-  // Handle automatic return from one-time customer-initiated Executor OAuth bootstrap (`F-EX-01`, `F-EX-02`, `F-EX-07`).
-  // Revalidates authorization, compatibility, plan state/expiry, and material effects before automatically
-  // continuing the preserved planned operation (prevents replay & duplicate execution).
+  // Handle automatic return from one-time customer-initiated Executor OAuth bootstrap (`F-EX-01`, `F-EX-02`, `F-EX-07`, `F-EX-09`).
+  // SECURITY INVARIANT (`F-EX-09`): URL parameters alone NEVER authorise an installation or update.
+  // Continuation requires a single-use same-origin browser-session continuation record written when the
+  // authenticated Owner explicitly confirmed the prerequisite modal, bound to exact (actorSub, adminOrigin,
+  // opId, expectedPlanHash, targetSlug, targetVersion, operationType, targetDigest, manifestSha256, expiresAt).
   useEffect(() => {
     const upgraded = searchParams.get('executorUpgraded');
     const upgradeErr = searchParams.get('executorUpgradeError');
@@ -160,6 +204,9 @@ const AppsStorePage = () => {
     cleaned.delete('resumeOpId');
     cleaned.delete('resumeOpType');
     setSearchParams(cleaned, { replace: true });
+
+    // Consume single-use continuation record immediately so replay / refresh can never reuse it.
+    const continuation = consumeResumeContinuation();
 
     if (upgradeErr) {
       setStatusNotice({
@@ -208,23 +255,42 @@ const AppsStorePage = () => {
         const freshItem = freshCatalog.find((item) => item.slug === validSlug) ?? null;
 
         const nowMs = Date.now();
+        const continuationValid = Boolean(
+          continuation &&
+            user?.id &&
+            continuation.actorSub === user.id &&
+            continuation.adminOrigin === window.location.origin &&
+            continuation.opId === validOpId &&
+            continuation.targetSlug === validSlug &&
+            Number.isFinite(Date.parse(continuation.expiresAt)) &&
+            Date.parse(continuation.expiresAt) > nowMs
+        );
         const notExpired = !op?.expiresAt || (Number.isFinite(Date.parse(op.expiresAt)) && Date.parse(op.expiresAt) > nowMs);
         const executorNowReady = Boolean(freshItem && !freshItem.executorPrerequisite?.required);
         const materialUnchanged = Boolean(
-          op &&
+          continuationValid &&
+            continuation &&
+            op &&
             op.state === 'planned' &&
-            op.targetSlug === validSlug &&
+            op.opId === continuation.opId &&
+            op.planHash === continuation.expectedPlanHash &&
+            op.targetSlug === continuation.targetSlug &&
+            op.targetVersion === continuation.targetVersion &&
+            op.operationType === continuation.operationType &&
             notExpired &&
             op.materialSummary?.complete &&
             op.materialSummary?.compatibilityReport?.allCompatible &&
+            op.materialSummary.targetDigest === continuation.targetDigest &&
+            op.materialSummary.manifestSha256 === continuation.manifestSha256 &&
             freshItem?.materialPreview?.complete &&
-            freshItem.materialPreview.targetDigest === op.materialSummary.targetDigest &&
-            freshItem.materialPreview.manifestSha256 === op.materialSummary.manifestSha256
+            freshItem.materialPreview.targetDigest === continuation.targetDigest &&
+            freshItem.materialPreview.manifestSha256 === continuation.manifestSha256
         );
 
-        if (op && executorNowReady && materialUnchanged && op.planHash) {
+        if (op && continuation && executorNowReady && materialUnchanged) {
           const approveRes = (await webbios.client.post(`/apps/plans/${encodeURIComponent(op.opId)}/approve`, {
-            expectedPlanHash: op.planHash,
+            expectedPlanHash: continuation.expectedPlanHash,
+            requireOriginalCreator: true,
           })) as { success?: boolean; dispatch?: { accepted?: boolean }; error?: string; error_code?: string };
           if (approveRes?.success) {
             setStatusNotice({
@@ -247,7 +313,7 @@ const AppsStorePage = () => {
           return;
         }
 
-        // Material effects changed, plan expired, or Executor still incompatible -> require explicit renewed confirmation
+        // No valid bound continuation, material effects changed, plan expired, or actor mismatch -> require renewed confirmation
         if (op && op.state === 'planned') {
           setConfirmApprovePlan({ name: freshItem?.name || validSlug, plan: op });
         } else {
@@ -259,7 +325,7 @@ const AppsStorePage = () => {
         setClientStage('idle');
       }
     })();
-  }, [searchParams, setSearchParams, canManageApps, authorizedChannel, fetchData, t]);
+  }, [searchParams, setSearchParams, canManageApps, user?.id, authorizedChannel, fetchData, t]);
 
   const hasActiveOp = operations.some((op) => isOperationActivelyPolling(op));
   useEffect(() => {
@@ -432,6 +498,7 @@ const AppsStorePage = () => {
     setStatusNotice(null);
     try {
       let planExecutorPrereq: ExecutorPrerequisiteSummary | null = null;
+      let createdPlanRecord: LifecycleOperationRecord | null = null;
       let redirectedForBootstrap = false;
       const outcome = await executeAppPlanFlow({
         reviewed: {
@@ -456,12 +523,43 @@ const AppsStorePage = () => {
             error_code?: string;
           };
           planExecutorPrereq = res?.executorPrerequisite ?? null;
+          createdPlanRecord = res?.data ?? null;
           return res;
         },
         approvePlan: async (opId, expectedPlanHash) => {
           if (planExecutorPrereq?.required) {
             if (planExecutorPrereq.mode === 'legacy_oauth_bootstrap') {
               if (planExecutorPrereq.bootstrapUrl) {
+                if (
+                  user?.id &&
+                  createdPlanRecord?.materialSummary?.targetDigest &&
+                  createdPlanRecord?.materialSummary?.manifestSha256
+                ) {
+                  const nowIso = new Date().toISOString();
+                  const maxExpiryMs = Date.now() + 10 * 60_000;
+                  const planExpiryMs = createdPlanRecord.expiresAt ? Date.parse(createdPlanRecord.expiresAt) : maxExpiryMs;
+                  const boundedExpiryIso = new Date(
+                    Number.isFinite(planExpiryMs) ? Math.min(planExpiryMs, maxExpiryMs) : maxExpiryMs
+                  ).toISOString();
+                  const continuation: ExecutorResumeContinuation = {
+                    opId,
+                    expectedPlanHash,
+                    targetSlug: slug,
+                    targetVersion,
+                    operationType,
+                    actorSub: user.id,
+                    adminOrigin: window.location.origin,
+                    targetDigest: createdPlanRecord.materialSummary.targetDigest,
+                    manifestSha256: createdPlanRecord.materialSummary.manifestSha256,
+                    createdAt: nowIso,
+                    expiresAt: boundedExpiryIso,
+                  };
+                  try {
+                    window.sessionStorage.setItem(WEBBIOS_EXU_RESUME_KEY, JSON.stringify(continuation));
+                  } catch {
+                    // Fail closed: without sessionStorage continuation, post-OAuth return will require explicit confirmation.
+                  }
+                }
                 redirectedForBootstrap = true;
                 window.location.assign(planExecutorPrereq.bootstrapUrl);
                 return { success: false, error_code: 'LEGACY_EXECUTOR_BOOTSTRAP_REDIRECT', error: 'Redirecting for one-time Executor upgrade authorization.' };

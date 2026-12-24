@@ -613,7 +613,7 @@ app.post('/executor/prerequisite-upgrade', authMiddleware, checkPermission('sett
     }
     const catalogRes = await fetchBoundedControlPlaneJson({
       baseUrl,
-      pathWithQuery: `/api/v1/control-plane/catalog?artifactType=executor&channel=${encodeURIComponent(rawChannel)}&limit=10`,
+      pathWithQuery: `/api/v1/control-plane/catalog?artifactType=core&channel=${encodeURIComponent(rawChannel)}&limit=20`,
       bearerToken: readToken,
       maxBytes: 512 * 1024,
     });
@@ -629,23 +629,50 @@ app.post('/executor/prerequisite-upgrade', authMiddleware, checkPermission('sett
       : Array.isArray(catalogRes.data.data)
         ? catalogRes.data.data
         : []) as Array<Record<string, unknown>>;
+    const execItem = items.find(
+      (it) => it && typeof it === 'object' && it.slug === 'webbios-executor' && it.status !== 'revoked'
+    );
     const targetVer = typeof body.targetVersion === 'string' ? body.targetVersion.trim() : '';
+    const releasePool: Array<Record<string, unknown>> = [];
+    if (execItem) {
+      if (Array.isArray(execItem.availableReleases)) {
+        for (const rel of execItem.availableReleases.slice(0, 25)) {
+          if (rel && typeof rel === 'object' && !Array.isArray(rel)) {
+            releasePool.push(rel as Record<string, unknown>);
+          }
+        }
+      }
+      releasePool.push(execItem);
+    }
     const matched =
-      items.find(
-        (it) =>
-          it &&
-          typeof it === 'object' &&
-          it.status !== 'revoked' &&
-          (!targetVer || it.version === targetVer || it.latestVersion === targetVer)
+      releasePool.find(
+        (rel) =>
+          rel.status !== 'revoked' &&
+          (!targetVer || rel.version === targetVer || rel.latestVersion === targetVer)
       ) ?? null;
     signedDescriptorJwt = typeof matched?.descriptorJwt === 'string' ? matched.descriptorJwt.trim() : '';
     signedDeployIndexJwt = typeof matched?.deployIndexJwt === 'string' ? matched.deployIndexJwt.trim() : '';
     artifactBaseUrl = typeof matched?.artifactBaseUrl === 'string' ? matched.artifactBaseUrl.trim() : '';
-    if (!signedDescriptorJwt || !signedDeployIndexJwt || !artifactBaseUrl) {
+    let trustedArtifactOriginOk = false;
+    if (artifactBaseUrl) {
+      try {
+        const parsedArt = new URL(artifactBaseUrl);
+        const parsedBase = new URL(baseUrl);
+        trustedArtifactOriginOk =
+          parsedArt.protocol === 'https:' &&
+          !parsedArt.username &&
+          !parsedArt.password &&
+          parsedArt.origin === parsedBase.origin &&
+          parsedArt.pathname.startsWith('/artifacts/core/webbios-executor/');
+      } catch {
+        trustedArtifactOriginOk = false;
+      }
+    }
+    if (!signedDescriptorJwt || !signedDeployIndexJwt || !artifactBaseUrl || !trustedArtifactOriginOk) {
       return jsonResponse(502, {
         success: false,
         error_code: 'MISSING_SIGNED_EXECUTOR_ARTIFACTS',
-        error: 'Control Plane did not supply signedDescriptorJwt, signedDeployIndexJwt, and artifactBaseUrl for webbios-executor.',
+        error: 'Control Plane did not supply trusted signedDescriptorJwt, signedDeployIndexJwt, and artifactBaseUrl for webbios-executor.',
       });
     }
   }

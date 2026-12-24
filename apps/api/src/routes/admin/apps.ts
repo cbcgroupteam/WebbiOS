@@ -79,7 +79,7 @@ const ALLOWED_CATALOG_PLAN_FIELDS = new Set([
   'quiesceOnDeploy',
   'expiresInSeconds',
 ]);
-const ALLOWED_APPROVE_FIELDS = new Set(['expectedPlanHash', 'approvalTtlSeconds']);
+const ALLOWED_APPROVE_FIELDS = new Set(['expectedPlanHash', 'approvalTtlSeconds', 'requireOriginalCreator']);
 const ALLOWED_CLIENT_KEY_FIELDS = new Set(['kid', 'publicJwk', 'activate', 'overlapSeconds']);
 const SAFE_RESOURCE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{1,127}$/;
 const KID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{2,63}$/;
@@ -1745,8 +1745,38 @@ app.post(
     }
     expectedPlanHash = p.expectedPlanHash.trim();
     if (typeof p.approvalTtlSeconds === 'number') approvalTtlSeconds = p.approvalTtlSeconds;
+    const requireOriginalCreator = p.requireOriginalCreator === true;
 
     const opId = c.req.param('opId');
+    if (requireOriginalCreator) {
+      const existingRow = (await c.env.DB.prepare(
+        `SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`
+      )
+        .bind(opId)
+        .first()) as OperationJournalRow | null;
+      if (!existingRow) {
+        return c.json({ success: false, error_code: 'OPERATION_NOT_FOUND', error: 'Operation plan not found.' }, 404, SECURITY_HEADERS);
+      }
+      if (existingRow.state !== 'planned') {
+        return c.json(
+          { success: false, error_code: 'RESUME_OPERATION_NOT_PLANNED', error: 'Resumed operation is no longer in planned state.' },
+          409,
+          SECURITY_HEADERS
+        );
+      }
+      const envMeta = parseOperationEnvelope(existingRow.steps_json);
+      if (!envMeta?.plan || envMeta.plan.createdBySub !== actor.sub || envMeta.plan.instanceId !== identity.instanceId) {
+        return c.json(
+          {
+            success: false,
+            error_code: 'RESUME_ACTOR_MISMATCH',
+            error: 'Automatic post-bootstrap resumption requires the exact authenticated Owner and instance that created the plan.',
+          },
+          403,
+          SECURITY_HEADERS
+        );
+      }
+    }
     const appRes = await approveOperationPlan(c.env.DB, {
       opId,
       expectedInstanceId: identity.instanceId,

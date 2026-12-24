@@ -13,6 +13,7 @@ import {
 } from '../foundation/executor-prerequisite';
 import updatesRoute from '../routes/admin/updates';
 import marketplaceRoute from '../routes/admin/marketplace';
+import appsRoute from '../routes/admin/apps';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MIGRATION_0017 = path.resolve(__dirname, '../../migrations/0017_foundation_registry.sql');
@@ -178,7 +179,7 @@ test('[F-EX-05, F-EX-07] POST /executor/prerequisite-upgrade uses canonical wb_o
   const origFetch = globalThis.fetch;
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-    if (url.includes('/api/v1/control-plane/catalog?artifactType=executor')) {
+    if (url.includes('/api/v1/control-plane/catalog?artifactType=core')) {
       return new Response(
         JSON.stringify({
           items: [
@@ -188,7 +189,16 @@ test('[F-EX-05, F-EX-07] POST /executor/prerequisite-upgrade uses canonical wb_o
               status: 'published',
               descriptorJwt: 'signed.desc.jwt',
               deployIndexJwt: 'signed.index.jwt',
-              artifactBaseUrl: 'https://releases.webbios.dev/executor/0.2.0-rc.2',
+              artifactBaseUrl: 'https://api.webbios.dev/artifacts/core/webbios-executor/0.2.0-rc.2',
+              availableReleases: [
+                {
+                  version: '0.2.0-rc.2',
+                  status: 'published',
+                  descriptorJwt: 'signed.desc.jwt',
+                  deployIndexJwt: 'signed.index.jwt',
+                  artifactBaseUrl: 'https://api.webbios.dev/artifacts/core/webbios-executor/0.2.0-rc.2',
+                },
+              ],
             },
           ],
         }),
@@ -402,4 +412,72 @@ test('[F-EX-06, F-EX-07] GET /v1/admin/marketplace/apps evaluates Executor prere
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test('[F-EX-09] POST /v1/admin/apps/plans/:opId/approve with requireOriginalCreator enforces exact Owner & instance binding', async () => {
+  const { raw, db } = createRealMigratedD1();
+  raw.exec(`
+    INSERT INTO wb_users (id, email, name, role_id, status, session_version)
+    VALUES ('u_owner_other', 'other-owner@demo.example', 'Other Owner', 'role_owner', 'active', 1);
+    INSERT INTO wb_sessions (id, user_id, refresh_token, expires_at)
+    VALUES ('sid_owner_other', 'u_owner_other', 'rt_owner_other', '2099-01-01T00:00:00Z');
+  `);
+
+  const planHash = 'c'.repeat(64);
+  const envelopeSteps = JSON.stringify([
+    {
+      at: new Date().toISOString(),
+      state: 'planned',
+      event: 'plan_created',
+      plan: {
+        schemaVersion: '1.0.0',
+        opId: 'op_FEX09_PLAN_001',
+        instanceId: 'inst_fex09_01',
+        instanceLockKey: 'instance:inst_fex09_01',
+        operationType: 'install',
+        artifactType: 'app',
+        targetSlug: 'ai-services',
+        targetVersion: '0.1.0-rc.1',
+        createdBySub: 'u_owner',
+        createdBySid: 'sid_owner',
+        expiresAt: new Date(Date.now() + 600_000).toISOString(),
+      },
+    },
+  ]);
+  raw.prepare(
+    `INSERT INTO wb_operation_journal (op_id, instance_lock_key, operation_type, target_slug, plan_hash, state, steps_json)
+     VALUES ('op_FEX09_PLAN_001', 'instance:inst_fex09_01', 'install', 'ai-services', ?, 'planned', ?)`
+  ).run(planHash, envelopeSteps);
+
+  const app = new Hono();
+  app.route('/v1/admin/apps', appsRoute as any);
+  const otherOwnerJwt = await sign(
+    { sub: 'u_owner_other', sid: 'sid_owner_other', role: 'owner', authType: 'jwt', exp: Math.floor(Date.now() / 1000) + 3600 },
+    JWT_SECRET,
+    'HS256'
+  );
+  const env = {
+    DB: db,
+    JWT_SECRET,
+    CORE_INSTANCE_ID: 'inst_fex09_01',
+    CORE_ADMIN_ORIGIN: 'https://admin.demo.example',
+  };
+
+  // Different authenticated Owner cannot auto-resume another Owner's planned operation
+  const mismatchRes = await app.request(
+    'https://core.demo.example/v1/admin/apps/plans/op_FEX09_PLAN_001/approve',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${otherOwnerJwt}`,
+        Origin: 'https://admin.demo.example',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ expectedPlanHash: planHash, requireOriginalCreator: true }),
+    },
+    env as any
+  );
+  assert.equal(mismatchRes.status, 403);
+  const mismatchBody = (await mismatchRes.json()) as any;
+  assert.equal(mismatchBody.error_code, 'RESUME_ACTOR_MISMATCH');
 });
