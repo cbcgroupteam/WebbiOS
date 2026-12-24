@@ -3,10 +3,10 @@ import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-route
 import Login from './pages/Login';
 import ForgotPassword from './pages/ForgotPassword';
 import SetupOwnerPage from './pages/SetupOwnerPage';
-import Dashboard from './pages/Dashboard';
 import WorkspacePage from './pages/workspace/WorkspacePage';
+import { WorkspaceProvider } from './contexts/WorkspaceContext';
 import ProductsPage from './pages/products/ProductsPage';
-import { webbios, resolveApiUrl } from './api';
+import { webbios, resolveApiUrl, getRuntimeConfig, isRuntimeConfigInitialized } from './api';
 import { resolveSafeMediaUrl } from './utils/security';
 import i18n from './i18n';
 import { DashboardLayout } from './layouts/DashboardLayout';
@@ -175,6 +175,7 @@ function App() {
   const [user, setUser] = useState<any>(null);
   const [permissions, setPermissions] = useState<string[]>([]);
   const [isInitializing, setIsInitializing] = useState(true);
+  const [authGeneration, setAuthGeneration] = useState(0);
   const [publicSettings, setPublicSettings] = useState<any>({});
   const logoutInFlightRef = useRef(false);
   const authGenerationRef = useRef(0);
@@ -286,6 +287,7 @@ function App() {
 
   const clearLocalAuthState = (options: { preserveSdkInFlightRefresh?: boolean } = {}) => {
     authGenerationRef.current += 1;
+    setAuthGeneration(authGenerationRef.current);
     activeSessionRef.current = false;
     removeToken('webbios_token');
     removeToken('webbios_refresh_token');
@@ -337,6 +339,7 @@ function App() {
 
   const login = async (newToken: string, newRefreshToken: string, rememberMe: boolean): Promise<boolean> => {
     authGenerationRef.current += 1;
+    setAuthGeneration(authGenerationRef.current);
     const loginGen = authGenerationRef.current;
     rememberSessionRef.current = rememberMe;
     activeSessionRef.current = true;
@@ -383,6 +386,14 @@ function App() {
     <ToastProvider>
       <PublicSettingsContext.Provider value={publicSettings}>
       <AuthContext.Provider value={{ isAuthenticated, token: token, user, permissions, login, logout, refreshUser }}>
+      <WorkspaceProvider
+        enabled={isAuthenticated && Boolean(user?.id)}
+        sessionKey={
+          isAuthenticated && user?.id
+            ? `${isRuntimeConfigInitialized() ? getRuntimeConfig().instanceId : 'unknown'}:${user.id}:${authGeneration}`
+            : null
+        }
+      >
         <BrowserRouter>
         <Routes>
           <Route path="/login" element={<Login />} />
@@ -392,7 +403,7 @@ function App() {
             path="/" 
             element={
               <ProtectedRoute>
-                <Dashboard />
+                <WorkspacePage />
               </ProtectedRoute>
             } 
           />
@@ -516,6 +527,7 @@ function App() {
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </BrowserRouter>
+      </WorkspaceProvider>
     </AuthContext.Provider>
     </PublicSettingsContext.Provider>
     </ToastProvider>

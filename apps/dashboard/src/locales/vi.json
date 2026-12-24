@@ -1223,7 +1223,130 @@
       "confirmAction": "Xác nhận thao tác"
     },
     "preview": {
-      "sampleOriginal": "Chọn một bản ghi để so sánh phiên bản."
+      "sampleOriginal": "Chọn một bản ghi để so sánh phiên bản.",
+      "badge": "Bản xem trước · Chưa kích hoạt",
+      "description": "Tính năng này thuộc lộ trình Không gian làm việc AI thống nhất và chưa được kích hoạt trong giai đoạn thử nghiệm hội thoại Owner. Không có bản ghi giả lập nào được tạo ở đây."
+    },
+    "backToChat": "Về Không gian làm việc",
+    "home": {
+      "greeting": "Hôm nay anh muốn làm gì?",
+      "footerReady": "Cloudflare Workers AI · Thử nghiệm hội thoại dành cho Chủ sở hữu · Chỉ ước tính cục bộ",
+      "footerUnavailable": "Quản trị hệ thống và các Ứng dụng kinh doanh vẫn hoạt động đầy đủ không cần Dịch vụ AI."
+    },
+    "nav": {
+      "openMenu": "Mở menu",
+      "openSidebar": "Mở thanh bên",
+      "collapseSidebar": "Thu gọn thanh bên",
+      "search": "Tìm kiếm",
+      "newChat": "Trò chuyện mới",
+      "apps": "Ứng dụng",
+      "workspaces": "Không gian làm việc",
+      "savedViews": "Đã lưu",
+      "tasks": "Công việc",
+      "approvals": "Chờ duyệt",
+      "systemAdmin": "Quản trị hệ thống",
+      "pinned": "Đã ghim",
+      "noPinned": "Chưa có mục ghim",
+      "recent": "Gần đây",
+      "noRecent": "Chưa có cuộc trò chuyện nào"
+    },
+    "admin": {
+      "appStore": "Kho ứng dụng",
+      "themes": "Giao diện",
+      "media": "Thư viện media",
+      "security": "Bảo mật & Phân quyền",
+      "systemSettings": "Cài đặt hệ thống",
+      "advanced": "Nâng cao",
+      "aiSettings": "Cài đặt AI",
+      "aiUsage": "Mức sử dụng AI",
+      "updates": "Cập nhật WebbiOS",
+      "backup": "Sao lưu & Khôi phục",
+      "cloudflareQuotas": "Hạn mức Cloudflare"
+    },
+    "account": {
+      "ariaLabel": "Tài khoản và thông báo",
+      "profile": "Tài khoản",
+      "lightMode": "Chế độ sáng",
+      "darkMode": "Chế độ tối",
+      "switchToEn": "Language · English",
+      "switchToVi": "Ngôn ngữ · Tiếng Việt",
+      "notifications": "Thông báo",
+      "help": "Hỗ trợ & Phím tắt",
+      "signOut": "Đăng xuất"
+    },
+    "search": {
+      "placeholder": "Tìm hội thoại, ứng dụng và cài đặt…",
+      "empty": "Không tìm thấy kết quả"
+    },
+    "composer": {
+      "placeholder": "Nhập tin nhắn…",
+      "ariaLabel": "Tin nhắn",
+      "addSources": "Thêm tệp hoặc kết nối dịch vụ",
+      "sourcesMenu": "Tệp và dịch vụ",
+      "attachFiles": "Đính kèm ảnh và tệp",
+      "mediaLibrary": "Thư viện media",
+      "googleDrive": "Kết nối Google Drive",
+      "otherServices": "Dịch vụ khác",
+      "previewNote": "Bản xem trước · Chưa hỗ trợ đính kèm",
+      "previewDialogBody": "Tùy chọn này là bản xem trước giao diện và chưa được kích hoạt trong giai đoạn thử nghiệm trò chuyện văn bản. Không có tệp nào được tải lên hoặc kết nối dịch vụ ngoài.",
+      "modelLabel": "Mô hình",
+      "send": "Gửi tin nhắn",
+      "stop": "Dừng tạo phản hồi"
+    },
+    "chat": {
+      "threadLabel": "Hội thoại",
+      "generating": "Đang tạo phản hồi…",
+      "copy": "Sao chép",
+      "copied": "Đã sao chép",
+      "copyCode": "Sao chép mã",
+      "regenerate": "Tạo lại",
+      "rename": "Đổi tên",
+      "delete": "Xóa",
+      "editResubmit": "Sửa & gửi lại",
+      "resubmit": "Gửi lại",
+      "interruptedBadge": "Phản hồi bị gián đoạn — đã giữ lại phần nội dung đã nhận",
+      "failedBadge": "Tạo phản hồi thất bại"
+    },
+    "states": {
+      "notInstalledTitle": "Chưa cài đặt Dịch vụ AI",
+      "notInstalledBody": "Cài đặt ứng dụng AI Services độc lập từ Kho ứng dụng để bật hội thoại AI. Quản trị hệ thống và các Ứng dụng kinh doanh vẫn hoạt động đầy đủ.",
+      "disabledTitle": "Dịch vụ AI đang tắt hoặc không khả dụng",
+      "disabledBody": "Bật lại AI Services trong Kho ứng dụng để tiếp tục trò chuyện. Các thao tác trực tiếp không bị ảnh hưởng.",
+      "ownerOnlyTitle": "Thử nghiệm hội thoại dành riêng cho Chủ sở hữu",
+      "ownerOnlyBody": "Trò chuyện AI hiện chỉ dành cho Chủ sở hữu trong giai đoạn thử nghiệm này. Bạn vẫn có thể sử dụng tất cả Ứng dụng và chức năng quản trị được cấp quyền.",
+      "bindingMissingTitle": "Thiếu liên kết Cloudflare Workers AI",
+      "bindingMissingBody": "AI Services đã được cài đặt nhưng chưa có liên kết AI gốc (env.AI). Vui lòng kiểm tra triển khai hoặc cập nhật qua Trình quản lý ứng dụng.",
+      "outageTitle": "Không thể kết nối Dịch vụ AI",
+      "outageBody": "Tạm thời không thể kết nối AI Services. Các thao tác trực tiếp vẫn hoạt động bình thường.",
+      "openAppStore": "Mở Kho ứng dụng"
+    },
+    "settings": {
+      "title": "Cài đặt AI",
+      "subtitle": "Cloudflare Workers AI qua ứng dụng AI Services độc lập (Thử nghiệm Chủ sở hữu).",
+      "providerStatus": "Trạng thái Nhà cung cấp & Liên kết",
+      "availability": "Khả dụng",
+      "nativeBinding": "Liên kết AI gốc",
+      "bindingPresent": "Đã cấp phát (env.AI)",
+      "bindingMissing": "Không khả dụng",
+      "liveProbe": "Sẵn sàng mô hình",
+      "verified": "Đã xác minh",
+      "unverifiedNoProbe": "Chưa xác minh (chưa gọi thực tế)",
+      "configHeading": "Mô hình & Ngân sách Free-First",
+      "defaultModel": "Mô hình mặc định",
+      "dailyCap": "Giới hạn Neuron cục bộ/ngày (100–10.000)",
+      "maxOutput": "Token đầu ra tối đa (64–4.096)",
+      "freeOnlyLock": "Khóa ở chế độ Free-first (free_only). Không tự động chuyển sang trả phí.",
+      "saved": "Đã lưu cài đặt AI.",
+      "saveFailed": "Lưu cài đặt thất bại."
+    },
+    "usage": {
+      "title": "Mức sử dụng AI & Hạn mức Free-First",
+      "dailySummary": "Mức sử dụng cục bộ trong ngày (UTC)",
+      "neuronsUsed": "Neuron ước tính",
+      "reportedTokens": "Token nhà cung cấp báo cáo",
+      "estimatedTokens": "Token ước tính",
+      "requests": "Lượt yêu cầu",
+      "viewUsage": "Xem mức sử dụng"
     }
   }
 }
