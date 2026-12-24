@@ -481,3 +481,43 @@ test('[F-EX-09] POST /v1/admin/apps/plans/:opId/approve with requireOriginalCrea
   const mismatchBody = (await mismatchRes.json()) as any;
   assert.equal(mismatchBody.error_code, 'RESUME_ACTOR_MISMATCH');
 });
+
+test('[WP-EX-03] Core Update compatibility preserves legacy rc.7 for transitional Core while enforcing explicit minExecutorVersion on future Core releases', () => {
+  // 1. Transitional Core without minExecutorVersion -> compatible on legacy rc.7 (zero circular dependency)
+  const transitionalMin = deriveMinExecutorVersion({
+    operationType: 'core_update',
+    explicitMinExecutorVersion: null,
+  });
+  assert.equal(transitionalMin, null);
+  const legacyCheck = evaluateExecutorPrerequisite({
+    instanceId: 'inst_core_compat',
+    minRequiredVersion: transitionalMin,
+    executorHealth: PINNED_LEGACY_RC7_HEALTH,
+    platformBootstrapOrigin: 'https://api.webbios.dev',
+    adminReturnOrigin: 'https://admin.demo.example',
+    resumeOperationType: 'core_update',
+  });
+  assert.equal(legacyCheck.required, false);
+  assert.equal(legacyCheck.mode, 'compatible');
+
+  // 2. Future Core declaring explicit minExecutorVersion=0.2.0-rc.2 on Executor 0.2.0-rc.1 -> seamless self_update (zero OAuth)
+  const futureMin = deriveMinExecutorVersion({
+    operationType: 'core_update',
+    explicitMinExecutorVersion: '0.2.0-rc.2',
+  });
+  assert.equal(futureMin, '0.2.0-rc.2');
+  const modernCheck = evaluateExecutorPrerequisite({
+    instanceId: 'inst_core_compat',
+    minRequiredVersion: futureMin,
+    executorHealth: {
+      ok: true,
+      version: '0.2.0-rc.1',
+      capabilities: ['resources.ai', 'executor_self_update'],
+    },
+    platformBootstrapOrigin: 'https://api.webbios.dev',
+    adminReturnOrigin: 'https://admin.demo.example',
+    resumeOperationType: 'core_update',
+  });
+  assert.equal(modernCheck.required, true);
+  assert.equal(modernCheck.mode, 'self_update');
+});

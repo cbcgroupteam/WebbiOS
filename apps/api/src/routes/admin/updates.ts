@@ -45,6 +45,7 @@ import {
 } from '../../foundation/registry-repo';
 import { generateToken } from '../../utils/crypto';
 import {
+  ExecutorPrerequisiteEvaluation,
   deriveMinExecutorVersion,
   dispatchExecutorSelfUpdate,
   evaluateExecutorPrerequisite,
@@ -411,6 +412,38 @@ app.get('/check', authMiddleware, checkPermission('settings:view'), async (c) =>
     typeof payload.bundleSha256 === 'string' ? payload.bundleSha256 : null
   );
 
+  const executorHealth = c.env.EXECUTOR_DISPATCH_URL
+    ? await probeExecutorHealth(c.env.EXECUTOR_DISPATCH_URL)
+    : null;
+  const platformBootstrapOrigin =
+    resolveNormalizedHttpsBaseUrl(c.env.PLATFORM_CONTROL_PLANE_URL) ?? 'https://api.webbios.dev';
+  const adminReturnOrigin = c.req.header('origin') ?? ((c.env.CORE_ADMIN_ORIGIN || '').trim() || undefined);
+  const extractSignedCoreMinExecutorVersion = (desc: ReleaseDescriptorPayload | null): string | null => {
+    if (!desc || typeof desc !== 'object') return null;
+    const rec = desc as unknown as Record<string, unknown>;
+    const direct = typeof rec.minExecutorVersion === 'string' ? rec.minExecutorVersion.trim() : '';
+    if (direct) return direct;
+    const compat = rec.compatibility as Record<string, unknown> | undefined;
+    const nested = typeof compat?.minExecutorVersion === 'string' ? compat.minExecutorVersion.trim() : '';
+    return nested || null;
+  };
+  const evaluateCorePrereq = (desc: ReleaseDescriptorPayload | null) =>
+    c.env.EXECUTOR_DISPATCH_URL
+      ? evaluateExecutorPrerequisite({
+          instanceId: (c.env.CORE_INSTANCE_ID ?? '').trim() || 'unknown',
+          minRequiredVersion: deriveMinExecutorVersion({
+            operationType: 'core_update',
+            explicitMinExecutorVersion: extractSignedCoreMinExecutorVersion(desc),
+          }),
+          executorHealth,
+          platformBootstrapOrigin,
+          adminReturnOrigin,
+          resumeOperationType: 'core_update',
+        })
+      : null;
+
+  const primaryExecutorPrerequisite = evaluateCorePrereq(verifiedPrimaryDescriptor);
+
   const rawEntries = Array.isArray(payload.availableReleases)
     ? (payload.availableReleases.slice(0, 25) as unknown[])
     : [payload];
@@ -425,6 +458,7 @@ app.get('/check', authMiddleware, checkPermission('settings:view'), async (c) =>
     hasSignedComponentDigests: boolean;
     planEligible: boolean;
     materialPreview: SanitizedMaterialSummary;
+    executorPrerequisite: ExecutorPrerequisiteEvaluation | null;
   }> = [];
   for (const item of rawEntries) {
     if (!isPlainObject(item) || item.status === 'revoked') continue;
@@ -480,6 +514,7 @@ app.get('/check', authMiddleware, checkPermission('settings:view'), async (c) =>
       hasSignedComponentDigests: entryCompOk,
       planEligible: entrySigOk && entryCompOk && entryAppsOk && entryCmp === 1,
       materialPreview: buildCorePreview(entryDesc, entryCompDigests, entryCompat, entryReleaseId, entryBundleSha),
+      executorPrerequisite: evaluateCorePrereq(entryDesc),
     });
   }
   if (!seenVersions.has(candidateVersion)) {
@@ -493,6 +528,7 @@ app.get('/check', authMiddleware, checkPermission('settings:view'), async (c) =>
       hasSignedComponentDigests,
       planEligible: signatureVerified && hasSignedComponentDigests && allAppsCompatible && comparison === 1,
       materialPreview: primaryMaterialPreview,
+      executorPrerequisite: primaryExecutorPrerequisite,
     });
   }
   availableReleases.sort((a, b) => {
@@ -503,18 +539,7 @@ app.get('/check', authMiddleware, checkPermission('settings:view'), async (c) =>
     }
   });
 
-  const executorHealth = c.env.EXECUTOR_DISPATCH_URL
-    ? await probeExecutorHealth(c.env.EXECUTOR_DISPATCH_URL)
-    : null;
-  const executorPrerequisite = c.env.EXECUTOR_DISPATCH_URL
-    ? evaluateExecutorPrerequisite({
-        instanceId: (c.env.CORE_INSTANCE_ID ?? '').trim() || 'unknown',
-        minRequiredVersion: deriveMinExecutorVersion({ operationType: 'core_update' }),
-        executorHealth,
-        platformBootstrapOrigin: 'https://api.webbios.dev',
-        adminReturnOrigin: c.req.header('origin') ?? undefined,
-      })
-    : null;
+  const executorPrerequisite = primaryExecutorPrerequisite;
 
   return jsonResponse(200, {
     success: true,
