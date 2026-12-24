@@ -3,12 +3,35 @@ import { useTranslation } from 'react-i18next';
 import { Badge } from '@webbios/ui';
 import { isCompleteMaterialSummary, type SanitizedMaterialSummary } from '../../utils/lifecycle-policy';
 
+export interface MaterialExecutorPrerequisite {
+  readonly required: boolean;
+  readonly mode: 'compatible' | 'self_update' | 'legacy_oauth_bootstrap' | 'unreachable';
+  readonly currentVersion?: string | null;
+  readonly minRequiredVersion?: string | null;
+  readonly bootstrapUrl?: string;
+}
+
+function isSafeHttpsUrl(raw?: string): boolean {
+  if (!raw) return false;
+  try {
+    const u = new URL(raw);
+    return u.protocol === 'https:' && !u.username && !u.password;
+  } catch {
+    return false;
+  }
+}
+
 interface MaterialEffectsSummaryProps {
   material: SanitizedMaterialSummary | null | undefined;
+  executorPrerequisite?: MaterialExecutorPrerequisite | null;
   compact?: boolean;
 }
 
-export const MaterialEffectsSummary = ({ material, compact = false }: MaterialEffectsSummaryProps) => {
+export const MaterialEffectsSummary = ({
+  material,
+  executorPrerequisite,
+  compact = false,
+}: MaterialEffectsSummaryProps) => {
   const { t } = useTranslation();
 
   if (!isCompleteMaterialSummary(material)) {
@@ -163,6 +186,35 @@ export const MaterialEffectsSummary = ({ material, compact = false }: MaterialEf
           </ul>
         )}
       </div>
+      {/* Prerequisite Executor Upgrade (embedded strictly inside existing confirmation flow — WP-EX-03) */}
+      {executorPrerequisite?.required && (
+        <div
+          role="status"
+          className="rounded-md border border-blue-200 dark:border-blue-800/60 bg-blue-50/70 dark:bg-blue-950/30 p-2.5 text-xs text-blue-900 dark:text-blue-200 space-y-1.5"
+        >
+          <div className="font-medium">
+            {executorPrerequisite.mode === 'self_update'
+              ? t('lifecycle.material.executorSelfUpdateTitle', {
+                  version: executorPrerequisite.minRequiredVersion ?? '',
+                })
+              : executorPrerequisite.mode === 'legacy_oauth_bootstrap'
+                ? t('lifecycle.material.executorBootstrapTitle', {
+                    version: executorPrerequisite.minRequiredVersion ?? '',
+                  })
+                : t('lifecycle.material.executorUnreachableTitle')}
+          </div>
+          {executorPrerequisite.mode === 'legacy_oauth_bootstrap' &&
+            isSafeHttpsUrl(executorPrerequisite.bootstrapUrl) && (
+              <a
+                href={executorPrerequisite.bootstrapUrl}
+                rel="noopener noreferrer"
+                className="inline-flex items-center px-2.5 py-1 rounded bg-blue-600 hover:bg-blue-700 text-white font-medium transition-colors"
+              >
+                {t('lifecycle.material.executorBootstrapAction')}
+              </a>
+            )}
+        </div>
+      )}
     </div>
   );
 };
