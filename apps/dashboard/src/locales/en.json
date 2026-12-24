@@ -1195,7 +1195,130 @@
       "confirmAction": "Confirm action"
     },
     "preview": {
-      "sampleOriginal": "Select a record to compare revisions."
+      "sampleOriginal": "Select a record to compare revisions.",
+      "badge": "Preview · Not Yet Enabled",
+      "description": "This capability is part of the approved Unified AI Workspace roadmap and is not yet enabled in the initial Owner Chitchat Pilot. No records are fabricated or modified here."
+    },
+    "backToChat": "Back to Workspace",
+    "home": {
+      "greeting": "How can I help today?",
+      "footerReady": "Cloudflare Workers AI · Owner-only Chitchat Pilot · Local usage estimates only",
+      "footerUnavailable": "Direct administration and Business Apps remain available without AI Services."
+    },
+    "nav": {
+      "openMenu": "Open menu",
+      "openSidebar": "Open sidebar",
+      "collapseSidebar": "Collapse sidebar",
+      "search": "Search",
+      "newChat": "New Chat",
+      "apps": "Apps",
+      "workspaces": "Workspaces",
+      "savedViews": "Saved Views",
+      "tasks": "Tasks",
+      "approvals": "Approvals",
+      "systemAdmin": "System Administration",
+      "pinned": "Pinned",
+      "noPinned": "No pinned items yet",
+      "recent": "Recent",
+      "noRecent": "No conversations yet"
+    },
+    "admin": {
+      "appStore": "App Store",
+      "themes": "Themes",
+      "media": "Media Library",
+      "security": "Security & Permissions",
+      "systemSettings": "System Settings",
+      "advanced": "Advanced",
+      "aiSettings": "AI Settings",
+      "aiUsage": "AI Usage",
+      "updates": "WebbiOS Updates",
+      "backup": "Backup & Restore",
+      "cloudflareQuotas": "Cloudflare Quotas"
+    },
+    "account": {
+      "ariaLabel": "Account and notifications",
+      "profile": "Account",
+      "lightMode": "Light Mode",
+      "darkMode": "Dark Mode",
+      "switchToEn": "Language · English",
+      "switchToVi": "Ngôn ngữ · Tiếng Việt",
+      "notifications": "Notifications",
+      "help": "Help & Shortcuts",
+      "signOut": "Sign out"
+    },
+    "search": {
+      "placeholder": "Search conversations, apps, and settings…",
+      "empty": "No matching results"
+    },
+    "composer": {
+      "placeholder": "Type a message…",
+      "ariaLabel": "Message",
+      "addSources": "Add files or connect services",
+      "sourcesMenu": "Files and services",
+      "attachFiles": "Attach images and files",
+      "mediaLibrary": "Media Library",
+      "googleDrive": "Connect Google Drive",
+      "otherServices": "Other services",
+      "previewNote": "Preview · Attachments not yet enabled",
+      "previewDialogBody": "This source option is a UI preview and is not enabled yet in the Owner text-chat pilot. No files are uploaded and no external connections are made.",
+      "modelLabel": "Model",
+      "send": "Send message",
+      "stop": "Stop generation"
+    },
+    "chat": {
+      "threadLabel": "Conversation",
+      "generating": "Generating response…",
+      "copy": "Copy",
+      "copied": "Copied",
+      "copyCode": "Copy code",
+      "regenerate": "Regenerate",
+      "rename": "Rename",
+      "delete": "Delete",
+      "editResubmit": "Edit & resubmit",
+      "resubmit": "Resubmit",
+      "interruptedBadge": "Response interrupted — partial output preserved",
+      "failedBadge": "Generation failed"
+    },
+    "states": {
+      "notInstalledTitle": "AI Services is not installed",
+      "notInstalledBody": "Install the independent AI Services app from App Store to enable conversational AI. All system administration and Business Apps remain fully available.",
+      "disabledTitle": "AI Services is disabled or unavailable",
+      "disabledBody": "Enable AI Services in App Store to resume conversations. Direct operations remain unaffected.",
+      "ownerOnlyTitle": "Owner-only Chitchat Pilot",
+      "ownerOnlyBody": "Conversational AI is currently restricted to instance Owners during this pilot. You can continue using all authorized Business Apps and administration screens.",
+      "bindingMissingTitle": "Native Cloudflare Workers AI binding unavailable",
+      "bindingMissingBody": "AI Services is installed, but its native AI binding (env.AI) is not provisioned. Verify deployment or update AI Services via App Manager.",
+      "outageTitle": "AI Services temporarily unreachable",
+      "outageBody": "Unable to reach AI Services. Direct operations remain unaffected.",
+      "openAppStore": "Open App Store"
+    },
+    "settings": {
+      "title": "AI Settings",
+      "subtitle": "Cloudflare Workers AI via independent AI Services (Owner-only Chitchat Pilot).",
+      "providerStatus": "Provider & Binding Readiness",
+      "availability": "Availability",
+      "nativeBinding": "Native AI Binding",
+      "bindingPresent": "Provisioned (env.AI)",
+      "bindingMissing": "Unavailable",
+      "liveProbe": "Model Readiness",
+      "verified": "Verified",
+      "unverifiedNoProbe": "Unverified (no live probe)",
+      "configHeading": "Model & Free-First Budget Policy",
+      "defaultModel": "Default Model",
+      "dailyCap": "Local Daily Neuron Cap (100–10,000)",
+      "maxOutput": "Max Output Tokens (64–4,096)",
+      "freeOnlyLock": "Policy locked to Free-first (free_only). No automatic paid fallback.",
+      "saved": "AI settings saved.",
+      "saveFailed": "Failed to save settings."
+    },
+    "usage": {
+      "title": "AI Usage & Free-First Limits",
+      "dailySummary": "Daily Local Usage (UTC)",
+      "neuronsUsed": "Est. Neurons Used",
+      "reportedTokens": "Reported Tokens",
+      "estimatedTokens": "Estimated Tokens",
+      "requests": "Requests",
+      "viewUsage": "View usage"
     }
   }
 }

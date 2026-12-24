@@ -3,8 +3,8 @@ import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-route
 import Login from './pages/Login';
 import ForgotPassword from './pages/ForgotPassword';
 import SetupOwnerPage from './pages/SetupOwnerPage';
-import Dashboard from './pages/Dashboard';
 import WorkspacePage from './pages/workspace/WorkspacePage';
+import { WorkspaceProvider } from './contexts/WorkspaceContext';
 import ProductsPage from './pages/products/ProductsPage';
 import { webbios, resolveApiUrl } from './api';
 import { resolveSafeMediaUrl } from './utils/security';
@@ -383,6 +383,7 @@ function App() {
     <ToastProvider>
       <PublicSettingsContext.Provider value={publicSettings}>
       <AuthContext.Provider value={{ isAuthenticated, token: token, user, permissions, login, logout, refreshUser }}>
+      <WorkspaceProvider enabled={isAuthenticated}>
         <BrowserRouter>
         <Routes>
           <Route path="/login" element={<Login />} />
@@ -392,7 +393,7 @@ function App() {
             path="/" 
             element={
               <ProtectedRoute>
-                <Dashboard />
+                <WorkspacePage />
               </ProtectedRoute>
             } 
           />
@@ -516,6 +517,7 @@ function App() {
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </BrowserRouter>
+      </WorkspaceProvider>
     </AuthContext.Provider>
     </PublicSettingsContext.Provider>
     </ToastProvider>
