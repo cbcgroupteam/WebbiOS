@@ -1777,9 +1777,53 @@ export interface OperationReceiptPayload {
   appClientPublicKey?: ReceiptAppClientPublicKey | null;
   failureCode?: string | null;
   failureMessage?: string | null;
+  errorCode?: string | null;
+  errorDetail?: string | null;
   reconcileFromRecovery?: boolean;
   iat: number;
   exp: number;
+}
+
+const SAFE_RECEIPT_FAILURE_CODE_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$/;
+const MAX_RECEIPT_DIAGNOSTIC_CHARS = 512;
+
+export function sanitizeReceiptFailureCode(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || !SAFE_RECEIPT_FAILURE_CODE_RE.test(trimmed)) return null;
+  return trimmed;
+}
+
+export function sanitizeReceiptDiagnosticMessage(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  let cleaned = raw
+    // Strip ASCII control chars (CR/LF/NUL/etc.) to prevent log/UI injection
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return null;
+  // Redact compact JWTs, Bearer tokens, URL basic-auth credentials, and secret key-value assignments
+  cleaned = cleaned
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '[REDACTED_JWT]')
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer [REDACTED]')
+    .replace(/(https?:\/\/)[^/\s:@]+:[^@\s]+@/gi, '$1[REDACTED]@')
+    .replace(
+      /\b(authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|private[_-]?key|client[_-]?secret|password|secret)\s*([:=])\s*("[^"]*"|'[^']*'|[^\s,;]+)/gi,
+      '$1$2[REDACTED]'
+    );
+  if (cleaned.length > MAX_RECEIPT_DIAGNOSTIC_CHARS) {
+    cleaned = `${cleaned.slice(0, MAX_RECEIPT_DIAGNOSTIC_CHARS - 3)}...`;
+  }
+  return cleaned || null;
+}
+
+export function resolveReceiptFailureDiagnostics(
+  receipt: Pick<OperationReceiptPayload, 'failureCode' | 'failureMessage' | 'errorCode' | 'errorDetail'>
+): { readonly failureCode: string | null; readonly failureMessage: string | null } {
+  const failureCode = sanitizeReceiptFailureCode(receipt.failureCode) ?? sanitizeReceiptFailureCode(receipt.errorCode);
+  const failureMessage =
+    sanitizeReceiptDiagnosticMessage(receipt.failureMessage) ?? sanitizeReceiptDiagnosticMessage(receipt.errorDetail);
+  return { failureCode, failureMessage };
 }
 
 export interface OperationStepLog {
@@ -6636,6 +6680,8 @@ export async function commitOperationReceipt(
   )`;
   const winnerGuardArgs = [row.op_id, row.plan_hash, reserveIso, receiptSha256] as const;
 
+  const resolvedDiagnostics = resolveReceiptFailureDiagnostics(receipt);
+
   const buildFinalEnvelope = (
     targetState: 'succeeded' | 'failed' | 'recovery_required',
     event: string,
@@ -6653,8 +6699,8 @@ export async function commitOperationReceipt(
         readinessCheckedAt: receipt.readinessCheckedAt ?? null,
         deploymentId: receipt.deploymentId ?? null,
         receivedAt: atIso,
-        failureCode: receipt.failureCode ?? null,
-        failureMessage: receipt.failureMessage ?? (note || null),
+        failureCode: resolvedDiagnostics.failureCode,
+        failureMessage: resolvedDiagnostics.failureMessage ?? (note || null),
       },
       steps: [...reservedEnvelope.steps, { at: atIso, state: targetState, event, detail: note }],
     };
@@ -6818,7 +6864,8 @@ export async function commitOperationReceipt(
     if (receipt.outcome !== 'succeeded' || !receipt.readinessVerified) {
       const targetState: 'failed' | 'recovery_required' = receipt.sideEffectsStarted ? 'recovery_required' : 'failed';
       const detail =
-        receipt.failureMessage ||
+        resolvedDiagnostics.failureMessage ||
+        (resolvedDiagnostics.failureCode ? `Executor reported failure (${resolvedDiagnostics.failureCode}).` : null) ||
         (!receipt.readinessVerified
           ? 'Readiness check was not verified; activation blocked fail-closed.'
           : 'Executor reported failure.');
