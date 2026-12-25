@@ -1317,7 +1317,9 @@
       "editResubmit": "Sửa & gửi lại",
       "resubmit": "Gửi lại",
       "interruptedBadge": "Phản hồi bị gián đoạn — đã giữ lại phần nội dung đã nhận",
-      "failedBadge": "Tạo phản hồi thất bại"
+      "failedBadge": "Tạo phản hồi thất bại",
+      "tokenUnit": "token",
+      "usageTooltip": "Token là lượng văn bản đầu vào/đầu ra đã xử lý. Neurons là đơn vị tính hạn mức miễn phí hằng ngày của Cloudflare Workers AI (ước tính cục bộ)."
     },
     "states": {
       "notInstalledTitle": "Chưa cài đặt Dịch vụ AI",

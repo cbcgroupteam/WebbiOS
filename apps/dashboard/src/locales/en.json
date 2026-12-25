@@ -1289,7 +1289,9 @@
       "editResubmit": "Edit & resubmit",
       "resubmit": "Resubmit",
       "interruptedBadge": "Response interrupted — partial output preserved",
-      "failedBadge": "Generation failed"
+      "failedBadge": "Generation failed",
+      "tokenUnit": "tokens",
+      "usageTooltip": "Tokens measure processed input and output text. Neurons are Cloudflare Workers AI daily free-tier usage units (local estimate)."
     },
     "states": {
       "notInstalledTitle": "AI Services is not installed",

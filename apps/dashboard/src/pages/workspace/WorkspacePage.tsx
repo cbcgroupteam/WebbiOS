@@ -58,6 +58,7 @@ export function WorkspacePage() {
       lastRequestedRouteConvRef.current = null;
       return;
     }
+    if (isGenerating) return;
     if (availability !== 'ready' && availability !== 'ready_unverified_live') return;
     if (activeConversation?.id === routeConversationId) {
       lastRequestedRouteConvRef.current = routeConversationId;
@@ -66,7 +67,7 @@ export function WorkspacePage() {
     if (lastRequestedRouteConvRef.current === routeConversationId) return;
     lastRequestedRouteConvRef.current = routeConversationId;
     void selectConversation(routeConversationId);
-  }, [availability, routeConversationId, activeConversation?.id, selectConversation]);
+  }, [availability, routeConversationId, activeConversation?.id, isGenerating, selectConversation]);
 
   // Keep browser URL synced with active conversation (`/c/:id` when active, `/` when cleared)
   useEffect(() => {
@@ -383,9 +384,23 @@ export function WorkspacePage() {
                           )}
 
                           {(msg.input_tokens > 0 || msg.output_tokens > 0 || msg.neurons_est > 0) && (
-                            <span className="ml-auto text-[11px] text-[var(--ws-muted)]/85">
-                              {msg.input_tokens + msg.output_tokens} tok · ~{msg.neurons_est} Neurons (
-                              {msg.usage_source})
+                            <span className="relative group/usage ml-auto inline-flex items-center">
+                              <span
+                                tabIndex={0}
+                                className="text-[11px] text-[var(--ws-muted)]/85 hover:text-[var(--ws-ink)] cursor-help transition-colors"
+                              >
+                                {msg.input_tokens + msg.output_tokens}{' '}
+                                {t('workspace.chat.tokenUnit', 'tokens')} · ~{msg.neurons_est} Neurons
+                              </span>
+                              <span
+                                role="tooltip"
+                                className="pointer-events-none opacity-0 group-hover/usage:opacity-100 group-focus-within/usage:opacity-100 transition-opacity absolute bottom-[calc(100%+6px)] right-0 z-30 w-[260px] px-3 py-2 rounded-[10px] bg-[#1f2328] dark:bg-[#111111] text-white text-[11.5px] leading-[1.45] font-normal shadow-lg text-left"
+                              >
+                                {t(
+                                  'workspace.chat.usageTooltip',
+                                  'Tokens measure processed input and output text. Neurons are Cloudflare Workers AI daily free-tier usage units (local estimate).'
+                                )}
+                              </span>
                             </span>
                           )}
                         </div>
