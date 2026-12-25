@@ -3,22 +3,30 @@
 @tailwind utilities;
 
 :root {
-  --ws-bg: #f8fafc;
+  --ws-bg: #ffffff;
+  --ws-sidebar-bg: #f9f9f9;
   --ws-surface: #ffffff;
-  --ws-line: #e5e9ee;
-  --ws-ink: #172334;
-  --ws-muted: #596779;
-  --ws-hover: #edf2f7;
+  --ws-line: #ebebeb;
+  --ws-ink: #1f2328;
+  --ws-nav-ink: #374151;
+  --ws-icon: #5d6470;
+  --ws-muted: #6e7681;
+  --ws-hover: #efefef;
+  --ws-bubble: #f4f4f4;
   --ws-brand: #176ac4;
 }
 
 .dark {
-  --ws-bg: #020617;
-  --ws-surface: #0f172a;
-  --ws-line: #243047;
-  --ws-ink: #eef4ff;
-  --ws-muted: #afbdd1;
-  --ws-hover: #1e293b;
+  --ws-bg: #212121;
+  --ws-sidebar-bg: #171717;
+  --ws-surface: #2f2f2f;
+  --ws-line: #343434;
+  --ws-ink: #ececec;
+  --ws-nav-ink: #d4d4d4;
+  --ws-icon: #a3a3a3;
+  --ws-muted: #9a9aa6;
+  --ws-hover: #2a2a2a;
+  --ws-bubble: #2f2f2f;
   --ws-brand: #83c5ff;
 }
 

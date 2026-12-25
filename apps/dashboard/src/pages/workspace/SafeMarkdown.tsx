@@ -52,17 +52,17 @@ function CodeBlock({ children, className }: { children: React.ReactNode; classNa
  */
 export function SafeMarkdown({ content }: { content: string }) {
   return (
-    <div className="prose prose-sm dark:prose-invert max-w-none break-words leading-relaxed text-[15px] text-[var(--ws-ink)]">
+    <div className="prose prose-sm dark:prose-invert max-w-none break-words leading-[1.68] text-[15px] text-[var(--ws-ink)]">
       <ReactMarkdown
         skipHtml
         components={{
-          h1: ({ children }) => <h1 className="text-[20px] font-semibold mt-4 mb-2 text-[var(--ws-ink)]">{children}</h1>,
-          h2: ({ children }) => <h2 className="text-[18px] font-semibold mt-3.5 mb-2 text-[var(--ws-ink)]">{children}</h2>,
-          h3: ({ children }) => <h3 className="text-[16px] font-semibold mt-3 mb-1.5 text-[var(--ws-ink)]">{children}</h3>,
-          p: ({ children }) => <p className="my-2 leading-[1.6]">{children}</p>,
-          ul: ({ children }) => <ul className="my-2 pl-5 list-disc space-y-1">{children}</ul>,
-          ol: ({ children }) => <ol className="my-2 pl-5 list-decimal space-y-1">{children}</ol>,
-          li: ({ children }) => <li className="leading-[1.55]">{children}</li>,
+          h1: ({ children }) => <h1 className="text-[19px] font-semibold mt-5 mb-2 text-[var(--ws-ink)]">{children}</h1>,
+          h2: ({ children }) => <h2 className="text-[17px] font-semibold mt-4 mb-2 text-[var(--ws-ink)]">{children}</h2>,
+          h3: ({ children }) => <h3 className="text-[15.5px] font-semibold mt-3.5 mb-1.5 text-[var(--ws-ink)]">{children}</h3>,
+          p: ({ children }) => <p className="my-2.5 leading-[1.68]">{children}</p>,
+          ul: ({ children }) => <ul className="my-2.5 pl-5 list-disc space-y-1.5">{children}</ul>,
+          ol: ({ children }) => <ol className="my-2.5 pl-5 list-decimal space-y-1.5">{children}</ol>,
+          li: ({ children }) => <li className="leading-[1.62]">{children}</li>,
           a: ({ href, children }) =>
             isSafeHref(href) ? (
               <a
