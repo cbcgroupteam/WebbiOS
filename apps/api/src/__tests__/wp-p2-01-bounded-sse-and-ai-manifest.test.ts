@@ -149,7 +149,7 @@ test('[UNIT] Manifest v2 validates optional resources.ai and admin-only response
 
 test('[UNIT] Bounded SSE passthrough streams incrementally, enforces security headers, byte/idle/duration caps, abort & non-2xx sanitization', async () => {
   assert.equal(SSE_FIRST_BYTE_TIMEOUT_MS, 15_000);
-  assert.equal(SSE_IDLE_CHUNK_TIMEOUT_MS, 20_000);
+  assert.equal(SSE_IDLE_CHUNK_TIMEOUT_MS, 60_000);
   assert.equal(SSE_MAX_TOTAL_DURATION_MS, 120_000);
   assert.equal(SSE_MAX_RESPONSE_BYTES, 512 * 1024);
 

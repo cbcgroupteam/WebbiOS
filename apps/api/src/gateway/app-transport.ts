@@ -29,7 +29,7 @@ export const MAX_CANCEL_WAIT_MS = 25;
 
 // Bounded SSE streaming limits (explicit opt-in for authenticated admin routes only)
 export const SSE_FIRST_BYTE_TIMEOUT_MS = 15_000;
-export const SSE_IDLE_CHUNK_TIMEOUT_MS = 20_000;
+export const SSE_IDLE_CHUNK_TIMEOUT_MS = 60_000;
 export const SSE_MAX_TOTAL_DURATION_MS = 120_000;
 export const SSE_MAX_RESPONSE_BYTES = 512 * 1024; // 512 KiB cumulative cap
 
@@ -1537,9 +1537,9 @@ function encodeTerminalSseErrorFrame(code: string, message: string): Uint8Array 
  * Validates and wraps an upstream SSE Response into a strictly bounded passthrough stream.
  * - Non-2xx upstream responses are buffered & sanitized through sanitizeUpstreamResponse.
  * - 2xx responses MUST carry Content-Type: text/event-stream (fail closed 502 otherwise).
- * - Enforces cumulative byte cap (default 512 KiB), idle chunk timeout (default 20s),
- *   total wall-clock cap (default 120s), client disconnect/abort propagation, and clean
- *   terminal error framing (never labels interrupted output as complete).
+ * - Enforces cumulative byte cap (default 512 KiB), idle chunk timeout (default 60s to accommodate
+ *   reasoning models before first visible delta), total wall-clock cap (default 120s), client
+ *   disconnect/abort propagation, and clean terminal error framing (never labels interrupted output as complete).
  */
 export async function createBoundedSsePassthroughResponse(
   options: BoundedSsePassthroughOptions
