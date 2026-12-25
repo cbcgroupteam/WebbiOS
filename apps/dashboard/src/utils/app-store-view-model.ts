@@ -253,8 +253,6 @@ export function reconcileUnifiedApps(params: {
       primaryAction = 'in_progress';
     } else if (operationState === 'recovery_required' || enabledState === 'recovery_required') {
       primaryAction = 'view_details_recovery';
-    } else if (operationState === 'failed' && installedState !== 'installed') {
-      primaryAction = 'view_details_recovery';
     } else if (updateAvailable) {
       primaryAction = 'update';
     } else if (installedState === 'installed' && enabledState === 'disabled') {

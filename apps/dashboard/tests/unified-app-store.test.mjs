@@ -129,3 +129,54 @@ test('WB-47-UX-01: read-only user sees no destructive secondary actions and lega
   assert.equal(appTsx.includes('/apps/store?filter=updates'), true);
   assert.equal(appTsx.includes('path="/apps/:appSlug/*"'), true);
 });
+
+test('AppStore allows retrying Install after a failed/expired first-time install plan while keeping view_details_recovery on recovery_required', () => {
+  const catalog = [
+    {
+      slug: 'ai-services',
+      name: 'AI Services',
+      description: 'Independent AI Services',
+      version: '0.1.0-rc.1',
+      publisher: 'first-party',
+      materialPreview: makeActionablePreview(),
+    },
+  ];
+
+  const afterFailed = reconcileUnifiedApps({
+    catalogApps: catalog,
+    installedApps: [],
+    operations: [
+      {
+        opId: 'op_failed_expired_1',
+        operationType: 'install',
+        targetSlug: 'ai-services',
+        targetVersion: '0.1.0-rc.1',
+        state: 'failed',
+        createdAt: '2026-12-25T02:00:00.000Z',
+        updatedAt: '2026-12-25T02:10:00.000Z',
+      },
+    ],
+    canManageApps: true,
+  });
+  assert.equal(afterFailed[0].installedState, 'not_installed');
+  assert.equal(afterFailed[0].operationState, 'failed');
+  assert.equal(afterFailed[0].primaryAction, 'install');
+
+  const afterRecovery = reconcileUnifiedApps({
+    catalogApps: catalog,
+    installedApps: [],
+    operations: [
+      {
+        opId: 'op_rec_1',
+        operationType: 'install',
+        targetSlug: 'ai-services',
+        targetVersion: '0.1.0-rc.1',
+        state: 'recovery_required',
+        createdAt: '2026-12-25T02:00:00.000Z',
+        updatedAt: '2026-12-25T02:10:00.000Z',
+      },
+    ],
+    canManageApps: true,
+  });
+  assert.equal(afterRecovery[0].primaryAction, 'view_details_recovery');
+});
