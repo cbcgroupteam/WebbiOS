@@ -408,6 +408,14 @@ function App() {
             } 
           />
           <Route 
+            path="/c/:conversationId" 
+            element={
+              <ProtectedRoute>
+                <WorkspacePage />
+              </ProtectedRoute>
+            } 
+          />
+          <Route 
             path="/products" 
             element={
               <ProtectedRoute>

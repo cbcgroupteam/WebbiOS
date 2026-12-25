@@ -1,6 +1,6 @@
 import { useContext, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Link, useSearchParams } from 'react-router-dom';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -20,6 +20,8 @@ import { AiSettingsPanel } from './AiSettingsPanel';
 
 export function WorkspacePage() {
   const { t } = useTranslation();
+  const navigate = useNavigate();
+  const { conversationId: routeConversationId } = useParams<{ conversationId?: string }>();
   const [searchParams, setSearchParams] = useSearchParams();
   const publicSettings = useContext(PublicSettingsContext);
   const {
@@ -38,6 +40,7 @@ export function WorkspacePage() {
     stopGeneration,
     regenerateResponse,
     refreshWorkspace,
+    selectConversation,
   } = useWorkspace();
 
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -45,10 +48,41 @@ export function WorkspacePage() {
   const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
   const [editingText, setEditingText] = useState<string>('');
   const threadEndRef = useRef<HTMLDivElement | null>(null);
+  const lastRequestedRouteConvRef = useRef<string | null>(null);
+  const prevActiveConvIdRef = useRef<string | null>(activeConversation?.id ?? null);
 
   const panel = searchParams.get('panel');
   const previewSection = searchParams.get('preview');
   const siteLogo = (publicSettings?.['site.logo'] as string | undefined) || '/favicon.svg';
+
+  // Restore conversation from URL `/c/:conversationId` on reload or direct navigation
+  useEffect(() => {
+    if (!routeConversationId) {
+      lastRequestedRouteConvRef.current = null;
+      return;
+    }
+    if (availability !== 'ready') return;
+    if (activeConversation?.id === routeConversationId) {
+      lastRequestedRouteConvRef.current = routeConversationId;
+      return;
+    }
+    if (lastRequestedRouteConvRef.current === routeConversationId) return;
+    lastRequestedRouteConvRef.current = routeConversationId;
+    void selectConversation(routeConversationId);
+  }, [availability, routeConversationId, activeConversation?.id, selectConversation]);
+
+  // Keep browser URL synced with active conversation (`/c/:id` when active, `/` when cleared)
+  useEffect(() => {
+    const activeId = activeConversation?.id ?? null;
+    const prevId = prevActiveConvIdRef.current;
+    prevActiveConvIdRef.current = activeId;
+    if (panel === 'settings' || panel === 'usage') return;
+    if (activeId && activeId !== routeConversationId && activeId !== prevId) {
+      navigate(`/c/${encodeURIComponent(activeId)}`, { replace: true });
+    } else if (!activeId && prevId && routeConversationId) {
+      navigate('/', { replace: true });
+    }
+  }, [activeConversation?.id, routeConversationId, panel, navigate]);
 
   useEffect(() => {
     threadEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });

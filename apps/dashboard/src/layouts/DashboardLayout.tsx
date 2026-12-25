@@ -504,7 +504,7 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
           group: t('workspace.nav.recent', 'Recent'),
           onSelect: () => {
             closeOverlays();
-            navigate('/');
+            navigate(`/c/${encodeURIComponent(c.id)}`);
             void selectConversation(c.id);
           },
         });
@@ -808,7 +808,7 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
                               type="button"
                               onClick={() => {
                                 closeOverlays();
-                                navigate('/');
+                                navigate(`/c/${encodeURIComponent(conv.id)}`);
                                 void selectConversation(conv.id);
                               }}
                               title={conv.title}
