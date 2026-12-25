@@ -61,7 +61,7 @@ export function WorkspacePage() {
       lastRequestedRouteConvRef.current = null;
       return;
     }
-    if (availability !== 'ready') return;
+    if (availability !== 'ready' && availability !== 'ready_unverified_live') return;
     if (activeConversation?.id === routeConversationId) {
       lastRequestedRouteConvRef.current = routeConversationId;
       return;
