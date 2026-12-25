@@ -69,13 +69,13 @@ async function signEs256Jwt(
   return `${signingInput}.${Buffer.from(sig).toString('base64url')}`;
 }
 
-test('EX-P2-REL-02: version metadata across root, api, and dashboard is aligned to 1.1.0-rc.3', () => {
+test('EX-P2-REL-02/03: version metadata across root, api, and dashboard is aligned to 1.1.0-rc.4', () => {
   const rootPkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
   const apiPkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'apps/api/package.json'), 'utf8'));
   const dashPkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'apps/dashboard/package.json'), 'utf8'));
-  assert.equal(rootPkg.version, '1.1.0-rc.3');
-  assert.equal(apiPkg.version, '1.1.0-rc.3');
-  assert.equal(dashPkg.version, '1.1.0-rc.3');
+  assert.equal(rootPkg.version, '1.1.0-rc.4');
+  assert.equal(apiPkg.version, '1.1.0-rc.4');
+  assert.equal(dashPkg.version, '1.1.0-rc.4');
 });
 
 test('EX-P2-REL-02: resolveReceiptFailureDiagnostics reconciles errorCode/errorDetail and sanitizes sensitive values', () => {
