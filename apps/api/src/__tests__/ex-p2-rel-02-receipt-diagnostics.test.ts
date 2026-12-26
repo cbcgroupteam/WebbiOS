@@ -23,7 +23,7 @@ function createRealMigratedD1() {
   raw.exec('CREATE TABLE wb_media (id TEXT PRIMARY KEY);');
   raw.exec(fs.readFileSync(MIGRATION_0017, 'utf8'));
   const wrap = (sql: string, params: unknown[] = []) => ({
-    bind: (...p: unknown[]) => wrap(sql, p),
+    bind: (...p: unknown[]) => wrap(sql, p.map((v) => (v === undefined ? null : typeof v === 'boolean' ? (v ? 1 : 0) : v))),
     first: async <T>() => (raw.prepare(sql).get(...(params as any[])) as T | undefined) ?? null,
     all: async <T>() => ({ results: raw.prepare(sql).all(...(params as any[])) as T[], success: true, meta: {} }),
     run: async () => {
@@ -69,13 +69,13 @@ async function signEs256Jwt(
   return `${signingInput}.${Buffer.from(sig).toString('base64url')}`;
 }
 
-test('Release version metadata across root, api, and dashboard is aligned to 1.1.0-rc.9', async () => {
+test('Release version metadata across root, api, and dashboard is aligned to 1.1.0-rc.10', async () => {
   const rootPkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
   const apiPkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'apps/api/package.json'), 'utf8'));
   const dashPkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'apps/dashboard/package.json'), 'utf8'));
-  assert.equal(rootPkg.version, '1.1.0-rc.9');
-  assert.equal(apiPkg.version, '1.1.0-rc.9');
-  assert.equal(dashPkg.version, '1.1.0-rc.9');
+  assert.equal(rootPkg.version, '1.1.0-rc.10');
+  assert.equal(apiPkg.version, '1.1.0-rc.10');
+  assert.equal(dashPkg.version, '1.1.0-rc.10');
 
   // Verify actual Core SemVer compatibility enforcement for >=1.1.0-rc.9 <2.0.0-0
   const { satisfiesSemVerRange } = await import('../foundation/manifest-validator');
@@ -267,4 +267,196 @@ test('EX-P2-REL-02: applySignedOperationReceipt preserves sanitized errorCode/er
   if (!res2.ok) return;
   assert.equal(res2.finalState, 'failed');
   assert.equal(res2.detail, 'Readiness check was not verified; activation blocked fail-closed.');
+});
+
+test('Lifecycle Dependency & Recovery Integrity: Core update is blocked while an App is in recovery_required; reconcileOperationRecovery enforces claim/timestamp/confirmation/idempotency and preserves resources', async () => {
+  const { createOperationPlan, reconcileOperationRecovery } = await import('../foundation/registry-repo');
+  const { db, raw } = createRealMigratedD1();
+  const claimedAt = '2026-12-26T06:41:00.000Z';
+  const verifiedAt = '2026-12-26T06:43:00.000Z';
+  const appPlanHash = 'c'.repeat(64);
+  const appEnvelope = {
+    envelopeVersion: '1.0.0',
+    plan: {
+      schemaVersion: '1.0.0',
+      opId: 'op_app_rec_01',
+      instanceId: 'inst_rec_test',
+      operationType: 'install',
+      artifactType: 'app',
+      targetSlug: 'sample-content',
+      targetReleaseId: 'rel_sample-content_1.0.0-rc.1',
+      targetVersion: '1.0.0-rc.1',
+      targetDigest: 'd'.repeat(64),
+      createdBySub: 'u_owner',
+      createdBySid: 'sid_owner',
+      createdAt: '2026-12-26T06:40:00.000Z',
+      expiresAt: '2026-12-26T07:40:00.000Z',
+    },
+    planHash: appPlanHash,
+    approval: null,
+    approvalHash: null,
+    dispatch: { accepted: true, externalRef: 'wf_exec_01' },
+    claim: {
+      claimId: 'cl_app_rec_01',
+      executorPrincipal: 'executor:inst_rec_test',
+      claimedAt,
+      leaseExpiresAt: '2026-12-26T06:51:00.000Z',
+    },
+    receipt: {
+      schemaVersion: '1.0.0',
+      iss: 'https://executor.example.invalid',
+      aud: 'inst_rec_test',
+      opId: 'op_app_rec_01',
+      planHash: appPlanHash,
+      claimId: 'cl_app_rec_01',
+      receiptNonce: 'rc_nonce_01',
+      outcome: 'recovery_required',
+      sideEffectsStarted: true,
+      readinessVerified: false,
+      readinessCheckedAt: verifiedAt,
+      deploymentId: 'dep_rec_01',
+      failureCode: 'APP_UNAUTH_PROBE_NOT_DENIED',
+      failureMessage: 'T2 custom domain unauthorized probe /v1/probe-unauth returned HTTP 404, expected 401/403',
+    },
+    reconciliation: null,
+    steps: [{ at: verifiedAt, state: 'recovery_required', event: 'RECEIPT_RECOVERY_REQUIRED' }],
+  };
+
+  raw
+    .prepare(
+      `INSERT INTO wb_local_installations
+        (slug, release_id, desired_version, observed_version, desired_digest, observed_digest, status, revocation_epoch, manifest_json, created_at, updated_at)
+       VALUES ('sample-content', 'rel_sample-content_1.0.0-rc.1', '1.0.0-rc.1', NULL, ?, NULL, 'recovery_required', 1, '{}', ?, ?)`
+    )
+    .run('d'.repeat(64), claimedAt, verifiedAt);
+  raw
+    .prepare(
+      `INSERT INTO wb_local_resources
+        (id, slug, logical_name, resource_type, physical_ref, retention_policy, status, created_at, updated_at)
+       VALUES ('res_app_db_1', 'sample-content', 'app_primary_db', 'd1', 'd1-phys-sample-1', 'retain', 'active', ?, ?)`
+    )
+    .run(claimedAt, verifiedAt);
+  raw
+    .prepare(
+      `INSERT INTO wb_operation_journal (op_id, instance_lock_key, operation_type, target_slug, plan_hash, state, steps_json, created_at, updated_at)
+       VALUES ('op_app_rec_01', 'inst_rec_test:global', 'install', 'sample-content', ?, 'recovery_required', ?, ?, ?)`
+    )
+    .run(appPlanHash, JSON.stringify(appEnvelope), claimedAt, verifiedAt);
+
+  // 1. Core Update plan creation MUST be blocked while App operation is in recovery_required
+  const corePlanBase = {
+    opId: 'op_core_rc10_01',
+    instanceId: 'inst_rec_test',
+    instanceLockKey: 'inst_rec_test:global',
+    operationType: 'core_update' as const,
+    artifactType: 'core' as const,
+    targetSlug: 'webbios-core',
+    targetReleaseId: 'rel_webbios-core_1.1.0-rc.10',
+    targetVersion: '1.1.0-rc.10',
+    targetDigest: 'e'.repeat(64),
+    coreApiVersion: '1.1.0-rc.10',
+    coreDashboardVersion: '1.1.0-rc.10',
+    coreApiReleaseDigest: '1'.repeat(64),
+    coreDashboardReleaseDigest: '2'.repeat(64),
+    expectedOverlayConfigVersion: 3,
+    createdBySub: 'u_owner',
+    createdBySid: 'sid_owner',
+    createdAt: '2026-12-26T06:45:00.000Z',
+    expiresAt: '2026-12-26T07:45:00.000Z',
+  };
+  const blockedCorePlan = await createOperationPlan(db, {
+    ...corePlanBase,
+    nowIso: '2026-12-26T06:45:00.000Z',
+  });
+  assert.equal(blockedCorePlan.ok, false);
+  if (!blockedCorePlan.ok) {
+    assert.equal(blockedCorePlan.status, 409, `got ${JSON.stringify(blockedCorePlan)}`);
+    assert.equal(blockedCorePlan.code, 'INSTANCE_RECOVERY_REQUIRED');
+  }
+
+  // 2. Server-side negative checks on reconcileOperationRecovery
+  const noConfirm = await reconcileOperationRecovery(db, {
+    opId: 'op_app_rec_01',
+    expectedInstanceId: 'inst_rec_test',
+    actorSub: 'u_owner',
+    actorSid: 'sid_owner',
+    resolutionNote: 'Closing failed rc.1 operation to install rc.2.',
+    resetAppToDisabled: true,
+    confirmExternalExecutorStopped: false,
+    stoppedExecutorEvidence: { observedStatus: 'errored', claimId: 'cl_app_rec_01', verifiedAt },
+  });
+  assert.equal(noConfirm.ok, false);
+  if (!noConfirm.ok) assert.equal(noConfirm.code, 'EXTERNAL_EXECUTOR_STOP_CONFIRMATION_REQUIRED');
+
+  const wrongClaim = await reconcileOperationRecovery(db, {
+    opId: 'op_app_rec_01',
+    expectedInstanceId: 'inst_rec_test',
+    actorSub: 'u_owner',
+    actorSid: 'sid_owner',
+    resolutionNote: 'Closing failed rc.1 operation to install rc.2.',
+    resetAppToDisabled: true,
+    confirmExternalExecutorStopped: true,
+    stoppedExecutorEvidence: { observedStatus: 'errored', claimId: 'cl_wrong_claim', verifiedAt },
+  });
+  assert.equal(wrongClaim.ok, false);
+  if (!wrongClaim.ok) {
+    assert.equal(wrongClaim.status, 409);
+    assert.equal(wrongClaim.code, 'STOPPED_EXECUTOR_CLAIM_MISMATCH');
+  }
+
+  const staleTs = await reconcileOperationRecovery(db, {
+    opId: 'op_app_rec_01',
+    expectedInstanceId: 'inst_rec_test',
+    actorSub: 'u_owner',
+    actorSid: 'sid_owner',
+    resolutionNote: 'Closing failed rc.1 operation to install rc.2.',
+    resetAppToDisabled: true,
+    confirmExternalExecutorStopped: true,
+    stoppedExecutorEvidence: { observedStatus: 'errored', claimId: 'cl_app_rec_01', verifiedAt: '2026-12-26T06:40:00.000Z' },
+  });
+  assert.equal(staleTs.ok, false);
+  if (!staleTs.ok) assert.equal(staleTs.code, 'STOPPED_EXECUTOR_TIMESTAMP_INVALID');
+
+  // 3. Valid Owner recovery closes operation, preserves D1 resource, rejects duplicate reconcile, and unlocks Core Update
+  const okRec = await reconcileOperationRecovery(db, {
+    opId: 'op_app_rec_01',
+    expectedInstanceId: 'inst_rec_test',
+    actorSub: 'u_owner',
+    actorSid: 'sid_owner',
+    resolutionNote: 'Verified T2 defect on rc.1; closing operation to install rc.2.',
+    resetAppToDisabled: true,
+    confirmExternalExecutorStopped: true,
+    stoppedExecutorEvidence: { observedStatus: 'errored', claimId: 'cl_app_rec_01', verifiedAt },
+    nowIso: '2026-12-26T06:46:00.000Z',
+  });
+  assert.equal(okRec.ok, true);
+  if (okRec.ok) assert.equal(okRec.row.state, 'compensated');
+
+  // Resource ledger preserved intact (zero deletion) & installation reset to disabled
+  const resRow = raw.prepare(`SELECT status, physical_ref FROM wb_local_resources WHERE id = 'res_app_db_1'`).get() as any;
+  assert.equal(resRow?.status, 'active');
+  assert.equal(resRow?.physical_ref, 'd1-phys-sample-1');
+  const instRow = raw.prepare(`SELECT status FROM wb_local_installations WHERE slug = 'sample-content'`).get() as any;
+  assert.equal(instRow?.status, 'disabled');
+
+  // Duplicate/concurrent second reconcile fails idempotently
+  const dupRec = await reconcileOperationRecovery(db, {
+    opId: 'op_app_rec_01',
+    expectedInstanceId: 'inst_rec_test',
+    actorSub: 'u_owner',
+    actorSid: 'sid_owner',
+    resolutionNote: 'Duplicate reconcile attempt should be rejected.',
+    resetAppToDisabled: true,
+    confirmExternalExecutorStopped: true,
+    stoppedExecutorEvidence: { observedStatus: 'errored', claimId: 'cl_app_rec_01', verifiedAt },
+  });
+  assert.equal(dupRec.ok, false);
+  if (!dupRec.ok) assert.equal(dupRec.code, 'NOT_IN_RECOVERY');
+
+  // Core Update 1.1.0-rc.10 plan creation is now UNLOCKED cleanly
+  const unblockedCorePlan = await createOperationPlan(db, {
+    ...corePlanBase,
+    nowIso: '2026-12-26T06:47:00.000Z',
+  });
+  assert.equal(unblockedCorePlan.ok, true);
 });

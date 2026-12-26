@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [1.1.0-rc.10] — 2026-12-26 (Release Candidate Preparation — Preview Channel)
+
+### Added
+- **Owner-Controlled App Lifecycle Recovery UI (`AppDetailModal` & `AppsStorePage`):** Added a fail-closed Owner recovery flow in the Admin Dashboard backed by the existing `POST /v1/admin/updates/operations/:opId/reconcile` endpoint (zero Core API backend or schema changes). Clearly separates read-only readiness verification (`Verify & Activate`) from closing an unrecoverable failed operation to allow a replacement release, strictly requiring cryptographically signed Executor receipt or Core interruption fence proof (a UI checkbox alone is never accepted as technical proof) while preserving existing D1 databases, Workers, custom domains, and migrations.
+
+### Verification
+- Verified `@webbios/api` typecheck and unit/security tests (including `recovery_required` Core update lock enforcement, server-side `reconcileOperationRecovery` negative/idempotency checks, and Core `1.1.0-rc.10` alignment) and `@webbios/dashboard` typecheck, 65 unit tests (100% VI/EN parity + Owner Recovery UI negative tests), and production build.
+
+---
+
 ## [1.1.0-rc.9] — 2026-12-26 (Release Candidate Preparation — Preview Channel)
 
 ### Added

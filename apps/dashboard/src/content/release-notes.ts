@@ -20,6 +20,28 @@ export interface VersionedReleaseNoteEntry {
  * notes for unknown versions and never includes pilot/private/infrastructure details.
  */
 const TEMPORARY_RELEASE_NOTES_INDEX: Readonly<Record<string, VersionedReleaseNoteEntry>> = {
+  'webbios-core@1.1.0-rc.10': {
+    productSlug: 'webbios-core',
+    version: '1.1.0-rc.10',
+    locales: {
+      vi: {
+        summary: 'Bổ sung giao diện phục hồi vòng đời ứng dụng do Chủ sở hữu kiểm soát với bằng chứng kỹ thuật đã xác minh.',
+        highlights: [
+          'Phân biệt rõ ràng giữa xác minh lại trạng thái (Xác minh & Kích hoạt) và kết thúc có kiểm soát tác vụ lỗi không thể phục hồi để cài đặt phiên bản thay thế.',
+          'Bắt buộc có bằng chứng kỹ thuật từ biên nhận đã ký của Executor hoặc hàng rào ngắt của Core trước khi cho phép đóng tác vụ lỗi.',
+          'Bảo toàn toàn bộ dữ liệu D1, Worker, tên miền và lịch sử migration; không thay đổi lược đồ cơ sở dữ liệu Core.',
+        ],
+      },
+      en: {
+        summary: 'Added Owner-controlled App Lifecycle Recovery UI gated on verified stopped-executor technical proof.',
+        highlights: [
+          'Separates read-only readiness verification (Verify & Activate) from controlled closure of unrecoverable failed operations to allow replacement releases.',
+          'Requires cryptographically signed Executor receipt or Core interruption fence proof before permitting recovery closure; a checkbox alone is never sufficient.',
+          'Preserves existing D1 databases, Workers, custom domains, and migrations with zero Core database schema changes.',
+        ],
+      },
+    },
+  },
   'webbios-core@1.1.0-rc.9': {
     productSlug: 'webbios-core',
     version: '1.1.0-rc.9',
