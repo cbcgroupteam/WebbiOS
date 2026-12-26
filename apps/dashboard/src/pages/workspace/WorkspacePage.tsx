@@ -71,7 +71,7 @@ export function WorkspacePage() {
   const paneDirtyRef = useRef(false);
   const handoffSessionRef = useRef<WorkspaceAppHandoffSession | null>(null);
   const dirtyHistorySentinelRef = useRef(false);
-  const allowingHistoryBackRef = useRef(false);
+  const lastMouseDownWasTriggerRef = useRef(false);
 
   paneDirtyRef.current = paneDirty;
   handoffSessionRef.current = handoffSession;
@@ -84,16 +84,20 @@ export function WorkspacePage() {
   const panel = searchParams.get('panel');
   const previewSection = searchParams.get('preview');
 
-  const clearDirtySentinelIfPresent = useCallback(() => {
+  const clearDirtySentinelIfPresent = useCallback((popUnusedSentinel = false) => {
     if (!dirtyHistorySentinelRef.current) return;
     dirtyHistorySentinelRef.current = false;
     try {
       if (window.history.state && (window.history.state as Record<string, unknown>).__wbDirtyGuard === true) {
-        window.history.replaceState(
-          { ...(window.history.state as Record<string, unknown>), __wbDirtyGuard: false },
-          '',
-          window.location.href
-        );
+        if (popUnusedSentinel) {
+          window.history.back();
+        } else {
+          window.history.replaceState(
+            { ...(window.history.state as Record<string, unknown>), __wbDirtyGuard: false },
+            '',
+            window.location.href
+          );
+        }
       }
     } catch {
       // ignore history errors
@@ -145,7 +149,7 @@ export function WorkspacePage() {
   // Browser reload/close warning (`beforeunload`) + Browser Back sentinel (`popstate`) while pane has unsaved edits
   useEffect(() => {
     if (!paneDirty || !handoffSession) {
-      clearDirtySentinelIfPresent();
+      clearDirtySentinelIfPresent(true);
       return;
     }
 
@@ -169,10 +173,6 @@ export function WorkspacePage() {
     }
 
     const onPopState = () => {
-      if (allowingHistoryBackRef.current) {
-        allowingHistoryBackRef.current = false;
-        return;
-      }
       if (!paneDirtyRef.current || !handoffSessionRef.current) return;
       dirtyHistorySentinelRef.current = false;
       guardUnsavedPane(
@@ -181,7 +181,6 @@ export function WorkspacePage() {
           'You have unsaved edits in the open application pane. Leaving this page will discard them.'
         ),
         () => {
-          allowingHistoryBackRef.current = true;
           window.history.back();
         },
         {
@@ -208,28 +207,51 @@ export function WorkspacePage() {
     };
   }, [paneDirty, handoffSession, guardUnsavedPane, clearDirtySentinelIfPresent, t]);
 
-  // Track latest valid Markdown selection inside assistant messages for both mouse and keyboard activation
+  // Track active Markdown selection inside assistant messages; always clear when selection collapses
+  // unless we are mid-click on a handoff trigger button (between mousedown and click).
   useEffect(() => {
+    const isHandoffTrigger = (el: Element | null): boolean =>
+      Boolean(el && el.closest('[data-wb-handoff-trigger="1"]'));
+
     const onSelectionChange = () => {
       try {
         const sel = window.getSelection();
-        if (!sel || sel.isCollapsed || sel.rangeCount === 0) return;
+        if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+          if (!lastMouseDownWasTriggerRef.current) {
+            pendingSelectionRef.current = null;
+          }
+          return;
+        }
         const range = sel.getRangeAt(0);
         for (const [msgId, container] of msgContentRefs.current.entries()) {
           if (container.contains(range.commonAncestorContainer)) {
             const res = extractSelectedMarkdownFromContainer(container, sel);
-            if (res.kind !== 'none') {
-              pendingSelectionRef.current = { msgId, result: res };
-            }
+            pendingSelectionRef.current = res.kind !== 'none' ? { msgId, result: res } : null;
             return;
           }
         }
+        pendingSelectionRef.current = null;
       } catch {
-        // ignore selection errors
+        pendingSelectionRef.current = null;
       }
     };
+
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target instanceof Element ? e.target : null;
+      if (isHandoffTrigger(target)) {
+        lastMouseDownWasTriggerRef.current = true;
+      } else {
+        lastMouseDownWasTriggerRef.current = false;
+        pendingSelectionRef.current = null;
+      }
+    };
+
     document.addEventListener('selectionchange', onSelectionChange);
-    return () => document.removeEventListener('selectionchange', onSelectionChange);
+    document.addEventListener('pointerdown', onPointerDown, true);
+    return () => {
+      document.removeEventListener('selectionchange', onSelectionChange);
+      document.removeEventListener('pointerdown', onPointerDown, true);
+    };
   }, []);
 
   // Sync URL `/c/:id` -> active conversation
@@ -266,22 +288,19 @@ export function WorkspacePage() {
     threadEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [messages.length, isGenerating]);
 
-  const captureSelectionForMessage = (msgId: string) => {
+  const captureSelectionForMessage = (msgId: string, preserveOnCollapsed = false) => {
     try {
       const sel = window.getSelection();
       const container = msgContentRefs.current.get(msgId);
       if (container && sel && !sel.isCollapsed && sel.rangeCount > 0) {
         const res = extractSelectedMarkdownFromContainer(container, sel);
-        if (res.kind !== 'none') {
-          pendingSelectionRef.current = { msgId, result: res };
-          return;
-        }
+        pendingSelectionRef.current = res.kind !== 'none' ? { msgId, result: res } : null;
+        return;
       }
     } catch {
       // ignore selection error
     }
-    // Keep previously captured selection if it belonged to this message (e.g. keyboard focus cleared selection)
-    if (pendingSelectionRef.current?.msgId !== msgId) {
+    if (!preserveOnCollapsed || pendingSelectionRef.current?.msgId !== msgId) {
       pendingSelectionRef.current = null;
     }
   };
@@ -347,7 +366,8 @@ export function WorkspacePage() {
     fullContent: string,
     app: (typeof eligibleHandoffApps)[number]
   ) => {
-    captureSelectionForMessage(msgId);
+    captureSelectionForMessage(msgId, true);
+    lastMouseDownWasTriggerRef.current = false;
     const captured =
       pendingSelectionRef.current && pendingSelectionRef.current.msgId === msgId
         ? pendingSelectionRef.current.result
@@ -691,9 +711,13 @@ export function WorkspacePage() {
                           {msg.status === 'completed' && msg.content.trim().length > 0 && eligibleHandoffApps.length === 1 && (
                             <button
                               type="button"
+                              data-wb-handoff-trigger="1"
                               data-testid={`btn-send-to-app-${eligibleHandoffApps[0].slug}`}
-                              onMouseDown={() => captureSelectionForMessage(msg.id)}
-                              onFocus={() => captureSelectionForMessage(msg.id)}
+                              onMouseDown={() => captureSelectionForMessage(msg.id, false)}
+                              onFocus={() => captureSelectionForMessage(msg.id, true)}
+                              onBlur={() => {
+                                pendingSelectionRef.current = null;
+                              }}
                               onClick={() => handleSendToApp(msg.id, msg.content, eligibleHandoffApps[0])}
                               className="inline-flex items-center gap-1 px-2.5 py-1 rounded-[8px] border border-cf-border bg-white text-cf-text hover:bg-cf-hover dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-800 font-medium transition-colors"
                             >
@@ -711,6 +735,7 @@ export function WorkspacePage() {
                             <div className="relative inline-flex">
                               <button
                                 type="button"
+                                data-wb-handoff-trigger="1"
                                 data-testid="btn-send-to-app-chooser"
                                 onMouseDown={() => captureSelectionForMessage(msg.id)}
                                 onFocus={() => captureSelectionForMessage(msg.id)}
@@ -731,6 +756,7 @@ export function WorkspacePage() {
                                       key={app.slug}
                                       type="button"
                                       role="menuitem"
+                                      data-wb-handoff-trigger="1"
                                       data-testid={`menu-send-to-app-${app.slug}`}
                                       onClick={() => handleSendToApp(msg.id, msg.content, app)}
                                       className="w-full text-left px-3 py-1.5 text-xs text-cf-text dark:text-slate-100 hover:bg-cf-hover dark:hover:bg-slate-800"

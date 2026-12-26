@@ -62,7 +62,8 @@ function serializeInlineNode(node: Node): string {
 function serializeList(listEl: HTMLElement, ordered: boolean, depth: number): string {
   const lines: string[] = [];
   const indent = '  '.repeat(depth);
-  let idx = 1;
+  const startAttr = ordered ? parseInt(listEl.getAttribute('start') || '1', 10) : 1;
+  let idx = Number.isFinite(startAttr) && startAttr >= 1 ? startAttr : 1;
 
   for (const child of Array.from(listEl.children)) {
     if (child.tagName.toLowerCase() !== 'li') continue;
@@ -285,6 +286,19 @@ export function extractSelectedMarkdownFromContainer(
   const ancestorEm = closestTag(range.commonAncestorContainer, container, ['em', 'i']);
   const ancestorLink = closestTag(range.commonAncestorContainer, container, ['a']);
   const ancestorLi = closestTag(range.commonAncestorContainer, container, ['li']);
+  const ancestorList = closestTag(range.commonAncestorContainer, container, ['ul', 'ol']);
+
+  const computeOrderedStartIndex = (listEl: HTMLElement, startNode: Node): number => {
+    const startLi = closestTag(startNode, listEl, ['li']);
+    if (!startLi) return 1;
+    let index = 1;
+    for (const child of Array.from(listEl.children)) {
+      if (child.tagName.toLowerCase() !== 'li') continue;
+      if (child === startLi) return index;
+      index += 1;
+    }
+    return 1;
+  };
 
   const wrapper = document.createElement('div');
   if (ancestorHeading && !fragment.querySelector('h1,h2,h3,h4,h5,h6')) {
@@ -307,10 +321,29 @@ export function extractSelectedMarkdownFromContainer(
     wrapper.appendChild(e);
   } else if (ancestorLi && !fragment.querySelector('ul,ol,li')) {
     const parentList = closestTag(ancestorLi.parentNode, container, ['ul', 'ol']);
-    const list = document.createElement(parentList ? parentList.tagName.toLowerCase() : 'ul');
+    const listTag = parentList ? parentList.tagName.toLowerCase() : 'ul';
+    const list = document.createElement(listTag);
+    if (listTag === 'ol' && parentList) {
+      const startNum = computeOrderedStartIndex(parentList, range.startContainer);
+      if (startNum > 1) list.setAttribute('start', String(startNum));
+    }
     const li = document.createElement('li');
     li.appendChild(fragment);
     list.appendChild(li);
+    wrapper.appendChild(list);
+  } else if (
+    ancestorList &&
+    Array.from(fragment.children).some((c) => c.tagName.toLowerCase() === 'li')
+  ) {
+    // R3: Selection starts and ends inside one <ul> or <ol>, so cloned fragment holds top-level <li>
+    // elements without their parent list container. Re-wrap in the matching list element and preserve <ol start>.
+    const listTag = ancestorList.tagName.toLowerCase();
+    const list = document.createElement(listTag);
+    if (listTag === 'ol') {
+      const startNum = computeOrderedStartIndex(ancestorList, range.startContainer);
+      if (startNum > 1) list.setAttribute('start', String(startNum));
+    }
+    list.appendChild(fragment);
     wrapper.appendChild(list);
   } else {
     wrapper.appendChild(fragment);

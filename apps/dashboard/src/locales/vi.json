@@ -1386,6 +1386,8 @@
       "unsavedSwitchConversation": "Bạn có thay đổi chưa lưu trong khung ứng dụng. Chuyển hội thoại sẽ làm mất các thay đổi này.",
       "unsavedNewChat": "Bạn có thay đổi chưa lưu trong khung ứng dụng. Tạo cuộc trò chuyện mới sẽ làm mất các thay đổi này.",
       "unsavedNavigate": "Bạn có thay đổi chưa lưu trong khung ứng dụng. Rời khỏi trang này sẽ làm mất các thay đổi này.",
+      "unsavedLanguage": "Bạn có thay đổi chưa lưu trong khung ứng dụng. Đổi ngôn ngữ sẽ tải lại ứng dụng và làm mất các thay đổi này.",
+      "unsavedSignOut": "Bạn có thay đổi chưa lưu trong khung ứng dụng. Đăng xuất sẽ làm mất các thay đổi này.",
       "discardAndContinue": "Bỏ thay đổi & Tiếp tục",
       "reloadedNotice": "Ứng dụng vừa tải lại. Nội dung trò chuyện ban đầu không được tự động chèn lại để tránh tạo bản nháp trùng lặp.",
       "lengthExceededTitle": "Nội dung vượt quá giới hạn của ứng dụng",

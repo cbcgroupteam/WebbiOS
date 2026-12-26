@@ -556,8 +556,16 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
         icon: <Globe className="w-[16px] h-[16px] text-[var(--ws-icon)]" strokeWidth={1.5} />,
         onSelect: () => {
           const nextLang = i18n.language?.startsWith('vi') ? 'en' : 'vi';
-          void i18n.changeLanguage(nextLang);
-          setActiveFlyout(null);
+          guardNavigationAction(
+            t(
+              'workspace.handoff.unsavedLanguage',
+              'You have unsaved edits in the open application pane. Changing the language will reload the application and discard them.'
+            ),
+            () => {
+              setActiveFlyout(null);
+              void i18n.changeLanguage(nextLang);
+            }
+          );
         },
       },
       {
@@ -582,12 +590,20 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
         label: t('workspace.account.signOut', 'Sign out'),
         icon: <LogOut className="w-[16px] h-[16px] text-[var(--ws-icon)]" strokeWidth={1.5} />,
         onSelect: () => {
-          setActiveFlyout(null);
-          logout();
+          guardNavigationAction(
+            t(
+              'workspace.handoff.unsavedSignOut',
+              'You have unsaved edits in the open application pane. Signing out will discard them.'
+            ),
+            () => {
+              setActiveFlyout(null);
+              logout();
+            }
+          );
         },
       },
     ],
-    [i18n, isDark, logout, setTheme, t, unreadCount]
+    [guardNavigationAction, i18n, isDark, logout, setTheme, t, unreadCount]
   );
 
   const initials = useMemo(() => {

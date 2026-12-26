@@ -269,8 +269,14 @@ test('WP-69-04A Real-Browser E2E: pane runtime, mount stability, all unsaved gua
     '',
     'This is an **important** summary with a [reference link](https://example.com/docs).',
     '',
-    '- First checklist item',
-    '- Second checklist item',
+    '- **bold** one',
+    '- two',
+    '- three',
+    '  - nested child',
+    '',
+    '1. Step one',
+    '2. Step two',
+    '3. Step three',
   ].join('\n');
 
   const LONG_REPLY_MD = 'A'.repeat(1250);
@@ -970,6 +976,27 @@ test('WP-69-04A Real-Browser E2E: pane runtime, mount stability, all unsaved gua
     // 3j. Browser Back
     await verifyCancelKeepsEdits('Browser Back', `window.history.back()`);
 
+    // 3k. R2: Account menu Language change & Sign out — Cancel keeps language, session, pane & edits
+    const openAccountMenuAndClick = (matcher: string) => `(() => {
+      const acctBtn = Array.from(document.querySelectorAll('aside button, nav button, button')).find((b) => b.textContent && b.textContent.includes('owner@example.test'));
+      if (!acctBtn) throw new Error('Account button not found');
+      acctBtn.click();
+      setTimeout(() => {
+        const item = Array.from(document.querySelectorAll('button')).find((b) => ${matcher});
+        if (!item) throw new Error('Account menu item not found');
+        item.click();
+      }, 60);
+    })()`;
+
+    await verifyCancelKeepsEdits(
+      'Account Language change',
+      openAccountMenuAndClick(`b.textContent && (b.textContent.includes('Tiếng Việt') || b.textContent.includes('English'))`)
+    );
+    await verifyCancelKeepsEdits(
+      'Account Sign out',
+      openAccountMenuAndClick(`b.textContent && (b.textContent.includes('Sign out') || b.textContent.includes('Đăng xuất'))`)
+    );
+
     // 4. Check narrow layout (390px) & dark mode screenshots while pane is open
     await cdp.send('Emulation.setDeviceMetricsOverride', {
       width: 390,
@@ -1063,7 +1090,7 @@ test('WP-69-04A Real-Browser E2E: pane runtime, mount stability, all unsaved gua
     assert.ok(selectedSent.includes('## Overview Section'), `Selected Markdown must preserve heading, got: ${selectedSent}`);
     assert.ok(selectedSent.includes('**important**'), `Selected Markdown must preserve bold, got: ${selectedSent}`);
     assert.ok(selectedSent.includes('[reference link](https://example.com/docs)'), `Selected Markdown must preserve link, got: ${selectedSent}`);
-    assert.equal(selectedSent.includes('First checklist item'), false, 'Only selected range should be sent');
+    assert.equal(selectedSent.includes('Step one'), false, 'Only selected range should be sent');
 
     // Close pane
     await cdp.evalJs(`document.querySelector('[data-testid="workspace-pane-close"]').click()`);
@@ -1071,6 +1098,239 @@ test('WP-69-04A Real-Browser E2E: pane runtime, mount stability, all unsaved gua
       async () => !(await cdp!.evalJs<boolean>(`Boolean(document.querySelector('[data-testid="workspace-app-pane"]'))`)),
       4000,
       'Pane closed after selection test'
+    );
+
+    // 6b. R1: Select a paragraph, click elsewhere to collapse selection, then click Send -> WHOLE reply must be sent
+    await cdp.evalJs(`(() => {
+      const firstReply = document.querySelector('#thread .prose');
+      const p = firstReply.querySelector('p');
+      const range = document.createRange();
+      range.selectNodeContents(p);
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+      document.dispatchEvent(new Event('selectionchange'));
+      // Click elsewhere & collapse selection
+      document.body.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+      sel.removeAllRanges();
+      document.dispatchEvent(new Event('selectionchange'));
+      document.querySelectorAll('[data-testid="btn-send-to-app-notes-pad"]')[0].click();
+    })()`);
+    await waitUntil(
+      async () => Boolean(await cdp!.evalJs(`Boolean(document.querySelector('[data-testid="synth-editor-textarea"]'))`)),
+      6000,
+      'Pane opened after collapsed selection (R1)'
+    );
+    const afterCollapsedVal = await cdp.evalJs<string>(
+      `document.querySelector('[data-testid="synth-editor-textarea"]').value`
+    );
+    assert.equal(
+      afterCollapsedVal,
+      INITIAL_REPLY_MD,
+      `R1: Collapsed selection must send the WHOLE reply, not stale selection. Got: ${afterCollapsedVal}`
+    );
+    await cdp.evalJs(`document.querySelector('[data-testid="workspace-pane-close"]').click()`);
+    await waitUntil(
+      async () => !(await cdp!.evalJs<boolean>(`Boolean(document.querySelector('[data-testid="workspace-app-pane"]'))`)),
+      4000,
+      'Pane closed after R1 check'
+    );
+
+    // 6c. R3: Selection inside bullet list (including nested item) preserves markers & nesting
+    await cdp.evalJs(`(() => {
+      const firstReply = document.querySelector('#thread .prose');
+      const ul = firstReply.querySelector('ul');
+      const lis = ul.querySelectorAll(':scope > li');
+      const range = document.createRange();
+      range.setStart(lis[0], 0);
+      range.setEnd(lis[2], lis[2].childNodes.length);
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+      document.dispatchEvent(new Event('selectionchange'));
+      document.querySelectorAll('[data-testid="btn-send-to-app-notes-pad"]')[0].click();
+    })()`);
+    await waitUntil(
+      async () => Boolean(await cdp!.evalJs(`Boolean(document.querySelector('[data-testid="synth-editor-textarea"]'))`)),
+      6000,
+      'Pane opened with bullet list selection (R3)'
+    );
+    const bulletSel = await cdp.evalJs<string>(
+      `document.querySelector('[data-testid="synth-editor-textarea"]').value`
+    );
+    assert.ok(bulletSel.includes('- **bold** one'), `R3 bullet must preserve bold & marker, got: ${bulletSel}`);
+    assert.ok(bulletSel.includes('- two'), `R3 bullet must preserve second item, got: ${bulletSel}`);
+    assert.ok(bulletSel.includes('  - nested child'), `R3 bullet must preserve nested child, got: ${bulletSel}`);
+    await cdp.evalJs(`document.querySelector('[data-testid="workspace-pane-close"]').click()`);
+    await waitUntil(
+      async () => !(await cdp!.evalJs<boolean>(`Boolean(document.querySelector('[data-testid="workspace-app-pane"]'))`)),
+      4000,
+      'Pane closed after R3 bullet check'
+    );
+
+    // 6d. R3: Selection of items 2 and 3 inside ordered list preserves numbers (2., 3.)
+    await cdp.evalJs(`(() => {
+      const firstReply = document.querySelector('#thread .prose');
+      const ol = firstReply.querySelector('ol');
+      const lis = ol.querySelectorAll(':scope > li');
+      const range = document.createRange();
+      range.setStart(lis[1], 0);
+      range.setEnd(lis[2], lis[2].childNodes.length);
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+      document.dispatchEvent(new Event('selectionchange'));
+      document.querySelectorAll('[data-testid="btn-send-to-app-notes-pad"]')[0].click();
+    })()`);
+    await waitUntil(
+      async () => Boolean(await cdp!.evalJs(`Boolean(document.querySelector('[data-testid="synth-editor-textarea"]'))`)),
+      6000,
+      'Pane opened with ordered list selection (R3)'
+    );
+    const orderedSel = await cdp.evalJs<string>(
+      `document.querySelector('[data-testid="synth-editor-textarea"]').value`
+    );
+    assert.ok(orderedSel.includes('2. Step two'), `R3 ordered list must preserve start index 2., got: ${orderedSel}`);
+    assert.ok(orderedSel.includes('3. Step three'), `R3 ordered list must preserve index 3., got: ${orderedSel}`);
+    await cdp.evalJs(`document.querySelector('[data-testid="workspace-pane-close"]').click()`);
+    await waitUntil(
+      async () => !(await cdp!.evalJs<boolean>(`Boolean(document.querySelector('[data-testid="workspace-app-pane"]'))`)),
+      4000,
+      'Pane closed after R3 ordered check'
+    );
+
+    // 6e. Partial-table selection fallback dialog (explicitly offers whole reply instead of silent plain text)
+    await cdp.evalJs(`(() => {
+      const firstReply = document.querySelector('#thread .prose');
+      const tbl = document.createElement('table');
+      tbl.innerHTML = '<tbody><tr><td id="t-c1">Cell Alpha</td><td>Cell Beta</td></tr><tr><td id="t-c3">Cell Gamma</td><td>Cell Delta</td></tr></tbody>';
+      firstReply.appendChild(tbl);
+      const range = document.createRange();
+      range.setStart(document.getElementById('t-c1').firstChild, 0);
+      range.setEnd(document.getElementById('t-c3').firstChild, 4);
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+      document.dispatchEvent(new Event('selectionchange'));
+      document.querySelectorAll('[data-testid="btn-send-to-app-notes-pad"]')[0].click();
+    })()`);
+    await waitUntil(
+      async () => Boolean(await cdp!.evalJs(`Boolean(document.querySelector('[data-testid="workspace-selection-fallback-dialog"]'))`)),
+      4000,
+      'Partial-table selection fallback dialog'
+    );
+    await cdp.evalJs(`document.querySelector('[data-testid="workspace-unsaved-cancel"]').click()`);
+    await waitUntil(
+      async () => !(await cdp!.evalJs<boolean>(`Boolean(document.querySelector('[data-testid="workspace-selection-fallback-dialog"]'))`)),
+      4000,
+      'Partial-table dialog closed on Cancel'
+    );
+    await cdp.evalJs(`(() => { window.getSelection()?.removeAllRanges(); document.dispatchEvent(new Event('selectionchange')); document.querySelector('#thread .prose table')?.remove(); })()`);
+
+    // 6f. R4: Two full Browser Back cycles in one page session (1st Back Continue -> reopen -> 2nd Back MUST guard BEFORE route changes!)
+    await cdp.evalJs(`document.querySelectorAll('[data-testid="btn-send-to-app-notes-pad"]')[0].click()`);
+    try {
+      await waitUntil(
+        async () => Boolean(await cdp!.evalJs(`Boolean(document.querySelector('[data-testid="synth-editor-textarea"]'))`)),
+        6000,
+        'Pane open for Back Cycle 1'
+      );
+    } catch (e) {
+      const diag = await cdp.evalJs(
+        `({ pane: document.querySelector('[data-testid="workspace-app-pane"]')?.innerText?.slice(0,200), dialog: document.querySelector('[role="dialog"]')?.innerText?.slice(0,200), url: location.href })`
+      );
+      throw new Error(`${e instanceof Error ? e.message : e} | diag=${JSON.stringify(diag)}`);
+    }
+    await cdp.evalJs(`(() => {
+      const ta = document.querySelector('[data-testid="synth-editor-textarea"]');
+      ta.value = ta.value + ' cycle1';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await new Promise((r) => setTimeout(r, 100));
+    await cdp.evalJs(`window.history.back()`);
+    await waitUntil(
+      async () => Boolean(await cdp!.evalJs(`Boolean(document.querySelector('[data-testid="workspace-unsaved-dialog"]'))`)),
+      4000,
+      'R4 Back Cycle 1 dialog'
+    );
+    assert.equal(await cdp.evalJs<string>(`window.location.pathname`), '/c/conv_1', 'R4 Cycle 1: route must not change before Continue');
+    await cdp.evalJs(`document.querySelector('[data-testid="workspace-unsaved-confirm"]').click()`);
+    await waitUntil(
+      async () => (await cdp!.evalJs<string>(`window.location.pathname`)) === '/apps/store',
+      5000,
+      'R4 Back Cycle 1 Continue navigates back to /apps/store'
+    );
+
+    // Navigate back into conversation via sidebar/in-app navigation (same SPA page session!)
+    await waitUntil(
+      async () =>
+        Boolean(
+          await cdp!.evalJs(
+            `Boolean(Array.from(document.querySelectorAll('nav button')).find((b) => b.textContent && b.textContent.includes('Primary Draft Thread')))`
+          )
+        ),
+      5000,
+      'Sidebar conversation link visible on /apps/store'
+    );
+    await cdp.evalJs(`Array.from(document.querySelectorAll('nav button')).find((b) => b.textContent && b.textContent.includes('Primary Draft Thread')).click()`);
+    await waitUntil(
+      async () => Boolean(await cdp!.evalJs(`Boolean(document.querySelector('[data-testid="btn-send-to-app-notes-pad"]'))`)),
+      6000,
+      'R4 Cycle 2 conversation reopened in same page session'
+    );
+    await cdp.evalJs(`document.querySelectorAll('[data-testid="btn-send-to-app-notes-pad"]')[0].click()`);
+    await waitUntil(
+      async () => Boolean(await cdp!.evalJs(`Boolean(document.querySelector('[data-testid="synth-editor-textarea"]'))`)),
+      6000,
+      'Pane open for Back Cycle 2'
+    );
+    await cdp.evalJs(`(() => {
+      const ta = document.querySelector('[data-testid="synth-editor-textarea"]');
+      ta.value = ta.value + ' cycle2';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await new Promise((r) => setTimeout(r, 100));
+    // FIRST Back in Cycle 2 MUST immediately show dialog while route is STILL /c/conv_1!
+    await cdp.evalJs(`window.history.back()`);
+    await waitUntil(
+      async () => Boolean(await cdp!.evalJs(`Boolean(document.querySelector('[data-testid="workspace-unsaved-dialog"]'))`)),
+      4000,
+      'R4 Back Cycle 2 first Back dialog (fails on ebe6c5e!)'
+    );
+    assert.equal(await cdp.evalJs<string>(`window.location.pathname`), '/c/conv_1', 'R4 Cycle 2: route must NOT change before user chooses');
+    await cdp.evalJs(`document.querySelector('[data-testid="workspace-unsaved-cancel"]').click()`);
+    await waitUntil(
+      async () => !(await cdp!.evalJs<boolean>(`Boolean(document.querySelector('[data-testid="workspace-unsaved-dialog"]'))`)),
+      4000,
+      'R4 Cycle 2 Cancel closes dialog'
+    );
+    assert.equal(await cdp.evalJs<string>(`window.location.pathname`), '/c/conv_1', 'R4 Cycle 2 Cancel keeps route');
+
+    // R2 Continue: Language switch actually changes language and closes pane
+    await cdp.evalJs(
+      openAccountMenuAndClick(`b.textContent && (b.textContent.includes('Tiếng Việt') || b.textContent.includes('English'))`)
+    );
+    await waitUntil(
+      async () => Boolean(await cdp!.evalJs(`Boolean(document.querySelector('[data-testid="workspace-unsaved-dialog"]'))`)),
+      4000,
+      'R2 Language switch dialog before Continue'
+    );
+    await cdp.evalJs(`document.querySelector('[data-testid="workspace-unsaved-confirm"]').click()`);
+    await waitUntil(
+      async () =>
+        !(await cdp!.evalJs<boolean>(`Boolean(document.querySelector('[data-testid="workspace-app-pane"]'))`)) &&
+        (await cdp!.evalJs<string>(`document.body.innerText`)).includes('Trò chuyện mới'),
+      5000,
+      'R2 Language switch Continue switches UI to Vietnamese'
+    );
+    // Switch back to English cleanly for remaining assertions
+    await cdp.evalJs(
+      openAccountMenuAndClick(`b.textContent && b.textContent.includes('English')`)
+    );
+    await waitUntil(
+      async () => (await cdp!.evalJs<string>(`document.body.innerText`)).includes('New Chat'),
+      5000,
+      'Restored English UI'
     );
 
     // 7. Test length limit warning dialog (F6) — never silently cut!
@@ -1172,6 +1432,42 @@ test('WP-69-04A Real-Browser E2E: pane runtime, mount stability, all unsaved gua
       await cdp.evalJs<boolean>(`Boolean(document.querySelector('[data-testid="btn-send-to-app-notes-pad"]'))`),
       false,
       'Button must be absent when App declares no textHandoff'
+    );
+
+    // 10. R2 Sign out Continue actually leaves the page to /login
+    capabilitiesMode = 'authorized';
+    runtimeMode = 'active_v1';
+    await cdp.send('Page.navigate', { url: `${adminBase}/c/conv_1` });
+    await waitUntil(
+      async () => Boolean(await cdp!.evalJs(`Boolean(document.querySelector('[data-testid="btn-send-to-app-notes-pad"]'))`)),
+      6000,
+      'Reloaded thread for R2 Sign out Continue'
+    );
+    await cdp.evalJs(`document.querySelectorAll('[data-testid="btn-send-to-app-notes-pad"]')[0].click()`);
+    await waitUntil(
+      async () => Boolean(await cdp!.evalJs(`Boolean(document.querySelector('[data-testid="synth-editor-textarea"]'))`)),
+      6000,
+      'Pane open for R2 Sign out Continue'
+    );
+    await cdp.evalJs(`(() => {
+      const ta = document.querySelector('[data-testid="synth-editor-textarea"]');
+      ta.value = ta.value + ' signout';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await new Promise((r) => setTimeout(r, 80));
+    await cdp.evalJs(
+      openAccountMenuAndClick(`b.textContent && (b.textContent.includes('Sign out') || b.textContent.includes('Đăng xuất'))`)
+    );
+    await waitUntil(
+      async () => Boolean(await cdp!.evalJs(`Boolean(document.querySelector('[data-testid="workspace-unsaved-dialog"]'))`)),
+      4000,
+      'R2 Sign out dialog before Continue'
+    );
+    await cdp.evalJs(`document.querySelector('[data-testid="workspace-unsaved-confirm"]').click()`);
+    await waitUntil(
+      async () => (await cdp!.evalJs<string>(`window.location.pathname`)).includes('/login'),
+      5000,
+      'R2 Sign out Continue navigates to /login'
     );
 
     assert.deepEqual(cdp.pageErrors, [], `Unexpected page errors: ${JSON.stringify(cdp.pageErrors)}`);

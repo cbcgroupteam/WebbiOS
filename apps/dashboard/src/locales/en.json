@@ -1358,6 +1358,8 @@
       "unsavedSwitchConversation": "You have unsaved edits in the open application pane. Switching conversations will discard them.",
       "unsavedNewChat": "You have unsaved edits in the open application pane. Starting a new chat will discard them.",
       "unsavedNavigate": "You have unsaved edits in the open application pane. Leaving this page will discard them.",
+      "unsavedLanguage": "You have unsaved edits in the open application pane. Changing the language will reload the application and discard them.",
+      "unsavedSignOut": "You have unsaved edits in the open application pane. Signing out will discard them.",
       "discardAndContinue": "Discard & Continue",
       "reloadedNotice": "The application reloaded. Your original chat text was not re-inserted to avoid creating a duplicate draft.",
       "lengthExceededTitle": "Text exceeds application limit",
