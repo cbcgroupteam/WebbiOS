@@ -94,7 +94,8 @@ app.use(
         adminOrigin: c.env?.CORE_ADMIN_ORIGIN,
       }),
     allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowHeaders: ['Content-Type', 'Authorization', 'X-Correlation-Id', 'Idempotency-Key'],
+    allowHeaders: ['Content-Type', 'Authorization', 'X-Correlation-Id', 'Idempotency-Key', 'If-Match'],
+    exposeHeaders: ['ETag'],
     credentials: true,
     maxAge: 600,
   })

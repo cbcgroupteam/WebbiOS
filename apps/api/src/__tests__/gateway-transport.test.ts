@@ -1749,3 +1749,124 @@ test('R6-REV1-A1 (F-R6-03): Public App Gateway ALWAYS forces Cache-Control: no-s
   assert.equal(jwksRes.status, 200);
   assert.equal(jwksRes.headers.get('cache-control'), 'public, max-age=30, must-revalidate');
 });
+
+test('EX-69-CORE-01 (WP-69-02A): Core Gateway forwards If-Match, exposes ETag, preserves 412 error mapping, and enforces fail-closed CORS preflight', async () => {
+  const fx = await setupGatewayFixture();
+  const capturedCalls: Array<{ method: string; url: string; headers: Headers }> = [];
+
+  const mockFetch: typeof fetch = async (input, init) => {
+    const reqHeaders = new Headers(init?.headers);
+    capturedCalls.push({ method: init?.method || 'GET', url: String(input), headers: reqHeaders });
+    const ifMatch = reqHeaders.get('if-match');
+    if (ifMatch === '"rev_1"') {
+      return new Response(JSON.stringify({ ok: true, revision_id: 'rev_2' }), {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json',
+          ETag: '"rev_2"',
+        },
+      });
+    }
+    return new Response(
+      JSON.stringify({ success: false, error_code: 'PRECONDITION_FAILED', error: 'Revision mismatch' }),
+      {
+        status: 412,
+        headers: {
+          'Content-Type': 'application/json',
+          ETag: '"rev_2"',
+        },
+      }
+    );
+  };
+
+  const gwApp = createGatewayApp({ fetchImpl: mockFetch, nowMs: fx.nowMs });
+
+  // 1. Matching If-Match forwarded cleanly; forbidden headers stripped; strong ETag returned
+  const okPatch = await gwApp.fetch(
+    new Request('https://api.example.com/v1/apps/sample-app/v1/items/item-1', {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${fx.tokens.ownerJwt}`,
+        'Content-Type': 'application/json',
+        'If-Match': '"rev_1"',
+        'Idempotency-Key': 'idem-if-match-01',
+        Cookie: 'secret=must-strip',
+        'X-Forwarded-Host': 'evil.example.com',
+      },
+      body: JSON.stringify({ title: 'Updated' }),
+    }),
+    fx.baseEnv as any
+  );
+  assert.equal(okPatch.status, 200);
+  assert.equal(okPatch.headers.get('etag'), '"rev_2"');
+  assert.equal(okPatch.headers.get('cache-control'), 'private, no-store');
+  assert.equal(capturedCalls.length, 1);
+  assert.equal(capturedCalls[0].headers.get('if-match'), '"rev_1"');
+  assert.equal(capturedCalls[0].headers.get('idempotency-key'), 'idem-if-match-01');
+  assert.equal(capturedCalls[0].headers.get('cookie'), null);
+  assert.equal(capturedCalls[0].headers.get('x-forwarded-host'), null);
+
+  // 2. Stale If-Match forwarded and upstream 412 Precondition Failed preserved accurately
+  const stalePatch = await gwApp.fetch(
+    new Request('https://api.example.com/v1/apps/sample-app/v1/items/item-1', {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${fx.tokens.ownerJwt}`,
+        'Content-Type': 'application/json',
+        'If-Match': '"rev_stale"',
+      },
+      body: JSON.stringify({ title: 'Stale' }),
+    }),
+    fx.baseEnv as any
+  );
+  assert.equal(stalePatch.status, 412);
+  assert.equal(stalePatch.headers.get('etag'), '"rev_2"');
+  assert.equal(capturedCalls[1].headers.get('if-match'), '"rev_stale"');
+
+  // 3. Full Core API CORS preflight & response exposure verification (permitted vs untrusted origin)
+  const { default: coreApp } = await import('../index');
+  const corsEnv = {
+    ...fx.baseEnv,
+    ALLOWED_ORIGINS: 'https://admin.example.com',
+  };
+
+  const preflightAllowed = await coreApp.fetch(
+    new Request('https://api.example.com/v1/apps/sample-app/v1/items', {
+      method: 'OPTIONS',
+      headers: {
+        Origin: 'https://admin.example.com',
+        'Access-Control-Request-Method': 'PATCH',
+        'Access-Control-Request-Headers': 'Authorization, Content-Type, Idempotency-Key, If-Match',
+      },
+    }),
+    corsEnv as any
+  );
+  assert.equal(preflightAllowed.status, 204);
+  assert.equal(preflightAllowed.headers.get('access-control-allow-origin'), 'https://admin.example.com');
+  const allowHeaders = (preflightAllowed.headers.get('access-control-allow-headers') || '').toLowerCase();
+  assert.ok(allowHeaders.includes('if-match'), `Expected If-Match in CORS allowHeaders, got: ${allowHeaders}`);
+  assert.ok(allowHeaders.includes('idempotency-key'));
+
+  const preflightUntrusted = await coreApp.fetch(
+    new Request('https://api.example.com/v1/apps/sample-app/v1/items', {
+      method: 'OPTIONS',
+      headers: {
+        Origin: 'https://evil.attacker.example',
+        'Access-Control-Request-Method': 'PATCH',
+        'Access-Control-Request-Headers': 'If-Match',
+      },
+    }),
+    corsEnv as any
+  );
+  assert.equal(preflightUntrusted.headers.get('access-control-allow-origin'), null);
+
+  const exposedRes = await coreApp.fetch(
+    new Request('https://api.example.com/health', {
+      method: 'GET',
+      headers: { Origin: 'https://admin.example.com' },
+    }),
+    corsEnv as any
+  );
+  const exposeHeaders = (exposedRes.headers.get('access-control-expose-headers') || '').toLowerCase();
+  assert.ok(exposeHeaders.includes('etag'), `Expected ETag in CORS exposeHeaders, got: ${exposeHeaders}`);
+});

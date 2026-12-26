@@ -40,6 +40,27 @@ export interface MfeHostUserSnapshot {
   readonly permissions: readonly string[];
 }
 
+export interface MfeMediaAssetMetadata {
+  readonly id: string | null;
+  readonly url: string;
+  readonly filename: string | null;
+  readonly mimeType: string | null;
+  readonly visibility: 'public' | 'private' | 'unknown';
+}
+
+export interface MfeMediaPickerOptions {
+  readonly multiple?: boolean;
+  readonly accept?: 'image' | 'any';
+  readonly allowPrivate?: boolean;
+  readonly title?: string;
+}
+
+export type MfeMediaPickerResult =
+  | { readonly status: 'selected'; readonly items: readonly MfeMediaAssetMetadata[] }
+  | { readonly status: 'cancelled' }
+  | { readonly status: 'denied'; readonly code: 'MEDIA_PERMISSION_DENIED' | 'MEDIA_PRIVATE_ASSET_BLOCKED' }
+  | { readonly status: 'unavailable'; readonly code: 'MEDIA_PICKER_UNAVAILABLE' | 'MFE_SESSION_ABORTED' };
+
 export interface MfeHostBridgeV1 {
   readonly contractVersion: typeof MFE_HOST_CONTRACT_VERSION;
   readonly appSlug: string;
@@ -51,6 +72,7 @@ export interface MfeHostBridgeV1 {
   readonly user: MfeHostUserSnapshot;
   navigate(to: string): void;
   request<T = unknown>(relativePath: string, options?: MfeHostRequestOptions): Promise<T>;
+  openMediaPicker?(options?: MfeMediaPickerOptions): Promise<MfeMediaPickerResult>;
   formatCurrency(amountMinor: number, currency?: string, minorUnit?: number): string;
   formatDate(isoOrDate: string | Date, options?: Intl.DateTimeFormatOptions): string;
 }
@@ -170,7 +192,48 @@ export interface CreateMfeHostBridgeParams {
     relativePath: string,
     init?: RequestInit
   ) => Promise<unknown>;
+  openMediaPickerImpl?: (
+    options: MfeMediaPickerOptions,
+    signal: AbortSignal
+  ) => Promise<MfeMediaPickerResult>;
   onLifecycleRevoked: (reasonCode: string) => void;
+}
+
+function hasMediaReadPermission(user: MfeHostUserSnapshot): boolean {
+  const role = user.role.trim().toLowerCase();
+  if (role === 'owner') return true;
+  return user.permissions.some((p) => {
+    const norm = p.trim().toLowerCase();
+    return norm === '*' || norm === 'media:view' || norm === 'media:read' || norm === 'media:*';
+  });
+}
+
+function sanitizeMediaPickerAsset(raw: MfeMediaAssetMetadata): MfeMediaAssetMetadata | null {
+  if (!raw || typeof raw.url !== 'string') return null;
+  const trimmedUrl = raw.url.trim();
+  if (!trimmedUrl) return null;
+  const isSafeRelative = trimmedUrl.startsWith('/') && !trimmedUrl.startsWith('//');
+  let isSafeHttps = false;
+  if (!isSafeRelative) {
+    try {
+      const parsed = new URL(trimmedUrl);
+      isSafeHttps = parsed.protocol === 'https:' && !parsed.username && !parsed.password;
+    } catch {
+      return null;
+    }
+  }
+  if (!isSafeRelative && !isSafeHttps) return null;
+
+  const visibility: MfeMediaAssetMetadata['visibility'] =
+    raw.visibility === 'public' || raw.visibility === 'private' ? raw.visibility : 'unknown';
+
+  return Object.freeze({
+    id: typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim().slice(0, 128) : null,
+    url: trimmedUrl,
+    filename: typeof raw.filename === 'string' && raw.filename.trim() ? raw.filename.trim().slice(0, 255) : null,
+    mimeType: typeof raw.mimeType === 'string' && raw.mimeType.trim() ? raw.mimeType.trim().slice(0, 128) : null,
+    visibility,
+  });
 }
 
 /**
@@ -181,7 +244,15 @@ export interface CreateMfeHostBridgeParams {
  * - Sanitizes all `navigate()` targets strictly inside `/apps/:slug`.
  */
 export function createMfeHostBridge(params: CreateMfeHostBridgeParams): MfeHostBridgeV1 {
-  const { descriptor, subPath, signal, navigateImpl, requestAppGatewayImpl, onLifecycleRevoked } = params;
+  const {
+    descriptor,
+    subPath,
+    signal,
+    navigateImpl,
+    requestAppGatewayImpl,
+    openMediaPickerImpl,
+    onLifecycleRevoked,
+  } = params;
   const normalizedLocale = normalizeMfeLocale(params.locale);
   const frozenUser: MfeHostUserSnapshot = Object.freeze({
     id: typeof params.user?.id === 'string' ? params.user.id : '',
@@ -288,6 +359,85 @@ export function createMfeHostBridge(params: CreateMfeHostBridgeParams): MfeHostB
         intlLocaleTag(normalizedLocale),
         options ?? { dateStyle: 'medium', timeStyle: 'short' }
       ).format(dateObj);
+    },
+    async openMediaPicker(options: MfeMediaPickerOptions = {}): Promise<MfeMediaPickerResult> {
+      if (signal.aborted) {
+        return { status: 'unavailable', code: 'MFE_SESSION_ABORTED' };
+      }
+      if (!openMediaPickerImpl) {
+        return { status: 'unavailable', code: 'MEDIA_PICKER_UNAVAILABLE' };
+      }
+      if (!hasMediaReadPermission(frozenUser)) {
+        return { status: 'denied', code: 'MEDIA_PERMISSION_DENIED' };
+      }
+      const normalizedOptions: MfeMediaPickerOptions = Object.freeze({
+        multiple: options.multiple === true,
+        accept: options.accept === 'image' ? 'image' : 'any',
+        allowPrivate: options.allowPrivate === true,
+        title: typeof options.title === 'string' && options.title.trim() ? options.title.trim().slice(0, 120) : undefined,
+      });
+
+      const result = await new Promise<MfeMediaPickerResult>((resolve) => {
+        if (signal.aborted) {
+          resolve({ status: 'unavailable', code: 'MFE_SESSION_ABORTED' });
+          return;
+        }
+        let settled = false;
+        const finish = (value: MfeMediaPickerResult) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener('abort', onAbort);
+          resolve(value);
+        };
+        const onAbort = () => finish({ status: 'unavailable', code: 'MFE_SESSION_ABORTED' });
+        signal.addEventListener('abort', onAbort, { once: true });
+        Promise.resolve(openMediaPickerImpl(normalizedOptions, signal)).then(
+          (res) => finish(res),
+          (err: unknown) => {
+            const status =
+              err && typeof err === 'object' && 'status' in err
+                ? Number((err as { status?: unknown }).status)
+                : 0;
+            if (!signal.aborted && (status === 401 || status === 403 || status === 503)) {
+              onLifecycleRevoked(`MFE_MEDIA_HTTP_${status}`);
+              finish({ status: 'denied', code: 'MEDIA_PERMISSION_DENIED' });
+              return;
+            }
+            finish({ status: 'unavailable', code: 'MEDIA_PICKER_UNAVAILABLE' });
+          }
+        );
+      });
+
+      if (signal.aborted) {
+        return { status: 'unavailable', code: 'MFE_SESSION_ABORTED' };
+      }
+      if (result.status !== 'selected') {
+        return result;
+      }
+
+      const sanitized: MfeMediaAssetMetadata[] = [];
+      let blockedPrivate = false;
+      for (const item of result.items) {
+        const clean = sanitizeMediaPickerAsset(item);
+        if (!clean) continue;
+        if (clean.visibility === 'private' && !normalizedOptions.allowPrivate) {
+          blockedPrivate = true;
+          continue;
+        }
+        sanitized.push(clean);
+      }
+
+      if (sanitized.length === 0) {
+        if (blockedPrivate) {
+          return { status: 'denied', code: 'MEDIA_PRIVATE_ASSET_BLOCKED' };
+        }
+        return { status: 'cancelled' };
+      }
+
+      return {
+        status: 'selected',
+        items: Object.freeze(normalizedOptions.multiple ? sanitized : [sanitized[0]]),
+      };
     },
   };
 
