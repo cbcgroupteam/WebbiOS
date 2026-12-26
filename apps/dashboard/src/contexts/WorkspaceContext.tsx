@@ -39,6 +39,10 @@ export interface WorkspaceContextValue {
   renameConversation: (conversationId: string, title: string) => Promise<void>;
   deleteConversation: (conversationId: string) => Promise<void>;
   saveSettings: (patch: Partial<AiSettingsData>) => Promise<AiSettingsData>;
+  registerNavigationGuard: (
+    guard: ((reason: string, proceed: () => void) => boolean) | null
+  ) => void;
+  guardNavigationAction: (reason: string, proceed: () => void) => void;
 }
 
 const WorkspaceContext = createContext<WorkspaceContextValue | null>(null);
@@ -57,6 +61,22 @@ export function WorkspaceProvider({
     storeRef.current = new WorkspaceStore(aiWorkspaceService);
   }
   const store = storeRef.current;
+  const navigationGuardRef = useRef<((reason: string, proceed: () => void) => boolean) | null>(null);
+
+  const registerNavigationGuard = useCallback(
+    (guard: ((reason: string, proceed: () => void) => boolean) | null) => {
+      navigationGuardRef.current = guard;
+    },
+    []
+  );
+
+  const guardNavigationAction = useCallback((reason: string, proceed: () => void) => {
+    const guard = navigationGuardRef.current;
+    if (guard && guard(reason, proceed)) {
+      return;
+    }
+    proceed();
+  }, []);
 
   const state = useSyncExternalStore(
     useCallback((cb) => store.subscribe(cb), [store]),
@@ -92,8 +112,10 @@ export function WorkspaceProvider({
       renameConversation: (id, title) => store.renameConversation(id, title),
       deleteConversation: (id) => store.deleteConversation(id),
       saveSettings: (patch) => store.saveSettings(patch),
+      registerNavigationGuard,
+      guardNavigationAction,
     }),
-    [state, store]
+    [state, store, registerNavigationGuard, guardNavigationAction]
   );
 
   return <WorkspaceContext.Provider value={value}>{children}</WorkspaceContext.Provider>;

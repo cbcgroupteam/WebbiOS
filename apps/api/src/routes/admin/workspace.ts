@@ -33,12 +33,20 @@ export interface WorkspaceDiscoveredAction {
   requiresHumanApproval: boolean;
 }
 
+export interface WorkspaceTextHandoffCapability {
+  enabled: true;
+  subPath: string;
+  requiredPermission: string;
+  maxChars: number;
+}
+
 export interface WorkspaceDiscoveredApp {
   slug: string;
   name: string;
   observedVersion: string;
   experienceMode: WorkspaceExperienceMode;
   entryRoute: string | null;
+  textHandoff: WorkspaceTextHandoffCapability | null;
   actions: WorkspaceDiscoveredAction[];
 }
 
@@ -46,6 +54,10 @@ const VALID_RISKS = new Set<string>(['read_only', 'write_low', 'write_consequent
 const SAFE_READ_METHODS = new Set<string>(['GET', 'HEAD']);
 const MUTATION_METHODS = new Set<string>(['POST', 'PUT', 'PATCH', 'DELETE']);
 const VALID_EXPERIENCE_MODES = new Set<string>(['headless', 'shared-component', 'specialist-editor']);
+const SAFE_HANDOFF_SUBPATH_RE = /^\/[a-zA-Z0-9/_-]{1,127}$/;
+const DEFAULT_HANDOFF_MAX_CHARS = 50_000;
+const MIN_HANDOFF_MAX_CHARS = 1_000;
+const MAX_HANDOFF_MAX_CHARS = 100_000;
 
 const FAIL_CLOSED_RISK: {
   risk: WorkspaceActionRisk;
@@ -182,6 +194,70 @@ function resolveExperienceMode(manifest: Record<string, unknown>): {
     return { mode: 'specialist-editor', entryRoute: `/apps/${slug}` };
   }
   return { mode: 'headless', entryRoute: null };
+}
+
+/**
+ * Strictly validate an App's optional `workspace.textHandoff` manifest declaration fail-closed.
+ * - Requires a single-bundle SRI MFE frontend (`entryRoute !== null`).
+ * - Requires explicit `enabled === true`, a safe single-leading-slash `subPath` (no `..`, `?`, `#`, `//`),
+ *   and a `requiredPermission` declared by this App and held by the caller (or `owner`).
+ * - Missing, invalid, or unauthorized declarations always return `null` (no button).
+ */
+export function extractVerifiedWorkspaceTextHandoff(params: {
+  manifest: Record<string, unknown>;
+  hasSingleBundleMfe: boolean;
+  declaredPermissions: ReadonlySet<string>;
+  callerPermissions: ReadonlySet<string>;
+  isOwner: boolean;
+}): WorkspaceTextHandoffCapability | null {
+  const { manifest, hasSingleBundleMfe, declaredPermissions, callerPermissions, isOwner } = params;
+  if (!hasSingleBundleMfe) return null;
+
+  const ws = manifest.workspace;
+  if (!ws || typeof ws !== 'object' || Array.isArray(ws)) return null;
+  const raw = (ws as Record<string, unknown>).textHandoff;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+
+  const rec = raw as Record<string, unknown>;
+  if (rec.enabled !== true) return null;
+
+  const subPath = typeof rec.subPath === 'string' ? rec.subPath.trim() : '';
+  if (
+    !SAFE_HANDOFF_SUBPATH_RE.test(subPath) ||
+    subPath.includes('..') ||
+    subPath.includes('//')
+  ) {
+    return null;
+  }
+
+  const requiredPermission =
+    typeof rec.requiredPermission === 'string' ? rec.requiredPermission.trim() : '';
+  if (!requiredPermission || !declaredPermissions.has(requiredPermission)) {
+    return null;
+  }
+  if (!isOwner && !callerPermissions.has(requiredPermission)) {
+    return null;
+  }
+
+  let maxChars = DEFAULT_HANDOFF_MAX_CHARS;
+  if (rec.maxChars !== undefined) {
+    if (
+      typeof rec.maxChars !== 'number' ||
+      !Number.isInteger(rec.maxChars) ||
+      rec.maxChars < MIN_HANDOFF_MAX_CHARS ||
+      rec.maxChars > MAX_HANDOFF_MAX_CHARS
+    ) {
+      return null;
+    }
+    maxChars = rec.maxChars;
+  }
+
+  return {
+    enabled: true,
+    subPath,
+    requiredPermission,
+    maxChars,
+  };
 }
 
 const workspaceApp = new Hono<{ Bindings: Env }>();
@@ -388,6 +464,13 @@ workspaceApp.get('/capabilities', async (c) => {
 
       const presentation = extractVerifiedAppPresentationMetadata(parsed);
       const exp = resolveExperienceMode(parsed);
+      const textHandoff = extractVerifiedWorkspaceTextHandoff({
+        manifest: parsed,
+        hasSingleBundleMfe: exp.entryRoute !== null,
+        declaredPermissions,
+        callerPermissions: callerPerms,
+        isOwner,
+      });
 
       apps.push({
         slug: row.slug,
@@ -395,6 +478,7 @@ workspaceApp.get('/capabilities', async (c) => {
         observedVersion: row.observed_version,
         experienceMode: exp.mode,
         entryRoute: exp.entryRoute,
+        textHandoff,
         actions: permittedActions,
       });
     }

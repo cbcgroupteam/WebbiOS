@@ -390,3 +390,129 @@ test('[INTEGRATED-API] GET /v1/admin/workspace/capabilities enforces human sessi
   const revokedBody = (await rRevoked.json()) as any;
   assert.deepEqual(revokedBody.data.apps, []);
 });
+
+test('WP-69-04A (EX-69-CORE-02): extractVerifiedWorkspaceTextHandoff validates optional manifest declaration fail-closed', async () => {
+  const { extractVerifiedWorkspaceTextHandoff } = await import('../routes/admin/workspace');
+  const declared = new Set(['sample-app.items.read', 'sample-app.items.write']);
+  const baseManifest = {
+    workspace: {
+      textHandoff: {
+        enabled: true,
+        subPath: '/items/new',
+        requiredPermission: 'sample-app.items.write',
+        maxChars: 40000,
+      },
+    },
+  };
+
+  // Valid single-bundle MFE + caller holds requiredPermission
+  assert.deepEqual(
+    extractVerifiedWorkspaceTextHandoff({
+      manifest: baseManifest,
+      hasSingleBundleMfe: true,
+      declaredPermissions: declared,
+      callerPermissions: new Set(['sample-app.items.write']),
+      isOwner: false,
+    }),
+    { enabled: true, subPath: '/items/new', requiredPermission: 'sample-app.items.write', maxChars: 40000 }
+  );
+
+  // Missing permission -> null
+  assert.equal(
+    extractVerifiedWorkspaceTextHandoff({
+      manifest: baseManifest,
+      hasSingleBundleMfe: true,
+      declaredPermissions: declared,
+      callerPermissions: new Set(['sample-app.items.read']),
+      isOwner: false,
+    }),
+    null
+  );
+
+  // Headless app (no single-bundle MFE) -> null
+  assert.equal(
+    extractVerifiedWorkspaceTextHandoff({
+      manifest: baseManifest,
+      hasSingleBundleMfe: false,
+      declaredPermissions: declared,
+      callerPermissions: new Set(),
+      isOwner: true,
+    }),
+    null
+  );
+
+  // Missing declaration -> null
+  assert.equal(
+    extractVerifiedWorkspaceTextHandoff({
+      manifest: {},
+      hasSingleBundleMfe: true,
+      declaredPermissions: declared,
+      callerPermissions: new Set(),
+      isOwner: true,
+    }),
+    null
+  );
+
+  // Unsafe subPath (traversal, query string, or protocol) -> null
+  for (const badPath of ['../evil', '/items?x=1', '/items#frag', 'items/new', '//evil.example']) {
+    assert.equal(
+      extractVerifiedWorkspaceTextHandoff({
+        manifest: {
+          workspace: {
+            textHandoff: {
+              enabled: true,
+              subPath: badPath,
+              requiredPermission: 'sample-app.items.write',
+            },
+          },
+        },
+        hasSingleBundleMfe: true,
+        declaredPermissions: declared,
+        callerPermissions: new Set(),
+        isOwner: true,
+      }),
+      null,
+      `Expected unsafe subPath "${badPath}" to fail closed`
+    );
+  }
+
+  // Undeclared permission or invalid maxChars -> null
+  assert.equal(
+    extractVerifiedWorkspaceTextHandoff({
+      manifest: {
+        workspace: {
+          textHandoff: {
+            enabled: true,
+            subPath: '/items/new',
+            requiredPermission: 'other-app.items.write',
+          },
+        },
+      },
+      hasSingleBundleMfe: true,
+      declaredPermissions: declared,
+      callerPermissions: new Set(),
+      isOwner: true,
+    }),
+    null
+  );
+
+  assert.equal(
+    extractVerifiedWorkspaceTextHandoff({
+      manifest: {
+        workspace: {
+          textHandoff: {
+            enabled: true,
+            subPath: '/items/new',
+            requiredPermission: 'sample-app.items.write',
+            maxChars: 500_000,
+          },
+        },
+      },
+      hasSingleBundleMfe: true,
+      declaredPermissions: declared,
+      callerPermissions: new Set(),
+      isOwner: true,
+    }),
+    null
+  );
+});

@@ -1372,6 +1372,30 @@
       "estimatedTokens": "Token ước tính",
       "requests": "Lượt yêu cầu",
       "viewUsage": "Xem mức sử dụng"
+    },
+    "handoff": {
+      "sendToApp": "Đưa vào {{appName}}",
+      "sendToAppChooser": "Đưa vào ứng dụng",
+      "openFullPage": "Mở toàn trang",
+      "loadingApp": "Đang tải ứng dụng…",
+      "runtimeUnavailable": "Không thể tải ứng dụng đã xác minh. Hãy kiểm tra ứng dụng đang hoạt động và thử lại.",
+      "unsavedTitle": "Có thay đổi chưa lưu trong khung ứng dụng",
+      "unsavedClose": "Bạn có thay đổi chưa lưu trong khung ứng dụng. Đóng khung sẽ làm mất các thay đổi này.",
+      "unsavedOpenFullPage": "Bạn có thay đổi chưa lưu trong khung ứng dụng. Mở toàn trang sẽ làm mất các thay đổi này.",
+      "unsavedReplace": "Bạn có thay đổi chưa lưu trong khung ứng dụng. Đưa phản hồi khác vào sẽ thay thế các thay đổi này.",
+      "unsavedSwitchConversation": "Bạn có thay đổi chưa lưu trong khung ứng dụng. Chuyển hội thoại sẽ làm mất các thay đổi này.",
+      "unsavedNewChat": "Bạn có thay đổi chưa lưu trong khung ứng dụng. Tạo cuộc trò chuyện mới sẽ làm mất các thay đổi này.",
+      "unsavedNavigate": "Bạn có thay đổi chưa lưu trong khung ứng dụng. Rời khỏi trang này sẽ làm mất các thay đổi này.",
+      "unsavedLanguage": "Bạn có thay đổi chưa lưu trong khung ứng dụng. Đổi ngôn ngữ sẽ tải lại ứng dụng và làm mất các thay đổi này.",
+      "unsavedSignOut": "Bạn có thay đổi chưa lưu trong khung ứng dụng. Đăng xuất sẽ làm mất các thay đổi này.",
+      "discardAndContinue": "Bỏ thay đổi & Tiếp tục",
+      "reloadedNotice": "Ứng dụng vừa tải lại. Nội dung trò chuyện ban đầu không được tự động chèn lại để tránh tạo bản nháp trùng lặp.",
+      "lengthExceededTitle": "Nội dung vượt quá giới hạn của ứng dụng",
+      "lengthExceededBody": "Nội dung dài {{actual}} ký tự, vượt giới hạn {{limit}} ký tự của {{appName}}. Hệ thống sẽ không tự động cắt ngắn nếu bạn chưa xác nhận.",
+      "sendTrimmed": "Gửi {{limit}} ký tự đầu tiên",
+      "selectionUnreliableTitle": "Không thể giữ nguyên định dạng cho đoạn đã chọn",
+      "selectionUnreliableBody": "Đoạn văn bản được chọn cắt ngang khối định dạng phức tạp nên không thể chuyển chính xác sang Markdown. Bạn có muốn gửi toàn bộ phản hồi thay thế không?",
+      "sendWholeReply": "Gửi toàn bộ phản hồi"
     }
   }
 }

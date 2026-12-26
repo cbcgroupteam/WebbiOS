@@ -89,6 +89,7 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
     selectConversation,
     renameConversation,
     deleteConversation,
+    guardNavigationAction,
   } = useWorkspace();
 
   const [isMini, setIsMini] = useState<boolean>(() => {
@@ -401,8 +402,16 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
   };
 
   const go = (path: string) => {
-    closeOverlays();
-    navigate(path);
+    guardNavigationAction(
+      t(
+        'workspace.handoff.unsavedNavigate',
+        'You have unsaved edits in the open application pane. Leaving this page will discard them.'
+      ),
+      () => {
+        closeOverlays();
+        navigate(path);
+      }
+    );
   };
 
   const handleCopyConversationLink = async (convId: string) => {
@@ -547,8 +556,16 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
         icon: <Globe className="w-[16px] h-[16px] text-[var(--ws-icon)]" strokeWidth={1.5} />,
         onSelect: () => {
           const nextLang = i18n.language?.startsWith('vi') ? 'en' : 'vi';
-          void i18n.changeLanguage(nextLang);
-          setActiveFlyout(null);
+          guardNavigationAction(
+            t(
+              'workspace.handoff.unsavedLanguage',
+              'You have unsaved edits in the open application pane. Changing the language will reload the application and discard them.'
+            ),
+            () => {
+              setActiveFlyout(null);
+              void i18n.changeLanguage(nextLang);
+            }
+          );
         },
       },
       {
@@ -573,12 +590,20 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
         label: t('workspace.account.signOut', 'Sign out'),
         icon: <LogOut className="w-[16px] h-[16px] text-[var(--ws-icon)]" strokeWidth={1.5} />,
         onSelect: () => {
-          setActiveFlyout(null);
-          logout();
+          guardNavigationAction(
+            t(
+              'workspace.handoff.unsavedSignOut',
+              'You have unsaved edits in the open application pane. Signing out will discard them.'
+            ),
+            () => {
+              setActiveFlyout(null);
+              logout();
+            }
+          );
         },
       },
     ],
-    [i18n, isDark, logout, setTheme, t, unreadCount]
+    [guardNavigationAction, i18n, isDark, logout, setTheme, t, unreadCount]
   );
 
   const initials = useMemo(() => {
@@ -621,9 +646,17 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
           label: c.title,
           group: t('workspace.nav.recent', 'Recent'),
           onSelect: () => {
-            closeOverlays();
-            navigate(`/c/${encodeURIComponent(c.id)}`);
-            void selectConversation(c.id);
+            guardNavigationAction(
+              t(
+                'workspace.handoff.unsavedSwitchConversation',
+                'You have unsaved edits in the open application pane. Switching conversations will discard them.'
+              ),
+              () => {
+                closeOverlays();
+                navigate(`/c/${encodeURIComponent(c.id)}`);
+                void selectConversation(c.id);
+              }
+            );
           },
         });
       }
@@ -692,9 +725,17 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
             <button
               type="button"
               onClick={() => {
-                closeOverlays();
-                navigate(`/c/${encodeURIComponent(conv.id)}`);
-                void selectConversation(conv.id);
+                guardNavigationAction(
+                  t(
+                    'workspace.handoff.unsavedSwitchConversation',
+                    'You have unsaved edits in the open application pane. Switching conversations will discard them.'
+                  ),
+                  () => {
+                    closeOverlays();
+                    navigate(`/c/${encodeURIComponent(conv.id)}`);
+                    void selectConversation(conv.id);
+                  }
+                );
               }}
               title={conv.title}
               className="flex-1 min-w-0 min-h-[34px] px-[10px] py-[6px] flex items-center text-[13.5px] text-left"
@@ -807,8 +848,17 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
               if (isMini && !isSmallScreen) {
                 toggleRail();
               } else {
-                startNewChat();
-                go('/');
+                guardNavigationAction(
+                  t(
+                    'workspace.handoff.unsavedNewChat',
+                    'You have unsaved edits in the open application pane. Starting a new chat will discard them.'
+                  ),
+                  () => {
+                    closeOverlays();
+                    startNewChat();
+                    navigate('/');
+                  }
+                );
               }
             }}
             aria-label={
@@ -884,8 +934,17 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
             <button
               type="button"
               onClick={() => {
-                startNewChat();
-                go('/');
+                guardNavigationAction(
+                  t(
+                    'workspace.handoff.unsavedNewChat',
+                    'You have unsaved edits in the open application pane. Starting a new chat will discard them.'
+                  ),
+                  () => {
+                    closeOverlays();
+                    startNewChat();
+                    navigate('/');
+                  }
+                );
               }}
               title={t('workspace.nav.newChat', 'New Chat')}
               aria-label={t('workspace.nav.newChat', 'New Chat')}

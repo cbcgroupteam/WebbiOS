@@ -25,6 +25,13 @@ export type AiAvailabilityState =
   | 'ready'
   | 'provider_outage';
 
+export interface WorkspaceTextHandoffCapability {
+  enabled: true;
+  subPath: string;
+  requiredPermission: string;
+  maxChars: number;
+}
+
 export interface WorkspaceCapabilitiesPayload {
   instanceId: string;
   advisoryOnly: boolean;
@@ -35,7 +42,8 @@ export interface WorkspaceCapabilitiesPayload {
     name: string;
     observedVersion: string;
     experienceMode: string;
-    entryRoute?: string;
+    entryRoute?: string | null;
+    textHandoff?: WorkspaceTextHandoffCapability | null;
   }>;
 }
 
