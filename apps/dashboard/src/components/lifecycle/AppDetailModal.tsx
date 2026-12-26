@@ -2,7 +2,12 @@ import { useEffect, useState } from 'react';
 import { Clock, ExternalLink, Info, ShieldCheck, Terminal, X } from 'lucide-react';
 import { Badge, Button } from '@webbios/ui';
 import { useTranslation } from 'react-i18next';
-import type { LifecycleOperationRecord, SanitizedMaterialSummary } from '../../utils/lifecycle-policy';
+import {
+  buildOwnerRecoveryReconcilePayload,
+  extractVerifiedStoppedExecutorProof,
+  type LifecycleOperationRecord,
+  type SanitizedMaterialSummary,
+} from '../../utils/lifecycle-policy';
 import type { InstalledAppRecord } from '../../utils/app-store-view-model';
 import { sanitizeSafeExternalUrl } from '../../utils/security';
 import { AppIconBadge } from './AppIconBadge';
@@ -40,6 +45,7 @@ export interface AppDetailModalProps {
   onReinstall?: () => void;
   lifecycleActionBusy?: boolean;
   onReconcileReadiness?: (op: LifecycleOperationRecord) => void;
+  onCloseFailedRecovery?: (op: LifecycleOperationRecord, resolutionNote: string) => void;
   onCancelUnclaimed?: (op: LifecycleOperationRecord) => void;
   onApprovePending?: (op: LifecycleOperationRecord) => void;
   onRetryDispatch?: (op: LifecycleOperationRecord) => void;
@@ -74,6 +80,7 @@ export function AppDetailModal({
   onReinstall,
   lifecycleActionBusy,
   onReconcileReadiness,
+  onCloseFailedRecovery,
   onCancelUnclaimed,
   onApprovePending,
   onRetryDispatch,
@@ -81,10 +88,14 @@ export function AppDetailModal({
 }: AppDetailModalProps) {
   const { t } = useTranslation();
   const [activeTab, setActiveTab] = useState<AppDetailTab>('overview');
+  const [recoveryNote, setRecoveryNote] = useState('');
+  const [recoveryConfirmed, setRecoveryConfirmed] = useState(false);
 
   useEffect(() => {
     if (!open) return;
     setActiveTab('overview');
+    setRecoveryNote('');
+    setRecoveryConfirmed(false);
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
@@ -206,20 +217,123 @@ export function AppDetailModal({
 
               {version !== 'unknown' && <ReleaseNotesCard productSlug={slug} version={version} compact />}
 
-              {latestOp?.state === 'recovery_required' && onReconcileReadiness && (
-                <div className="rounded-lg border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 p-3.5 space-y-2">
-                  <p className="text-xs font-medium text-amber-800 dark:text-amber-200">
-                    {t(
-                      'lifecycle.recovery.verifyPrompt',
-                      'The application service was deployed but readiness verification was interrupted. Run a read-only verification to complete activation safely.'
+              {latestOp?.state === 'recovery_required' && (() => {
+                const stoppedProof = extractVerifiedStoppedExecutorProof(latestOp);
+                const payloadCheck = buildOwnerRecoveryReconcilePayload({
+                  op: latestOp,
+                  resolutionNote: recoveryNote,
+                  confirmStopped: recoveryConfirmed,
+                });
+                const failureText =
+                  latestOp.receipt?.failureMessage ||
+                  latestOp.receipt?.errorDetail ||
+                  latestOp.receipt?.errorCode ||
+                  latestOp.interruptionFence?.reason ||
+                  null;
+                return (
+                  <div className="space-y-3">
+                    {failureText && (
+                      <div className="rounded-lg border border-red-200 dark:border-red-900 bg-red-50/70 dark:bg-red-950/30 p-3 text-xs space-y-1">
+                        <div className="font-semibold text-red-800 dark:text-red-200">
+                          {t('lifecycle.recovery.failureCauseLabel', 'Recorded failure reason')}
+                        </div>
+                        <div className="font-mono text-red-700 dark:text-red-300 break-words">{failureText}</div>
+                      </div>
                     )}
-                  </p>
-                  <Button type="button" size="sm" disabled={lifecycleActionBusy} onClick={() => onReconcileReadiness(latestOp)}>
-                    <ShieldCheck size={14} className="mr-1.5" />
-                    {t('lifecycle.recovery.verifyAndActivate', 'Verify & Activate')}
-                  </Button>
-                </div>
-              )}
+
+                    {onReconcileReadiness && (
+                      <div className="rounded-lg border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 p-3.5 space-y-2">
+                        <p className="text-xs font-medium text-amber-800 dark:text-amber-200">
+                          {t(
+                            'lifecycle.recovery.verifyPrompt',
+                            'The application service was deployed but readiness verification was interrupted. Run a read-only verification to complete activation safely.'
+                          )}
+                        </p>
+                        <Button type="button" size="sm" disabled={lifecycleActionBusy} onClick={() => onReconcileReadiness(latestOp)}>
+                          <ShieldCheck size={14} className="mr-1.5" />
+                          {t('lifecycle.recovery.verifyAndActivate', 'Verify & Activate')}
+                        </Button>
+                      </div>
+                    )}
+
+                    {onCloseFailedRecovery && (
+                      <div className="rounded-lg border border-cf-border dark:border-slate-700 bg-gray-50/60 dark:bg-slate-950/50 p-3.5 space-y-2.5">
+                        <div className="text-xs font-semibold text-cf-text dark:text-slate-100">
+                          {t('lifecycle.recovery.closeSectionTitle', 'Close Failed Operation to Allow Replacement Release')}
+                        </div>
+                        <p className="text-xs text-cf-gray-text dark:text-slate-400 leading-relaxed">
+                          {t(
+                            'lifecycle.recovery.closeSectionHint',
+                            'Use this option only when readiness verification fails due to an artifact defect that requires installing a newer release. Existing database, Worker, custom domain, and migrations are preserved.'
+                          )}
+                        </p>
+                        {stoppedProof.available ? (
+                          <div className="rounded border border-emerald-200 dark:border-emerald-900 bg-emerald-50/70 dark:bg-emerald-950/30 px-2.5 py-2 text-xs text-emerald-800 dark:text-emerald-200">
+                            {stoppedProof.source === 'signed_executor_receipt'
+                              ? t('lifecycle.recovery.proofVerifiedReceipt', {
+                                  claimId: stoppedProof.evidence.claimId,
+                                  defaultValue: `Verified technical proof: Executor signed recovery receipt (claim ${stoppedProof.evidence.claimId}).`,
+                                })
+                              : t('lifecycle.recovery.proofVerifiedFence', {
+                                  claimId: stoppedProof.evidence.claimId,
+                                  defaultValue: `Verified technical proof: Core interruption fence recorded (claim ${stoppedProof.evidence.claimId}).`,
+                                })}
+                          </div>
+                        ) : (
+                          <div className="rounded border border-red-200 dark:border-red-900 bg-red-50/70 dark:bg-red-950/30 px-2.5 py-2 text-xs text-red-700 dark:text-red-300">
+                            {t(
+                              'lifecycle.recovery.proofMissing',
+                              'Closing this operation is blocked because no signed Executor termination receipt or interruption fence proof is recorded yet.'
+                            )}
+                          </div>
+                        )}
+                        <div className="space-y-1">
+                          <label htmlFor="owner-recovery-note" className="block text-xs font-medium text-cf-text dark:text-slate-200">
+                            {t('lifecycle.recovery.resolutionNoteLabel', 'Recovery audit note (8-500 characters)')}
+                          </label>
+                          <textarea
+                            id="owner-recovery-note"
+                            rows={2}
+                            maxLength={500}
+                            disabled={!stoppedProof.available || lifecycleActionBusy}
+                            value={recoveryNote}
+                            onChange={(e) => setRecoveryNote(e.target.value)}
+                            placeholder={t(
+                              'lifecycle.recovery.resolutionNotePlaceholder',
+                              'Example: Verified T2 probe defect on rc.1; closing operation to install replacement rc.2.'
+                            )}
+                            className="w-full rounded-md border border-cf-border dark:border-slate-700 bg-surface dark:bg-slate-900 px-2.5 py-1.5 text-xs text-cf-text dark:text-slate-100"
+                          />
+                        </div>
+                        <label className="flex items-start gap-2 text-xs text-cf-text dark:text-slate-200 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            disabled={!stoppedProof.available || lifecycleActionBusy}
+                            checked={recoveryConfirmed}
+                            onChange={(e) => setRecoveryConfirmed(e.target.checked)}
+                            className="mt-0.5"
+                          />
+                          <span>
+                            {t(
+                              'lifecycle.recovery.confirmStoppedLabel',
+                              'I have reviewed the technical proof above and confirm no external deployment is active.'
+                            )}
+                          </span>
+                        </label>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={lifecycleActionBusy || !payloadCheck.ok}
+                          onClick={() => onCloseFailedRecovery(latestOp, recoveryNote.trim())}
+                        >
+                          {t('lifecycle.recovery.closeOperationAction', 'Close Failed Operation')}
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               {latestOp &&
                 (latestOp.state === 'planned' || (latestOp.state === 'approved' && latestOp.dispatch?.accepted === false)) &&

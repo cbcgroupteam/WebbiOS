@@ -6,6 +6,7 @@ import { webbios } from '../../api';
 import { useAuth } from '../../App';
 import { PageHeader, Button, ModalConfirm } from '@webbios/ui';
 import {
+  buildOwnerRecoveryReconcilePayload,
   executeAppPlanFlow,
   isOperationActivelyPolling,
   resolveAuthorizedDiscoveryChannel,
@@ -384,6 +385,48 @@ const AppsStorePage = () => {
       setStatusNotice({
         kind: res?.success ? 'info' : 'error',
         text: res?.message || res?.error || t('lifecycle.recovery.verifyDispatched', 'Readiness verification requested.'),
+      });
+      await fetchData(true);
+    } finally {
+      setBusySlug(null);
+      setBusyOpId(null);
+    }
+  };
+
+  const handleCloseFailedRecovery = async (op: LifecycleOperationRecord, resolutionNote: string) => {
+    const built = buildOwnerRecoveryReconcilePayload({
+      op,
+      resolutionNote,
+      confirmStopped: true,
+    });
+    if (!built.ok) {
+      setStatusNotice({
+        kind: 'error',
+        text: t(
+          'lifecycle.recovery.proofMissing',
+          'Closing this operation is blocked because no signed Executor termination receipt or interruption fence proof is recorded yet.'
+        ),
+      });
+      return;
+    }
+    setBusySlug(op.targetSlug);
+    setBusyOpId(op.opId);
+    try {
+      const res = (await webbios.client.post(
+        `/updates/operations/${encodeURIComponent(op.opId)}/reconcile`,
+        built.payload
+      )) as {
+        success?: boolean;
+        error?: string;
+      };
+      setStatusNotice({
+        kind: res?.success ? 'info' : 'error',
+        text: res?.success
+          ? t(
+              'lifecycle.recovery.closeOperationSuccess',
+              'Recovery operation closed safely. You can now create a new installation plan for a replacement release.'
+            )
+          : res?.error || 'Recovery reconciliation failed.',
       });
       await fetchData(true);
     } finally {
@@ -947,6 +990,7 @@ const AppsStorePage = () => {
         }
         lifecycleActionBusy={Boolean(detailApp && busySlug === detailApp.slug)}
         onReconcileReadiness={(op) => void handleReconcileReadiness(op)}
+        onCloseFailedRecovery={(op, note) => void handleCloseFailedRecovery(op, note)}
         onCancelUnclaimed={(op) => void handleCancelUnclaimed(op)}
         onApprovePending={(op) => void handleApproveFromHistory(op)}
         onRetryDispatch={(op) => void handleRetryDispatchFromHistory(op)}

@@ -1037,7 +1037,18 @@
       "verifyPrompt": "The application service was deployed but readiness verification was interrupted. Run a read-only verification to complete activation safely.",
       "verifyAndActivate": "Verify & Activate",
       "verifyDispatched": "Readiness verification requested.",
-      "cancelPendingHint": "Pending operation was not claimed by the executor."
+      "cancelPendingHint": "Pending operation was not claimed by the executor.",
+      "failureCauseLabel": "Recorded failure reason",
+      "closeSectionTitle": "Close Failed Operation to Allow Replacement Release",
+      "closeSectionHint": "Use this option only when readiness verification fails due to an artifact defect that requires installing a newer release. Existing database, Worker, custom domain, and migrations are preserved.",
+      "proofVerifiedReceipt": "Verified technical proof: Executor signed recovery receipt (claim {{claimId}}).",
+      "proofVerifiedFence": "Verified technical proof: Core interruption fence recorded (claim {{claimId}}).",
+      "proofMissing": "Closing this operation is blocked because no signed Executor termination receipt or interruption fence proof is recorded yet.",
+      "resolutionNoteLabel": "Recovery audit note (8-500 characters)",
+      "resolutionNotePlaceholder": "Example: Verified T2 probe defect on rc.1; closing operation to install replacement rc.2.",
+      "confirmStoppedLabel": "I have reviewed the technical proof above and confirm no external deployment is active.",
+      "closeOperationAction": "Close Failed Operation",
+      "closeOperationSuccess": "Recovery operation closed safely. You can now create a new installation plan for a replacement release."
     },
     "activity": {
       "viewProgress": "View details"
