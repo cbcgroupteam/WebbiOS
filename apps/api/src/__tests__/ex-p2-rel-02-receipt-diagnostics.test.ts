@@ -69,13 +69,13 @@ async function signEs256Jwt(
   return `${signingInput}.${Buffer.from(sig).toString('base64url')}`;
 }
 
-test('Release version metadata across root, api, and dashboard is aligned to 1.1.0-rc.10', async () => {
+test('Release version metadata across root, api, and dashboard is aligned to 1.1.0-rc.11', async () => {
   const rootPkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
   const apiPkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'apps/api/package.json'), 'utf8'));
   const dashPkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'apps/dashboard/package.json'), 'utf8'));
-  assert.equal(rootPkg.version, '1.1.0-rc.10');
-  assert.equal(apiPkg.version, '1.1.0-rc.10');
-  assert.equal(dashPkg.version, '1.1.0-rc.10');
+  assert.equal(rootPkg.version, '1.1.0-rc.11');
+  assert.equal(apiPkg.version, '1.1.0-rc.11');
+  assert.equal(dashPkg.version, '1.1.0-rc.11');
 
   // Verify actual Core SemVer compatibility enforcement for >=1.1.0-rc.9 <2.0.0-0
   const { satisfiesSemVerRange } = await import('../foundation/manifest-validator');
@@ -83,6 +83,7 @@ test('Release version metadata across root, api, and dashboard is aligned to 1.1
   assert.equal(satisfiesSemVerRange('1.1.0-rc.8', range), false, 'rc.8 must be rejected');
   assert.equal(satisfiesSemVerRange('1.1.0-rc.9', range), true, 'rc.9 must be accepted');
   assert.equal(satisfiesSemVerRange('1.1.0-rc.10', range), true, 'later prerelease rc.10 must be accepted');
+  assert.equal(satisfiesSemVerRange('1.1.0-rc.11', range), true, 'later prerelease rc.11 must be accepted');
   assert.equal(satisfiesSemVerRange('1.1.0', range), true, 'stable 1.1.0 must be accepted');
   assert.equal(satisfiesSemVerRange('1.2.0', range), true, 'stable 1.2.0 must be accepted');
   assert.equal(satisfiesSemVerRange('2.0.0-rc.1', range), false, 'upper bound 2.0.0-rc.1 must be rejected');
