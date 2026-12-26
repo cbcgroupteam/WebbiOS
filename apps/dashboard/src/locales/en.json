@@ -389,13 +389,14 @@
       "error": "Invalid email or password"
     },
     "forgotPassword": {
-      "title": "Forgot Password",
+      "title": "Password reset",
       "subtitle": "Enter your email to receive a password reset link.",
       "email": "Email",
       "submit": "Send reset link",
-      "backToLogin": "Back to login",
+      "backToLogin": "Back to sign in",
       "success": "If the email is valid, we have sent password recovery instructions. Please check your inbox.",
-      "error": "Failed to send request"
+      "error": "Failed to send request",
+      "contactAdmin": "Ask an administrator to reset your password. Self-service email reset is not available on this instance."
     }
   },
   "media": {
@@ -1236,7 +1237,10 @@
       "pinned": "Pinned",
       "noPinned": "No pinned items yet",
       "recent": "Recent",
-      "noRecent": "No conversations yet"
+      "noRecent": "No conversations yet",
+      "more": "More",
+      "sidebar": "Sidebar",
+      "primary": "Primary"
     },
     "admin": {
       "appStore": "App Store",
@@ -1302,7 +1306,10 @@
       "interruptedBadge": "Response interrupted — partial output preserved",
       "failedBadge": "Generation failed",
       "tokenUnit": "tokens",
-      "usageTooltip": "Tokens measure processed input and output text. Neurons are Cloudflare Workers AI daily free-tier usage units (local estimate)."
+      "usageTooltip": "Tokens measure processed input and output text. Neurons are Cloudflare Workers AI daily free-tier usage units (local estimate).",
+      "deleted": "Conversation deleted",
+      "deleteConfirmTitle": "Delete conversation?",
+      "deleteConfirmDesc": "\"{{title}}\" will be permanently deleted."
     },
     "states": {
       "notInstalledTitle": "AI Services is not installed",
@@ -1368,6 +1375,86 @@
       "selectionUnreliableTitle": "Selection formatting could not be preserved",
       "selectionUnreliableBody": "The selected range cuts across a complex block and cannot be mapped reliably to Markdown. Would you like to send the entire reply instead?",
       "sendWholeReply": "Send entire reply"
+    }
+  },
+  "settingsModal": {
+    "title": "Settings",
+    "close": "Close settings",
+    "backToList": "Back to settings list",
+    "navLabel": "Settings sections",
+    "searchPlaceholder": "Search settings",
+    "searchCount": "{{count}} results",
+    "searchEmpty": "Try a shorter keyword, such as \"password\".",
+    "auditLog": "Audit log",
+    "unsavedChanges": "You have unsaved changes",
+    "discard": "Discard",
+    "unsavedConfirmTitle": "Discard unsaved changes?",
+    "unsavedConfirmDesc": "The text you entered has not been saved and will be lost.",
+    "discardChanges": "Discard changes",
+    "keepEditing": "Keep editing",
+    "sections": {
+      "account": "Account",
+      "appearance": "Appearance",
+      "general": "General",
+      "ai": "AI settings",
+      "aiUsage": "AI usage"
+    },
+    "account": {
+      "description": "Your profile, photo and sign-in details.",
+      "photo": "Photo",
+      "photoDesc": "PNG, JPEG or WEBP.",
+      "uploadPhoto": "Upload photo",
+      "email": "Sign-in email",
+      "role": "Role",
+      "password": "Password",
+      "passwordDesc": "Update your account password.",
+      "changePassword": "Change password",
+      "changePasswordDesc": "Enter your current password and choose a new one with at least 8 characters.",
+      "firstNameRequired": "Enter your first name.",
+      "lastNameRequired": "Enter your last name.",
+      "currentPasswordRequired": "Enter your current password."
+    },
+    "appearance": {
+      "description": "Theme and language. Applies only to your account on this browser.",
+      "theme": "Color mode",
+      "themeSystem": "System",
+      "themeLight": "Light",
+      "themeDark": "Dark",
+      "themeSaved": "Theme updated",
+      "language": "Language",
+      "languageSaved": "Language updated",
+      "languageReset": "Using instance language",
+      "languageOverrideNote": "Overrides the instance language for your account.",
+      "languageDefaultNote": "Following instance language (fallback: English).",
+      "useInstanceDefault": "Use default"
+    },
+    "general": {
+      "description": "Instance name, branding, default language and maintenance mode.",
+      "siteNameDesc": "Shown in the sidebar and browser title.",
+      "logoDesc": "PNG, JPEG, WEBP, GIF or AVIF. Recommended 256 × 256 px.",
+      "faviconDesc": "Browser tab icon. Recommended 32 × 32 or 64 × 64 px.",
+      "instanceLanguage": "Instance language",
+      "instanceLanguageDesc": "Default language for users who have not chosen a personal language.",
+      "maintenanceDashboardOnlyDesc": "When enabled, only Owners and Admins can open the Dashboard. API endpoints remain active."
+    },
+    "ai": {
+      "description": "Cloudflare Workers AI model and free-first budget limits.",
+      "defaultModelDesc": "Applied to new conversations.",
+      "dailyCapDesc": "Between 100 and 10,000 Neurons per UTC day.",
+      "maxOutDesc": "Between 64 and 4,096 tokens per reply.",
+      "dailyCapError": "Enter a value between 100 and 10,000.",
+      "maxOutError": "Enter a value between 64 and 4,096."
+    },
+    "aiUsage": {
+      "description": "Daily local usage against your free-tier cap.",
+      "emptyTitle": "No AI usage data available",
+      "emptyDesc": "Install or enable AI Services in App Store to view daily usage.",
+      "inputOutput": "Input / Output"
+    },
+    "states": {
+      "errorTitle": "Could not load settings",
+      "noPermissionTitle": "No permission",
+      "noPermissionDesc": "You do not have permission to view or change this section."
     }
   }
 }

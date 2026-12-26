@@ -2,32 +2,168 @@
 @tailwind components;
 @tailwind utilities;
 
+/* Self-hosted Inter font (weights 400, 500, 600; latin, latin-ext, vietnamese) — SIL OFL 1.1 */
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 400;
+  src: url('/fonts/inter/inter-latin-ext-400-normal.woff2') format('woff2');
+  unicode-range: U+0, U+20, U+A0, U+100-130, U+132-148, U+14A-151, U+154-1C3, U+1C5-254, U+256-27B, U+27E-284, U+286-290, U+292-2A4, U+2A6-2BA, U+2BC-2C5, U+2C7-2CC, U+2CE-2D7, U+2DD-301, U+303-304, U+308-309, U+323, U+1D00, U+1D0D, U+1D1B, U+1D43, U+1D47-1D49, U+1D4D, U+1D4F-1D50, U+1D52, U+1D56-1D58, U+1D5B, U+1D62-1D65, U+1D9C, U+1DA0, U+1DBB, U+1DBF, U+1E00-1E9B, U+1E9D-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20AF, U+20B1-20B5, U+20B8-20BA, U+20BC-20BF, U+2113, U+2C7C, U+2C7F, U+A7FF;
+}
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 400;
+  src: url('/fonts/inter/inter-vietnamese-400-normal.woff2') format('woff2');
+  unicode-range: U+0, U+20, U+A0, U+102-103, U+110-111, U+128-129, U+168-169, U+1A0-1A1, U+1AF-1B0, U+300-301, U+303-304, U+308-309, U+323, U+1EA0-1EF9, U+20AB;
+}
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 400;
+  src: url('/fonts/inter/inter-latin-400-normal.woff2') format('woff2');
+  unicode-range: U+0, U+20-7E, U+A0-AC, U+AE-FF, U+131, U+152-153, U+2BB-2BC, U+2C6, U+2DA, U+2DC, U+300-301, U+303-304, U+308-309, U+323, U+2002, U+2009, U+200B, U+2013-2014, U+2018-201A, U+201C-201E, U+2022, U+2026, U+2032-2033, U+2039-203A, U+2044, U+20AC, U+2122, U+2191, U+2193, U+2212, U+FEFF;
+}
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 500;
+  src: url('/fonts/inter/inter-latin-ext-500-normal.woff2') format('woff2');
+  unicode-range: U+0, U+20, U+A0, U+100-130, U+132-148, U+14A-151, U+154-1C3, U+1C5-254, U+256-27B, U+27E-284, U+286-290, U+292-2A4, U+2A6-2BA, U+2BC-2C5, U+2C7-2CC, U+2CE-2D7, U+2DD-301, U+303-304, U+308-309, U+323, U+1D00, U+1D0D, U+1D1B, U+1D43, U+1D47-1D49, U+1D4D, U+1D4F-1D50, U+1D52, U+1D56-1D58, U+1D5B, U+1D62-1D65, U+1D9C, U+1DA0, U+1DBB, U+1DBF, U+1E00-1E9B, U+1E9D-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20AF, U+20B1-20B5, U+20B8-20BA, U+20BC-20BF, U+2113, U+2C7C, U+2C7F, U+A7FF;
+}
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 500;
+  src: url('/fonts/inter/inter-vietnamese-500-normal.woff2') format('woff2');
+  unicode-range: U+0, U+20, U+A0, U+102-103, U+110-111, U+128-129, U+168-169, U+1A0-1A1, U+1AF-1B0, U+300-301, U+303-304, U+308-309, U+323, U+1EA0-1EF9, U+20AB;
+}
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 500;
+  src: url('/fonts/inter/inter-latin-500-normal.woff2') format('woff2');
+  unicode-range: U+0, U+20-7E, U+A0-AC, U+AE-FF, U+131, U+152-153, U+2BB-2BC, U+2C6, U+2DA, U+2DC, U+300-301, U+303-304, U+308-309, U+323, U+2002, U+2009, U+200B, U+2013-2014, U+2018-201A, U+201C-201E, U+2022, U+2026, U+2032-2033, U+2039-203A, U+2044, U+20AC, U+2122, U+2191, U+2193, U+2212, U+FEFF;
+}
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 600;
+  src: url('/fonts/inter/inter-latin-ext-600-normal.woff2') format('woff2');
+  unicode-range: U+0, U+20, U+A0, U+100-130, U+132-148, U+14A-151, U+154-1C3, U+1C5-254, U+256-27B, U+27E-284, U+286-290, U+292-2A4, U+2A6-2BA, U+2BC-2C5, U+2C7-2CC, U+2CE-2D7, U+2DD-301, U+303-304, U+308-309, U+323, U+1D00, U+1D0D, U+1D1B, U+1D43, U+1D47-1D49, U+1D4D, U+1D4F-1D50, U+1D52, U+1D56-1D58, U+1D5B, U+1D62-1D65, U+1D9C, U+1DA0, U+1DBB, U+1DBF, U+1E00-1E9B, U+1E9D-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20AF, U+20B1-20B5, U+20B8-20BA, U+20BC-20BF, U+2113, U+2C7C, U+2C7F, U+A7FF;
+}
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 600;
+  src: url('/fonts/inter/inter-vietnamese-600-normal.woff2') format('woff2');
+  unicode-range: U+0, U+20, U+A0, U+102-103, U+110-111, U+128-129, U+168-169, U+1A0-1A1, U+1AF-1B0, U+300-301, U+303-304, U+308-309, U+323, U+1EA0-1EF9, U+20AB;
+}
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 600;
+  src: url('/fonts/inter/inter-latin-600-normal.woff2') format('woff2');
+  unicode-range: U+0, U+20-7E, U+A0-AC, U+AE-FF, U+131, U+152-153, U+2BB-2BC, U+2C6, U+2DA, U+2DC, U+300-301, U+303-304, U+308-309, U+323, U+2002, U+2009, U+200B, U+2013-2014, U+2018-201A, U+201C-201E, U+2022, U+2026, U+2032-2033, U+2039-203A, U+2044, U+20AC, U+2122, U+2191, U+2193, U+2212, U+FEFF;
+}
+
 :root {
+  color-scheme: light;
   --ws-bg: #ffffff;
   --ws-sidebar-bg: #f9f9f9;
   --ws-surface: #ffffff;
-  --ws-line: #ebebeb;
-  --ws-ink: #1f2328;
-  --ws-nav-ink: #374151;
-  --ws-icon: #5d6470;
-  --ws-muted: #6e7681;
+  --ws-fill: #f3f3f3;
   --ws-hover: #efefef;
-  --ws-bubble: #f4f4f4;
+  --ws-selected: #e5e5e5;
+  --ws-line: #ececec;
+  --ws-line-soft: #f1f1f1;
+  --ws-edge: #dcdcdc;
+  --ws-ink: #1a1a1a;
+  --ws-nav-ink: #1a1a1a;
+  --ws-icon: #1a1a1a;
+  --ws-muted: #656565;
+  --ws-bubble: #f3f3f3;
   --ws-brand: #176ac4;
+  --ws-on-primary: #ffffff;
+  --ws-tint: #e8f1fc;
+  --ws-switch-off: #8c8c8c;
+  --ws-danger: #b3261e;
+  --ws-danger-bg: #fdefed;
+  --ws-on-danger: #ffffff;
+  --ws-warn: #8a5300;
+  --ws-warn-bg: #fdf4e0;
+  --ws-ok: #1a7340;
+  --ws-ok-bg: #e8f6ed;
+  --ws-shadow-modal: 0 20px 60px rgb(0 0 0 / 0.2), 0 2px 8px rgb(0 0 0 / 0.06);
+  --ws-shadow-menu: 0 8px 28px rgb(0 0 0 / 0.13), 0 1px 3px rgb(0 0 0 / 0.06);
+  --ws-focus-ring: rgb(23 106 196 / 0.16);
 }
 
 .dark {
+  color-scheme: dark;
   --ws-bg: #212121;
   --ws-sidebar-bg: #171717;
-  --ws-surface: #2f2f2f;
-  --ws-line: #343434;
+  --ws-surface: #2c2c2c;
+  --ws-fill: #303030;
+  --ws-hover: #2d2d2d;
+  --ws-selected: #3a3a3a;
+  --ws-line: #373737;
+  --ws-line-soft: #313131;
+  --ws-edge: #464646;
   --ws-ink: #ececec;
-  --ws-nav-ink: #d4d4d4;
-  --ws-icon: #a3a3a3;
-  --ws-muted: #9a9aa6;
-  --ws-hover: #2a2a2a;
-  --ws-bubble: #2f2f2f;
+  --ws-nav-ink: #ececec;
+  --ws-icon: #ececec;
+  --ws-muted: #a8a8a8;
+  --ws-bubble: #303030;
   --ws-brand: #83c5ff;
+  --ws-on-primary: #10243a;
+  --ws-tint: #20344a;
+  --ws-switch-off: #757575;
+  --ws-danger: #ff9d94;
+  --ws-danger-bg: #44241f;
+  --ws-on-danger: #3a120d;
+  --ws-warn: #f2c063;
+  --ws-warn-bg: #3d3018;
+  --ws-ok: #7fd6a0;
+  --ws-ok-bg: #1d3a28;
+  --ws-shadow-modal: 0 20px 60px rgb(0 0 0 / 0.45), 0 2px 8px rgb(0 0 0 / 0.2);
+  --ws-shadow-menu: 0 8px 28px rgb(0 0 0 / 0.35), 0 1px 3px rgb(0 0 0 / 0.2);
+  --ws-focus-ring: rgb(131 197 255 / 0.2);
+}
+
+/* Shared UI control touch targets on coarse pointer devices */
+@media (pointer: coarse) {
+  .ws-touch-target {
+    min-height: 42px;
+  }
+  .ws-touch-icon {
+    min-width: 42px;
+    min-height: 42px;
+  }
+}
+
+@layer base {
+  body {
+    background-color: var(--ws-bg);
+    color: var(--ws-ink);
+    font-family: 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif;
+    font-size: 14px;
+    line-height: 1.45;
+    @apply antialiased;
+  }
+  :focus-visible {
+    outline: 2px solid var(--ws-brand);
+    outline-offset: 2px;
+  }
 }
 
 .thin-scrollbar {
@@ -87,14 +223,6 @@
 .ws-sidebar-nav::-webkit-scrollbar-thumb:hover,
 .dark .ws-sidebar-nav::-webkit-scrollbar-thumb:hover {
   background: rgba(128, 146, 167, 0.68);
-}
-
-@layer base {
-  body {
-    background-color: var(--ws-bg);
-    color: var(--ws-ink);
-    @apply antialiased font-sans;
-  }
 }
 
 /* Custom Global Scrollbar */

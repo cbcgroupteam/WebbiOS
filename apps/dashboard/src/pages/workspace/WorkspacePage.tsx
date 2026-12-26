@@ -1,9 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { useNavigate, useParams, useSearchParams, Navigate } from 'react-router-dom';
 import {
   AlertTriangle,
-  ArrowLeft,
   ArrowUpRight,
   Check,
   ChevronDown,
@@ -17,7 +16,6 @@ import {
 import { useWorkspace } from '../../contexts/WorkspaceContext';
 import { SafeMarkdown } from './SafeMarkdown';
 import { WorkspaceComposer } from './WorkspaceComposer';
-import { AiSettingsPanel } from './AiSettingsPanel';
 import { WorkspaceAppPane, type WorkspaceAppHandoffSession } from './WorkspaceAppPane';
 import { extractSelectedMarkdownFromContainer, type MarkdownSelectionResult } from './markdownSelection';
 import { MFE_TEXT_HANDOFF_MAX_CHARS } from '../../utils/mfe-host-bridge';
@@ -415,60 +413,15 @@ export function WorkspacePage() {
     await sendMessage(cleaned);
   };
 
-  // AI Settings or AI Usage panel view
-  if (panel === 'settings' || panel === 'usage') {
-    return (
-      <div className="flex-1 min-h-0 overflow-y-auto w-full px-4 sm:px-6 py-6">
-        <div className="w-full max-w-[760px] mx-auto mb-4">
-          <button
-            type="button"
-            onClick={() => setSearchParams({})}
-            className="inline-flex items-center gap-2 px-3 py-1.5 rounded-[9px] text-[13.5px] text-[var(--ws-muted)] hover:text-[var(--ws-ink)] hover:bg-[var(--ws-hover)] transition-colors"
-          >
-            <ArrowLeft className="w-4 h-4" strokeWidth={1.5} />
-            <span>{t('workspace.backToChat', 'Back to Workspace')}</span>
-          </button>
-        </div>
-        <AiSettingsPanel mode={panel} />
-      </div>
-    );
+  // Redirect legacy AI settings/usage panels & removed preview pages to their new addresses
+  if (panel === 'settings') {
+    return <Navigate to="/settings/ai" replace />;
   }
-
-  // Clearly identified Preview view for future Workspace navigation items
+  if (panel === 'usage') {
+    return <Navigate to="/settings/ai-usage" replace />;
+  }
   if (previewSection) {
-    const previewTitles: Record<string, string> = {
-      workspaces: t('workspace.nav.workspaces', 'Workspaces'),
-      'saved-views': t('workspace.nav.savedViews', 'Saved Views'),
-      tasks: t('workspace.nav.tasks', 'Tasks'),
-      approvals: t('workspace.nav.approvals', 'Approvals'),
-    };
-    const title = previewTitles[previewSection] ?? previewSection;
-    return (
-      <div className="flex-1 min-h-0 overflow-y-auto w-full px-4 sm:px-6 py-8">
-        <div className="w-full max-w-[760px] mx-auto space-y-4">
-          <div className="text-xs uppercase tracking-wider text-[var(--ws-muted)]">
-            {t('workspace.preview.badge', 'Preview · Not Yet Enabled')}
-          </div>
-          <h1 className="text-2xl font-medium text-[var(--ws-ink)]">{title}</h1>
-          <div className="rounded-[14px] border border-[var(--ws-line)] bg-[var(--ws-surface)] p-5 space-y-3 shadow-[0_2px_10px_rgba(0,0,0,0.03)]">
-            <p className="text-[14px] text-[var(--ws-muted)] leading-relaxed">
-              {t(
-                'workspace.preview.description',
-                'This capability is part of the approved Unified AI Workspace roadmap and is not yet enabled in the initial Owner Chitchat Pilot. No records are fabricated or modified here.'
-              )}
-            </p>
-            <button
-              type="button"
-              onClick={() => setSearchParams({})}
-              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-[9px] bg-[var(--ws-hover)] hover:opacity-90 text-[13.5px] font-medium text-[var(--ws-ink)]"
-            >
-              <ArrowLeft className="w-4 h-4" strokeWidth={1.5} />
-              <span>{t('workspace.backToChat', 'Back to Workspace')}</span>
-            </button>
-          </div>
-        </div>
-      </div>
-    );
+    return <Navigate to="/" replace />;
   }
 
   const isChatDisabled = availability !== 'ready' && availability !== 'ready_unverified_live';

@@ -3,25 +3,27 @@ import { cn } from "../lib/utils"
 
 export interface ButtonProps
   extends React.ButtonHTMLAttributes<HTMLButtonElement> {
-  variant?: 'primary' | 'outline' | 'ghost' | 'danger'
-  size?: 'sm' | 'md' | 'lg'
+  variant?: 'primary' | 'secondary' | 'outline' | 'ghost' | 'danger'
+  size?: 'sm' | 'md' | 'lg' | 'icon'
 }
 
 const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
-  ({ className, variant = 'primary', size = 'md', ...props }, ref) => {
+  ({ className, variant = 'primary', size = 'md', type = 'button', ...props }, ref) => {
     return (
       <button
         ref={ref}
+        type={type}
         className={cn(
-          "inline-flex items-center justify-center rounded-md font-medium transition-colors focus-visible:outline-none disabled:pointer-events-none disabled:opacity-50",
+          "inline-flex items-center justify-center gap-1.5 rounded-[8px] font-normal whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-[var(--ws-brand)] focus-visible:outline-offset-2 disabled:pointer-events-none disabled:opacity-45 ws-touch-target",
           {
-            'bg-primary text-white hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500': variant === 'primary',
-            'border border-cf-border bg-white hover:bg-cf-hover text-cf-text dark:border-slate-700 dark:bg-slate-900 dark:hover:bg-slate-800 dark:text-slate-200': variant === 'outline',
-            'hover:bg-cf-hover text-cf-gray-text hover:text-cf-text dark:hover:bg-slate-800 dark:text-slate-400 dark:hover:text-slate-200': variant === 'ghost',
-            'bg-red-600 text-white hover:bg-red-700 dark:bg-red-500 dark:hover:bg-red-600': variant === 'danger',
-            'h-8 px-3 text-xs': size === 'sm',
-            'h-9 px-4 text-sm': size === 'md',
-            'h-10 px-6 text-base': size === 'lg',
+            'bg-[var(--ws-brand)] text-[var(--ws-on-primary)] hover:brightness-95 font-medium': variant === 'primary',
+            'bg-[var(--ws-fill)] text-[var(--ws-ink)] hover:bg-[var(--ws-selected)]': variant === 'secondary' || variant === 'outline',
+            'bg-transparent text-[var(--ws-ink)] hover:bg-[var(--ws-hover)]': variant === 'ghost',
+            'bg-[var(--ws-danger)] text-[var(--ws-on-danger)] hover:brightness-95 font-medium': variant === 'danger',
+            'min-h-[28px] px-2.5 py-1 text-[13px]': size === 'sm',
+            'min-h-[30px] px-[11px] py-1 text-[14px]': size === 'md',
+            'min-h-[38px] px-4 py-2 text-[14px]': size === 'lg',
+            'w-[30px] h-[30px] p-0 ws-touch-icon text-[var(--ws-muted)] hover:text-[var(--ws-ink)]': size === 'icon',
           },
           className
         )}

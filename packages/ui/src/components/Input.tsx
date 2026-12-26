@@ -6,36 +6,45 @@ export interface InputProps
   icon?: React.ReactNode;
   suffix?: React.ReactNode;
   hint?: React.ReactNode;
+  error?: React.ReactNode;
   autoSelectOnFocus?: boolean;
+  inputSize?: 'md' | 'lg';
 }
 
 const Input = React.forwardRef<HTMLInputElement, InputProps>(
-  ({ className, type, icon, suffix, hint, autoSelectOnFocus = true, onFocus, ...props }, ref) => {
+  ({ className, type, icon, suffix, hint, error, autoSelectOnFocus = false, inputSize = 'md', onFocus, ...props }, ref) => {
     const handleFocus = (e: React.FocusEvent<HTMLInputElement>) => {
       if (autoSelectOnFocus) {
         const target = e.target;
         setTimeout(() => {
           try {
             target.select();
-          } catch (err) { }
+          } catch {
+            // ignore
+          }
         }, 0);
       }
       onFocus?.(e);
     };
 
+    const isInvalid = Boolean(error) || props['aria-invalid'] === true || props['aria-invalid'] === 'true';
+
     return (
       <div className="w-full">
         <div className="relative flex items-center w-full">
           {icon && (
-            <div className="absolute left-3 flex items-center justify-center text-cf-gray-text dark:text-slate-400 pointer-events-none">
+            <div className="absolute left-3 flex items-center justify-center text-[var(--ws-muted)] pointer-events-none">
               {icon}
             </div>
           )}
           <input
             type={type}
             onFocus={handleFocus}
+            aria-invalid={isInvalid || undefined}
             className={cn(
-              "flex h-9 w-full rounded-md border border-cf-border bg-white px-3 py-1 text-sm shadow-sm transition-colors file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-gray-400 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:placeholder-slate-500 dark:[color-scheme:dark]",
+              "flex w-full rounded-[8px] border border-transparent bg-[var(--ws-fill)] px-[11px] py-[5px] text-[14px] text-[var(--ws-ink)] transition-colors file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-[var(--ws-muted)] hover:border-[var(--ws-edge)] focus:outline-none focus:border-[var(--ws-brand)] focus:shadow-[0_0_0_3px_var(--ws-focus-ring)] disabled:cursor-not-allowed disabled:opacity-50 ws-touch-target",
+              inputSize === 'lg' ? "min-h-[40px] rounded-[10px] px-[13px]" : "min-h-[32px]",
+              isInvalid && "border-[var(--ws-danger)] focus:border-[var(--ws-danger)]",
               icon && "pl-9",
               suffix && "pr-9",
               className
@@ -44,14 +53,16 @@ const Input = React.forwardRef<HTMLInputElement, InputProps>(
             {...props}
           />
           {suffix && (
-            <div className="absolute right-3 flex items-center justify-center text-cf-gray-text dark:text-slate-400">
+            <div className="absolute right-2.5 flex items-center justify-center text-[var(--ws-muted)]">
               {suffix}
             </div>
           )}
         </div>
-        {hint && (
-          <p className="text-xs text-cf-gray-text dark:text-slate-400 mt-1 font-normal">{hint}</p>
-        )}
+        {error ? (
+          <p className="text-[13px] text-[var(--ws-danger)] mt-1.5 font-normal" role="alert">{error}</p>
+        ) : hint ? (
+          <p className="text-[13px] text-[var(--ws-muted)] mt-1.5 font-normal">{hint}</p>
+        ) : null}
       </div>
     )
   }

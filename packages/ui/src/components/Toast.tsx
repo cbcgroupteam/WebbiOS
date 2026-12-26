@@ -21,41 +21,48 @@ const ToastContext = React.createContext<ToastContextType | undefined>(undefined
 export function ToastProvider({ children }: { children: React.ReactNode }) {
   const [toasts, setToasts] = React.useState<ToastMessage[]>([]);
 
-  const showToast = React.useCallback((type: ToastType, message: string) => {
-    const id = Math.random().toString(36).substr(2, 9);
-    setToasts((prev) => [...prev, { id, type, message }]);
-    
-    setTimeout(() => {
-      removeToast(id);
-    }, 4000);
-  }, []);
-
   const removeToast = React.useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
+  const showToast = React.useCallback((type: ToastType, message: string) => {
+    const id = Math.random().toString(36).slice(2, 11);
+    setToasts((prev) => [...prev, { id, type, message }]);
+
+    window.setTimeout(() => {
+      removeToast(id);
+    }, 4000);
+  }, [removeToast]);
+
   return (
     <ToastContext.Provider value={{ toasts, showToast, removeToast }}>
       {children}
-      <div className="fixed top-4 left-1/2 -translate-x-1/2 z-[100] flex flex-col items-center space-y-2 pointer-events-none w-full max-w-sm px-4">
+      <div
+        role="status"
+        aria-live="polite"
+        className="fixed bottom-7 left-1/2 -translate-x-1/2 z-[200] flex flex-col items-center gap-2 pointer-events-none max-w-[min(420px,calc(100vw-32px))] px-2"
+      >
         {toasts.map((toast) => (
           <div
             key={toast.id}
             className={cn(
-              "flex items-center w-full p-4 rounded-lg shadow-lg pointer-events-auto transform transition-all animate-in slide-in-from-top-5 duration-300",
-              toast.type === 'success' && "bg-green-50 border border-green-200 text-green-800",
-              toast.type === 'error' && "bg-red-50 border border-red-200 text-red-800",
-              toast.type === 'info' && "bg-blue-50 border border-blue-200 text-blue-800"
+              "flex items-center gap-2.5 px-4 py-2 rounded-[10px] shadow-[var(--ws-shadow-menu)] pointer-events-auto text-[14px] text-white bg-[#1a1a1a] dark:bg-[#2c2c2c] dark:border dark:border-[var(--ws-line)]",
+              toast.type === 'error' && "bg-[#b3261e] dark:bg-[#5c1914] dark:border-[#ff9d94]/30"
             )}
           >
-            <div className="flex-shrink-0 mr-3">
-              {toast.type === 'success' && <CheckCircle2 className="w-5 h-5 text-green-500" />}
-              {toast.type === 'error' && <XCircle className="w-5 h-5 text-red-500" />}
-              {toast.type === 'info' && <Info className="w-5 h-5 text-blue-500" />}
-            </div>
-            <p className="text-sm font-medium flex-1">{toast.message}</p>
-            <button onClick={() => removeToast(toast.id)} className="flex-shrink-0 ml-4 opacity-50 hover:opacity-100 transition-opacity">
-              <X className="w-4 h-4" />
+            <span className="flex-none">
+              {toast.type === 'success' && <CheckCircle2 className="w-4 h-4 text-[#7fd6a0]" />}
+              {toast.type === 'error' && <XCircle className="w-4 h-4 text-white" />}
+              {toast.type === 'info' && <Info className="w-4 h-4 text-[#83c5ff]" />}
+            </span>
+            <p className="flex-1 leading-snug">{toast.message}</p>
+            <button
+              type="button"
+              onClick={() => removeToast(toast.id)}
+              aria-label="Dismiss"
+              className="flex-none opacity-70 hover:opacity-100 transition-opacity p-0.5"
+            >
+              <X className="w-3.5 h-3.5" />
             </button>
           </div>
         ))}
