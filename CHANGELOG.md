@@ -6,7 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
-## [1.1.0-rc.11] — 2026-12-26 (Release Candidate Preparation — Preview Channel)
+## [1.1.0-rc.12] — 2026-12-26 (Release Candidate Preparation — Preview Channel)
+
+> *Note: `1.1.0-rc.11` was not released and is superseded by `1.1.0-rc.12`.*
 
 ### Added
 - **Workspace "Send to App" Text Handoff:** Added a "Send to App" button on assistant replies in the AI Workspace for installed, active, and authorized Apps that declare text handoff support.
