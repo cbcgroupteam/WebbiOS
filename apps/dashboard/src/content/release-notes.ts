@@ -20,6 +20,28 @@ export interface VersionedReleaseNoteEntry {
  * notes for unknown versions and never includes pilot/private/infrastructure details.
  */
 const TEMPORARY_RELEASE_NOTES_INDEX: Readonly<Record<string, VersionedReleaseNoteEntry>> = {
+  'webbios-core@1.1.0-rc.9': {
+    productSlug: 'webbios-core',
+    version: '1.1.0-rc.9',
+    locales: {
+      vi: {
+        summary: 'Bổ sung hỗ trợ tiêu đề điều kiện If-Match/ETag qua Core Gateway và cầu nối chọn Media an toàn cho ứng dụng MFE.',
+        highlights: [
+          'Chuyển tiếp tiêu đề If-Match và công bố ETag qua CORS và Core Gateway nhằm hỗ trợ kiểm soát đồng thời lạc quan (HTTP 412) cho các ứng dụng độc lập.',
+          'Bổ sung MfeHostBridgeV1.openMediaPicker() tương thích ngược, tái sử dụng Core MediaManager với kiểm tra quyền nghiêm ngặt và chặn tệp riêng tư theo mặc định.',
+          'Không thay đổi lược đồ cơ sở dữ liệu và giữ nguyên tính tương thích với các ứng dụng đã cài đặt.',
+        ],
+      },
+      en: {
+        summary: 'Added conditional If-Match/ETag transport support in Core Gateway and a fail-closed Core Media picker bridge for first-party MFEs.',
+        highlights: [
+          'Forwarded RFC 9110 If-Match across permitted CORS requests and outbound App Gateway transport, exposing ETag for optimistic concurrency (HTTP 412).',
+          'Added backwards-compatible MfeHostBridgeV1.openMediaPicker() reusing Core MediaManager with fail-closed permission checks and private-asset blocking by default.',
+          'Zero database schema changes; fully backwards-compatible with existing installed applications.',
+        ],
+      },
+    },
+  },
   'webbios-core@1.0.0-rc.3': {
     productSlug: 'webbios-core',
     version: '1.0.0-rc.3',

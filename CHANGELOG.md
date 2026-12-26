@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [1.1.0-rc.9] — 2026-12-26 (Release Candidate Preparation — Preview Channel)
+
+### Added
+- **Conditional Request Transport (`If-Match` / `ETag`):** Added `If-Match` to permitted CORS request headers and Core Gateway outbound App transport allowlist, and exposed `ETag` in CORS `exposeHeaders` to support RFC 9110 optimistic concurrency (`412 Precondition Failed`) for isolated Business Apps.
+- **MFE Host Media Picker Bridge (`MfeHostBridgeV1.openMediaPicker`):** Added a backwards-compatible, permission-checked `openMediaPicker()` method on `MfeHostBridgeV1` backed by the existing Core `MediaManager` UI. Enforces fail-closed media read permissions, blocks private assets by default, returns minimal sanitized metadata only, and aborts cleanly on session revocation or unmount.
+
+### Verification
+- Verified `@webbios/api` typecheck and unit/security tests (CORS preflight, `If-Match` forwarding, `ETag` exposure, `412` preservation, and SemVer compatibility range enforcement) and `@webbios/dashboard` typecheck, unit tests, and production build.
+
+---
+
 ## [2.1.0-rc.1] — 2026-12-07 (Release Candidate Preparation — Not Published / Not Stable)
 
 > **RC-First & Scope Disclosure:** `2.1.0-rc.1` is a **Release Candidate preparation** baseline for WebbiOS Core and `@webbios/sdk@2.0.0-rc.1`. It does **not** promote to a `stable` channel, does **not** publish packages to public registries automatically, and does **not** claim live DEV or production verification.
