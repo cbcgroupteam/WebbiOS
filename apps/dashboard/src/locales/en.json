@@ -1356,7 +1356,16 @@
       "unsavedOpenFullPage": "You have unsaved edits in the open application pane. Opening the full page will discard them.",
       "unsavedReplace": "You have unsaved edits in the open application pane. Sending another reply will replace them.",
       "unsavedSwitchConversation": "You have unsaved edits in the open application pane. Switching conversations will discard them.",
-      "discardAndContinue": "Discard & Continue"
+      "unsavedNewChat": "You have unsaved edits in the open application pane. Starting a new chat will discard them.",
+      "unsavedNavigate": "You have unsaved edits in the open application pane. Leaving this page will discard them.",
+      "discardAndContinue": "Discard & Continue",
+      "reloadedNotice": "The application reloaded. Your original chat text was not re-inserted to avoid creating a duplicate draft.",
+      "lengthExceededTitle": "Text exceeds application limit",
+      "lengthExceededBody": "This text is {{actual}} characters, which exceeds {{appName}}'s limit of {{limit}} characters. It will not be trimmed without your confirmation.",
+      "sendTrimmed": "Send first {{limit}} characters",
+      "selectionUnreliableTitle": "Selection formatting could not be preserved",
+      "selectionUnreliableBody": "The selected range cuts across a complex block and cannot be mapped reliably to Markdown. Would you like to send the entire reply instead?",
+      "sendWholeReply": "Send entire reply"
     }
   }
 }

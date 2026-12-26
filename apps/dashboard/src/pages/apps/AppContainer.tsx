@@ -1,11 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { getRuntimeConfig, webbios } from '../../api';
 import RemoteAppLoader from '../../components/RemoteAppLoader';
 import { RemoteErrorBoundary } from '../../components/RemoteErrorBoundary';
-import { type MfeRuntimeDescriptor, isActiveAppStatus, validateMfeRuntimeDescriptor } from '../../utils/security';
-import { MFE_DEFAULT_CHECK_TIMEOUT_MS, runWithBoundedAbortTimeout } from '../../utils/mfe-host-bridge';
+import { type MfeRuntimeDescriptor, isActiveAppStatus } from '../../utils/security';
+import {
+  fetchValidatedAppRuntime,
+  getRuntimeApiOrigin,
+  getRuntimeExpectedInstanceId,
+  refreshValidatedAppRuntime,
+} from '../../utils/mfe-runtime';
 
 export default function AppContainer() {
   const { t } = useTranslation();
@@ -18,38 +22,17 @@ export default function AppContainer() {
   const [errorCode, setErrorCode] = useState<string | null>(null);
   const generationRef = useRef(0);
 
-  const apiOrigin = (() => {
-    try {
-      return getRuntimeConfig().apiOrigin;
-    } catch {
-      return '';
-    }
-  })();
-
-  const expectedInstanceId = (() => {
-    try {
-      return getRuntimeConfig().instanceId;
-    } catch {
-      return undefined;
-    }
-  })();
+  const apiOrigin = getRuntimeApiOrigin();
+  const expectedInstanceId = getRuntimeExpectedInstanceId();
 
   const fetchRuntimeDescriptor = useCallback(
-    async (signal: AbortSignal): Promise<MfeRuntimeDescriptor | null> => {
-      if (!appSlug || !/^[a-z][a-z0-9-]{1,31}$/.test(appSlug)) {
-        return null;
-      }
-      const res = await webbios.client.get(`/apps/${appSlug}/runtime`, { signal });
-      const validated = validateMfeRuntimeDescriptor(res?.data, {
+    (signal: AbortSignal): Promise<MfeRuntimeDescriptor | null> =>
+      refreshValidatedAppRuntime({
         appSlug,
         apiOrigin,
         expectedInstanceId,
-      });
-      if (!validated.ok || !isActiveAppStatus(validated.descriptor.status)) {
-        return null;
-      }
-      return validated.descriptor;
-    },
+        signal,
+      }),
     [appSlug, apiOrigin, expectedInstanceId]
   );
 
@@ -64,67 +47,26 @@ export default function AppContainer() {
     setLoading(true);
 
     async function loadRuntime() {
-      if (!appSlug || !/^[a-z][a-z0-9-]{1,31}$/.test(appSlug)) {
-        if (generation === generationRef.current) {
-          setErrorCode('INVALID_APP_SLUG');
-          setError(t('apps.container.notFound', 'App not found or not installed.'));
-          setLoading(false);
-        }
-        return;
-      }
+      const result = await fetchValidatedAppRuntime({
+        appSlug,
+        apiOrigin,
+        expectedInstanceId,
+        signal: controller.signal,
+        t,
+      });
+      if (generation !== generationRef.current || controller.signal.aborted) return;
 
-      try {
-        const res = await runWithBoundedAbortTimeout(
-          (boundedSignal) => webbios.client.get(`/apps/${appSlug}/runtime`, { signal: boundedSignal }),
-          MFE_DEFAULT_CHECK_TIMEOUT_MS,
-          controller.signal
+      if (!result.ok || !isActiveAppStatus(result.descriptor.status)) {
+        setErrorCode(result.ok ? 'MFE_APP_NOT_ACTIVE' : result.code);
+        setError(
+          result.ok
+            ? t('apps.container.inactive', 'Application is currently stopped or inactive and cannot be loaded.')
+            : result.error
         );
-        if (generation !== generationRef.current || controller.signal.aborted) return;
-
-        const validated = validateMfeRuntimeDescriptor(res?.data, {
-          appSlug,
-          apiOrigin,
-          expectedInstanceId,
-        });
-        if (!validated.ok || !isActiveAppStatus(validated.descriptor.status)) {
-          const fail = validated.ok
-            ? { code: 'MFE_APP_NOT_ACTIVE', error: t('apps.container.inactive', 'Application is currently stopped or inactive and cannot be loaded.') }
-            : (validated as { ok: false; code: string; error: string });
-          setErrorCode(fail.code);
-          setError(fail.error);
-          return;
-        }
-
-        setDescriptor(validated.descriptor);
-      } catch (err: any) {
-        if (generation !== generationRef.current || controller.signal.aborted) return;
-        const status = Number(err?.status ?? 0);
-        const code =
-          typeof err?.errorCode === 'string'
-            ? err.errorCode
-            : typeof err?.code === 'string'
-              ? err.code
-              : undefined;
-        setErrorCode(code ?? (status ? `HTTP_${status}` : 'RUNTIME_FETCH_ERROR'));
-        if (status === 403) {
-          setError(t('apps.container.accessDenied', 'You do not have permission to access this application.'));
-        } else if (status === 404) {
-          setError(t('apps.container.notFound', 'App not found or not installed.'));
-        } else if (status === 409) {
-          setError(
-            t(
-              'apps.container.inactive',
-              'Application is currently stopped, out of sync, or inactive and cannot be loaded.'
-            )
-          );
-        } else {
-          setError(err?.message || t('apps.container.errorFetching', 'Error fetching app info'));
-        }
-      } finally {
-        if (generation === generationRef.current && !controller.signal.aborted) {
-          setLoading(false);
-        }
+      } else {
+        setDescriptor(result.descriptor);
       }
+      setLoading(false);
     }
 
     void loadRuntime();

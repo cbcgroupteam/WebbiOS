@@ -107,6 +107,22 @@ const VERIFIED_MODULE_CACHE = new Map<string, MfeModuleExportsV1>();
 const PENDING_REGISTRATION = new Map<string, MfeModuleExportsV1>();
 const ACTIVE_LOAD_CHAINS = new Map<string, Promise<unknown>>();
 const IN_FLIGHT_SCRIPT_LOADS = new Map<string, Promise<MfeModuleExportsV1>>();
+const CONSUMED_TEXT_HANDOFF_IDS = new Set<string>();
+const MAX_CONSUMED_HANDOFF_IDS = 256;
+
+export function hasConsumedTextHandoff(handoffId: string): boolean {
+  return Boolean(handoffId && CONSUMED_TEXT_HANDOFF_IDS.has(handoffId));
+}
+
+function markTextHandoffConsumed(handoffId: string): void {
+  if (!handoffId) return;
+  CONSUMED_TEXT_HANDOFF_IDS.add(handoffId);
+  while (CONSUMED_TEXT_HANDOFF_IDS.size > MAX_CONSUMED_HANDOFF_IDS) {
+    const oldest = CONSUMED_TEXT_HANDOFF_IDS.values().next().value;
+    if (oldest === undefined) break;
+    CONSUMED_TEXT_HANDOFF_IDS.delete(oldest);
+  }
+}
 
 function cacheKey(appSlug: string, integritySha256: string): string {
   return `${appSlug.trim()}@${integritySha256.trim().toLowerCase()}`;
@@ -205,7 +221,7 @@ export interface CreateMfeHostBridgeParams {
     options: MfeMediaPickerOptions,
     signal: AbortSignal
   ) => Promise<MfeMediaPickerResult>;
-  initialTextHandoff?: { readonly text: string; readonly maxChars?: number } | null;
+  initialTextHandoff?: { readonly handoffId?: string; readonly text: string; readonly maxChars?: number } | null;
   onUnsavedChangesChange?: (dirty: boolean) => void;
   onLifecycleRevoked: (reasonCode: string) => void;
 }
@@ -266,8 +282,16 @@ export function createMfeHostBridge(params: CreateMfeHostBridgeParams): MfeHostB
     onUnsavedChangesChange,
     onLifecycleRevoked,
   } = params;
+  const handoffId =
+    initialTextHandoff && typeof initialTextHandoff.handoffId === 'string'
+      ? initialTextHandoff.handoffId.trim()
+      : '';
   let pendingTextHandoff: MfeInitialTextHandoffV1 | null = null;
-  if (initialTextHandoff && typeof initialTextHandoff.text === 'string') {
+  if (
+    initialTextHandoff &&
+    typeof initialTextHandoff.text === 'string' &&
+    (!handoffId || !CONSUMED_TEXT_HANDOFF_IDS.has(handoffId))
+  ) {
     const boundMax =
       typeof initialTextHandoff.maxChars === 'number' &&
       Number.isInteger(initialTextHandoff.maxChars) &&
@@ -472,8 +496,15 @@ export function createMfeHostBridge(params: CreateMfeHostBridgeParams): MfeHostB
     },
     consumeInitialTextHandoff(): MfeInitialTextHandoffV1 | null {
       if (signal.aborted || !pendingTextHandoff) return null;
+      if (handoffId && CONSUMED_TEXT_HANDOFF_IDS.has(handoffId)) {
+        pendingTextHandoff = null;
+        return null;
+      }
       const value = pendingTextHandoff;
       pendingTextHandoff = null;
+      if (handoffId) {
+        markTextHandoffConsumed(handoffId);
+      }
       return value;
     },
     ...(onUnsavedChangesChange

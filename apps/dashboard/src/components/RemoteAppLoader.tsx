@@ -20,6 +20,7 @@ import {
   createMfeHostBridge,
   executeBoundedMfeCleanup,
   executeBoundedMfeMount,
+  hasConsumedTextHandoff,
   loadSingleBundleMfeScript,
   runWithBoundedAbortTimeout,
   startMfeLifecycleMonitor,
@@ -35,8 +36,10 @@ interface RemoteAppLoaderProps {
   runtimeDescriptor?: MfeRuntimeDescriptor | null;
   apiOrigin?: string;
   subPath?: string;
-  initialTextHandoff?: { readonly text: string; readonly maxChars?: number } | null;
+  initialTextHandoff?: { readonly handoffId?: string; readonly text: string; readonly maxChars?: number } | null;
   onUnsavedChangesChange?: (dirty: boolean) => void;
+  onNavigateRequest?: (safePath: string) => void;
+  onReloadAfterHandoffConsumed?: () => void;
   onRefreshRuntime?: (signal: AbortSignal) => Promise<MfeRuntimeDescriptor | null>;
 }
 
@@ -129,6 +132,8 @@ export default function RemoteAppLoader({
   subPath = '',
   initialTextHandoff = null,
   onUnsavedChangesChange,
+  onNavigateRequest,
+  onReloadAfterHandoffConsumed,
   onRefreshRuntime,
 }: RemoteAppLoaderProps) {
   const { t, i18n } = useTranslation();
@@ -153,6 +158,7 @@ export default function RemoteAppLoader({
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const generationRef = useRef(0);
+  const successfulMountsRef = useRef(0);
   const abortControllerRef = useRef<AbortController | null>(null);
   const retryAbortControllerRef = useRef<AbortController | null>(null);
   const mountSignalControllerRef = useRef<AbortController | null>(null);
@@ -160,12 +166,33 @@ export default function RemoteAppLoader({
   const monitorStopRef = useRef<(() => void) | null>(null);
   const descriptorNeedsRefreshRef = useRef(false);
   const activeDescriptorRef = useRef<MfeRuntimeDescriptor | null>(runtimeDescriptor ?? null);
-  const initialTextHandoffRef = useRef<{ readonly text: string; readonly maxChars?: number } | null>(initialTextHandoff);
+  const initialTextHandoffRef = useRef<{ readonly handoffId?: string; readonly text: string; readonly maxChars?: number } | null>(initialTextHandoff);
   const onUnsavedChangesRef = useRef<((dirty: boolean) => void) | undefined>(onUnsavedChangesChange);
+  const onNavigateRequestRef = useRef<((safePath: string) => void) | undefined>(onNavigateRequest);
+  const onReloadAfterHandoffConsumedRef = useRef<(() => void) | undefined>(onReloadAfterHandoffConsumed);
+  const onRefreshRuntimeRef = useRef<((signal: AbortSignal) => Promise<MfeRuntimeDescriptor | null>) | undefined>(onRefreshRuntime);
+  const navigateRef = useRef(navigate);
+  const tRef = useRef(t);
+  const userRef = useRef(user);
+  const permissionsRef = useRef(permissions);
   const isUnmountedRef = useRef(false);
 
   initialTextHandoffRef.current = initialTextHandoff;
   onUnsavedChangesRef.current = onUnsavedChangesChange;
+  onNavigateRequestRef.current = onNavigateRequest;
+  onReloadAfterHandoffConsumedRef.current = onReloadAfterHandoffConsumed;
+  onRefreshRuntimeRef.current = onRefreshRuntime;
+  navigateRef.current = navigate;
+  tRef.current = t;
+  userRef.current = user;
+  permissionsRef.current = permissions;
+
+  const userId = typeof user?.id === 'string' ? user.id : '';
+  const userRole = typeof user?.role === 'string' ? user.role : '';
+  const permissionsKey = Array.isArray(permissions) ? permissions.join('\u0000') : '';
+  const descriptorIdentityKey = runtimeDescriptor
+    ? `${runtimeDescriptor.slug}|${runtimeDescriptor.observedDigest}|${runtimeDescriptor.revocationEpoch}|${runtimeDescriptor.mfe?.integritySha256 ?? ''}|${runtimeDescriptor.status}`
+    : '';
 
   useEffect(() => {
     isUnmountedRef.current = false;
@@ -202,6 +229,7 @@ export default function RemoteAppLoader({
     if (containerRef.current) {
       containerRef.current.replaceChildren();
     }
+    onUnsavedChangesRef.current?.(false);
     setIsMounted(false);
   }, []);
 
@@ -224,10 +252,10 @@ export default function RemoteAppLoader({
       try {
         // Never reuse a revoked/stale descriptor on subsequent remounts (e.g., locale or subPath changes):
         // require a fresh bounded authoritative runtime check and fail closed if unavailable or timed out.
-        if (overrideDescriptor === undefined && descriptorNeedsRefreshRef.current && onRefreshRuntime) {
+        if (overrideDescriptor === undefined && descriptorNeedsRefreshRef.current && onRefreshRuntimeRef.current) {
           try {
             const refreshed = await runWithBoundedAbortTimeout(
-              onRefreshRuntime,
+              onRefreshRuntimeRef.current,
               MFE_DEFAULT_CHECK_TIMEOUT_MS,
               controller.signal
             );
@@ -236,7 +264,7 @@ export default function RemoteAppLoader({
               setErrorType('status');
               setErrorCode('MFE_RUNTIME_UNAVAILABLE');
               setError(
-                t(
+                tRef.current(
                   'common.appLoader.revokedMessage',
                   'This application was disabled, updated, or your access changed. Reload to continue.'
                 )
@@ -256,7 +284,7 @@ export default function RemoteAppLoader({
             setErrorType('status');
             setErrorCode(refreshCode);
             setError(
-              t(
+              tRef.current(
                 'common.appLoader.revokedMessage',
                 'This application was disabled, updated, or your access changed. Reload to continue.'
               )
@@ -335,9 +363,9 @@ export default function RemoteAppLoader({
                 ? String((loadErr as { code?: unknown }).code)
                 : 'MFE_SCRIPT_LOAD_FAILED';
             // Upgrade race recovery: refresh runtime descriptor at most 1 time on SRI/load error
-            if (allowRaceRetry && onRefreshRuntime && code === 'MFE_SCRIPT_INTEGRITY_OR_NETWORK_ERROR') {
+            if (allowRaceRetry && onRefreshRuntimeRef.current && code === 'MFE_SCRIPT_INTEGRITY_OR_NETWORK_ERROR') {
               const refreshed = await runWithBoundedAbortTimeout(
-                onRefreshRuntime,
+                onRefreshRuntimeRef.current,
                 MFE_DEFAULT_CHECK_TIMEOUT_MS,
                 controller.signal
               ).catch(() => null);
@@ -358,7 +386,7 @@ export default function RemoteAppLoader({
             setError(
               loadErr instanceof Error
                 ? loadErr.message
-                : t('common.appLoader.integrityError', 'Remote application bundle failed integrity verification.')
+                : tRef.current('common.appLoader.integrityError', 'Remote application bundle failed integrity verification.')
             );
             return;
           }
@@ -369,7 +397,7 @@ export default function RemoteAppLoader({
           if (!hostEl) {
             setErrorType('unknown');
             setErrorCode('MFE_CONTAINER_UNAVAILABLE');
-            setError(t('common.appLoader.containerUnavailable', 'Application mount container is unavailable.'));
+            setError(tRef.current('common.appLoader.containerUnavailable', 'Application mount container is unavailable.'));
             return;
           }
 
@@ -380,7 +408,7 @@ export default function RemoteAppLoader({
             setErrorType('revoked');
             setErrorCode(reasonCode);
             setError(
-              t(
+              tRef.current(
                 'common.appLoader.revokedMessage',
                 'This application was disabled, updated, or your access changed. Reload to continue.'
               )
@@ -390,19 +418,32 @@ export default function RemoteAppLoader({
           const mountController = new AbortController();
           mountSignalControllerRef.current = mountController;
 
+          const currentHandoff = initialTextHandoffRef.current;
+          const isReloadAfterConsumedHandoff = Boolean(
+            successfulMountsRef.current > 0 &&
+              currentHandoff?.handoffId &&
+              hasConsumedTextHandoff(currentHandoff.handoffId)
+          );
+
           const bridge = createMfeHostBridge({
             descriptor: validated.descriptor,
             subPath,
             locale: i18n.language || 'vi',
             signal: mountController.signal,
-            user: user
+            user: userRef.current
               ? {
-                  id: typeof user.id === 'string' ? user.id : '',
-                  role: typeof user.role === 'string' ? user.role : '',
-                  permissions,
+                  id: typeof userRef.current.id === 'string' ? userRef.current.id : '',
+                  role: typeof userRef.current.role === 'string' ? userRef.current.role : '',
+                  permissions: permissionsRef.current,
                 }
               : null,
-            navigateImpl: (safePath) => navigate(safePath),
+            navigateImpl: (safePath) => {
+              if (onNavigateRequestRef.current) {
+                onNavigateRequestRef.current(safePath);
+              } else {
+                navigateRef.current(safePath);
+              }
+            },
             requestAppGatewayImpl: (slug, relPath, init) =>
               webbios.client.requestAppGateway(slug, relPath, init),
             openMediaPickerImpl: (pickerOptions, pickerSignal) =>
@@ -418,7 +459,7 @@ export default function RemoteAppLoader({
                 mediaPickerSessionRef.current = session;
                 setMediaPickerSession(session);
               }),
-            initialTextHandoff: initialTextHandoffRef.current,
+            initialTextHandoff: currentHandoff,
             onUnsavedChangesChange: (dirty) => onUnsavedChangesRef.current?.(dirty),
             onLifecycleRevoked: handleRevoked,
           });
@@ -463,14 +504,19 @@ export default function RemoteAppLoader({
           activeUnmountRef.current = () => {
             void mountedHandle.cleanup();
           };
+          successfulMountsRef.current += 1;
+          if (isReloadAfterConsumedHandoff) {
+            onReloadAfterHandoffConsumedRef.current?.();
+          }
           setIsMounted(true);
 
-          if (onRefreshRuntime) {
+          if (onRefreshRuntimeRef.current) {
             const monitor = startMfeLifecycleMonitor({
               expectedSlug: validated.descriptor.slug,
               expectedObservedDigest: validated.descriptor.observedDigest,
               expectedRevocationEpoch: validated.descriptor.revocationEpoch,
-              checkRuntime: onRefreshRuntime,
+              checkRuntime: (sig) =>
+                onRefreshRuntimeRef.current ? onRefreshRuntimeRef.current(sig) : Promise.resolve(null),
               onRevoked: (reasonCode) => handleRevoked(reasonCode),
             });
             monitorStopRef.current = () => monitor.stop();
@@ -482,7 +528,7 @@ export default function RemoteAppLoader({
         if (generation !== generationRef.current || controller.signal.aborted) return;
         setErrorType('unknown');
         setErrorCode('MFE_LOAD_ERROR');
-        setError(err instanceof Error ? err.message : t('common.appLoader.errorTitle'));
+        setError(err instanceof Error ? err.message : tRef.current('common.appLoader.errorTitle'));
       } finally {
         if (generation === generationRef.current) {
           setIsLoading(false);
@@ -496,15 +542,13 @@ export default function RemoteAppLoader({
       appStatus,
       releaseMetadata,
       instanceId,
-      runtimeDescriptor,
+      descriptorIdentityKey,
       apiOrigin,
       subPath,
-      onRefreshRuntime,
       i18n.language,
-      navigate,
-      t,
-      user,
-      permissions,
+      userId,
+      userRole,
+      permissionsKey,
       teardownMountedApp,
     ]
   );

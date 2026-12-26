@@ -1,9 +1,15 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ExternalLink, RefreshCw, X } from 'lucide-react';
+import { AlertTriangle, ExternalLink, RefreshCw, X } from 'lucide-react';
 import RemoteAppLoader from '../../components/RemoteAppLoader';
-import { webbios } from '../../api';
+import { RemoteErrorBoundary } from '../../components/RemoteErrorBoundary';
 import type { MfeRuntimeDescriptor } from '../../utils/security';
+import {
+  fetchValidatedAppRuntime,
+  getRuntimeApiOrigin,
+  getRuntimeExpectedInstanceId,
+  refreshValidatedAppRuntime,
+} from '../../utils/mfe-runtime';
 
 export interface WorkspaceAppHandoffSession {
   readonly sessionId: string;
@@ -19,6 +25,7 @@ interface WorkspaceAppPaneProps {
   session: WorkspaceAppHandoffSession;
   onRequestClose: () => void;
   onRequestOpenFullPage: (entryRoute: string) => void;
+  onRequestAppNavigate: (safePath: string) => void;
   onUnsavedChangesChange: (dirty: boolean) => void;
 }
 
@@ -26,57 +33,89 @@ export function WorkspaceAppPane({
   session,
   onRequestClose,
   onRequestOpenFullPage,
+  onRequestAppNavigate,
   onUnsavedChangesChange,
 }: WorkspaceAppPaneProps) {
   const { t } = useTranslation();
   const [descriptor, setDescriptor] = useState<MfeRuntimeDescriptor | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadErrorCode, setLoadErrorCode] = useState<string | null>(null);
+  const [reloadedAfterHandoff, setReloadedAfterHandoff] = useState(false);
+  const generationRef = useRef(0);
+  const tRef = useRef(t);
+  tRef.current = t;
+  const onUnsavedChangesRef = useRef(onUnsavedChangesChange);
+  onUnsavedChangesRef.current = onUnsavedChangesChange;
+
+  const apiOrigin = getRuntimeApiOrigin();
+  const expectedInstanceId = getRuntimeExpectedInstanceId();
 
   const fetchRuntimeDescriptor = useCallback(
-    async (signal?: AbortSignal): Promise<MfeRuntimeDescriptor | null> => {
-      try {
-        const res = await webbios.client.get(`/apps/${encodeURIComponent(session.slug)}/runtime`, {
-          signal,
-        });
-        const data = (res?.data ?? null) as MfeRuntimeDescriptor | null;
-        return data;
-      } catch {
-        return null;
+    (signal: AbortSignal): Promise<MfeRuntimeDescriptor | null> =>
+      refreshValidatedAppRuntime({
+        appSlug: session.slug,
+        apiOrigin,
+        expectedInstanceId,
+        signal,
+      }),
+    [session.slug, apiOrigin, expectedInstanceId]
+  );
+
+  const loadValidatedRuntime = useCallback(
+    async (signal: AbortSignal) => {
+      const generation = ++generationRef.current;
+      setLoading(true);
+      setLoadError(null);
+      setLoadErrorCode(null);
+      setDescriptor(null);
+      onUnsavedChangesRef.current(false);
+
+      const result = await fetchValidatedAppRuntime({
+        appSlug: session.slug,
+        apiOrigin,
+        expectedInstanceId,
+        signal,
+        t: tRef.current,
+      });
+
+      if (generation !== generationRef.current || signal.aborted) return;
+
+      if (!result.ok) {
+        setLoadErrorCode(result.code);
+        setLoadError(result.error);
+      } else {
+        setDescriptor(result.descriptor);
       }
+      setLoading(false);
     },
-    [session.slug]
+    [session.slug, apiOrigin, expectedInstanceId]
   );
 
   useEffect(() => {
-    let cancelled = false;
-    const ac = new AbortController();
-    setLoading(true);
-    setLoadError(null);
-    setDescriptor(null);
-    onUnsavedChangesChange(false);
-
-    void fetchRuntimeDescriptor(ac.signal).then((desc) => {
-      if (cancelled) return;
-      if (!desc) {
-        setLoadError(
-          t(
-            'workspace.handoff.runtimeUnavailable',
-            'Unable to load the verified application runtime. Check that the application is active and try again.'
-          )
-        );
-      } else {
-        setDescriptor(desc);
-      }
-      setLoading(false);
-    });
+    const controller = new AbortController();
+    setReloadedAfterHandoff(false);
+    void loadValidatedRuntime(controller.signal);
 
     return () => {
-      cancelled = true;
-      ac.abort();
-      onUnsavedChangesChange(false);
+      generationRef.current += 1;
+      controller.abort();
+      onUnsavedChangesRef.current(false);
     };
-  }, [session.sessionId, fetchRuntimeDescriptor, onUnsavedChangesChange, t]);
+  }, [session.sessionId, loadValidatedRuntime]);
+
+  const initialTextHandoff = useMemo(
+    () => ({
+      handoffId: session.sessionId,
+      text: session.text,
+      maxChars: session.maxChars,
+    }),
+    [session.sessionId, session.text, session.maxChars]
+  );
+
+  const handleReloadAfterHandoffConsumed = useCallback(() => {
+    setReloadedAfterHandoff(true);
+  }, []);
 
   return (
     <aside
@@ -113,6 +152,32 @@ export function WorkspaceAppPane({
         </div>
       </div>
 
+      {reloadedAfterHandoff && (
+        <div
+          role="status"
+          data-testid="workspace-pane-reload-notice"
+          className="flex-none flex items-start justify-between gap-2 px-4 py-2 text-xs border-b border-amber-200 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200"
+        >
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 flex-none mt-0.5 text-amber-600 dark:text-amber-400" strokeWidth={1.5} />
+            <span>
+              {t(
+                'workspace.handoff.reloadedNotice',
+                'The application reloaded. Your original chat text was not re-inserted to avoid creating a duplicate draft.'
+              )}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setReloadedAfterHandoff(false)}
+            className="px-1.5 py-0.5 rounded hover:bg-amber-200/50 dark:hover:bg-amber-900/50 text-amber-800 dark:text-amber-200"
+            aria-label={t('common.close', 'Close')}
+          >
+            <X className="w-3.5 h-3.5" strokeWidth={1.5} />
+          </button>
+        </div>
+      )}
+
       <div className="flex-1 min-h-0 overflow-y-auto bg-white dark:bg-slate-950">
         {loading ? (
           <div className="p-6 flex items-center justify-center gap-2 text-xs text-cf-gray-text dark:text-slate-400">
@@ -120,18 +185,17 @@ export function WorkspaceAppPane({
             <span>{t('workspace.handoff.loadingApp', 'Loading application…')}</span>
           </div>
         ) : loadError || !descriptor ? (
-          <div className="p-6 space-y-3 text-xs text-red-700 dark:text-red-300">
-            <p>{loadError || t('workspace.handoff.runtimeUnavailable', 'Application runtime unavailable.')}</p>
+          <div className="p-6 space-y-3 text-xs text-red-700 dark:text-red-300" role="alert" data-testid="workspace-pane-error">
+            <p className="font-medium">
+              {loadError || t('workspace.handoff.runtimeUnavailable', 'Application runtime unavailable.')}
+            </p>
+            {loadErrorCode && <p className="font-mono opacity-80">Code: {loadErrorCode}</p>}
             <button
               type="button"
+              data-testid="workspace-pane-retry"
               onClick={() => {
-                setLoading(true);
-                setLoadError(null);
-                void fetchRuntimeDescriptor().then((d) => {
-                  if (d) setDescriptor(d);
-                  else setLoadError(t('workspace.handoff.runtimeUnavailable', 'Application runtime unavailable.'));
-                  setLoading(false);
-                });
+                const retryAc = new AbortController();
+                void loadValidatedRuntime(retryAc.signal);
               }}
               className="px-3 py-1.5 rounded-md bg-red-600 text-white hover:bg-red-700 text-xs font-medium"
             >
@@ -139,15 +203,24 @@ export function WorkspaceAppPane({
             </button>
           </div>
         ) : (
-          <RemoteAppLoader
-            key={session.sessionId}
-            appSlug={session.slug}
-            runtimeDescriptor={descriptor}
-            subPath={session.subPath}
-            initialTextHandoff={{ text: session.text, maxChars: session.maxChars }}
-            onUnsavedChangesChange={onUnsavedChangesChange}
-            onRefreshRuntime={(sig) => fetchRuntimeDescriptor(sig)}
-          />
+          <RemoteErrorBoundary
+            appSlug={descriptor.slug}
+            resetKey={`${session.sessionId}-${descriptor.observedDigest}`}
+          >
+            <RemoteAppLoader
+              key={session.sessionId}
+              appSlug={descriptor.slug}
+              runtimeDescriptor={descriptor}
+              apiOrigin={apiOrigin}
+              instanceId={expectedInstanceId}
+              subPath={session.subPath}
+              initialTextHandoff={initialTextHandoff}
+              onUnsavedChangesChange={onUnsavedChangesChange}
+              onNavigateRequest={onRequestAppNavigate}
+              onReloadAfterHandoffConsumed={handleReloadAfterHandoffConsumed}
+              onRefreshRuntime={fetchRuntimeDescriptor}
+            />
+          </RemoteErrorBoundary>
         )}
       </div>
     </aside>

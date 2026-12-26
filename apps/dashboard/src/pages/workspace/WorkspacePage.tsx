@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -19,6 +19,8 @@ import { SafeMarkdown } from './SafeMarkdown';
 import { WorkspaceComposer } from './WorkspaceComposer';
 import { AiSettingsPanel } from './AiSettingsPanel';
 import { WorkspaceAppPane, type WorkspaceAppHandoffSession } from './WorkspaceAppPane';
+import { extractSelectedMarkdownFromContainer, type MarkdownSelectionResult } from './markdownSelection';
+import { MFE_TEXT_HANDOFF_MAX_CHARS } from '../../utils/mfe-host-bridge';
 
 export function WorkspacePage() {
   const { t } = useTranslation();
@@ -43,6 +45,7 @@ export function WorkspacePage() {
     regenerateResponse,
     refreshWorkspace,
     selectConversation,
+    registerNavigationGuard,
   } = useWorkspace();
 
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -53,16 +56,25 @@ export function WorkspacePage() {
   const [paneDirty, setPaneDirty] = useState(false);
   const [openChooserMsgId, setOpenChooserMsgId] = useState<string | null>(null);
   const [pendingGuardAction, setPendingGuardAction] = useState<{
+    testId?: string;
     title: string;
     body: string;
     confirmLabel: string;
     onConfirm: () => void;
+    onCancel?: () => void;
   } | null>(null);
   const threadEndRef = useRef<HTMLDivElement | null>(null);
   const msgContentRefs = useRef<Map<string, HTMLDivElement>>(new Map());
-  const pendingSelectionRef = useRef<{ msgId: string; text: string } | null>(null);
+  const pendingSelectionRef = useRef<{ msgId: string; result: MarkdownSelectionResult } | null>(null);
   const lastRequestedRouteConvRef = useRef<string | null>(null);
   const prevActiveConvIdRef = useRef<string | null>(activeConversation?.id ?? null);
+  const paneDirtyRef = useRef(false);
+  const handoffSessionRef = useRef<WorkspaceAppHandoffSession | null>(null);
+  const dirtyHistorySentinelRef = useRef(false);
+  const allowingHistoryBackRef = useRef(false);
+
+  paneDirtyRef.current = paneDirty;
+  handoffSessionRef.current = handoffSession;
 
   const eligibleHandoffApps = (capabilities?.apps ?? []).filter(
     (app): app is typeof app & { entryRoute: string; textHandoff: NonNullable<typeof app.textHandoff> } =>
@@ -72,28 +84,156 @@ export function WorkspacePage() {
   const panel = searchParams.get('panel');
   const previewSection = searchParams.get('preview');
 
-  // Guard conversation switch when the App pane has unsaved edits
-  useEffect(() => {
-    const activeId = activeConversation?.id ?? null;
-    if (routeConversationId && activeId && routeConversationId !== activeId && paneDirty && handoffSession) {
+  const clearDirtySentinelIfPresent = useCallback(() => {
+    if (!dirtyHistorySentinelRef.current) return;
+    dirtyHistorySentinelRef.current = false;
+    try {
+      if (window.history.state && (window.history.state as Record<string, unknown>).__wbDirtyGuard === true) {
+        window.history.replaceState(
+          { ...(window.history.state as Record<string, unknown>), __wbDirtyGuard: false },
+          '',
+          window.location.href
+        );
+      }
+    } catch {
+      // ignore history errors
+    }
+  }, []);
+
+  const guardUnsavedPane = useCallback(
+    (body: string, onConfirm: () => void, options?: { keepPaneOnConfirm?: boolean; onCancel?: () => void }) => {
+      if (!paneDirtyRef.current || !handoffSessionRef.current) {
+        onConfirm();
+        return;
+      }
       setPendingGuardAction({
+        testId: 'workspace-unsaved-dialog',
         title: t('workspace.handoff.unsavedTitle', 'Unsaved edits in application pane'),
-        body: t(
-          'workspace.handoff.unsavedSwitchConversation',
-          'You have unsaved edits in the open application pane. Switching conversations will discard them.'
-        ),
+        body,
         confirmLabel: t('workspace.handoff.discardAndContinue', 'Discard & Continue'),
+        onCancel: options?.onCancel,
         onConfirm: () => {
           setPendingGuardAction(null);
+          paneDirtyRef.current = false;
           setPaneDirty(false);
-          setHandoffSession(null);
-          lastRequestedRouteConvRef.current = routeConversationId;
-          void selectConversation(routeConversationId);
+          clearDirtySentinelIfPresent();
+          if (!options?.keepPaneOnConfirm) {
+            handoffSessionRef.current = null;
+            setHandoffSession(null);
+          }
+          onConfirm();
         },
       });
-      navigate(`/c/${encodeURIComponent(activeId)}`, { replace: true });
+    },
+    [t, clearDirtySentinelIfPresent]
+  );
+
+  // Register global Dashboard navigation guard (sidebar links, New Chat, conversation switches, panels, preview views)
+  useEffect(() => {
+    registerNavigationGuard((reason, proceed) => {
+      if (!paneDirtyRef.current || !handoffSessionRef.current) {
+        return false;
+      }
+      guardUnsavedPane(reason, proceed);
+      return true;
+    });
+    return () => {
+      registerNavigationGuard(null);
+    };
+  }, [registerNavigationGuard, guardUnsavedPane]);
+
+  // Browser reload/close warning (`beforeunload`) + Browser Back sentinel (`popstate`) while pane has unsaved edits
+  useEffect(() => {
+    if (!paneDirty || !handoffSession) {
+      clearDirtySentinelIfPresent();
       return;
     }
+
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+
+    if (!dirtyHistorySentinelRef.current) {
+      try {
+        window.history.pushState(
+          { ...(window.history.state && typeof window.history.state === 'object' ? window.history.state : {}), __wbDirtyGuard: true },
+          '',
+          window.location.href
+        );
+        dirtyHistorySentinelRef.current = true;
+      } catch {
+        // ignore history push errors
+      }
+    }
+
+    const onPopState = () => {
+      if (allowingHistoryBackRef.current) {
+        allowingHistoryBackRef.current = false;
+        return;
+      }
+      if (!paneDirtyRef.current || !handoffSessionRef.current) return;
+      dirtyHistorySentinelRef.current = false;
+      guardUnsavedPane(
+        t(
+          'workspace.handoff.unsavedNavigate',
+          'You have unsaved edits in the open application pane. Leaving this page will discard them.'
+        ),
+        () => {
+          allowingHistoryBackRef.current = true;
+          window.history.back();
+        },
+        {
+          onCancel: () => {
+            try {
+              window.history.pushState(
+                { ...(window.history.state && typeof window.history.state === 'object' ? window.history.state : {}), __wbDirtyGuard: true },
+                '',
+                window.location.href
+              );
+              dirtyHistorySentinelRef.current = true;
+            } catch {
+              // ignore
+            }
+          },
+        }
+      );
+    };
+
+    window.addEventListener('popstate', onPopState);
+    return () => {
+      window.removeEventListener('beforeunload', onBeforeUnload);
+      window.removeEventListener('popstate', onPopState);
+    };
+  }, [paneDirty, handoffSession, guardUnsavedPane, clearDirtySentinelIfPresent, t]);
+
+  // Track latest valid Markdown selection inside assistant messages for both mouse and keyboard activation
+  useEffect(() => {
+    const onSelectionChange = () => {
+      try {
+        const sel = window.getSelection();
+        if (!sel || sel.isCollapsed || sel.rangeCount === 0) return;
+        const range = sel.getRangeAt(0);
+        for (const [msgId, container] of msgContentRefs.current.entries()) {
+          if (container.contains(range.commonAncestorContainer)) {
+            const res = extractSelectedMarkdownFromContainer(container, sel);
+            if (res.kind !== 'none') {
+              pendingSelectionRef.current = { msgId, result: res };
+            }
+            return;
+          }
+        }
+      } catch {
+        // ignore selection errors
+      }
+    };
+    document.addEventListener('selectionchange', onSelectionChange);
+    return () => document.removeEventListener('selectionchange', onSelectionChange);
+  }, []);
+
+  // Sync URL `/c/:id` -> active conversation
+  useEffect(() => {
     if (!routeConversationId) {
       lastRequestedRouteConvRef.current = null;
       return;
@@ -107,7 +247,7 @@ export function WorkspacePage() {
     if (lastRequestedRouteConvRef.current === routeConversationId) return;
     lastRequestedRouteConvRef.current = routeConversationId;
     void selectConversation(routeConversationId);
-  }, [availability, routeConversationId, activeConversation?.id, isGenerating, selectConversation, paneDirty, handoffSession, navigate, t]);
+  }, [availability, routeConversationId, activeConversation?.id, isGenerating, selectConversation]);
 
   // Keep browser URL synced with active conversation (`/c/:id` when active, `/` when cleared)
   useEffect(() => {
@@ -130,37 +270,76 @@ export function WorkspacePage() {
     try {
       const sel = window.getSelection();
       const container = msgContentRefs.current.get(msgId);
-      if (sel && !sel.isCollapsed && container && sel.rangeCount > 0) {
-        const range = sel.getRangeAt(0);
-        if (container.contains(range.commonAncestorContainer)) {
-          const selectedText = sel.toString().trim();
-          if (selectedText) {
-            pendingSelectionRef.current = { msgId, text: selectedText };
-            return;
-          }
+      if (container && sel && !sel.isCollapsed && sel.rangeCount > 0) {
+        const res = extractSelectedMarkdownFromContainer(container, sel);
+        if (res.kind !== 'none') {
+          pendingSelectionRef.current = { msgId, result: res };
+          return;
         }
       }
     } catch {
       // ignore selection error
     }
-    pendingSelectionRef.current = null;
+    // Keep previously captured selection if it belonged to this message (e.g. keyboard focus cleared selection)
+    if (pendingSelectionRef.current?.msgId !== msgId) {
+      pendingSelectionRef.current = null;
+    }
   };
 
-  const guardUnsavedPane = (body: string, onConfirm: () => void) => {
-    if (!paneDirty || !handoffSession) {
-      onConfirm();
+  const launchHandoffWithLengthCheck = (
+    rawText: string,
+    app: (typeof eligibleHandoffApps)[number]
+  ) => {
+    const trimmed = rawText.trim();
+    if (!trimmed) return;
+    const effectiveLimit = Math.min(app.textHandoff.maxChars, MFE_TEXT_HANDOFF_MAX_CHARS);
+
+    const openWithText = (finalText: string) => {
+      guardUnsavedPane(
+        t(
+          'workspace.handoff.unsavedReplace',
+          'You have unsaved edits in the open application pane. Sending another reply will replace them.'
+        ),
+        () => {
+          paneDirtyRef.current = false;
+          setPaneDirty(false);
+          setHandoffSession({
+            sessionId: `${app.slug}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+            slug: app.slug,
+            appName: app.name,
+            entryRoute: app.entryRoute,
+            subPath: app.textHandoff.subPath,
+            text: finalText,
+            maxChars: effectiveLimit,
+          });
+        },
+        { keepPaneOnConfirm: true }
+      );
+    };
+
+    if (trimmed.length > effectiveLimit) {
+      setPendingGuardAction({
+        testId: 'workspace-length-warning-dialog',
+        title: t('workspace.handoff.lengthExceededTitle', 'Text exceeds application limit'),
+        body: t('workspace.handoff.lengthExceededBody', {
+          actual: trimmed.length,
+          limit: effectiveLimit,
+          appName: app.name,
+          defaultValue: `This text is ${trimmed.length} characters, which exceeds ${app.name}'s limit of ${effectiveLimit} characters. It will not be trimmed without your confirmation.`,
+        }),
+        confirmLabel: t('workspace.handoff.sendTrimmed', {
+          limit: effectiveLimit,
+          defaultValue: `Send first ${effectiveLimit} characters`,
+        }),
+        onConfirm: () => {
+          setPendingGuardAction(null);
+          openWithText(trimmed.slice(0, effectiveLimit));
+        },
+      });
       return;
     }
-    setPendingGuardAction({
-      title: t('workspace.handoff.unsavedTitle', 'Unsaved edits in application pane'),
-      body,
-      confirmLabel: t('workspace.handoff.discardAndContinue', 'Discard & Continue'),
-      onConfirm: () => {
-        setPendingGuardAction(null);
-        setPaneDirty(false);
-        onConfirm();
-      },
-    });
+
+    openWithText(trimmed);
   };
 
   const handleSendToApp = (
@@ -168,35 +347,33 @@ export function WorkspacePage() {
     fullContent: string,
     app: (typeof eligibleHandoffApps)[number]
   ) => {
+    captureSelectionForMessage(msgId);
     const captured =
       pendingSelectionRef.current && pendingSelectionRef.current.msgId === msgId
-        ? pendingSelectionRef.current.text
-        : '';
+        ? pendingSelectionRef.current.result
+        : null;
     pendingSelectionRef.current = null;
     setOpenChooserMsgId(null);
-    const textToSend = (captured || fullContent).slice(0, app.textHandoff.maxChars);
-    if (!textToSend.trim()) return;
 
-    const launch = () => {
-      setPaneDirty(false);
-      setHandoffSession({
-        sessionId: `${app.slug}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-        slug: app.slug,
-        appName: app.name,
-        entryRoute: app.entryRoute,
-        subPath: app.textHandoff.subPath,
-        text: textToSend,
-        maxChars: app.textHandoff.maxChars,
+    if (captured && captured.kind === 'unreliable') {
+      setPendingGuardAction({
+        testId: 'workspace-selection-fallback-dialog',
+        title: t('workspace.handoff.selectionUnreliableTitle', 'Selection formatting could not be preserved'),
+        body: t(
+          'workspace.handoff.selectionUnreliableBody',
+          'The selected range cuts across a complex block and cannot be mapped reliably to Markdown. Would you like to send the entire reply instead?'
+        ),
+        confirmLabel: t('workspace.handoff.sendWholeReply', 'Send entire reply'),
+        onConfirm: () => {
+          setPendingGuardAction(null);
+          launchHandoffWithLengthCheck(fullContent, app);
+        },
       });
-    };
+      return;
+    }
 
-    guardUnsavedPane(
-      t(
-        'workspace.handoff.unsavedReplace',
-        'You have unsaved edits in the open application pane. Sending another reply will replace them.'
-      ),
-      launch
-    );
+    const textToSend = captured && captured.kind === 'markdown' ? captured.markdown : fullContent;
+    launchHandoffWithLengthCheck(textToSend, app);
   };
 
   const handleCopy = async (id: string, text: string) => {
@@ -340,12 +517,21 @@ export function WorkspacePage() {
           </div>
           <div className="flex items-center gap-2 flex-none">
             {info.showAppStore && (
-              <Link
-                to="/apps/store"
+              <button
+                type="button"
+                onClick={() =>
+                  guardUnsavedPane(
+                    t(
+                      'workspace.handoff.unsavedNavigate',
+                      'You have unsaved edits in the open application pane. Leaving this page will discard them.'
+                    ),
+                    () => navigate('/apps/store')
+                  )
+                }
                 className="px-2.5 py-1 rounded-[8px] bg-amber-600 hover:bg-amber-700 text-white text-xs font-medium whitespace-nowrap"
               >
                 {t('workspace.states.openAppStore', 'Open App Store')}
-              </Link>
+              </button>
             )}
             <button
               type="button"
@@ -507,6 +693,7 @@ export function WorkspacePage() {
                               type="button"
                               data-testid={`btn-send-to-app-${eligibleHandoffApps[0].slug}`}
                               onMouseDown={() => captureSelectionForMessage(msg.id)}
+                              onFocus={() => captureSelectionForMessage(msg.id)}
                               onClick={() => handleSendToApp(msg.id, msg.content, eligibleHandoffApps[0])}
                               className="inline-flex items-center gap-1 px-2.5 py-1 rounded-[8px] border border-cf-border bg-white text-cf-text hover:bg-cf-hover dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-800 font-medium transition-colors"
                             >
@@ -526,6 +713,7 @@ export function WorkspacePage() {
                                 type="button"
                                 data-testid="btn-send-to-app-chooser"
                                 onMouseDown={() => captureSelectionForMessage(msg.id)}
+                                onFocus={() => captureSelectionForMessage(msg.id)}
                                 onClick={() => setOpenChooserMsgId((cur) => (cur === msg.id ? null : msg.id))}
                                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded-[8px] border border-cf-border bg-white text-cf-text hover:bg-cf-hover dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-800 font-medium transition-colors"
                               >
@@ -604,7 +792,15 @@ export function WorkspacePage() {
                   lastStreamError.code === 'BUDGET_EXCEEDED' ? (
                     <button
                       type="button"
-                      onClick={() => setSearchParams({ panel: 'usage' })}
+                      onClick={() =>
+                        guardUnsavedPane(
+                          t(
+                            'workspace.handoff.unsavedNavigate',
+                            'You have unsaved edits in the open application pane. Leaving this page will discard them.'
+                          ),
+                          () => setSearchParams({ panel: 'usage' })
+                        )
+                      }
                       className="underline whitespace-nowrap font-medium"
                     >
                       {t('workspace.usage.viewUsage', 'View usage')}
@@ -653,7 +849,15 @@ export function WorkspacePage() {
                   lastStreamError.code === 'BUDGET_EXCEEDED' ? (
                     <button
                       type="button"
-                      onClick={() => setSearchParams({ panel: 'usage' })}
+                      onClick={() =>
+                        guardUnsavedPane(
+                          t(
+                            'workspace.handoff.unsavedNavigate',
+                            'You have unsaved edits in the open application pane. Leaving this page will discard them.'
+                          ),
+                          () => setSearchParams({ panel: 'usage' })
+                        )
+                      }
                       className="underline whitespace-nowrap font-medium"
                     >
                       {t('workspace.usage.viewUsage', 'View usage')}
@@ -717,20 +921,36 @@ export function WorkspacePage() {
               }
             )
           }
+          onRequestAppNavigate={(safePath) =>
+            guardUnsavedPane(
+              t(
+                'workspace.handoff.unsavedNavigate',
+                'You have unsaved edits in the open application pane. Leaving this page will discard them.'
+              ),
+              () => {
+                setHandoffSession(null);
+                navigate(safePath);
+              }
+            )
+          }
         />
       )}
 
-      {/* Unsaved Edits Confirmation Modal */}
+      {/* Unsaved Edits / Selection Fallback / Length Warning Confirmation Modal */}
       {pendingGuardAction && (
         <div
           className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4"
-          onClick={() => setPendingGuardAction(null)}
+          onClick={() => {
+            const cancelCb = pendingGuardAction.onCancel;
+            setPendingGuardAction(null);
+            cancelCb?.();
+          }}
         >
           <div
             role="dialog"
             aria-modal="true"
             aria-label={pendingGuardAction.title}
-            data-testid="workspace-unsaved-dialog"
+            data-testid={pendingGuardAction.testId || 'workspace-unsaved-dialog'}
             className="w-full max-w-[440px] rounded-xl border border-cf-border dark:border-slate-700 bg-white dark:bg-slate-900 text-cf-text dark:text-slate-100 p-5 shadow-xl space-y-3"
             onClick={(e) => e.stopPropagation()}
           >
@@ -742,7 +962,11 @@ export function WorkspacePage() {
               <button
                 type="button"
                 data-testid="workspace-unsaved-cancel"
-                onClick={() => setPendingGuardAction(null)}
+                onClick={() => {
+                  const cancelCb = pendingGuardAction.onCancel;
+                  setPendingGuardAction(null);
+                  cancelCb?.();
+                }}
                 className="px-3 py-1.5 rounded-md border border-cf-border bg-white text-cf-text hover:bg-cf-hover dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700 text-xs font-medium"
               >
                 {t('common.cancel', 'Cancel')}

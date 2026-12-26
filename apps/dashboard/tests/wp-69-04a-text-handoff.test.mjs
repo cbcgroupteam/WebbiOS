@@ -45,6 +45,33 @@ test('WP-69-04A: consumeInitialTextHandoff delivers plain Markdown once, enforce
   // Second call returns null (one-shot only)
   assert.equal(bridge.consumeInitialTextHandoff?.(), null);
 
+  // Cross-remount one-time delivery (F4): a second bridge with the same handoffId returns null
+  const hid = 'handoff_remount_test_1';
+  const bridgeA = createMfeHostBridge({
+    descriptor: MOCK_DESCRIPTOR,
+    subPath: '/items/new',
+    locale: 'en',
+    signal: ac.signal,
+    user: { id: 'u1', role: 'owner', permissions: ['sample-app.items.write'] },
+    navigateImpl: () => {},
+    requestAppGatewayImpl: async () => ({}),
+    initialTextHandoff: { handoffId: hid, text: '# Once only', maxChars: 2000 },
+    onLifecycleRevoked: () => {},
+  });
+  assert.equal(bridgeA.consumeInitialTextHandoff?.()?.text, '# Once only');
+  const bridgeB = createMfeHostBridge({
+    descriptor: MOCK_DESCRIPTOR,
+    subPath: '/items/new',
+    locale: 'en',
+    signal: ac.signal,
+    user: { id: 'u1', role: 'owner', permissions: ['sample-app.items.write'] },
+    navigateImpl: () => {},
+    requestAppGatewayImpl: async () => ({}),
+    initialTextHandoff: { handoffId: hid, text: '# Once only', maxChars: 2000 },
+    onLifecycleRevoked: () => {},
+  });
+  assert.equal(bridgeB.consumeInitialTextHandoff?.(), null);
+
   // reportUnsavedChanges forwards boolean state until signal is aborted
   bridge.reportUnsavedChanges?.(true);
   assert.equal(dirtyState, true);
