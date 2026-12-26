@@ -543,7 +543,7 @@ test('WP-P2-04 URL, Redirect, SupportDrawer & Media URL sanitization (behavioral
 
   const appSrc = readFileSync(resolve('apps/dashboard/src/App.tsx'), 'utf8');
   assert.equal(appSrc.includes('path="/themes" element={<ProtectedRoute requiredPermission="apps:view">'), true);
-  assert.equal(appSrc.includes('path="/themes/:themeId/builder" element={<FullScreenProtectedRoute requiredPermission="apps:manage">'), true);
+  assert.equal(appSrc.includes('path="/themes/:themeId/builder" element={<Navigate to="/themes" replace />}'), true);
   assert.equal(appSrc.includes('path="/settings/security"'), true);
   assert.equal(appSrc.includes('resolveSafeMediaUrl'), true);
 });

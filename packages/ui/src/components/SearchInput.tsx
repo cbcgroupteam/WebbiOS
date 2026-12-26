@@ -5,11 +5,11 @@ import type { InputProps } from "./Input"
 
 export interface SearchInputProps extends Omit<InputProps, 'icon' | 'suffix'> {
   onClear?: () => void;
+  clearLabel?: string;
 }
 
 const SearchInput = React.forwardRef<HTMLInputElement, SearchInputProps>(
-  ({ className, value, onChange, onClear, ...props }, ref) => {
-    
+  ({ className, value, onChange, onClear, clearLabel = 'Clear search', ...props }, ref) => {
     const handleClear = () => {
       if (onClear) {
         onClear();
@@ -18,7 +18,7 @@ const SearchInput = React.forwardRef<HTMLInputElement, SearchInputProps>(
           target: { value: '' },
           currentTarget: { value: '' },
           preventDefault: () => {},
-          stopPropagation: () => {}
+          stopPropagation: () => {},
         } as unknown as React.ChangeEvent<HTMLInputElement>;
         onChange(e);
       }
@@ -26,8 +26,9 @@ const SearchInput = React.forwardRef<HTMLInputElement, SearchInputProps>(
 
     return (
       <Input
-        type="text"
-        icon={<Search className="h-4 w-4" />}
+        type="search"
+        autoComplete="off"
+        icon={<Search className="h-[17px] w-[17px]" strokeWidth={1.75} />}
         className={className}
         value={value}
         onChange={onChange}
@@ -37,7 +38,8 @@ const SearchInput = React.forwardRef<HTMLInputElement, SearchInputProps>(
             <button
               type="button"
               onClick={handleClear}
-              className="hover:text-cf-text dark:hover:text-slate-100 focus:outline-none flex items-center justify-center rounded-full p-0.5 hover:bg-gray-100 dark:hover:bg-slate-800 transition-colors text-cf-gray-text dark:text-slate-400"
+              aria-label={clearLabel}
+              className="flex items-center justify-center rounded-full p-1 text-[var(--ws-muted)] hover:bg-[var(--ws-selected)] hover:text-[var(--ws-ink)] transition-colors"
             >
               <X className="h-3.5 w-3.5" />
             </button>

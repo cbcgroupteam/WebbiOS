@@ -12,9 +12,9 @@ export default {
   theme: {
     extend: {
       colors: {
-        primary: '#0051c3', // Cloudflare Blue
-        secondary: '#64748b',
-        background: '#f3f4f6', // cf-bg
+        primary: '#176ac4', // WebbiOS Primary Blue
+        secondary: '#656565',
+        background: '#f3f4f6', // legacy cf-bg kept for App compatibility
         surface: '#ffffff',
         'cf-border': '#e5e7eb',
         'cf-text': '#1f2937',

@@ -920,6 +920,17 @@ test('WP-69-04A Real-Browser E2E: pane runtime, mount stability, all unsaved gua
       );
     };
 
+    const openAccountMenuAndClick = (matcher: string) => `(() => {
+      const acctBtn = Array.from(document.querySelectorAll('aside footer button, aside button, button')).find((b) => b.textContent && b.textContent.includes('owner@example.test'));
+      if (!acctBtn) throw new Error('Account button not found');
+      acctBtn.click();
+      setTimeout(() => {
+        const item = Array.from(document.querySelectorAll('[role="menu"] button, button[role="menuitem"]')).find((b) => ${matcher});
+        if (!item) throw new Error('Account menu item not found');
+        item.click();
+      }, 60);
+    })()`;
+
     // 3a. Switch conversation in sidebar
     await verifyCancelKeepsEdits(
       'Switch conversation',
@@ -931,27 +942,20 @@ test('WP-69-04A Real-Browser E2E: pane runtime, mount stability, all unsaved gua
       'New Chat',
       `Array.from(document.querySelectorAll('nav button')).find((b) => b.textContent && b.textContent.includes('New Chat')).click()`
     );
-    // 3c. Preview section (?preview=workspaces)
+    // 3c. Account menu -> Updates (/webbios/updates)
     await verifyCancelKeepsEdits(
-      'Preview section',
-      `Array.from(document.querySelectorAll('nav button')).find((b) => b.textContent && b.textContent.includes('Workspaces')).click()`
+      'Account Updates',
+      openAccountMenuAndClick(`b.textContent && (b.textContent.includes('Updates') || b.textContent.includes('Cập nhật'))`)
     );
     // 3d. Other sidebar entry (/apps/store)
     await verifyCancelKeepsEdits(
       'Sidebar App Store',
       `Array.from(document.querySelectorAll('nav button')).find((b) => b.textContent && b.textContent.includes('App Store')).click()`
     );
-    // 3e. Settings panel via Admin flyout (?panel=settings)
+    // 3e. Account menu -> Settings (/settings/account)
     await verifyCancelKeepsEdits(
-      'Settings panel',
-      `(() => {
-        const sysBtn = Array.from(document.querySelectorAll('nav button')).find((b) => b.textContent && b.textContent.includes('System Administration'));
-        sysBtn.click();
-        setTimeout(() => {
-          const aiSet = Array.from(document.querySelectorAll('button')).find((b) => b.textContent && b.textContent.includes('AI Settings'));
-          if (aiSet) aiSet.click();
-        }, 60);
-      })()`
+      'Account Settings',
+      openAccountMenuAndClick(`b.textContent && (b.textContent.includes('Settings') || b.textContent.includes('Cài đặt'))`)
     );
     // 3f. App-requested navigation (host.navigate)
     await verifyCancelKeepsEdits(
@@ -976,22 +980,7 @@ test('WP-69-04A Real-Browser E2E: pane runtime, mount stability, all unsaved gua
     // 3j. Browser Back
     await verifyCancelKeepsEdits('Browser Back', `window.history.back()`);
 
-    // 3k. R2: Account menu Language change & Sign out — Cancel keeps language, session, pane & edits
-    const openAccountMenuAndClick = (matcher: string) => `(() => {
-      const acctBtn = Array.from(document.querySelectorAll('aside button, nav button, button')).find((b) => b.textContent && b.textContent.includes('owner@example.test'));
-      if (!acctBtn) throw new Error('Account button not found');
-      acctBtn.click();
-      setTimeout(() => {
-        const item = Array.from(document.querySelectorAll('button')).find((b) => ${matcher});
-        if (!item) throw new Error('Account menu item not found');
-        item.click();
-      }, 60);
-    })()`;
-
-    await verifyCancelKeepsEdits(
-      'Account Language change',
-      openAccountMenuAndClick(`b.textContent && (b.textContent.includes('Tiếng Việt') || b.textContent.includes('English'))`)
-    );
+    // 3k. R2: Account Sign out — Cancel keeps session, pane & edits
     await verifyCancelKeepsEdits(
       'Account Sign out',
       openAccountMenuAndClick(`b.textContent && (b.textContent.includes('Sign out') || b.textContent.includes('Đăng xuất'))`)
@@ -1306,10 +1295,44 @@ test('WP-69-04A Real-Browser E2E: pane runtime, mount stability, all unsaved gua
     );
     assert.equal(await cdp.evalJs<string>(`window.location.pathname`), '/c/conv_1', 'R4 Cycle 2 Cancel keeps route');
 
-    // R2 Continue: Language switch actually changes language and closes pane
-    await cdp.evalJs(
-      openAccountMenuAndClick(`b.textContent && (b.textContent.includes('Tiếng Việt') || b.textContent.includes('English'))`)
+    // R2: Language switch in Settings -> Appearance (Cancel keeps edits, Continue switches language & closes pane)
+    await cdp.evalJs(`(() => {
+      window.history.pushState(window.history.state, '', '/settings/appearance');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    })()`);
+    await waitUntil(
+      async () =>
+        Boolean(
+          await cdp!.evalJs(
+            `Array.from(document.querySelectorAll('[role="dialog"] button')).some((b) => (b.textContent || '').trim() === 'Tiếng Việt')`
+          )
+        ),
+      4000,
+      'Appearance language buttons visible'
     );
+    // Dismiss popstate dialog if WorkspacePage's dirty sentinel reacted to synthetic popstate
+    if (await cdp.evalJs<boolean>(`Boolean(document.querySelector('[data-testid="workspace-unsaved-cancel"]'))`)) {
+      await cdp.evalJs(`document.querySelector('[data-testid="workspace-unsaved-cancel"]').click()`);
+      await new Promise((r) => setTimeout(r, 120));
+    }
+    await cdp.evalJs(`Array.from(document.querySelectorAll('[role="dialog"] button')).find((b) => (b.textContent || '').trim() === 'Tiếng Việt').click()`);
+    await waitUntil(
+      async () => Boolean(await cdp!.evalJs(`Boolean(document.querySelector('[data-testid="workspace-unsaved-dialog"]'))`)),
+      4000,
+      'R2 Appearance Language switch dialog before Cancel'
+    );
+    await cdp.evalJs(`document.querySelector('[data-testid="workspace-unsaved-cancel"]').click()`);
+    await waitUntil(
+      async () => !(await cdp!.evalJs<boolean>(`Boolean(document.querySelector('[data-testid="workspace-unsaved-dialog"]'))`)),
+      4000,
+      'R2 Appearance Language Cancel closes dialog'
+    );
+    assert.equal(
+      await cdp.evalJs<string>(`document.querySelector('[data-testid="synth-editor-textarea"]')?.value || ''`),
+      INITIAL_REPLY_MD + ' cycle2',
+      'R2 Appearance Language Cancel keeps typed edits'
+    );
+    await cdp.evalJs(`Array.from(document.querySelectorAll('[role="dialog"] button')).find((b) => (b.textContent || '').trim() === 'Tiếng Việt').click()`);
     await waitUntil(
       async () => Boolean(await cdp!.evalJs(`Boolean(document.querySelector('[data-testid="workspace-unsaved-dialog"]'))`)),
       4000,
@@ -1323,14 +1346,18 @@ test('WP-69-04A Real-Browser E2E: pane runtime, mount stability, all unsaved gua
       5000,
       'R2 Language switch Continue switches UI to Vietnamese'
     );
-    // Switch back to English cleanly for remaining assertions
-    await cdp.evalJs(
-      openAccountMenuAndClick(`b.textContent && b.textContent.includes('English')`)
-    );
+    // Switch back to English cleanly in Appearance and close Settings for remaining assertions
+    await cdp.evalJs(`Array.from(document.querySelectorAll('[role="dialog"] button')).find((b) => (b.textContent || '').trim() === 'English').click()`);
     await waitUntil(
       async () => (await cdp!.evalJs<string>(`document.body.innerText`)).includes('New Chat'),
       5000,
       'Restored English UI'
+    );
+    await cdp.evalJs(`document.querySelector('[role="dialog"] button[aria-label*="Close"], [role="dialog"] button[aria-label*="Đóng"]').click()`);
+    await waitUntil(
+      async () => !(await cdp!.evalJs<boolean>(`Boolean(document.querySelector('[aria-labelledby="settings-modal-title"]'))`)),
+      4000,
+      'Closed Settings dialog after restoring English'
     );
 
     // 7. Test length limit warning dialog (F6) — never silently cut!

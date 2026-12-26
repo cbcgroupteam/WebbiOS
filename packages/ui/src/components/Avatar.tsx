@@ -30,20 +30,23 @@ export function Avatar({
   fallbackIcon = <User className="h-1/2 w-1/2" />,
   ...props
 }: AvatarProps) {
+  const [imgError, setImgError] = React.useState(false);
+
+  React.useEffect(() => {
+    setImgError(false);
+  }, [src]);
+
   const baseClasses = 'relative flex shrink-0 items-center justify-center overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300';
   const combinedClasses = `${baseClasses} ${sizeClasses[size]} ${className}`;
 
-  if (src) {
+  if (src && !imgError) {
     return (
       <div className={combinedClasses} {...props}>
         <img
           src={src}
           alt={alt || 'Avatar'}
           className="aspect-square h-full w-full object-cover"
-          onError={(e) => {
-            // Hide the broken image if it fails to load
-            (e.target as HTMLImageElement).style.display = 'none';
-          }}
+          onError={() => setImgError(true)}
         />
       </div>
     );

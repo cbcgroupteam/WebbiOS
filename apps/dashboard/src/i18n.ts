@@ -13,8 +13,29 @@ import ja from './locales/ja.json';
 import ko from './locales/ko.json';
 import en_US from './locales/en-US.json';
 import en_GB from './locales/en-GB.json';
+import { USER_LANGUAGE_STORAGE_KEY, resolveEffectiveLanguage } from './utils/settings-codec';
 
-const savedLanguage = localStorage.getItem('webbios_language') || 'en';
+export function getSavedUserLanguage(): string | null {
+  try {
+    return localStorage.getItem(USER_LANGUAGE_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setSavedUserLanguage(lang: string | null): void {
+  try {
+    if (lang) {
+      localStorage.setItem(USER_LANGUAGE_STORAGE_KEY, lang);
+    } else {
+      localStorage.removeItem(USER_LANGUAGE_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+const initialLanguage = resolveEffectiveLanguage(getSavedUserLanguage(), null);
 
 i18n
   .use(initReactI18next)
@@ -34,19 +55,11 @@ i18n
       'en-US': { translation: en_US },
       'en-GB': { translation: en_GB }
     },
-    lng: savedLanguage, // Read from localStorage or fallback to 'en' (ACDW v5.0.0 system default)
+    lng: initialLanguage,
     fallbackLng: 'en',
     interpolation: {
-      escapeValue: false // React already escapes values
+      escapeValue: false
     }
   });
-
-const i18nInstance = (i18n as any).default || i18n;
-
-if (typeof i18nInstance.on === 'function') {
-  i18nInstance.on('languageChanged', (lng: string) => {
-    localStorage.setItem('webbios_language', lng);
-  });
-}
 
 export default i18n;
