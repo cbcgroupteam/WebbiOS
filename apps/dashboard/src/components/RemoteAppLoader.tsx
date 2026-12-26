@@ -35,6 +35,8 @@ interface RemoteAppLoaderProps {
   runtimeDescriptor?: MfeRuntimeDescriptor | null;
   apiOrigin?: string;
   subPath?: string;
+  initialTextHandoff?: { readonly text: string; readonly maxChars?: number } | null;
+  onUnsavedChangesChange?: (dirty: boolean) => void;
   onRefreshRuntime?: (signal: AbortSignal) => Promise<MfeRuntimeDescriptor | null>;
 }
 
@@ -125,6 +127,8 @@ export default function RemoteAppLoader({
   runtimeDescriptor,
   apiOrigin,
   subPath = '',
+  initialTextHandoff = null,
+  onUnsavedChangesChange,
   onRefreshRuntime,
 }: RemoteAppLoaderProps) {
   const { t, i18n } = useTranslation();
@@ -156,7 +160,12 @@ export default function RemoteAppLoader({
   const monitorStopRef = useRef<(() => void) | null>(null);
   const descriptorNeedsRefreshRef = useRef(false);
   const activeDescriptorRef = useRef<MfeRuntimeDescriptor | null>(runtimeDescriptor ?? null);
+  const initialTextHandoffRef = useRef<{ readonly text: string; readonly maxChars?: number } | null>(initialTextHandoff);
+  const onUnsavedChangesRef = useRef<((dirty: boolean) => void) | undefined>(onUnsavedChangesChange);
   const isUnmountedRef = useRef(false);
+
+  initialTextHandoffRef.current = initialTextHandoff;
+  onUnsavedChangesRef.current = onUnsavedChangesChange;
 
   useEffect(() => {
     isUnmountedRef.current = false;
@@ -409,6 +418,8 @@ export default function RemoteAppLoader({
                 mediaPickerSessionRef.current = session;
                 setMediaPickerSession(session);
               }),
+            initialTextHandoff: initialTextHandoffRef.current,
+            onUnsavedChangesChange: (dirty) => onUnsavedChangesRef.current?.(dirty),
             onLifecycleRevoked: handleRevoked,
           });
 
