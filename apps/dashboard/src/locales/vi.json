@@ -1065,7 +1065,18 @@
       "verifyPrompt": "Dịch vụ ứng dụng đã được triển khai nhưng bước xác minh trạng thái bị gián đoạn. Chạy xác minh chỉ đọc để kích hoạt an toàn.",
       "verifyAndActivate": "Xác minh & Kích hoạt",
       "verifyDispatched": "Đã gửi yêu cầu xác minh trạng thái.",
-      "cancelPendingHint": "Tác vụ đang chờ chưa được hệ thống triển khai tiếp nhận."
+      "cancelPendingHint": "Tác vụ đang chờ chưa được hệ thống triển khai tiếp nhận.",
+      "failureCauseLabel": "Nguyên nhân thất bại đã ghi nhận",
+      "closeSectionTitle": "Kết thúc tác vụ lỗi để cài phiên bản thay thế",
+      "closeSectionHint": "Chỉ sử dụng khi xác minh thất bại do lỗi gói ứng dụng cần thay bằng phiên bản mới hơn. Dữ liệu D1, Worker, tên miền và lịch sử migration được bảo toàn.",
+      "proofVerifiedReceipt": "Bằng chứng kỹ thuật đã xác minh: Executor đã ký biên nhận dừng (claim {{claimId}}).",
+      "proofVerifiedFence": "Bằng chứng kỹ thuật đã xác minh: Core đã ghi nhận hàng rào ngắt (claim {{claimId}}).",
+      "proofMissing": "Không thể kết thúc tác vụ vì chưa có biên nhận dừng có chữ ký từ Executor hoặc hàng rào ngắt hợp lệ.",
+      "resolutionNoteLabel": "Ghi chú kiểm toán phục hồi (8-500 ký tự)",
+      "resolutionNotePlaceholder": "Ví dụ: Xác nhận lỗi T2 probe ở rc.1; đóng tác vụ để cài bản thay thế rc.2.",
+      "confirmStoppedLabel": "Tôi đã kiểm tra bằng chứng kỹ thuật ở trên và xác nhận không còn tác vụ triển khai nào đang chạy.",
+      "closeOperationAction": "Kết thúc tác vụ lỗi",
+      "closeOperationSuccess": "Đã đóng tác vụ lỗi an toàn. Bạn có thể tạo kế hoạch cài đặt mới cho phiên bản thay thế."
     },
     "activity": {
       "viewProgress": "Xem chi tiết"

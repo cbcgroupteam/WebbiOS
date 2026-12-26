@@ -47,6 +47,13 @@ export interface LifecycleOperationStep {
   detail?: string;
 }
 
+export interface StoppedExecutorEvidencePayload {
+  observedStatus: 'terminated' | 'errored' | 'complete' | 'manual_verified';
+  claimId: string;
+  verifiedAt: string;
+  executorInstanceId?: string | null;
+}
+
 export interface LifecycleOperationRecord {
   opId: string;
   operationType: string;
@@ -55,6 +62,7 @@ export interface LifecycleOperationRecord {
   targetDigest?: string | null;
   targetOriginHost?: string | null;
   expiresAt?: string | null;
+  claimedAt?: string | null;
   materialSummary?: SanitizedMaterialSummary | null;
   planHash: string;
   state: string;
@@ -66,12 +74,144 @@ export interface LifecycleOperationRecord {
     externalRef?: string | null;
     note?: string | null;
   } | null;
+  interruptionFence?: {
+    claimId?: string | null;
+    fencedAt?: string | null;
+    reason?: string | null;
+  } | null;
   receipt?: {
+    claimId?: string | null;
+    failureCode?: string | null;
     failureMessage?: string | null;
+    errorCode?: string | null;
+    errorDetail?: string | null;
     deploymentId?: string | null;
     outcome?: string | null;
+    readinessCheckedAt?: string | null;
+  } | null;
+  reconciliation?: {
+    reconciledBySub?: string | null;
+    reconciledAt?: string | null;
+    resolutionNote?: string | null;
+    resetAppToDisabled?: boolean;
+    stoppedExecutorEvidence?: StoppedExecutorEvidencePayload | null;
   } | null;
   steps?: LifecycleOperationStep[];
+}
+
+export type VerifiedStoppedExecutorProofResult =
+  | {
+      available: true;
+      source: 'signed_executor_receipt' | 'interruption_fence';
+      evidence: StoppedExecutorEvidencePayload;
+      failureSummary: string | null;
+      deploymentId: string | null;
+    }
+  | {
+      available: false;
+      reason: 'NOT_IN_RECOVERY' | 'NO_VERIFIED_STOPPED_EXECUTOR_PROOF' | 'INVALID_PROOF_TIMESTAMP';
+    };
+
+const SAFE_CLAIM_ID_RE = /^[A-Za-z0-9._:-]{4,128}$/;
+
+/**
+ * Derives cryptographically/server-backed stopped-executor proof for a `recovery_required`
+ * operation (`DEC-RCA-04`). A UI checkbox alone is NEVER accepted as technical proof.
+ */
+export function extractVerifiedStoppedExecutorProof(
+  op: LifecycleOperationRecord | null | undefined
+): VerifiedStoppedExecutorProofResult {
+  if (!op || op.state !== 'recovery_required') {
+    return { available: false, reason: 'NOT_IN_RECOVERY' };
+  }
+
+  const claimedAtMs = op.claimedAt ? Date.parse(op.claimedAt) : Number.NaN;
+  const failureSummary =
+    (op.receipt?.failureMessage || op.receipt?.errorDetail || op.receipt?.errorCode || op.receipt?.failureCode || op.interruptionFence?.reason || '').trim() ||
+    null;
+
+  // 1. Preferred proof: signed Executor receipt terminating in `recovery_required` with bound `claimId`
+  const receiptClaimId = typeof op.receipt?.claimId === 'string' ? op.receipt.claimId.trim() : '';
+  if (op.receipt?.outcome === 'recovery_required' && SAFE_CLAIM_ID_RE.test(receiptClaimId)) {
+    const verifiedAt = op.receipt.readinessCheckedAt || op.updatedAt;
+    const verifiedAtMs = Date.parse(verifiedAt);
+    if (!Number.isFinite(verifiedAtMs) || (Number.isFinite(claimedAtMs) && verifiedAtMs < claimedAtMs)) {
+      return { available: false, reason: 'INVALID_PROOF_TIMESTAMP' };
+    }
+    return {
+      available: true,
+      source: 'signed_executor_receipt',
+      evidence: {
+        observedStatus: 'errored',
+        claimId: receiptClaimId,
+        verifiedAt,
+        executorInstanceId: op.dispatch?.externalRef ?? op.receipt.deploymentId ?? null,
+      },
+      failureSummary,
+      deploymentId: op.receipt.deploymentId ?? null,
+    };
+  }
+
+  // 2. Fallback server-fenced proof: Core interruption fence with bound `claimId` and `fencedAt`
+  const fenceClaimId = typeof op.interruptionFence?.claimId === 'string' ? op.interruptionFence.claimId.trim() : '';
+  const fencedAt = op.interruptionFence?.fencedAt || '';
+  if (SAFE_CLAIM_ID_RE.test(fenceClaimId) && Number.isFinite(Date.parse(fencedAt))) {
+    const fencedAtMs = Date.parse(fencedAt);
+    if (Number.isFinite(claimedAtMs) && fencedAtMs < claimedAtMs) {
+      return { available: false, reason: 'INVALID_PROOF_TIMESTAMP' };
+    }
+    return {
+      available: true,
+      source: 'interruption_fence',
+      evidence: {
+        observedStatus: 'terminated',
+        claimId: fenceClaimId,
+        verifiedAt: fencedAt,
+        executorInstanceId: op.dispatch?.externalRef ?? null,
+      },
+      failureSummary,
+      deploymentId: op.receipt?.deploymentId ?? null,
+    };
+  }
+
+  return { available: false, reason: 'NO_VERIFIED_STOPPED_EXECUTOR_PROOF' };
+}
+
+export function buildOwnerRecoveryReconcilePayload(params: {
+  op: LifecycleOperationRecord | null | undefined;
+  resolutionNote: string;
+  confirmStopped: boolean;
+}):
+  | {
+      ok: true;
+      payload: {
+        resolutionNote: string;
+        resetAppToDisabled: true;
+        confirmExternalExecutorStopped: true;
+        stoppedExecutorEvidence: StoppedExecutorEvidencePayload;
+      };
+    }
+  | { ok: false; code: string } {
+  const proof = extractVerifiedStoppedExecutorProof(params.op);
+  if (!proof.available) {
+    return { ok: false, code: proof.reason };
+  }
+  if (params.confirmStopped !== true) {
+    return { ok: false, code: 'CONFIRMATION_REQUIRED' };
+  }
+  const note = params.resolutionNote.trim();
+  if (note.length < 8 || note.length > 500) {
+    return { ok: false, code: 'INVALID_RESOLUTION_NOTE' };
+  }
+  return {
+    ok: true,
+    payload: {
+      resolutionNote: note,
+      resetAppToDisabled: true,
+      confirmExternalExecutorStopped: true,
+      stoppedExecutorEvidence: proof.evidence,
+    },
+  };
 }
 
 export type ClientLifecycleStage = 'idle' | 'creating_plan' | 'approving';
