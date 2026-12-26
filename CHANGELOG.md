@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [1.1.0-rc.11] — 2026-12-26 (Release Candidate Preparation — Preview Channel)
+
+### Added
+- **Workspace "Send to App" Text Handoff:** Added a "Send to App" button on assistant replies in the AI Workspace for installed, active, and authorized Apps that declare text handoff support.
+- **Side-by-Side App Pane:** Opens the target App in a pane beside the chat so users can review, edit, and save content without losing the active conversation or interrupting ongoing replies.
+- **Unsaved-Changes Warning:** Prompts before closing the App pane, switching conversations, or sending another reply to the App when unsaved edits are present.
+- **Text Length Limit:** Enforces a maximum text length before sending content to an App and warns clearly when a reply exceeds the supported limit.
+- **Database Migrations:** No database migration is added in this release; existing schemas and data remain unchanged.
+
+### Verification
+- Verified `@webbios/api` typecheck and unit/security tests, `@webbios/dashboard` typecheck, unit tests, and production build, and the integrated Workspace text handoff browser test.
+
+---
+
 ## [1.1.0-rc.10] — 2026-12-26 (Release Candidate Preparation — Preview Channel)
 
 ### Added

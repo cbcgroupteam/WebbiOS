@@ -20,6 +20,30 @@ export interface VersionedReleaseNoteEntry {
  * notes for unknown versions and never includes pilot/private/infrastructure details.
  */
 const TEMPORARY_RELEASE_NOTES_INDEX: Readonly<Record<string, VersionedReleaseNoteEntry>> = {
+  'webbios-core@1.1.0-rc.11': {
+    productSlug: 'webbios-core',
+    version: '1.1.0-rc.11',
+    locales: {
+      vi: {
+        summary: 'Bổ sung nút chuyển nội dung phản hồi AI sang ứng dụng trong khung mở cạnh cuộc trò chuyện.',
+        highlights: [
+          'Nút "Đưa vào ứng dụng" trên phản hồi trợ lý giúp chuyển nhanh nội dung sang các ứng dụng đã cài đặt, đang hoạt động và có quyền phù hợp.',
+          'Mở ứng dụng trong khung cạnh cuộc trò chuyện để xem lại và chỉnh sửa mà không làm gián đoạn hội thoại.',
+          'Hiển thị cảnh báo thay đổi chưa lưu khi đóng khung, chuyển hội thoại hoặc gửi phản hồi khác, đồng thời áp dụng giới hạn độ dài văn bản rõ ràng trước khi chuyển.',
+          'Không bổ sung migration cơ sở dữ liệu; toàn bộ dữ liệu và cấu hình hiện có được giữ nguyên.',
+        ],
+      },
+      en: {
+        summary: 'Added a "Send to App" button on AI replies with a side-by-side App pane in the Workspace.',
+        highlights: [
+          'The "Send to App" button sends assistant reply text to installed, active, and authorized Apps that support text handoff.',
+          'Opens the App in a pane beside the chat so you can review and edit content without losing your conversation.',
+          'Shows an unsaved-changes warning before closing the pane, switching conversations, or replacing edits, and enforces a clear text length limit.',
+          'No database migration is added; existing data and settings remain unchanged.',
+        ],
+      },
+    },
+  },
   'webbios-core@1.1.0-rc.10': {
     productSlug: 'webbios-core',
     version: '1.1.0-rc.10',
