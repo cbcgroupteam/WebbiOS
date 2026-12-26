@@ -20,9 +20,9 @@ export interface VersionedReleaseNoteEntry {
  * notes for unknown versions and never includes pilot/private/infrastructure details.
  */
 const TEMPORARY_RELEASE_NOTES_INDEX: Readonly<Record<string, VersionedReleaseNoteEntry>> = {
-  'webbios-core@1.1.0-rc.11': {
+  'webbios-core@1.1.0-rc.12': {
     productSlug: 'webbios-core',
-    version: '1.1.0-rc.11',
+    version: '1.1.0-rc.12',
     locales: {
       vi: {
         summary: 'Bổ sung nút chuyển nội dung phản hồi AI sang ứng dụng trong khung mở cạnh cuộc trò chuyện.',
