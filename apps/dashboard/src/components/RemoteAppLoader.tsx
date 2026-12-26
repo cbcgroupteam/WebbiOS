@@ -2,6 +2,7 @@ import { useState, useEffect, useRef, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { RefreshCw, AlertTriangle } from 'lucide-react';
+import { MediaManager } from '@webbios/ui';
 import { RemoteErrorBoundary } from './RemoteErrorBoundary';
 import { webbios } from '../api';
 import { useAuth } from '../App';
@@ -11,6 +12,9 @@ import {
   verifyRemoteMfeEntryFailClosed,
 } from '../utils/security';
 import {
+  type MfeMediaAssetMetadata,
+  type MfeMediaPickerOptions,
+  type MfeMediaPickerResult,
   type MfeModuleExportsV1,
   MFE_DEFAULT_CHECK_TIMEOUT_MS,
   createMfeHostBridge,
@@ -134,6 +138,14 @@ export default function RemoteAppLoader({
   const [isMounted, setIsMounted] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const [retryCount, setRetryCount] = useState(0);
+  const [mediaPickerSession, setMediaPickerSession] = useState<{
+    options: MfeMediaPickerOptions;
+    resolve: (result: MfeMediaPickerResult) => void;
+  } | null>(null);
+  const mediaPickerSessionRef = useRef<{
+    options: MfeMediaPickerOptions;
+    resolve: (result: MfeMediaPickerResult) => void;
+  } | null>(null);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const generationRef = useRef(0);
@@ -160,7 +172,15 @@ export default function RemoteAppLoader({
     setActiveDescriptor(runtimeDescriptor ?? null);
   }, [runtimeDescriptor]);
 
+  const closeMediaPickerSession = useCallback((result: MfeMediaPickerResult) => {
+    const active = mediaPickerSessionRef.current;
+    mediaPickerSessionRef.current = null;
+    setMediaPickerSession(null);
+    active?.resolve(result);
+  }, []);
+
   const teardownMountedApp = useCallback(() => {
+    closeMediaPickerSession({ status: 'unavailable', code: 'MFE_SESSION_ABORTED' });
     monitorStopRef.current?.();
     monitorStopRef.current = null;
     mountSignalControllerRef.current?.abort();
@@ -376,6 +396,19 @@ export default function RemoteAppLoader({
             navigateImpl: (safePath) => navigate(safePath),
             requestAppGatewayImpl: (slug, relPath, init) =>
               webbios.client.requestAppGateway(slug, relPath, init),
+            openMediaPickerImpl: (pickerOptions, pickerSignal) =>
+              new Promise<MfeMediaPickerResult>((resolve) => {
+                if (pickerSignal.aborted || isUnmountedRef.current) {
+                  resolve({ status: 'unavailable', code: 'MFE_SESSION_ABORTED' });
+                  return;
+                }
+                if (mediaPickerSessionRef.current) {
+                  mediaPickerSessionRef.current.resolve({ status: 'cancelled' });
+                }
+                const session = { options: pickerOptions, resolve };
+                mediaPickerSessionRef.current = session;
+                setMediaPickerSession(session);
+              }),
             onLifecycleRevoked: handleRevoked,
           });
 
@@ -604,6 +637,48 @@ export default function RemoteAppLoader({
             </div>
           </div>
         </div>
+      )}
+      {mediaPickerSession && (
+        <MediaManager
+          client={webbios}
+          isOpen={true}
+          multiple={Boolean(mediaPickerSession.options.multiple)}
+          title={mediaPickerSession.options.title}
+          onClose={() => closeMediaPickerSession({ status: 'cancelled' })}
+          onSelect={(selected: string | string[]) => {
+            const rawList = Array.isArray(selected) ? selected : typeof selected === 'string' ? [selected] : [];
+            const items: MfeMediaAssetMetadata[] = rawList
+              .filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
+              .map((rawUrl) => {
+                const trimmed = rawUrl.trim();
+                let filename: string | null = null;
+                let visibility: MfeMediaAssetMetadata['visibility'] = 'public';
+                try {
+                  const parsed = new URL(trimmed, 'https://placeholder.local');
+                  const seg = parsed.pathname.split('/').filter(Boolean).pop();
+                  filename = seg ? decodeURIComponent(seg) : null;
+                  if (
+                    parsed.pathname.includes('/private/') ||
+                    parsed.searchParams.get('visibility') === 'private'
+                  ) {
+                    visibility = 'private';
+                  }
+                } catch {
+                  filename = null;
+                }
+                return {
+                  id: null,
+                  url: trimmed,
+                  filename,
+                  mimeType: null,
+                  visibility,
+                };
+              });
+            closeMediaPickerSession(
+              items.length > 0 ? { status: 'selected', items } : { status: 'cancelled' }
+            );
+          }}
+        />
       )}
     </RemoteErrorBoundary>
   );

@@ -43,6 +43,7 @@ const ALLOWED_OUTBOUND_REQUEST_HEADERS = new Set([
   'accept',
   'accept-language',
   'idempotency-key',
+  'if-match',
   'if-none-match',
   'if-modified-since',
 ]);
