@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { Button, SegmentedControl, useTheme, useToast } from '@webbios/ui';
 import type { Theme } from '@webbios/ui';
 import { PublicSettingsContext } from '../../App';
+import { useWorkspace } from '../../contexts/WorkspaceContext';
 import { getSavedUserLanguage, setSavedUserLanguage } from '../../i18n';
 import { decodeSettingValue, resolveEffectiveLanguage } from '../../utils/settings-codec';
 import { SettingsHeader, SettingsRow } from './SettingsRow';
@@ -15,6 +16,7 @@ export function AppearanceSection({ highlightedRow }: AppearanceSectionProps) {
   const { t, i18n } = useTranslation();
   const { theme, setTheme } = useTheme();
   const { showToast } = useToast();
+  const { guardNavigationAction } = useWorkspace();
   const publicSettings = useContext(PublicSettingsContext);
   const [userLang, setUserLang] = useState<string | null>(() => getSavedUserLanguage());
 
@@ -27,18 +29,35 @@ export function AppearanceSection({ highlightedRow }: AppearanceSectionProps) {
   };
 
   const handleLanguageChange = (nextLang: string) => {
-    setSavedUserLanguage(nextLang);
-    setUserLang(nextLang);
-    void i18n.changeLanguage(nextLang);
-    showToast('success', t('settingsModal.appearance.languageSaved', 'Language updated'));
+    if (nextLang === effectiveLang && userLang === nextLang) return;
+    guardNavigationAction(
+      t(
+        'workspace.handoff.unsavedLanguage',
+        'You have unsaved edits in the open application pane. Changing the language will reload the application and discard them.'
+      ),
+      () => {
+        setSavedUserLanguage(nextLang);
+        setUserLang(nextLang);
+        void i18n.changeLanguage(nextLang);
+        showToast('success', t('settingsModal.appearance.languageSaved', 'Language updated'));
+      }
+    );
   };
 
   const handleResetLanguage = () => {
-    setSavedUserLanguage(null);
-    setUserLang(null);
-    const fallback = resolveEffectiveLanguage(null, instanceLang);
-    void i18n.changeLanguage(fallback);
-    showToast('success', t('settingsModal.appearance.languageReset', 'Using instance language'));
+    guardNavigationAction(
+      t(
+        'workspace.handoff.unsavedLanguage',
+        'You have unsaved edits in the open application pane. Changing the language will reload the application and discard them.'
+      ),
+      () => {
+        setSavedUserLanguage(null);
+        setUserLang(null);
+        const fallback = resolveEffectiveLanguage(null, instanceLang);
+        void i18n.changeLanguage(fallback);
+        showToast('success', t('settingsModal.appearance.languageReset', 'Using instance language'));
+      }
+    );
   };
 
   return (

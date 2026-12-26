@@ -2,7 +2,7 @@ import * as React from 'react';
 import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
 import { cn } from '../lib/utils';
-import { hasOpenPopover } from '../lib/popover-state';
+import { useDialogBehavior } from '../lib/dialog-stack';
 
 export interface ModalProps {
   isOpen: boolean;
@@ -33,38 +33,12 @@ export function Modal({
 }: ModalProps) {
   const titleId = React.useId();
   const dialogRef = React.useRef<HTMLDivElement>(null);
-  const previousFocusRef = React.useRef<HTMLElement | null>(null);
 
-  // Restore focus on close & focus dialog on open
-  React.useEffect(() => {
-    if (isOpen) {
-      previousFocusRef.current = document.activeElement as HTMLElement | null;
-      window.requestAnimationFrame(() => {
-        if (dialogRef.current && !dialogRef.current.contains(document.activeElement)) {
-          dialogRef.current.focus();
-        }
-      });
-    } else if (previousFocusRef.current) {
-      const prev = previousFocusRef.current;
-      previousFocusRef.current = null;
-      if (document.contains(prev)) {
-        prev.focus();
-      }
-    }
-  }, [isOpen]);
-
-  // Handle escape key — ignore if a nested menu/select popover is open
-  React.useEffect(() => {
-    if (!isOpen) return;
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !e.defaultPrevented && !hasOpenPopover()) {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, onClose]);
+  useDialogBehavior({
+    isOpen,
+    containerRef: dialogRef,
+    onEscape: onClose,
+  });
 
   // Prevent background scrolling when open
   React.useEffect(() => {

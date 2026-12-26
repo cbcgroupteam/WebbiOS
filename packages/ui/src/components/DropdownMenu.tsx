@@ -187,8 +187,10 @@ export function DropdownMenu({
         return React.cloneElement(child as React.ReactElement<Record<string, unknown>>, {
           onClick: (e: React.MouseEvent) => {
             e.stopPropagation();
-            origOnClick?.(e);
+            const triggerEl = getTriggerFocusable();
             closeMenu(false);
+            triggerEl?.focus();
+            origOnClick?.(e);
           },
         });
       }

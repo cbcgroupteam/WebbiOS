@@ -11,6 +11,7 @@ import {
   decodeSettingsMap,
   toBooleanSetting,
 } from '../../utils/settings-codec';
+import { translateServerError } from '../../utils/settings-routing';
 import {
   SettingsErrorState,
   SettingsHeader,
@@ -25,7 +26,7 @@ interface GeneralSectionProps {
   highlightedRow?: string | null;
 }
 
-const GENERAL_TEXT_KEYS = ['site.name', 'site.phone'] as const;
+const GENERAL_TEXT_KEYS = ['site.name'] as const;
 
 export function GeneralSection({ onDirtyChange, highlightedRow }: GeneralSectionProps) {
   const { user, permissions } = useAuth();
@@ -42,7 +43,6 @@ export function GeneralSection({ onDirtyChange, highlightedRow }: GeneralSection
 
   const [initialValues, setInitialValues] = useState<Record<string, unknown>>({
     'site.name': '',
-    'site.phone': '',
     'site.logo': '',
     'site.favicon': '',
     'site.language': 'en',
@@ -74,12 +74,12 @@ export function GeneralSection({ onDirtyChange, highlightedRow }: GeneralSection
       }
       const next: Record<string, unknown> = {
         'site.name': typeof decoded['site.name'] === 'string' ? decoded['site.name'] : '',
-        'site.phone': typeof decoded['site.phone'] === 'string' ? decoded['site.phone'] : '',
         'site.logo': typeof decoded['site.logo'] === 'string' ? decoded['site.logo'] : '',
         'site.favicon': typeof decoded['site.favicon'] === 'string' ? decoded['site.favicon'] : '',
-        'site.language': typeof decoded['site.language'] === 'string' && decoded['site.language']
-          ? decoded['site.language']
-          : 'en',
+        'site.language':
+          typeof decoded['site.language'] === 'string' && decoded['site.language']
+            ? decoded['site.language']
+            : 'en',
         'site.maintenance': toBooleanSetting(decoded['site.maintenance']),
       };
       setInitialValues(next);
@@ -87,7 +87,12 @@ export function GeneralSection({ onDirtyChange, highlightedRow }: GeneralSection
       setLanguages(Array.isArray(rawLanguages) ? rawLanguages : []);
     } catch (err: unknown) {
       setLoadError(
-        err instanceof Error ? err.message : t('settings.messages.loadFailed', 'Could not load general settings.')
+        translateServerError(
+          err instanceof Error ? err.message : undefined,
+          t,
+          'settings.messages.loadFailed',
+          'Could not load general settings.'
+        )
       );
     } finally {
       setLoading(false);
@@ -118,7 +123,12 @@ export function GeneralSection({ onDirtyChange, highlightedRow }: GeneralSection
     } catch (err: unknown) {
       showToast(
         'error',
-        err instanceof Error ? err.message : t('settings.messages.saveFailed', 'Could not save setting')
+        translateServerError(
+          err instanceof Error ? err.message : undefined,
+          t,
+          'settings.messages.saveFailed',
+          'Could not save setting'
+        )
       );
     } finally {
       setSavingKey(null);
@@ -136,7 +146,12 @@ export function GeneralSection({ onDirtyChange, highlightedRow }: GeneralSection
     } catch (err: unknown) {
       showToast(
         'error',
-        err instanceof Error ? err.message : t('settings.messages.saveFailed', 'Could not save settings')
+        translateServerError(
+          err instanceof Error ? err.message : undefined,
+          t,
+          'settings.messages.saveFailed',
+          'Could not save settings'
+        )
       );
     } finally {
       setSavingText(false);
@@ -147,7 +162,6 @@ export function GeneralSection({ onDirtyChange, highlightedRow }: GeneralSection
     setFormValues((prev) => ({
       ...prev,
       'site.name': initialValues['site.name'],
-      'site.phone': initialValues['site.phone'],
     }));
   };
 
@@ -182,10 +196,21 @@ export function GeneralSection({ onDirtyChange, highlightedRow }: GeneralSection
         window.dispatchEvent(new Event('settingsUpdated'));
         showToast('success', t('settings.messages.uploadSuccess', 'Image updated'));
       } else {
-        showToast('error', res.error || t('account.messages.errorUploadingImage', 'Could not upload image'));
+        showToast(
+          'error',
+          translateServerError(res.error, t, 'account.messages.errorUploadingImage', 'Could not upload image')
+        );
       }
     } catch (err: unknown) {
-      showToast('error', err instanceof Error ? err.message : t('common.messages.connectionError', 'Connection error'));
+      showToast(
+        'error',
+        translateServerError(
+          err instanceof Error ? err.message : undefined,
+          t,
+          'common.messages.connectionError',
+          'Connection error'
+        )
+      );
     } finally {
       setSavingKey(null);
       reset();
@@ -244,20 +269,6 @@ export function GeneralSection({ onDirtyChange, highlightedRow }: GeneralSection
             disabled={!canEdit}
             value={String(formValues['site.name'] || '')}
             onChange={(e) => setFormValues((prev) => ({ ...prev, 'site.name': e.target.value }))}
-          />
-        }
-      />
-
-      <SettingsRow
-        title={t('settings.general.sitePhone', 'Contact phone')}
-        highlighted={highlightedRow === 'sitePhone'}
-        wide
-        control={
-          <Input
-            aria-label={t('settings.general.sitePhone', 'Contact phone')}
-            disabled={!canEdit}
-            value={String(formValues['site.phone'] || '')}
-            onChange={(e) => setFormValues((prev) => ({ ...prev, 'site.phone': e.target.value }))}
           />
         }
       />

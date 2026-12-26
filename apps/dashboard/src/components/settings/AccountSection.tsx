@@ -1,11 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ALLOWED_IMAGE_UPLOAD_MIME_TYPES } from '@webbios/sdk';
 import { Button, Dialog, Input, useToast } from '@webbios/ui';
 import { useAuth } from '../../App';
-import { webbios, resolveApiUrl } from '../../api';
-import { resolveSafeMediaUrl } from '../../utils/security';
-import { decodeSettingValue } from '../../utils/settings-codec';
+import { webbios } from '../../api';
+import { translateServerError } from '../../utils/settings-routing';
 import { SettingsHeader, SettingsRow, SettingsUnsavedBar } from './SettingsRow';
 
 interface AccountSectionProps {
@@ -14,7 +12,7 @@ interface AccountSectionProps {
 }
 
 export function AccountSection({ onDirtyChange, highlightedRow }: AccountSectionProps) {
-  const { user, refreshUser } = useAuth();
+  const { user, refreshUser, logout } = useAuth();
   const { t } = useTranslation();
   const { showToast } = useToast();
 
@@ -22,10 +20,6 @@ export function AccountSection({ onDirtyChange, highlightedRow }: AccountSection
   const [lastName, setLastName] = useState(user?.lastName || '');
   const [savingProfile, setSavingProfile] = useState(false);
   const [profileErrors, setProfileErrors] = useState<{ firstName?: string; lastName?: string }>({});
-
-  const [uploadingAvatar, setUploadingAvatar] = useState(false);
-  const [cdnUrl, setCdnUrl] = useState(() => resolveApiUrl().replace('/v1/admin', '/v1/public'));
-  const fileInputRef = useRef<HTMLInputElement>(null);
 
   const [isPasswordOpen, setIsPasswordOpen] = useState(false);
   const [currentPassword, setCurrentPassword] = useState('');
@@ -45,18 +39,6 @@ export function AccountSection({ onDirtyChange, highlightedRow }: AccountSection
       setLastName(user.lastName || '');
     }
   }, [user?.firstName, user?.lastName]);
-
-  useEffect(() => {
-    webbios.settings
-      .getSettings()
-      .then((st: Record<string, unknown>) => {
-        const raw = decodeSettingValue(st['system.cdn_url']);
-        if (typeof raw === 'string' && raw.trim() && raw.trim() !== 'https://cdn.webbios.dev') {
-          setCdnUrl(raw.trim());
-        }
-      })
-      .catch(() => undefined);
-  }, []);
 
   const isDirty = firstName !== (user?.firstName || '') || lastName !== (user?.lastName || '');
 
@@ -94,54 +76,23 @@ export function AccountSection({ onDirtyChange, highlightedRow }: AccountSection
         showToast('success', t('account.messages.profileUpdated', 'Profile updated'));
         await refreshUser();
       } else {
-        showToast('error', res.error || t('account.messages.updateFailed', 'Could not update profile'));
+        showToast(
+          'error',
+          translateServerError(res.error, t, 'account.messages.updateFailed', 'Could not update profile')
+        );
       }
     } catch (err: unknown) {
-      showToast('error', err instanceof Error ? err.message : t('common.messages.connectionError', 'Connection error'));
-    } finally {
-      setSavingProfile(false);
-    }
-  };
-
-  const handleAvatarChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const reset = () => {
-      if (fileInputRef.current) fileInputRef.current.value = '';
-    };
-    const mime = (file.type || '').toLowerCase().trim();
-    if (!ALLOWED_IMAGE_UPLOAD_MIME_TYPES.has(mime)) {
       showToast(
         'error',
-        t('settings.messages.invalidImageMime', 'Unsupported image format. Use PNG, JPEG, WEBP, GIF, or AVIF.')
+        translateServerError(
+          err instanceof Error ? err.message : undefined,
+          t,
+          'common.messages.connectionError',
+          'Connection error'
+        )
       );
-      reset();
-      return;
-    }
-
-    setUploadingAvatar(true);
-    try {
-      const uploadRes = await webbios.media.upload(file, 'UserProfiles');
-      if (uploadRes.success && uploadRes.data?.url) {
-        const updateRes = await webbios.auth.updateProfile({
-          firstName: (user?.firstName || firstName || '').trim(),
-          lastName: (user?.lastName || lastName || '').trim(),
-          avatarUrl: uploadRes.data.url,
-        });
-        if (updateRes.success) {
-          showToast('success', t('account.messages.avatarUpdated', 'Photo updated'));
-          await refreshUser();
-        } else {
-          showToast('error', updateRes.error || t('account.messages.errorSavingAvatar', 'Could not save photo'));
-        }
-      } else {
-        showToast('error', uploadRes.error || t('account.messages.errorUploadingImage', 'Could not upload photo'));
-      }
-    } catch (err: unknown) {
-      showToast('error', err instanceof Error ? err.message : t('common.messages.connectionError', 'Connection error'));
     } finally {
-      setUploadingAvatar(false);
-      reset();
+      setSavingProfile(false);
     }
   };
 
@@ -175,70 +126,41 @@ export function AccountSection({ onDirtyChange, highlightedRow }: AccountSection
     try {
       const res = await webbios.auth.changePassword({ currentPassword, newPassword });
       if (res.success) {
-        showToast('success', t('account.messages.passwordChanged', 'Password updated'));
         closePasswordDialog();
+        showToast(
+          'success',
+          t('settingsModal.account.passwordChangedSignInAgain', 'Password changed. Sign in again.')
+        );
+        await logout({ skipServerRevoke: true });
       } else {
         setPasswordErrors({
-          general: res.error || t('account.messages.passwordChangeFailed', 'Could not change password'),
+          general: translateServerError(
+            res.error,
+            t,
+            'account.messages.passwordChangeFailed',
+            'Could not change password'
+          ),
         });
       }
     } catch (err: unknown) {
       setPasswordErrors({
-        general: err instanceof Error ? err.message : t('common.messages.connectionError', 'Connection error'),
+        general: translateServerError(
+          err instanceof Error ? err.message : undefined,
+          t,
+          'common.messages.connectionError',
+          'Connection error'
+        ),
       });
     } finally {
       setSavingPassword(false);
     }
   };
 
-  const avatarSrc = user?.avatarUrl ? resolveSafeMediaUrl(cdnUrl, String(user.avatarUrl)) : null;
-  const initials = ((firstName[0] || '') + (lastName[0] || '') || user?.email?.slice(0, 2) || 'U').toUpperCase();
-
   return (
     <div>
       <SettingsHeader
         title={t('settingsModal.sections.account', 'Account')}
-        description={t('settingsModal.account.description', 'Your profile, photo and sign-in details.')}
-      />
-
-      <SettingsRow
-        title={t('settingsModal.account.photo', 'Photo')}
-        description={t('settingsModal.account.photoDesc', 'PNG, JPEG or WEBP.')}
-        highlighted={highlightedRow === 'photo'}
-        control={
-          <div className="flex items-center gap-3">
-            <span className="w-9 h-9 rounded-full bg-[var(--ws-tint)] text-[var(--ws-brand)] font-semibold text-[13px] flex items-center justify-center overflow-hidden flex-none">
-              {avatarSrc ? (
-                <img
-                  src={avatarSrc}
-                  alt={firstName || 'Avatar'}
-                  className="w-full h-full object-cover"
-                  onError={(e) => {
-                    e.currentTarget.style.display = 'none';
-                  }}
-                />
-              ) : (
-                initials
-              )}
-            </span>
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="image/png,image/jpeg,image/webp,image/gif,image/avif"
-              onChange={handleAvatarChange}
-              className="hidden"
-            />
-            <Button
-              variant="secondary"
-              disabled={uploadingAvatar}
-              onClick={() => fileInputRef.current?.click()}
-            >
-              {uploadingAvatar
-                ? t('common.uploading', 'Uploading…')
-                : t('settingsModal.account.uploadPhoto', 'Upload photo')}
-            </Button>
-          </div>
-        }
+        description={t('settingsModal.account.description', 'Your profile and sign-in details.')}
       />
 
       <SettingsRow
@@ -316,7 +238,7 @@ export function AccountSection({ onDirtyChange, highlightedRow }: AccountSection
         title={t('settingsModal.account.changePassword', 'Change password')}
         description={t(
           'settingsModal.account.changePasswordDesc',
-          'Enter your current password and choose a new one with at least 8 characters.'
+          'Enter your current password and choose a new one with at least 8 characters. Changing your password signs you out on all devices and requires signing in again.'
         )}
         closeLabel={t('common.close', 'Close')}
       >
@@ -327,6 +249,7 @@ export function AccountSection({ onDirtyChange, highlightedRow }: AccountSection
             </label>
             <Input
               id="pw-current"
+              data-autofocus="true"
               type="password"
               inputSize="lg"
               autoComplete="current-password"

@@ -918,7 +918,7 @@ export function WorkspacePage() {
       {/* Unsaved Edits / Selection Fallback / Length Warning Confirmation Modal */}
       {pendingGuardAction && (
         <div
-          className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4"
+          className="fixed inset-0 z-[120] bg-black/40 flex items-center justify-center p-4"
           onClick={() => {
             const cancelCb = pendingGuardAction.onCancel;
             setPendingGuardAction(null);

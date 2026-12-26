@@ -126,3 +126,81 @@ test('[UI Foundation] Maintenance mode text states Dashboard-only blocking (not 
       /API/i.test(vi.settingsModal.general.maintenanceDashboardOnlyDesc)
   );
 });
+
+test('[UI Foundation] Settings routing helpers distinguish dialog sections from /settings/domains and validate section IDs', async () => {
+  const { isSettingsDialogPath, isValidSettingsSection, extractSettingsSection, translateServerError } = await import(
+    '../src/utils/settings-routing.ts'
+  );
+  assert.equal(isSettingsDialogPath('/settings'), true);
+  assert.equal(isSettingsDialogPath('/settings/account'), true);
+  assert.equal(isSettingsDialogPath('/settings/bogus'), true);
+  assert.equal(isSettingsDialogPath('/settings/domains'), false);
+  assert.equal(isSettingsDialogPath('/settings/security'), false);
+  assert.equal(isSettingsDialogPath('/settings/webhooks'), false);
+  assert.equal(isSettingsDialogPath('/apps/store'), false);
+
+  assert.equal(isValidSettingsSection('account'), true);
+  assert.equal(isValidSettingsSection('ai-usage'), true);
+  assert.equal(isValidSettingsSection('bogus'), false);
+  assert.equal(extractSettingsSection('/settings/general'), 'general');
+  assert.equal(extractSettingsSection('/settings'), undefined);
+
+  const mockT = (key) => `TR:${key}`;
+  assert.equal(
+    translateServerError('Incorrect current password', mockT, 'fallback', 'fb'),
+    'TR:settingsModal.errors.incorrectCurrentPassword'
+  );
+  assert.equal(
+    translateServerError('Forbidden: Insufficient permissions', mockT, 'fallback', 'fb'),
+    'TR:settingsModal.errors.forbidden'
+  );
+});
+
+test('[UI Foundation] Every t() key used in packages/ui, components/settings, and layouts exists in both en.json and vi.json', () => {
+  const en = JSON.parse(fs.readFileSync(path.join(root, 'src/locales/en.json'), 'utf8'));
+  const vi = JSON.parse(fs.readFileSync(path.join(root, 'src/locales/vi.json'), 'utf8'));
+  const hasKey = (obj, dotted) => {
+    const parts = dotted.split('.');
+    let cur = obj;
+    for (const p of parts) {
+      if (cur == null || typeof cur !== 'object' || !(p in cur)) return false;
+      cur = cur[p];
+    }
+    return typeof cur === 'string' && cur.length > 0;
+  };
+
+  const scanDirs = [
+    path.join(root, '../../packages/ui/src'),
+    path.join(root, 'src/components/settings'),
+    path.join(root, 'src/layouts'),
+  ];
+  const files = [];
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir)) {
+      const full = path.join(dir, entry);
+      const st = fs.statSync(full);
+      if (st.isDirectory()) walk(full);
+      else if (entry.endsWith('.ts') || entry.endsWith('.tsx')) files.push(full);
+    }
+  };
+  for (const d of scanDirs) walk(d);
+
+  const keyRe = /\bt\(\s*['"]([a-zA-Z0-9_.-]+)['"]/g;
+  const missingEn = [];
+  const missingVi = [];
+
+  for (const file of files) {
+    const src = fs.readFileSync(file, 'utf8');
+    let m;
+    while ((m = keyRe.exec(src)) !== null) {
+      const key = m[1];
+      if (!key.includes('.')) continue;
+      const rel = path.relative(path.join(root, '../..'), file);
+      if (!hasKey(en, key)) missingEn.push(`${key} (${rel})`);
+      if (!hasKey(vi, key)) missingVi.push(`${key} (${rel})`);
+    }
+  }
+
+  assert.deepEqual(missingEn, [], `Missing keys in en.json:\n${missingEn.join('\n')}`);
+  assert.deepEqual(missingVi, [], `Missing keys in vi.json:\n${missingVi.join('\n')}`);
+});

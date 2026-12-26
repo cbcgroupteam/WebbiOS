@@ -1,27 +1,41 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
+import { useBlocker, useLocation, useNavigate } from 'react-router-dom';
+import type { Location } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import {
   Activity,
   ArrowLeft,
   ArrowUpRight,
+  Globe,
+  Key,
   Palette,
+  ScrollText,
+  Shield,
   SlidersHorizontal,
   Sparkles,
   User,
+  Users,
   X,
 } from 'lucide-react';
-import { ConfirmDialog, SearchInput, hasOpenPopover, normalizeTypeahead } from '@webbios/ui';
+import {
+  ConfirmDialog,
+  SearchInput,
+  normalizeTypeahead,
+  useDialogBehavior,
+} from '@webbios/ui';
 import { useAuth } from '../../App';
+import {
+  extractSettingsSection,
+  isValidSettingsSection,
+  type SettingsSectionId,
+} from '../../utils/settings-routing';
 import { AccountSection } from './AccountSection';
 import { AppearanceSection } from './AppearanceSection';
 import { GeneralSection } from './GeneralSection';
 import { AiSettingsSection } from './AiSettingsSection';
 import { AiUsageSection } from './AiUsageSection';
 import { SettingsNoPermissionState } from './SettingsRow';
-
-export type SettingsSectionId = 'account' | 'appearance' | 'general' | 'ai' | 'ai-usage';
 
 interface SectionDef {
   id: SettingsSectionId;
@@ -32,11 +46,25 @@ interface SectionDef {
   keywords: Array<{ rowId: string; title: string; subtitle: string }>;
 }
 
-export function SettingsDialog() {
-  const { section: routeSection } = useParams<{ section?: string }>();
+interface ExternalLinkDef {
+  id: string;
+  label: string;
+  path: string;
+  icon: ReactNode;
+  visible: boolean;
+}
+
+export interface SettingsDialogProps {
+  backgroundLocation: Location;
+}
+
+export function SettingsDialog({ backgroundLocation }: SettingsDialogProps) {
+  const location = useLocation();
   const navigate = useNavigate();
   const { t } = useTranslation();
   const { user, permissions } = useAuth();
+
+  const routeSection = extractSettingsSection(location.pathname);
 
   const hasPerm = useCallback(
     (perm: string): boolean => {
@@ -47,6 +75,10 @@ export function SettingsDialog() {
   );
 
   const canViewGeneral = hasPerm('settings:view');
+  const canViewUsers = hasPerm('users:view');
+  const canViewRoles = hasPerm('roles:view');
+  const canViewApiKeys = hasPerm('api_keys:view');
+  const canViewDomains = hasPerm('settings:view');
   const canViewAudit = hasPerm('audit:view');
   const canViewAi = user?.role === 'owner';
 
@@ -57,7 +89,8 @@ export function SettingsDialog() {
   const [searchQuery, setSearchQuery] = useState('');
   const [highlightedRow, setHighlightedRow] = useState<string | null>(null);
   const [isDirty, setIsDirty] = useState(false);
-  const [pendingAction, setPendingAction] = useState<(() => void) | null>(null);
+  const [pendingMobileBack, setPendingMobileBack] = useState(false);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
   const paneRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
@@ -65,6 +98,59 @@ export function SettingsDialog() {
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
   }, []);
+
+  // A12: Redirect unknown /settings/<bogus> or bare /settings on desktop to /settings/account
+  useEffect(() => {
+    if (routeSection && !isValidSettingsSection(routeSection)) {
+      navigate('/settings/account', { replace: true, state: { backgroundLocation } });
+      return;
+    }
+    if (!routeSection && !isSmallScreen) {
+      navigate('/settings/account', { replace: true, state: { backgroundLocation } });
+    }
+  }, [routeSection, isSmallScreen, navigate, backgroundLocation]);
+
+  useEffect(() => {
+    if (routeSection && isValidSettingsSection(routeSection)) {
+      setMobileShowList(false);
+    }
+  }, [routeSection]);
+
+  const activeSection: SettingsSectionId = isValidSettingsSection(routeSection)
+    ? routeSection
+    : 'account';
+
+  // A2: Unified navigation blocker intercepts Back, Forward, section switch, Close, Esc, overlay click & external links
+  const blocker = useBlocker(isDirty);
+
+  // Warn on browser reload / tab close when dirty
+  useEffect(() => {
+    if (!isDirty) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [isDirty]);
+
+  const returnTo = useMemo(() => {
+    const p = backgroundLocation?.pathname || '/';
+    const s = backgroundLocation?.search || '';
+    const h = backgroundLocation?.hash || '';
+    return `${p}${s}${h}` || '/';
+  }, [backgroundLocation]);
+
+  const handleClose = useCallback(() => {
+    navigate(returnTo);
+  }, [navigate, returnTo]);
+
+  // A7 & A8: Register on shared dialog stack for top-only Escape, Tab/Shift+Tab focus trap, and focus restoration
+  useDialogBehavior({
+    isOpen: true,
+    containerRef: dialogRef,
+    onEscape: handleClose,
+  });
 
   const sections: SectionDef[] = useMemo(
     () => [
@@ -75,7 +161,6 @@ export function SettingsDialog() {
         icon: <User className="w-[18px] h-[18px] flex-none" strokeWidth={1.75} />,
         visible: true,
         keywords: [
-          { rowId: 'photo', title: t('settingsModal.account.photo', 'Photo'), subtitle: t('settingsModal.sections.account', 'Account') },
           { rowId: 'firstName', title: t('account.profile.firstName', 'First name'), subtitle: t('settingsModal.sections.account', 'Account') },
           { rowId: 'lastName', title: t('account.profile.lastName', 'Last name'), subtitle: t('settingsModal.sections.account', 'Account') },
           { rowId: 'email', title: t('settingsModal.account.email', 'Sign-in email'), subtitle: t('settingsModal.sections.account', 'Account') },
@@ -101,7 +186,6 @@ export function SettingsDialog() {
         visible: canViewGeneral,
         keywords: [
           { rowId: 'siteName', title: t('settings.general.siteName', 'Business name'), subtitle: t('settingsModal.sections.general', 'General') },
-          { rowId: 'sitePhone', title: t('settings.general.sitePhone', 'Contact phone'), subtitle: t('settingsModal.sections.general', 'General') },
           { rowId: 'logo', title: t('settings.general.logo', 'Logo'), subtitle: t('settingsModal.sections.general', 'General') },
           { rowId: 'favicon', title: t('settings.general.favicon', 'Favicon'), subtitle: t('settingsModal.sections.general', 'General') },
           { rowId: 'instanceLanguage', title: t('settingsModal.general.instanceLanguage', 'Instance language'), subtitle: t('settingsModal.sections.general', 'General') },
@@ -135,78 +219,61 @@ export function SettingsDialog() {
     [canViewAi, canViewGeneral, t]
   );
 
-  const validSectionIds = new Set<SettingsSectionId>(['account', 'appearance', 'general', 'ai', 'ai-usage']);
-  const activeSection: SettingsSectionId =
-    routeSection && validSectionIds.has(routeSection as SettingsSectionId)
-      ? (routeSection as SettingsSectionId)
-      : 'account';
-
-  // Redirect bare /settings to /settings/account on desktop (keeps mobile list option)
-  useEffect(() => {
-    if (!routeSection && !isSmallScreen) {
-      navigate('/settings/account', { replace: true });
-    }
-  }, [routeSection, isSmallScreen, navigate]);
-
-  useEffect(() => {
-    if (routeSection) {
-      setMobileShowList(false);
-    }
-  }, [routeSection]);
-
-  // Warn on browser reload/close if unsaved text edits exist
-  useEffect(() => {
-    if (!isDirty) return;
-    const onBeforeUnload = (e: BeforeUnloadEvent) => {
-      e.preventDefault();
-      e.returnValue = '';
-    };
-    window.addEventListener('beforeunload', onBeforeUnload);
-    return () => window.removeEventListener('beforeunload', onBeforeUnload);
-  }, [isDirty]);
-
-  const guardDirty = useCallback(
-    (action: () => void) => {
-      if (isDirty) {
-        setPendingAction(() => action);
-        return;
-      }
-      action();
-    },
-    [isDirty]
+  // A3: External admin page links shown in Settings nav (same style as Audit log) and Settings search
+  const externalLinks: ExternalLinkDef[] = useMemo(
+    () => [
+      {
+        id: 'users',
+        label: t('settingsModal.links.users', 'Users'),
+        path: '/users',
+        icon: <Users className="w-[16px] h-[16px] flex-none" strokeWidth={1.75} />,
+        visible: canViewUsers,
+      },
+      {
+        id: 'roles',
+        label: t('settingsModal.links.roles', 'Roles & permissions'),
+        path: '/system/roles',
+        icon: <Shield className="w-[16px] h-[16px] flex-none" strokeWidth={1.75} />,
+        visible: canViewRoles,
+      },
+      {
+        id: 'api-keys',
+        label: t('settingsModal.links.apiKeys', 'API Keys'),
+        path: '/api-keys',
+        icon: <Key className="w-[16px] h-[16px] flex-none" strokeWidth={1.75} />,
+        visible: canViewApiKeys,
+      },
+      {
+        id: 'domains',
+        label: t('settingsModal.links.domains', 'Domains'),
+        path: '/settings/domains',
+        icon: <Globe className="w-[16px] h-[16px] flex-none" strokeWidth={1.75} />,
+        visible: canViewDomains,
+      },
+      {
+        id: 'audit',
+        label: t('settingsModal.auditLog', 'Audit log'),
+        path: '/audit',
+        icon: <ScrollText className="w-[16px] h-[16px] flex-none" strokeWidth={1.75} />,
+        visible: canViewAudit,
+      },
+    ],
+    [canViewApiKeys, canViewAudit, canViewDomains, canViewRoles, canViewUsers, t]
   );
 
-  const handleClose = useCallback(() => {
-    guardDirty(() => {
-      setIsDirty(false);
-      navigate('/');
-    });
-  }, [guardDirty, navigate]);
-
-  // Esc closes Settings dialog only if no nested menu/select or ConfirmDialog is open
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !e.defaultPrevented && !hasOpenPopover() && !pendingAction) {
-        e.preventDefault();
-        handleClose();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleClose, pendingAction]);
+  const visibleExternalLinks = useMemo(
+    () => externalLinks.filter((l) => l.visible),
+    [externalLinks]
+  );
 
   const selectSection = (secId: SettingsSectionId, hitRow?: string) => {
     if (secId === activeSection && !mobileShowList) {
       if (hitRow) setHighlightedRow(hitRow);
       return;
     }
-    guardDirty(() => {
-      setIsDirty(false);
-      setHighlightedRow(hitRow || null);
-      setMobileShowList(false);
-      navigate(`/settings/${secId}`);
-      window.requestAnimationFrame(() => paneRef.current?.focus());
-    });
+    setHighlightedRow(hitRow || null);
+    setMobileShowList(false);
+    navigate(`/settings/${secId}`, { state: { backgroundLocation } });
   };
 
   const visibleSections = sections.filter((s) => s.visible);
@@ -222,25 +289,51 @@ export function SettingsDialog() {
   const searchHits = useMemo(() => {
     const q = normalizeTypeahead(searchQuery);
     if (!q) return [];
-    const results: Array<{ sectionId: SettingsSectionId; icon: ReactNode; title: string; subtitle: string; rowId?: string }> = [];
+    const results: Array<{
+      key: string;
+      icon: ReactNode;
+      title: string;
+      subtitle: string;
+      onSelect: () => void;
+    }> = [];
+
     for (const sec of visibleSections) {
       if (normalizeTypeahead(sec.label).includes(q)) {
-        results.push({ sectionId: sec.id, icon: sec.icon, title: sec.label, subtitle: t('settingsModal.title', 'Settings') });
+        results.push({
+          key: `sec-${sec.id}`,
+          icon: sec.icon,
+          title: sec.label,
+          subtitle: t('settingsModal.title', 'Settings'),
+          onSelect: () => selectSection(sec.id),
+        });
       }
       for (const kw of sec.keywords) {
         if (normalizeTypeahead(`${kw.title} ${kw.subtitle}`).includes(q)) {
           results.push({
-            sectionId: sec.id,
+            key: `kw-${sec.id}-${kw.rowId}`,
             icon: sec.icon,
             title: kw.title,
             subtitle: kw.subtitle,
-            rowId: kw.rowId,
+            onSelect: () => selectSection(sec.id, kw.rowId),
           });
         }
       }
     }
+
+    for (const ext of visibleExternalLinks) {
+      if (normalizeTypeahead(ext.label).includes(q)) {
+        results.push({
+          key: `ext-${ext.id}`,
+          icon: ext.icon,
+          title: ext.label,
+          subtitle: t('settingsModal.title', 'Settings'),
+          onSelect: () => navigate(ext.path),
+        });
+      }
+    }
+
     return results.slice(0, 14);
-  }, [searchQuery, visibleSections, t]);
+  }, [searchQuery, visibleSections, visibleExternalLinks, t, navigate]);
 
   const activeDef = sections.find((s) => s.id === activeSection);
   const inMobileDetail = isSmallScreen && !mobileShowList;
@@ -268,29 +361,52 @@ export function SettingsDialog() {
     return null;
   };
 
+  const isConfirmOpen = blocker.state === 'blocked' || pendingMobileBack;
+
+  const handleConfirmDiscard = () => {
+    setIsDirty(false);
+    if (pendingMobileBack) {
+      setPendingMobileBack(false);
+      setMobileShowList(true);
+    }
+    if (blocker.state === 'blocked') {
+      blocker.proceed();
+    }
+  };
+
+  const handleKeepEditing = () => {
+    setPendingMobileBack(false);
+    if (blocker.state === 'blocked') {
+      blocker.reset();
+    }
+  };
+
   return (
     <div
       className="fixed inset-0 z-[90] bg-black/40 flex items-center justify-center max-[760px]:p-0 p-6"
       onClick={handleClose}
     >
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby="settings-modal-title"
+        tabIndex={-1}
         onClick={(e) => e.stopPropagation()}
-        className="w-[min(1024px,calc(100vw-48px))] h-[min(640px,calc(100dvh-56px))] max-[760px]:w-screen max-[760px]:h-[100dvh] max-[760px]:rounded-none rounded-[16px] bg-[var(--ws-bg)] text-[var(--ws-ink)] shadow-[var(--ws-shadow-modal)] flex flex-col overflow-hidden"
+        className="w-[min(1024px,calc(100vw-48px))] h-[min(640px,calc(100dvh-56px))] max-[760px]:w-screen max-[760px]:h-[100dvh] max-[760px]:rounded-none rounded-[16px] bg-[var(--ws-bg)] text-[var(--ws-ink)] shadow-[var(--ws-shadow-modal)] flex flex-col overflow-hidden outline-none"
       >
         {/* Header */}
         <div className="flex items-center gap-2 px-4 pr-2.5 py-[7px] border-b border-[var(--ws-line)] flex-none">
           {inMobileDetail && (
             <button
               type="button"
-              onClick={() =>
-                guardDirty(() => {
-                  setIsDirty(false);
+              onClick={() => {
+                if (isDirty) {
+                  setPendingMobileBack(true);
+                } else {
                   setMobileShowList(true);
-                })
-              }
+                }
+              }}
               aria-label={t('settingsModal.backToList', 'Back to settings list')}
               className="w-[30px] h-[30px] ws-touch-icon rounded-[8px] flex items-center justify-center text-[var(--ws-ink)] hover:bg-[var(--ws-selected)]"
             >
@@ -342,11 +458,11 @@ export function SettingsDialog() {
                       {t('settingsModal.searchEmpty', 'Try a shorter keyword, such as "password".')}
                     </p>
                   ) : (
-                    searchHits.map((hit, idx) => (
+                    searchHits.map((hit) => (
                       <button
-                        key={`${hit.sectionId}-${hit.rowId || idx}`}
+                        key={hit.key}
                         type="button"
-                        onClick={() => selectSection(hit.sectionId, hit.rowId)}
+                        onClick={hit.onSelect}
                         className="w-full min-h-[32px] ws-touch-target px-2 py-1.5 mb-[2px] rounded-[8px] flex items-start gap-3 text-left text-[14px] text-[var(--ws-ink)] hover:bg-[var(--ws-hover)]"
                       >
                         <span className="mt-0.5">{hit.icon}</span>
@@ -388,20 +504,20 @@ export function SettingsDialog() {
               )}
             </div>
 
-            {canViewAudit && (
-              <button
-                type="button"
-                onClick={() =>
-                  guardDirty(() => {
-                    setIsDirty(false);
-                    navigate('/audit');
-                  })
-                }
-                className="flex items-center justify-between px-6 py-3 border-t border-[var(--ws-line)] text-[14px] text-[var(--ws-muted)] hover:text-[var(--ws-ink)] transition-colors ws-touch-target"
-              >
-                <span>{t('settingsModal.auditLog', 'Audit log')}</span>
-                <ArrowUpRight className="w-[17px] h-[17px]" strokeWidth={1.75} />
-              </button>
+            {visibleExternalLinks.length > 0 && (
+              <div className="border-t border-[var(--ws-line)] px-4 py-2 space-y-0.5">
+                {visibleExternalLinks.map((ext) => (
+                  <button
+                    key={ext.id}
+                    type="button"
+                    onClick={() => navigate(ext.path)}
+                    className="w-full min-h-[32px] ws-touch-target px-2 py-1 rounded-[8px] flex items-center justify-between gap-2 text-left text-[14px] text-[var(--ws-muted)] hover:text-[var(--ws-ink)] hover:bg-[var(--ws-hover)] transition-colors"
+                  >
+                    <span className="truncate">{ext.label}</span>
+                    <ArrowUpRight className="w-[16px] h-[16px] flex-none" strokeWidth={1.75} />
+                  </button>
+                ))}
+              </div>
             )}
           </nav>
 
@@ -420,14 +536,9 @@ export function SettingsDialog() {
 
       {/* Unsaved Text Confirmation Dialog */}
       <ConfirmDialog
-        isOpen={Boolean(pendingAction)}
-        onClose={() => setPendingAction(null)}
-        onConfirm={() => {
-          const fn = pendingAction;
-          setPendingAction(null);
-          setIsDirty(false);
-          fn?.();
-        }}
+        isOpen={isConfirmOpen}
+        onClose={handleKeepEditing}
+        onConfirm={handleConfirmDiscard}
         title={t('settingsModal.unsavedConfirmTitle', 'Discard unsaved changes?')}
         description={t(
           'settingsModal.unsavedConfirmDesc',

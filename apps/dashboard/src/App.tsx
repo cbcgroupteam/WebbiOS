@@ -1,5 +1,6 @@
-import { useState, useEffect, useRef, createContext, useContext } from 'react';
-import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom';
+import { useState, useEffect, useMemo, useRef, createContext, useContext } from 'react';
+import { createBrowserRouter, RouterProvider, Routes, Route, Navigate, useLocation } from 'react-router-dom';
+import type { Location } from 'react-router-dom';
 import Login from './pages/Login';
 import ForgotPassword from './pages/ForgotPassword';
 import SetupOwnerPage from './pages/SetupOwnerPage';
@@ -8,6 +9,7 @@ import { WorkspaceProvider } from './contexts/WorkspaceContext';
 import { webbios, resolveApiUrl, getRuntimeConfig, isRuntimeConfigInitialized } from './api';
 import { resolveSafeMediaUrl } from './utils/security';
 import { decodeSettingsMap, resolveEffectiveLanguage, toBooleanSetting } from './utils/settings-codec';
+import { isSettingsDialogPath } from './utils/settings-routing';
 import i18n, { getSavedUserLanguage } from './i18n';
 import { DashboardLayout } from './layouts/DashboardLayout';
 import { SettingsDialog } from './components/settings/SettingsDialog';
@@ -37,6 +39,7 @@ const AuthContext = createContext<AuthContextType>({
 export const useAuth = () => useContext(AuthContext);
 
 export const PublicSettingsContext = createContext<any>({});
+const BackgroundPathContext = createContext<string | undefined>(undefined);
 
 import MenusPage from './pages/system/MenusPage';
 import PermissionsPage from './pages/system/PermissionsPage';
@@ -69,9 +72,16 @@ export function hasRouteAccess(
   return Array.isArray(permissions) && permissions.includes(requiredPermission);
 }
 
-const ProtectedRoute = ({ children, requiredPermission }: { children: React.ReactNode; requiredPermission?: string }) => {
+const ProtectedRoute = ({
+  children,
+  requiredPermission,
+}: {
+  children: React.ReactNode;
+  requiredPermission?: string;
+}) => {
   const { isAuthenticated, user, permissions } = useAuth();
   const settings = useContext(PublicSettingsContext);
+  const backgroundPathname = useContext(BackgroundPathContext);
   const location = useLocation();
 
   if (!isAuthenticated || !user) return <Navigate to="/login" state={{ from: location }} replace />;
@@ -97,7 +107,7 @@ const ProtectedRoute = ({ children, requiredPermission }: { children: React.Reac
 
   if (!hasRouteAccess(user, permissions, requiredPermission)) {
     return (
-      <DashboardLayout>
+      <DashboardLayout backgroundPathname={backgroundPathname}>
         <div className="p-8 text-center">
           <h2 className="text-xl font-semibold text-gray-900 dark:text-white mb-2">403 — Access Denied</h2>
           <p className="text-sm text-gray-500 dark:text-slate-400">You do not have permission to access this section.</p>
@@ -106,8 +116,91 @@ const ProtectedRoute = ({ children, requiredPermission }: { children: React.Reac
     );
   }
 
-  return <DashboardLayout>{children}</DashboardLayout>;
+  return <DashboardLayout backgroundPathname={backgroundPathname}>{children}</DashboardLayout>;
 };
+
+const DEFAULT_BACKGROUND_LOCATION: Location = {
+  pathname: '/',
+  search: '',
+  hash: '',
+  state: null,
+  key: 'default',
+};
+
+function AppRoutes() {
+  const location = useLocation();
+  const { isAuthenticated, user } = useAuth();
+  const settings = useContext(PublicSettingsContext);
+  const isSettingsOverlay = isSettingsDialogPath(location.pathname);
+  const lastNonSettingsRef = useRef<Location | null>(null);
+
+  if (!isSettingsOverlay) {
+    lastNonSettingsRef.current = location;
+  }
+
+  const stateBg = (location.state as { backgroundLocation?: Location } | null)?.backgroundLocation;
+  const effectiveBackground: Location = isSettingsOverlay
+    ? stateBg && !isSettingsDialogPath(stateBg.pathname)
+      ? stateBg
+      : lastNonSettingsRef.current || DEFAULT_BACKGROUND_LOCATION
+    : location;
+
+  const isMaintenanceBlocked =
+    toBooleanSetting(settings['site.maintenance']) &&
+    user?.role !== 'owner' &&
+    user?.role !== 'admin';
+
+  return (
+    <BackgroundPathContext.Provider value={effectiveBackground.pathname}>
+      <Routes location={effectiveBackground}>
+        <Route path="/login" element={<Login />} />
+        <Route path="/forgot-password" element={<ForgotPassword />} />
+        <Route path="/setup-owner" element={<SetupOwnerPage />} />
+        <Route path="/" element={<ProtectedRoute><WorkspacePage /></ProtectedRoute>} />
+        <Route path="/c/:conversationId" element={<ProtectedRoute><WorkspacePage /></ProtectedRoute>} />
+        <Route path="/products" element={<Navigate to="/" replace />} />
+        <Route path="/settings/security" element={<Navigate to="/" replace />} />
+        <Route path="/settings/webhooks" element={<Navigate to="/" replace />} />
+        <Route path="/settings/domains" element={<ProtectedRoute requiredPermission="settings:view"><DomainsPage /></ProtectedRoute>} />
+        <Route path="/settings" element={<Navigate to="/settings/account" replace />} />
+        <Route path="/account" element={<Navigate to="/settings/account" replace />} />
+        <Route path="/system/menus" element={<ProtectedRoute requiredPermission="menus:view"><MenusPage /></ProtectedRoute>} />
+        <Route path="/system/permissions" element={<ProtectedRoute requiredPermission="permissions:view"><PermissionsPage /></ProtectedRoute>} />
+        <Route path="/system/roles" element={<ProtectedRoute requiredPermission="roles:view"><RolesPage /></ProtectedRoute>} />
+        <Route path="/system/roles/create" element={<ProtectedRoute requiredPermission="roles:manage"><RoleFormPage /></ProtectedRoute>} />
+        <Route path="/system/roles/:id" element={<ProtectedRoute requiredPermission="roles:manage"><RoleFormPage /></ProtectedRoute>} />
+        <Route path="/platform/licenses" element={<Navigate to="/" replace />} />
+        <Route path="/platform/shops" element={<Navigate to="/" replace />} />
+        <Route path="/platform/versions" element={<Navigate to="/" replace />} />
+        <Route path="/webbios/updates" element={<ProtectedRoute requiredPermission="settings:edit"><UpdatesPage /></ProtectedRoute>} />
+        <Route path="/webbios/backup-restore" element={<Navigate to="/" replace />} />
+        <Route path="/webbios/cloudflare-quotas" element={<Navigate to="/" replace />} />
+        <Route path="/media" element={<ProtectedRoute requiredPermission="media:view"><MediaPage /></ProtectedRoute>} />
+        <Route path="/apps" element={<ProtectedRoute requiredPermission="apps:view"><Navigate to="/apps/store?filter=installed" replace /></ProtectedRoute>} />
+        <Route path="/apps/installed" element={<ProtectedRoute requiredPermission="apps:view"><Navigate to="/apps/store?filter=installed" replace /></ProtectedRoute>} />
+        <Route path="/apps/updates" element={<ProtectedRoute requiredPermission="apps:view"><Navigate to="/apps/store?filter=updates" replace /></ProtectedRoute>} />
+        <Route path="/apps/store" element={<ProtectedRoute requiredPermission="apps:view"><AppsStorePage /></ProtectedRoute>} />
+        <Route path="/workspace" element={<ProtectedRoute><WorkspacePage /></ProtectedRoute>} />
+        <Route path="/apps/:appSlug/*" element={<ProtectedRoute><AppContainer /></ProtectedRoute>} />
+        <Route path="/users" element={<ProtectedRoute requiredPermission="users:view"><UsersPage /></ProtectedRoute>} />
+        <Route path="/users/create" element={<ProtectedRoute requiredPermission="users:manage"><UserFormPage /></ProtectedRoute>} />
+        <Route path="/users/:id/edit" element={<ProtectedRoute requiredPermission="users:manage"><UserFormPage /></ProtectedRoute>} />
+        <Route path="/audit" element={<ProtectedRoute requiredPermission="audit:view"><AuditLogsPage /></ProtectedRoute>} />
+        <Route path="/system/cron-jobs" element={<Navigate to="/" replace />} />
+        <Route path="/api-keys" element={<ProtectedRoute requiredPermission="api_keys:view"><ApiKeysPage /></ProtectedRoute>} />
+        <Route path="/notifications" element={<Navigate to="/" replace />} />
+        <Route path="/themes" element={<ProtectedRoute requiredPermission="apps:view"><ThemesPage /></ProtectedRoute>} />
+        <Route path="/themes/:themeId/builder" element={<Navigate to="/themes" replace />} />
+
+        <Route path="*" element={<Navigate to="/" replace />} />
+      </Routes>
+
+      {isSettingsOverlay && isAuthenticated && user && !isMaintenanceBlocked && (
+        <SettingsDialog backgroundLocation={effectiveBackground} />
+      )}
+    </BackgroundPathContext.Provider>
+  );
+}
 
 import { useTranslation } from 'react-i18next';
 
@@ -341,6 +434,17 @@ function App() {
     }
   };
 
+  const router = useMemo(
+    () =>
+      createBrowserRouter([
+        {
+          path: '*',
+          element: <AppRoutes />,
+        },
+      ]),
+    []
+  );
+
   if (isInitializing) {
     return <Loading fullScreen text={t('common.messages.initializingSystem', 'Initializing system...')} />;
   }
@@ -358,123 +462,7 @@ function App() {
             : null
         }
       >
-        <BrowserRouter>
-        <Routes>
-          <Route path="/login" element={<Login />} />
-          <Route path="/forgot-password" element={<ForgotPassword />} />
-          <Route path="/setup-owner" element={<SetupOwnerPage />} />
-          <Route 
-            path="/" 
-            element={
-              <ProtectedRoute>
-                <WorkspacePage />
-              </ProtectedRoute>
-            } 
-          />
-          <Route 
-            path="/c/:conversationId" 
-            element={
-              <ProtectedRoute>
-                <WorkspacePage />
-              </ProtectedRoute>
-            } 
-          />
-          <Route path="/products" element={<Navigate to="/" replace />} />
-          <Route path="/settings/security" element={<Navigate to="/" replace />} />
-          <Route path="/settings/webhooks" element={<Navigate to="/" replace />} />
-          <Route path="/settings/domains" element={<ProtectedRoute requiredPermission="settings:view"><DomainsPage /></ProtectedRoute>} />
-          <Route
-            path="/settings"
-            element={
-              <ProtectedRoute>
-                <WorkspacePage />
-                <SettingsDialog />
-              </ProtectedRoute>
-            }
-          />
-          <Route
-            path="/settings/:section"
-            element={
-              <ProtectedRoute>
-                <WorkspacePage />
-                <SettingsDialog />
-              </ProtectedRoute>
-            }
-          />
-          <Route path="/account" element={<Navigate to="/settings/account" replace />} />
-          <Route 
-            path="/system/menus" 
-            element={
-              <ProtectedRoute requiredPermission="menus:view">
-                <MenusPage />
-              </ProtectedRoute>
-            } 
-          />
-          <Route 
-            path="/system/permissions" 
-            element={
-              <ProtectedRoute requiredPermission="permissions:view">
-                <PermissionsPage />
-              </ProtectedRoute>
-            } 
-          />
-          <Route 
-            path="/system/roles" 
-            element={
-              <ProtectedRoute requiredPermission="roles:view">
-                <RolesPage />
-              </ProtectedRoute>
-            } 
-          />
-          <Route 
-            path="/system/roles/create" 
-            element={
-              <ProtectedRoute requiredPermission="roles:manage">
-                <RoleFormPage />
-              </ProtectedRoute>
-            } 
-          />
-          <Route 
-            path="/system/roles/:id" 
-            element={
-              <ProtectedRoute requiredPermission="roles:manage">
-                <RoleFormPage />
-              </ProtectedRoute>
-            } 
-          />
-          <Route path="/platform/licenses" element={<Navigate to="/" replace />} />
-          <Route path="/platform/shops" element={<Navigate to="/" replace />} />
-          <Route path="/platform/versions" element={<Navigate to="/" replace />} />
-          <Route 
-            path="/webbios/updates" 
-            element={
-              <ProtectedRoute requiredPermission="settings:edit">
-                <UpdatesPage />
-              </ProtectedRoute>
-            } 
-          />
-          <Route path="/webbios/backup-restore" element={<Navigate to="/" replace />} />
-          <Route path="/webbios/cloudflare-quotas" element={<Navigate to="/" replace />} />
-          <Route path="/media" element={<ProtectedRoute requiredPermission="media:view"><MediaPage /></ProtectedRoute>} />
-          <Route path="/apps" element={<ProtectedRoute requiredPermission="apps:view"><Navigate to="/apps/store?filter=installed" replace /></ProtectedRoute>} />
-          <Route path="/apps/installed" element={<ProtectedRoute requiredPermission="apps:view"><Navigate to="/apps/store?filter=installed" replace /></ProtectedRoute>} />
-          <Route path="/apps/updates" element={<ProtectedRoute requiredPermission="apps:view"><Navigate to="/apps/store?filter=updates" replace /></ProtectedRoute>} />
-          <Route path="/apps/store" element={<ProtectedRoute requiredPermission="apps:view"><AppsStorePage /></ProtectedRoute>} />
-          <Route path="/workspace" element={<ProtectedRoute><WorkspacePage /></ProtectedRoute>} />
-          <Route path="/apps/:appSlug/*" element={<ProtectedRoute><AppContainer /></ProtectedRoute>} />
-          <Route path="/users" element={<ProtectedRoute requiredPermission="users:view"><UsersPage /></ProtectedRoute>} />
-          <Route path="/users/create" element={<ProtectedRoute requiredPermission="users:manage"><UserFormPage /></ProtectedRoute>} />
-          <Route path="/users/:id/edit" element={<ProtectedRoute requiredPermission="users:manage"><UserFormPage /></ProtectedRoute>} />
-          <Route path="/audit" element={<ProtectedRoute requiredPermission="audit:view"><AuditLogsPage /></ProtectedRoute>} />
-          <Route path="/system/cron-jobs" element={<Navigate to="/" replace />} />
-          <Route path="/api-keys" element={<ProtectedRoute requiredPermission="api_keys:view"><ApiKeysPage /></ProtectedRoute>} />
-          <Route path="/notifications" element={<Navigate to="/" replace />} />
-          <Route path="/themes" element={<ProtectedRoute requiredPermission="apps:view"><ThemesPage /></ProtectedRoute>} />
-          <Route path="/themes/:themeId/builder" element={<Navigate to="/themes" replace />} />
-
-          <Route path="*" element={<Navigate to="/" replace />} />
-        </Routes>
-      </BrowserRouter>
+        <RouterProvider router={router} />
       </WorkspaceProvider>
     </AuthContext.Provider>
     </PublicSettingsContext.Provider>

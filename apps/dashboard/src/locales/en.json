@@ -23,7 +23,8 @@
       "saveSuccess": "Changes saved successfully",
       "saveFailed": "Failed to save changes",
       "createSuccess": "Created successfully",
-      "createFailed": "Failed to create"
+      "createFailed": "Failed to create",
+      "copyFailed": "Could not copy link"
     },
     "loading": "Loading...",
     "close": "Close",
@@ -65,7 +66,12 @@
     },
     "copy": "Copy",
     "copied": "Copied",
-    "viewGuide": "View user guide"
+    "viewGuide": "View user guide",
+    "save": "Save",
+    "saving": "Saving…",
+    "cancel": "Cancel",
+    "retry": "Retry",
+    "uploading": "Uploading…"
   },
   "sidebar": {
     "quickSearch": "Quick search...",
@@ -479,7 +485,14 @@
     "createdAt": "Created at",
     "renameSuccess": "File renamed successfully",
     "folder": "Folder",
-    "file": "File"
+    "file": "File",
+    "changeImage": "Change image",
+    "uploadImage": "Upload image",
+    "uploadDesc": "PNG, JPEG, WEBP, GIF or AVIF",
+    "noMedia": "No media files",
+    "noMediaDesc": "Upload an image to get started.",
+    "cancel": "Cancel",
+    "select": "Select"
   },
   "apps": {
     "installed": {
@@ -709,7 +722,9 @@
     "messages": {
       "loadFailed": "Failed to load settings",
       "saveSuccess": "Settings updated successfully",
-      "saveFailed": "Failed to save settings"
+      "saveFailed": "Failed to save settings",
+      "invalidImageMime": "Unsupported image format. Allowed: PNG, JPEG, WEBP, GIF, or AVIF.",
+      "uploadSuccess": "Image updated successfully"
     },
     "tabs": {
       "general": "General",
@@ -817,9 +832,19 @@
       "currentPassword": "Current Password",
       "newPassword": "New Password",
       "confirmPassword": "Confirm Password",
-      "update": "Update Password"
+      "update": "Update Password",
+      "changing": "Changing…"
     },
-    "guideDocId": "01KY1EN7TYH2DNFGDPM98QCKCE"
+    "guideDocId": "01KY1EN7TYH2DNFGDPM98QCKCE",
+    "messages": {
+      "profileUpdated": "Profile updated successfully",
+      "updateFailed": "Could not update profile",
+      "passwordTooShort": "New password must be at least 8 characters.",
+      "passwordsDoNotMatch": "Passwords do not match.",
+      "passwordChanged": "Password changed successfully",
+      "passwordChangeFailed": "Could not change password",
+      "errorUploadingImage": "Could not upload image"
+    }
   },
   "login": {
     "welcomeBack": "Welcome back",
@@ -1339,9 +1364,10 @@
       "defaultModel": "Default Model",
       "dailyCap": "Local Daily Neuron Cap (100–10,000)",
       "maxOutput": "Max Output Tokens (64–4,096)",
-      "freeOnlyLock": "Policy locked to Free-first (free_only). No automatic paid fallback.",
+      "freeOnlyLock": "Policy locked to Free-first. No automatic paid fallback.",
       "saved": "AI settings saved.",
-      "saveFailed": "Failed to save settings."
+      "saveFailed": "Failed to save settings.",
+      "providerPolicy": "Provider policy"
     },
     "usage": {
       "title": "AI Usage & Free-First Limits",
@@ -1400,7 +1426,7 @@
       "aiUsage": "AI usage"
     },
     "account": {
-      "description": "Your profile, photo and sign-in details.",
+      "description": "Your profile and sign-in details.",
       "photo": "Photo",
       "photoDesc": "PNG, JPEG or WEBP.",
       "uploadPhoto": "Upload photo",
@@ -1409,10 +1435,11 @@
       "password": "Password",
       "passwordDesc": "Update your account password.",
       "changePassword": "Change password",
-      "changePasswordDesc": "Enter your current password and choose a new one with at least 8 characters.",
+      "changePasswordDesc": "Enter your current password and choose a new one with at least 8 characters. Changing your password signs you out on all devices and requires signing in again.",
       "firstNameRequired": "Enter your first name.",
       "lastNameRequired": "Enter your last name.",
-      "currentPasswordRequired": "Enter your current password."
+      "currentPasswordRequired": "Enter your current password.",
+      "passwordChangedSignInAgain": "Password changed. Sign in again."
     },
     "appearance": {
       "description": "Theme and language. Applies only to your account on this browser.",
@@ -1443,18 +1470,42 @@
       "dailyCapDesc": "Between 100 and 10,000 Neurons per UTC day.",
       "maxOutDesc": "Between 64 and 4,096 tokens per reply.",
       "dailyCapError": "Enter a value between 100 and 10,000.",
-      "maxOutError": "Enter a value between 64 and 4,096."
+      "maxOutError": "Enter a value between 64 and 4,096.",
+      "policyFreeOnly": "Cloudflare Workers AI · Free-first",
+      "policyFreeOnlyShort": "Free-first"
     },
     "aiUsage": {
       "description": "Daily local usage against your free-tier cap.",
       "emptyTitle": "No AI usage data available",
       "emptyDesc": "Install or enable AI Services in App Store to view daily usage.",
-      "inputOutput": "Input / Output"
+      "inputOutput": "Input / Output",
+      "localEstimateDisclaimer": "Local estimate only. Actual Cloudflare Workers AI metering is authoritative."
     },
     "states": {
       "errorTitle": "Could not load settings",
       "noPermissionTitle": "No permission",
       "noPermissionDesc": "You do not have permission to view or change this section."
+    },
+    "links": {
+      "users": "Users",
+      "roles": "Roles & permissions",
+      "apiKeys": "API Keys",
+      "domains": "Domains"
+    },
+    "errors": {
+      "incorrectCurrentPassword": "Incorrect current password.",
+      "newPasswordMustDiffer": "New password must be different from your current password.",
+      "forbidden": "You do not have permission to perform this action.",
+      "unauthorized": "Your session has expired. Please sign in again.",
+      "reservedSetting": "This setting is managed by the system and cannot be modified here."
     }
+  },
+  "seo": {
+    "title": "SEO",
+    "metaTitleLabel": "Meta title",
+    "metaDescriptionLabel": "Meta description",
+    "defaultTitlePlaceholder": "Enter meta title",
+    "defaultDescPlaceholder": "Enter meta description",
+    "chars": "characters"
   }
 }

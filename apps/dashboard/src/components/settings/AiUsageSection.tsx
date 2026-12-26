@@ -144,14 +144,21 @@ export function AiUsageSection({ highlightedRow }: AiUsageSectionProps) {
 
       <SettingsRow
         title={t('workspace.settings.providerPolicy', 'Policy')}
-        control={<span className="text-[14px] text-[var(--ws-muted)]">{usage.policy}</span>}
+        control={
+          <span className="text-[14px] text-[var(--ws-muted)]">
+            {usage.policy === 'free_only'
+              ? t('settingsModal.ai.policyFreeOnlyShort', 'Free-first')
+              : usage.policy}
+          </span>
+        }
       />
 
-      {usage.disclaimer && (
-        <div className="mt-4 rounded-[12px] bg-[var(--ws-fill)] px-4 py-3 text-[13px] text-[var(--ws-muted)] leading-relaxed">
-          {usage.disclaimer}
-        </div>
-      )}
+      <div className="mt-4 rounded-[12px] bg-[var(--ws-fill)] px-4 py-3 text-[13px] text-[var(--ws-muted)] leading-relaxed">
+        {t(
+          'settingsModal.aiUsage.localEstimateDisclaimer',
+          'Local estimate only. Actual Cloudflare Workers AI metering is authoritative.'
+        )}
+      </div>
     </div>
   );
 }

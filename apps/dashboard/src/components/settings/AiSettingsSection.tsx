@@ -278,10 +278,14 @@ export function AiSettingsSection({ onDirtyChange, highlightedRow }: AiSettingsS
         title={t('workspace.settings.providerPolicy', 'Provider policy')}
         description={t(
           'workspace.settings.freeOnlyLock',
-          'Policy locked to Free-first (free_only). No automatic paid fallback.'
+          'Policy locked to Free-first. No automatic paid fallback.'
         )}
         highlighted={highlightedRow === 'providerPolicy'}
-        control={<span className="text-[14px] text-[var(--ws-muted)]">Cloudflare Workers AI · free_only</span>}
+        control={
+          <span className="text-[14px] text-[var(--ws-muted)]">
+            {t('settingsModal.ai.policyFreeOnly', 'Cloudflare Workers AI · Free-first')}
+          </span>
+        }
       />
 
       <SettingsRow

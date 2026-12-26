@@ -41,12 +41,14 @@ import { DomainModeBanner } from '../components/DomainModeBanner';
 import { LifecycleActivityBar } from '../components/lifecycle/LifecycleActivityBar';
 import { buildSafeSupportUrl, resolveSafeMediaUrl } from '../utils/security';
 import { decodeSettingValue } from '../utils/settings-codec';
+import { isSettingsDialogPath } from '../utils/settings-routing';
 
 interface LayoutProps {
   children: ReactNode;
+  backgroundPathname?: string;
 }
 
-export const DashboardLayout = ({ children }: LayoutProps) => {
+export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) => {
   const { t, i18n } = useTranslation();
   const navigate = useNavigate();
   const location = useLocation();
@@ -330,10 +332,16 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
     return displayName.slice(0, 2).toUpperCase();
   }, [displayName]);
 
+  const [avatarFailed, setAvatarFailed] = useState(false);
+
   const avatarSrc = useMemo(() => {
     if (!user?.avatarUrl) return null;
     return resolveSafeMediaUrl(effectiveCdn, String(user.avatarUrl));
   }, [effectiveCdn, user?.avatarUrl]);
+
+  useEffect(() => {
+    setAvatarFailed(false);
+  }, [avatarSrc]);
 
   const pinnedConversations = useMemo(
     () => conversations.filter((c) => pinnedIds.includes(c.id)),
@@ -345,6 +353,27 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
     [conversations, pinnedIds]
   );
 
+  const openSettings = (sectionPath = '/settings/account') => {
+    const targetBg = isSettingsDialogPath(location.pathname)
+      ? (location.state as { backgroundLocation?: typeof location } | null)?.backgroundLocation || {
+          pathname: '/',
+          search: '',
+          hash: '',
+          state: null,
+          key: 'default',
+        }
+      : location;
+    guardNavigationAction(
+      t(
+        'workspace.handoff.unsavedNavigate',
+        'You have unsaved edits in the open application pane. Leaving this page will discard them.'
+      ),
+      () => {
+        closeOverlays();
+        navigate(sectionPath, { state: { backgroundLocation: targetBg } });
+      }
+    );
+  };
   const canShowMedia = hasPerm('media:view');
   const canShowThemes = hasPerm('apps:view');
   const canShowMore = canShowMedia || canShowThemes;
@@ -387,16 +416,20 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
       }
     }
 
-    const quickNav: Array<{ id: string; label: string; path: string; show: boolean }> = [
-      { id: 'set-account', label: t('settingsModal.sections.account', 'Account'), path: '/settings/account', show: true },
-      { id: 'set-appearance', label: t('settingsModal.sections.appearance', 'Appearance'), path: '/settings/appearance', show: true },
-      { id: 'set-general', label: t('settingsModal.sections.general', 'General'), path: '/settings/general', show: hasPerm('settings:view') },
-      { id: 'set-ai', label: t('settingsModal.sections.ai', 'AI settings'), path: '/settings/ai', show: user?.role === 'owner' },
-      { id: 'set-ai-usage', label: t('settingsModal.sections.aiUsage', 'AI usage'), path: '/settings/ai-usage', show: user?.role === 'owner' },
-      { id: 'nav-media', label: t('workspace.admin.media', 'Media Library'), path: '/media', show: canShowMedia },
-      { id: 'nav-themes', label: t('workspace.admin.themes', 'Website Themes'), path: '/themes', show: canShowThemes },
-      { id: 'nav-updates', label: t('workspace.admin.updates', 'Updates'), path: '/webbios/updates', show: hasPerm('settings:edit') },
-      { id: 'nav-audit', label: t('settingsModal.auditLog', 'Audit log'), path: '/audit', show: hasPerm('audit:view') },
+    const quickNav: Array<{ id: string; label: string; onSelect: () => void; show: boolean }> = [
+      { id: 'set-account', label: t('settingsModal.sections.account', 'Account'), onSelect: () => openSettings('/settings/account'), show: true },
+      { id: 'set-appearance', label: t('settingsModal.sections.appearance', 'Appearance'), onSelect: () => openSettings('/settings/appearance'), show: true },
+      { id: 'set-general', label: t('settingsModal.sections.general', 'General'), onSelect: () => openSettings('/settings/general'), show: hasPerm('settings:view') },
+      { id: 'set-ai', label: t('settingsModal.sections.ai', 'AI settings'), onSelect: () => openSettings('/settings/ai'), show: user?.role === 'owner' },
+      { id: 'set-ai-usage', label: t('settingsModal.sections.aiUsage', 'AI usage'), onSelect: () => openSettings('/settings/ai-usage'), show: user?.role === 'owner' },
+      { id: 'nav-users', label: t('settingsModal.links.users', 'Users'), onSelect: () => go('/users'), show: hasPerm('users:view') },
+      { id: 'nav-roles', label: t('settingsModal.links.roles', 'Roles & permissions'), onSelect: () => go('/system/roles'), show: hasPerm('roles:view') },
+      { id: 'nav-api-keys', label: t('settingsModal.links.apiKeys', 'API Keys'), onSelect: () => go('/api-keys'), show: hasPerm('api_keys:view') },
+      { id: 'nav-domains', label: t('settingsModal.links.domains', 'Domains'), onSelect: () => go('/settings/domains'), show: hasPerm('settings:view') },
+      { id: 'nav-media', label: t('workspace.admin.media', 'Media Library'), onSelect: () => go('/media'), show: canShowMedia },
+      { id: 'nav-themes', label: t('workspace.admin.themes', 'Website Themes'), onSelect: () => go('/themes'), show: canShowThemes },
+      { id: 'nav-updates', label: t('workspace.admin.updates', 'Updates'), onSelect: () => go('/webbios/updates'), show: hasPerm('settings:edit') },
+      { id: 'nav-audit', label: t('settingsModal.auditLog', 'Audit log'), onSelect: () => go('/audit'), show: hasPerm('audit:view') },
     ];
 
     for (const item of quickNav) {
@@ -405,20 +438,19 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
           id: item.id,
           label: item.label,
           group: t('settingsModal.title', 'Settings'),
-          onSelect: () => go(item.path),
+          onSelect: item.onSelect,
         });
       }
     }
 
     return matches.slice(0, 20);
-  }, [canShowMedia, canShowThemes, conversations, installedApps, navigate, searchQuery, selectConversation, t, user?.role]);
+  }, [canShowMedia, canShowThemes, conversations, installedApps, navigate, searchQuery, selectConversation, t, user?.role, permissions]);
 
+  const effectivePath = backgroundPathname || location.pathname;
   const isWorkspaceRoute =
-    location.pathname === '/' ||
-    location.pathname === '/workspace' ||
-    location.pathname.startsWith('/c/') ||
-    location.pathname === '/settings' ||
-    location.pathname.startsWith('/settings/');
+    effectivePath === '/' ||
+    effectivePath === '/workspace' ||
+    effectivePath.startsWith('/c/');
 
   const isCollapsedDesktop = isMini && !isSmallScreen;
 
@@ -809,14 +841,12 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
                 }`}
               >
                 <span className="w-[26px] h-[26px] rounded-full bg-[var(--ws-tint)] text-[var(--ws-brand)] font-semibold text-[11px] flex items-center justify-center flex-none overflow-hidden">
-                  {avatarSrc ? (
+                  {avatarSrc && !avatarFailed ? (
                     <img
                       src={avatarSrc}
                       alt={displayName}
                       className="w-full h-full object-cover"
-                      onError={(e) => {
-                        e.currentTarget.style.display = 'none';
-                      }}
+                      onError={() => setAvatarFailed(true)}
                     />
                   ) : (
                     initials
@@ -835,7 +865,7 @@ export const DashboardLayout = ({ children }: LayoutProps) => {
           >
             <MenuItem
               icon={<Settings strokeWidth={1.75} />}
-              onClick={() => go('/settings/account')}
+              onClick={() => openSettings('/settings/account')}
             >
               {t('settingsModal.title', 'Settings')}
             </MenuItem>
