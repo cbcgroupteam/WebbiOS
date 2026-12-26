@@ -4,7 +4,9 @@ import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import {
   AlertTriangle,
   ArrowLeft,
+  ArrowUpRight,
   Check,
+  ChevronDown,
   Copy,
   Pencil,
   RefreshCw,
@@ -16,6 +18,7 @@ import { useWorkspace } from '../../contexts/WorkspaceContext';
 import { SafeMarkdown } from './SafeMarkdown';
 import { WorkspaceComposer } from './WorkspaceComposer';
 import { AiSettingsPanel } from './AiSettingsPanel';
+import { WorkspaceAppPane, type WorkspaceAppHandoffSession } from './WorkspaceAppPane';
 
 export function WorkspacePage() {
   const { t } = useTranslation();
@@ -23,6 +26,7 @@ export function WorkspacePage() {
   const { conversationId: routeConversationId } = useParams<{ conversationId?: string }>();
   const [searchParams, setSearchParams] = useSearchParams();
   const {
+    capabilities,
     availability,
     availabilityError,
     models,
@@ -45,15 +49,51 @@ export function WorkspacePage() {
   const [previewModal, setPreviewModal] = useState<string | null>(null);
   const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
   const [editingText, setEditingText] = useState<string>('');
+  const [handoffSession, setHandoffSession] = useState<WorkspaceAppHandoffSession | null>(null);
+  const [paneDirty, setPaneDirty] = useState(false);
+  const [openChooserMsgId, setOpenChooserMsgId] = useState<string | null>(null);
+  const [pendingGuardAction, setPendingGuardAction] = useState<{
+    title: string;
+    body: string;
+    confirmLabel: string;
+    onConfirm: () => void;
+  } | null>(null);
   const threadEndRef = useRef<HTMLDivElement | null>(null);
+  const msgContentRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const pendingSelectionRef = useRef<{ msgId: string; text: string } | null>(null);
   const lastRequestedRouteConvRef = useRef<string | null>(null);
   const prevActiveConvIdRef = useRef<string | null>(activeConversation?.id ?? null);
+
+  const eligibleHandoffApps = (capabilities?.apps ?? []).filter(
+    (app): app is typeof app & { entryRoute: string; textHandoff: NonNullable<typeof app.textHandoff> } =>
+      Boolean(app.textHandoff?.enabled && app.entryRoute)
+  );
 
   const panel = searchParams.get('panel');
   const previewSection = searchParams.get('preview');
 
-  // Restore conversation from URL `/c/:conversationId` on reload or direct navigation
+  // Guard conversation switch when the App pane has unsaved edits
   useEffect(() => {
+    const activeId = activeConversation?.id ?? null;
+    if (routeConversationId && activeId && routeConversationId !== activeId && paneDirty && handoffSession) {
+      setPendingGuardAction({
+        title: t('workspace.handoff.unsavedTitle', 'Unsaved edits in application pane'),
+        body: t(
+          'workspace.handoff.unsavedSwitchConversation',
+          'You have unsaved edits in the open application pane. Switching conversations will discard them.'
+        ),
+        confirmLabel: t('workspace.handoff.discardAndContinue', 'Discard & Continue'),
+        onConfirm: () => {
+          setPendingGuardAction(null);
+          setPaneDirty(false);
+          setHandoffSession(null);
+          lastRequestedRouteConvRef.current = routeConversationId;
+          void selectConversation(routeConversationId);
+        },
+      });
+      navigate(`/c/${encodeURIComponent(activeId)}`, { replace: true });
+      return;
+    }
     if (!routeConversationId) {
       lastRequestedRouteConvRef.current = null;
       return;
@@ -67,7 +107,7 @@ export function WorkspacePage() {
     if (lastRequestedRouteConvRef.current === routeConversationId) return;
     lastRequestedRouteConvRef.current = routeConversationId;
     void selectConversation(routeConversationId);
-  }, [availability, routeConversationId, activeConversation?.id, isGenerating, selectConversation]);
+  }, [availability, routeConversationId, activeConversation?.id, isGenerating, selectConversation, paneDirty, handoffSession, navigate, t]);
 
   // Keep browser URL synced with active conversation (`/c/:id` when active, `/` when cleared)
   useEffect(() => {
@@ -85,6 +125,79 @@ export function WorkspacePage() {
   useEffect(() => {
     threadEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [messages.length, isGenerating]);
+
+  const captureSelectionForMessage = (msgId: string) => {
+    try {
+      const sel = window.getSelection();
+      const container = msgContentRefs.current.get(msgId);
+      if (sel && !sel.isCollapsed && container && sel.rangeCount > 0) {
+        const range = sel.getRangeAt(0);
+        if (container.contains(range.commonAncestorContainer)) {
+          const selectedText = sel.toString().trim();
+          if (selectedText) {
+            pendingSelectionRef.current = { msgId, text: selectedText };
+            return;
+          }
+        }
+      }
+    } catch {
+      // ignore selection error
+    }
+    pendingSelectionRef.current = null;
+  };
+
+  const guardUnsavedPane = (body: string, onConfirm: () => void) => {
+    if (!paneDirty || !handoffSession) {
+      onConfirm();
+      return;
+    }
+    setPendingGuardAction({
+      title: t('workspace.handoff.unsavedTitle', 'Unsaved edits in application pane'),
+      body,
+      confirmLabel: t('workspace.handoff.discardAndContinue', 'Discard & Continue'),
+      onConfirm: () => {
+        setPendingGuardAction(null);
+        setPaneDirty(false);
+        onConfirm();
+      },
+    });
+  };
+
+  const handleSendToApp = (
+    msgId: string,
+    fullContent: string,
+    app: (typeof eligibleHandoffApps)[number]
+  ) => {
+    const captured =
+      pendingSelectionRef.current && pendingSelectionRef.current.msgId === msgId
+        ? pendingSelectionRef.current.text
+        : '';
+    pendingSelectionRef.current = null;
+    setOpenChooserMsgId(null);
+    const textToSend = (captured || fullContent).slice(0, app.textHandoff.maxChars);
+    if (!textToSend.trim()) return;
+
+    const launch = () => {
+      setPaneDirty(false);
+      setHandoffSession({
+        sessionId: `${app.slug}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        slug: app.slug,
+        appName: app.name,
+        entryRoute: app.entryRoute,
+        subPath: app.textHandoff.subPath,
+        text: textToSend,
+        maxChars: app.textHandoff.maxChars,
+      });
+    };
+
+    guardUnsavedPane(
+      t(
+        'workspace.handoff.unsavedReplace',
+        'You have unsaved edits in the open application pane. Sending another reply will replace them.'
+      ),
+      launch
+    );
+  };
 
   const handleCopy = async (id: string, text: string) => {
     try {
@@ -326,7 +439,13 @@ export function WorkspacePage() {
 
                   return (
                     <div key={msg.id} className="space-y-2">
-                      <div className="text-[var(--ws-ink)]">
+                      <div
+                        ref={(el) => {
+                          if (el) msgContentRefs.current.set(msg.id, el);
+                          else msgContentRefs.current.delete(msg.id);
+                        }}
+                        className="text-[var(--ws-ink)]"
+                      >
                         {msg.content ? (
                           <SafeMarkdown content={msg.content} />
                         ) : msg.status === 'streaming' ? (
@@ -381,6 +500,62 @@ export function WorkspacePage() {
                               <RotateCcw className="w-3.5 h-3.5" strokeWidth={1.5} />
                               <span>{t('workspace.chat.regenerate', 'Regenerate')}</span>
                             </button>
+                          )}
+
+                          {msg.status === 'completed' && msg.content.trim().length > 0 && eligibleHandoffApps.length === 1 && (
+                            <button
+                              type="button"
+                              data-testid={`btn-send-to-app-${eligibleHandoffApps[0].slug}`}
+                              onMouseDown={() => captureSelectionForMessage(msg.id)}
+                              onClick={() => handleSendToApp(msg.id, msg.content, eligibleHandoffApps[0])}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-[8px] border border-cf-border bg-white text-cf-text hover:bg-cf-hover dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-800 font-medium transition-colors"
+                            >
+                              <ArrowUpRight className="w-3.5 h-3.5" strokeWidth={1.5} />
+                              <span>
+                                {t('workspace.handoff.sendToApp', {
+                                  appName: eligibleHandoffApps[0].name,
+                                  defaultValue: `Send to ${eligibleHandoffApps[0].name}`,
+                                })}
+                              </span>
+                            </button>
+                          )}
+
+                          {msg.status === 'completed' && msg.content.trim().length > 0 && eligibleHandoffApps.length > 1 && (
+                            <div className="relative inline-flex">
+                              <button
+                                type="button"
+                                data-testid="btn-send-to-app-chooser"
+                                onMouseDown={() => captureSelectionForMessage(msg.id)}
+                                onClick={() => setOpenChooserMsgId((cur) => (cur === msg.id ? null : msg.id))}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-[8px] border border-cf-border bg-white text-cf-text hover:bg-cf-hover dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-800 font-medium transition-colors"
+                              >
+                                <ArrowUpRight className="w-3.5 h-3.5" strokeWidth={1.5} />
+                                <span>{t('workspace.handoff.sendToAppChooser', 'Send to App')}</span>
+                                <ChevronDown className="w-3 h-3" strokeWidth={1.5} />
+                              </button>
+                              {openChooserMsgId === msg.id && (
+                                <div
+                                  role="menu"
+                                  className="absolute left-0 bottom-[calc(100%+4px)] z-30 min-w-[180px] rounded-lg border border-cf-border dark:border-slate-700 bg-white dark:bg-slate-900 shadow-lg py-1"
+                                >
+                                  {eligibleHandoffApps.map((app) => (
+                                    <button
+                                      key={app.slug}
+                                      type="button"
+                                      role="menuitem"
+                                      data-testid={`menu-send-to-app-${app.slug}`}
+                                      onClick={() => handleSendToApp(msg.id, msg.content, app)}
+                                      className="w-full text-left px-3 py-1.5 text-xs text-cf-text dark:text-slate-100 hover:bg-cf-hover dark:hover:bg-slate-800"
+                                    >
+                                      {t('workspace.handoff.sendToApp', {
+                                        appName: app.name,
+                                        defaultValue: `Send to ${app.name}`,
+                                      })}
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
                           )}
 
                           {(msg.input_tokens > 0 || msg.output_tokens > 0 || msg.neurons_est > 0) && (
@@ -515,6 +690,75 @@ export function WorkspacePage() {
           </div>
         )}
       </div>
+
+      {/* Right-side (or full-screen on narrow viewports) verified App Pane */}
+      {handoffSession && (
+        <WorkspaceAppPane
+          session={handoffSession}
+          onUnsavedChangesChange={setPaneDirty}
+          onRequestClose={() =>
+            guardUnsavedPane(
+              t(
+                'workspace.handoff.unsavedClose',
+                'You have unsaved edits in the open application pane. Closing it will discard them.'
+              ),
+              () => setHandoffSession(null)
+            )
+          }
+          onRequestOpenFullPage={(entryRoute) =>
+            guardUnsavedPane(
+              t(
+                'workspace.handoff.unsavedOpenFullPage',
+                'You have unsaved edits in the open application pane. Opening the full page will discard them.'
+              ),
+              () => {
+                setHandoffSession(null);
+                navigate(entryRoute);
+              }
+            )
+          }
+        />
+      )}
+
+      {/* Unsaved Edits Confirmation Modal */}
+      {pendingGuardAction && (
+        <div
+          className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4"
+          onClick={() => setPendingGuardAction(null)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={pendingGuardAction.title}
+            data-testid="workspace-unsaved-dialog"
+            className="w-full max-w-[440px] rounded-xl border border-cf-border dark:border-slate-700 bg-white dark:bg-slate-900 text-cf-text dark:text-slate-100 p-5 shadow-xl space-y-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 className="font-semibold text-sm">{pendingGuardAction.title}</h3>
+            <p className="text-xs text-cf-gray-text dark:text-slate-300 leading-relaxed">
+              {pendingGuardAction.body}
+            </p>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                data-testid="workspace-unsaved-cancel"
+                onClick={() => setPendingGuardAction(null)}
+                className="px-3 py-1.5 rounded-md border border-cf-border bg-white text-cf-text hover:bg-cf-hover dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700 text-xs font-medium"
+              >
+                {t('common.cancel', 'Cancel')}
+              </button>
+              <button
+                type="button"
+                data-testid="workspace-unsaved-confirm"
+                onClick={pendingGuardAction.onConfirm}
+                className="px-3 py-1.5 rounded-md bg-red-600 text-white hover:bg-red-700 text-xs font-medium"
+              >
+                {pendingGuardAction.confirmLabel}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Preview Attachment Notice Modal */}
       {previewModal && (

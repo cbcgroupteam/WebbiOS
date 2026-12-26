@@ -1372,6 +1372,19 @@
       "estimatedTokens": "Token ước tính",
       "requests": "Lượt yêu cầu",
       "viewUsage": "Xem mức sử dụng"
+    },
+    "handoff": {
+      "sendToApp": "Đưa vào {{appName}}",
+      "sendToAppChooser": "Đưa vào ứng dụng",
+      "openFullPage": "Mở toàn trang",
+      "loadingApp": "Đang tải ứng dụng…",
+      "runtimeUnavailable": "Không thể tải ứng dụng đã xác minh. Hãy kiểm tra ứng dụng đang hoạt động và thử lại.",
+      "unsavedTitle": "Có thay đổi chưa lưu trong khung ứng dụng",
+      "unsavedClose": "Bạn có thay đổi chưa lưu trong khung ứng dụng. Đóng khung sẽ làm mất các thay đổi này.",
+      "unsavedOpenFullPage": "Bạn có thay đổi chưa lưu trong khung ứng dụng. Mở toàn trang sẽ làm mất các thay đổi này.",
+      "unsavedReplace": "Bạn có thay đổi chưa lưu trong khung ứng dụng. Đưa phản hồi khác vào sẽ thay thế các thay đổi này.",
+      "unsavedSwitchConversation": "Bạn có thay đổi chưa lưu trong khung ứng dụng. Chuyển hội thoại sẽ làm mất các thay đổi này.",
+      "discardAndContinue": "Bỏ thay đổi & Tiếp tục"
     }
   }
 }

@@ -23,7 +23,14 @@ export const MFE_DEFAULT_CHECK_TIMEOUT_MS = 8_000;
 export const MFE_SCRIPT_LOAD_TIMEOUT_MS = 10_000;
 export const MFE_MOUNT_TIMEOUT_MS = 10_000;
 export const MFE_CLEANUP_TIMEOUT_MS = 2_000;
+export const MFE_TEXT_HANDOFF_MAX_CHARS = 100_000;
 const MAX_VERIFIED_MODULE_CACHE_ENTRIES = 16;
+
+export interface MfeInitialTextHandoffV1 {
+  readonly format: 'markdown';
+  readonly text: string;
+  readonly source: 'workspace-chat';
+}
 
 export type MfeLocale = 'vi' | 'en';
 
@@ -73,6 +80,8 @@ export interface MfeHostBridgeV1 {
   navigate(to: string): void;
   request<T = unknown>(relativePath: string, options?: MfeHostRequestOptions): Promise<T>;
   openMediaPicker?(options?: MfeMediaPickerOptions): Promise<MfeMediaPickerResult>;
+  consumeInitialTextHandoff?(): MfeInitialTextHandoffV1 | null;
+  reportUnsavedChanges?(dirty: boolean): void;
   formatCurrency(amountMinor: number, currency?: string, minorUnit?: number): string;
   formatDate(isoOrDate: string | Date, options?: Intl.DateTimeFormatOptions): string;
 }
@@ -196,6 +205,8 @@ export interface CreateMfeHostBridgeParams {
     options: MfeMediaPickerOptions,
     signal: AbortSignal
   ) => Promise<MfeMediaPickerResult>;
+  initialTextHandoff?: { readonly text: string; readonly maxChars?: number } | null;
+  onUnsavedChangesChange?: (dirty: boolean) => void;
   onLifecycleRevoked: (reasonCode: string) => void;
 }
 
@@ -251,8 +262,28 @@ export function createMfeHostBridge(params: CreateMfeHostBridgeParams): MfeHostB
     navigateImpl,
     requestAppGatewayImpl,
     openMediaPickerImpl,
+    initialTextHandoff,
+    onUnsavedChangesChange,
     onLifecycleRevoked,
   } = params;
+  let pendingTextHandoff: MfeInitialTextHandoffV1 | null = null;
+  if (initialTextHandoff && typeof initialTextHandoff.text === 'string') {
+    const boundMax =
+      typeof initialTextHandoff.maxChars === 'number' &&
+      Number.isInteger(initialTextHandoff.maxChars) &&
+      initialTextHandoff.maxChars >= 1_000 &&
+      initialTextHandoff.maxChars <= MFE_TEXT_HANDOFF_MAX_CHARS
+        ? initialTextHandoff.maxChars
+        : MFE_TEXT_HANDOFF_MAX_CHARS;
+    const boundedText = initialTextHandoff.text.slice(0, boundMax);
+    if (boundedText.trim().length > 0) {
+      pendingTextHandoff = Object.freeze({
+        format: 'markdown',
+        text: boundedText,
+        source: 'workspace-chat',
+      });
+    }
+  }
   const normalizedLocale = normalizeMfeLocale(params.locale);
   const frozenUser: MfeHostUserSnapshot = Object.freeze({
     id: typeof params.user?.id === 'string' ? params.user.id : '',
@@ -439,6 +470,20 @@ export function createMfeHostBridge(params: CreateMfeHostBridgeParams): MfeHostB
         items: Object.freeze(normalizedOptions.multiple ? sanitized : [sanitized[0]]),
       };
     },
+    consumeInitialTextHandoff(): MfeInitialTextHandoffV1 | null {
+      if (signal.aborted || !pendingTextHandoff) return null;
+      const value = pendingTextHandoff;
+      pendingTextHandoff = null;
+      return value;
+    },
+    ...(onUnsavedChangesChange
+      ? {
+          reportUnsavedChanges(dirty: boolean) {
+            if (signal.aborted) return;
+            onUnsavedChangesChange(Boolean(dirty));
+          },
+        }
+      : {}),
   };
 
   return Object.freeze(bridge);

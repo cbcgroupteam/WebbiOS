@@ -1344,6 +1344,19 @@
       "estimatedTokens": "Estimated Tokens",
       "requests": "Requests",
       "viewUsage": "View usage"
+    },
+    "handoff": {
+      "sendToApp": "Send to {{appName}}",
+      "sendToAppChooser": "Send to App",
+      "openFullPage": "Open full page",
+      "loadingApp": "Loading application…",
+      "runtimeUnavailable": "Unable to load the verified application runtime. Check that the application is active and try again.",
+      "unsavedTitle": "Unsaved edits in application pane",
+      "unsavedClose": "You have unsaved edits in the open application pane. Closing it will discard them.",
+      "unsavedOpenFullPage": "You have unsaved edits in the open application pane. Opening the full page will discard them.",
+      "unsavedReplace": "You have unsaved edits in the open application pane. Sending another reply will replace them.",
+      "unsavedSwitchConversation": "You have unsaved edits in the open application pane. Switching conversations will discard them.",
+      "discardAndContinue": "Discard & Continue"
     }
   }
 }
