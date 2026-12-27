@@ -95,6 +95,7 @@ export function SettingsDialog({ backgroundLocation }: SettingsDialogProps) {
   const [highlightedRow, setHighlightedRow] = useState<string | null>(null);
   const [isDirty, setIsDirty] = useState(false);
   const [pendingMobileBack, setPendingMobileBack] = useState(false);
+  const [discardEpoch, setDiscardEpoch] = useState(0);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const paneRef = useRef<HTMLElement | null>(null);
 
@@ -355,15 +356,19 @@ export function SettingsDialog({ backgroundLocation }: SettingsDialogProps) {
   const inMobileDetail = isSmallScreen && !mobileShowList;
 
   const renderSectionContent = () => {
+    // C1: Do not keep hidden mobile detail forms mounted when showing the section list
+    if (isSmallScreen && mobileShowList) {
+      return null;
+    }
     if (activeSection === 'account') {
-      return <AccountSection onDirtyChange={setIsDirty} highlightedRow={highlightedRow} />;
+      return <AccountSection key={`account-${discardEpoch}`} onDirtyChange={setIsDirty} highlightedRow={highlightedRow} />;
     }
     if (activeSection === 'appearance') {
       return <AppearanceSection highlightedRow={highlightedRow} />;
     }
     if (activeSection === 'general') {
       return canViewGeneral ? (
-        <GeneralSection onDirtyChange={setIsDirty} highlightedRow={highlightedRow} />
+        <GeneralSection key={`general-${discardEpoch}`} onDirtyChange={setIsDirty} highlightedRow={highlightedRow} />
       ) : (
         <SettingsNoPermissionState />
       );
@@ -376,7 +381,7 @@ export function SettingsDialog({ backgroundLocation }: SettingsDialogProps) {
       );
     }
     if (activeSection === 'ai') {
-      return <AiSettingsSection onDirtyChange={setIsDirty} highlightedRow={highlightedRow} />;
+      return <AiSettingsSection key={`ai-${discardEpoch}`} onDirtyChange={setIsDirty} highlightedRow={highlightedRow} />;
     }
     if (activeSection === 'ai-usage') {
       return <AiUsageSection highlightedRow={highlightedRow} />;
@@ -388,6 +393,7 @@ export function SettingsDialog({ backgroundLocation }: SettingsDialogProps) {
 
   const handleConfirmDiscard = () => {
     setIsDirty(false);
+    setDiscardEpoch((n) => n + 1);
     if (pendingMobileBack) {
       setPendingMobileBack(false);
       setMobileShowList(true);

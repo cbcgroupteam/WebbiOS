@@ -31,6 +31,7 @@ export interface WorkspaceContextValue {
   isGenerating: boolean;
   lastStreamError: { code: string; message: string; interrupted?: boolean } | null;
   refreshWorkspace: () => Promise<void>;
+  refreshCapabilitiesOnly: () => Promise<void>;
   startNewChat: () => void;
   selectConversation: (conversationId: string) => Promise<void>;
   sendMessage: (contentOverride?: string) => Promise<void>;
@@ -98,12 +99,16 @@ export function WorkspaceProvider({
     };
   }, [store]);
 
+  const refreshCapabilitiesOnly = useCallback(() => store.refreshCapabilitiesOnly(), [store]);
+  const refreshWorkspace = useCallback(() => store.refreshWorkspace(), [store]);
+
   const value = useMemo<WorkspaceContextValue>(
     () => ({
       ...state,
       setSelectedModel: (modelId) => store.setSelectedModel(modelId),
       setDraft: (val) => store.setDraft(val),
-      refreshWorkspace: () => store.refreshWorkspace(),
+      refreshWorkspace,
+      refreshCapabilitiesOnly,
       startNewChat: () => store.startNewChat(),
       selectConversation: (id) => store.selectConversation(id),
       sendMessage: (override) => store.sendMessage(override),
@@ -115,7 +120,7 @@ export function WorkspaceProvider({
       registerNavigationGuard,
       guardNavigationAction,
     }),
-    [state, store, registerNavigationGuard, guardNavigationAction]
+    [state, store, refreshWorkspace, refreshCapabilitiesOnly, registerNavigationGuard, guardNavigationAction]
   );
 
   return <WorkspaceContext.Provider value={value}>{children}</WorkspaceContext.Provider>;

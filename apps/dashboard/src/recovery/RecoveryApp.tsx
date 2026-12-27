@@ -93,6 +93,7 @@ export default function RecoveryApp({ config, initialVersionState }: RecoveryApp
   const [technicalError, setTechnicalError] = useState<{ code?: string | null; detail?: string | null } | null>(null);
   const [pollingNotice, setPollingNotice] = useState<string | null>(null);
   const mountedRef = useRef(true);
+  const actionBusyRef = useRef(false);
   const langRef = useRef(lang);
 
   useEffect(() => {
@@ -319,7 +320,8 @@ export default function RecoveryApp({ config, initialVersionState }: RecoveryApp
 
   // Shared recovery action execution (one function shared with Dashboard)
   const runSharedAction = async (action: NonNullable<RecoveryAction>, snap: LifecycleRecoverySnapshot) => {
-    if (!token || actionBusy) return;
+    if (!token || actionBusyRef.current || actionBusy) return;
+    actionBusyRef.current = true;
     setActionBusy(true);
     setStatusMessage(null);
     setTechnicalError(null);
@@ -346,6 +348,7 @@ export default function RecoveryApp({ config, initialVersionState }: RecoveryApp
         if (result.statusMessage) setStatusMessage(result.statusMessage);
       }
     } finally {
+      actionBusyRef.current = false;
       setActionBusy(false);
     }
   };

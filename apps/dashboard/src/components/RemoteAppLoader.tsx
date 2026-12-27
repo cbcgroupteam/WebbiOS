@@ -2,10 +2,11 @@ import { useState, useEffect, useRef, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { RefreshCw, AlertTriangle } from 'lucide-react';
-import { MediaManager } from '@webbios/ui';
+import { Button, ConfirmDialog, MediaManager } from '@webbios/ui';
 import { RemoteErrorBoundary } from './RemoteErrorBoundary';
 import { webbios } from '../api';
 import { useAuth } from '../App';
+import { useOptionalLifecycle } from '../contexts/LifecycleContext';
 import {
   type MfeRuntimeDescriptor,
   validateMfeRuntimeDescriptor,
@@ -139,7 +140,11 @@ export default function RemoteAppLoader({
   const { t, i18n } = useTranslation();
   const navigate = useNavigate();
   const { user, permissions } = useAuth();
+  const lifecycle = useOptionalLifecycle();
+  const lang: 'en' | 'vi' = i18n.language?.toLowerCase().startsWith('vi') ? 'vi' : 'en';
   const [activeDescriptor, setActiveDescriptor] = useState<MfeRuntimeDescriptor | null>(runtimeDescriptor ?? null);
+  const [pendingReleaseUpdate, setPendingReleaseUpdate] = useState<MfeRuntimeDescriptor | null>(null);
+  const [confirmLoadNewOpen, setConfirmLoadNewOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [errorCode, setErrorCode] = useState<string | null>(null);
   const [errorType, setErrorType] = useState<'network' | 'integrity' | 'status' | 'deferred' | 'revoked' | 'unknown'>('unknown');
@@ -164,8 +169,14 @@ export default function RemoteAppLoader({
   const mountSignalControllerRef = useRef<AbortController | null>(null);
   const activeUnmountRef = useRef<(() => void | Promise<void>) | null>(null);
   const monitorStopRef = useRef<(() => void) | null>(null);
+  const monitorTriggerRef = useRef<(() => Promise<void>) | null>(null);
+  const isDirtyRef = useRef(false);
   const descriptorNeedsRefreshRef = useRef(false);
   const activeDescriptorRef = useRef<MfeRuntimeDescriptor | null>(runtimeDescriptor ?? null);
+  const registerDirtyAppRef = useRef(lifecycle?.registerDirtyApp);
+  useEffect(() => {
+    registerDirtyAppRef.current = lifecycle?.registerDirtyApp;
+  }, [lifecycle?.registerDirtyApp]);
   const initialTextHandoffRef = useRef<{ readonly handoffId?: string; readonly text: string; readonly maxChars?: number } | null>(initialTextHandoff);
   const onUnsavedChangesRef = useRef<((dirty: boolean) => void) | undefined>(onUnsavedChangesChange);
   const onNavigateRequestRef = useRef<((safePath: string) => void) | undefined>(onNavigateRequest);
@@ -219,6 +230,7 @@ export default function RemoteAppLoader({
     closeMediaPickerSession({ status: 'unavailable', code: 'MFE_SESSION_ABORTED' });
     monitorStopRef.current?.();
     monitorStopRef.current = null;
+    monitorTriggerRef.current = null;
     mountSignalControllerRef.current?.abort();
     mountSignalControllerRef.current = null;
     const unmountFn = activeUnmountRef.current;
@@ -229,9 +241,13 @@ export default function RemoteAppLoader({
     if (containerRef.current) {
       containerRef.current.replaceChildren();
     }
+    isDirtyRef.current = false;
+    registerDirtyAppRef.current?.(appSlug, false);
     onUnsavedChangesRef.current?.(false);
+    setPendingReleaseUpdate(null);
+    setConfirmLoadNewOpen(false);
     setIsMounted(false);
-  }, []);
+  }, [appSlug, closeMediaPickerSession]);
 
   const loadRemote = useCallback(
     async (overrideDescriptor?: MfeRuntimeDescriptor | null) => {
@@ -401,8 +417,57 @@ export default function RemoteAppLoader({
             return;
           }
 
-          const handleRevoked = (reasonCode: string) => {
+          const handleRevoked = (reasonCode: string, nextDescriptor?: MfeRuntimeDescriptor | null) => {
             if (generation !== generationRef.current) return;
+
+            // Section 7 items 3, 4, 5:
+            // ONLY when the App is still active, in-sync, same revocationEpoch, and ONLY its release digest changed:
+            // - without unsaved work -> load the new version automatically
+            // - with unsaved work -> keep the App on screen and show "A new version is ready" + "Load new version"
+            // Any disable, removal, revocation, epoch change, or check failure MUST close immediately (security rule).
+            const isPureReleaseUpdate = Boolean(
+              reasonCode === 'MFE_RELEASE_OR_STATUS_CHANGED' &&
+                nextDescriptor &&
+                nextDescriptor.slug === validated.descriptor.slug &&
+                nextDescriptor.status === 'active' &&
+                nextDescriptor.inSync === true &&
+                nextDescriptor.revocationEpoch === validated.descriptor.revocationEpoch &&
+                nextDescriptor.observedDigest !== validated.descriptor.observedDigest
+            );
+
+            if (isPureReleaseUpdate && nextDescriptor) {
+              const nextCheck = validateMfeRuntimeDescriptor(nextDescriptor, {
+                appSlug,
+                apiOrigin,
+                expectedInstanceId: instanceId,
+              });
+              if (nextCheck.ok) {
+                if (!isDirtyRef.current) {
+                  descriptorNeedsRefreshRef.current = false;
+                  activeDescriptorRef.current = nextDescriptor;
+                  setActiveDescriptor(nextDescriptor);
+                  void loadRemote(nextDescriptor);
+                  return;
+                }
+                // Has unsaved work: preserve mounted DOM & typed text, show banner, and keep security revocation monitoring active
+                setPendingReleaseUpdate(nextDescriptor);
+                if (onRefreshRuntimeRef.current) {
+                  monitorStopRef.current?.();
+                  const followUpMonitor = startMfeLifecycleMonitor({
+                    expectedSlug: nextDescriptor.slug,
+                    expectedObservedDigest: nextDescriptor.observedDigest,
+                    expectedRevocationEpoch: nextDescriptor.revocationEpoch,
+                    checkRuntime: (sig) =>
+                      onRefreshRuntimeRef.current ? onRefreshRuntimeRef.current(sig) : Promise.resolve(null),
+                    onRevoked: (followReason, followDesc) => handleRevoked(followReason, followDesc),
+                  });
+                  monitorStopRef.current = () => followUpMonitor.stop();
+                  monitorTriggerRef.current = () => followUpMonitor.triggerCheck();
+                }
+                return;
+              }
+            }
+
             descriptorNeedsRefreshRef.current = true;
             teardownMountedApp();
             setErrorType('revoked');
@@ -460,8 +525,12 @@ export default function RemoteAppLoader({
                 setMediaPickerSession(session);
               }),
             initialTextHandoff: currentHandoff,
-            onUnsavedChangesChange: (dirty) => onUnsavedChangesRef.current?.(dirty),
-            onLifecycleRevoked: handleRevoked,
+            onUnsavedChangesChange: (dirty) => {
+              isDirtyRef.current = Boolean(dirty);
+              registerDirtyAppRef.current?.(appSlug, Boolean(dirty));
+              onUnsavedChangesRef.current?.(dirty);
+            },
+            onLifecycleRevoked: (reasonCode) => handleRevoked(reasonCode, null),
           });
 
           // Per-generation isolated mount scope prevents delayed/stale async mounts from clobbering newer DOM
@@ -517,9 +586,10 @@ export default function RemoteAppLoader({
               expectedRevocationEpoch: validated.descriptor.revocationEpoch,
               checkRuntime: (sig) =>
                 onRefreshRuntimeRef.current ? onRefreshRuntimeRef.current(sig) : Promise.resolve(null),
-              onRevoked: (reasonCode) => handleRevoked(reasonCode),
+              onRevoked: (reasonCode, nextDesc) => handleRevoked(reasonCode, nextDesc),
             });
             monitorStopRef.current = () => monitor.stop();
+            monitorTriggerRef.current = () => monitor.triggerCheck();
           }
         };
 
@@ -561,6 +631,25 @@ export default function RemoteAppLoader({
       teardownMountedApp();
     };
   }, [loadRemote, teardownMountedApp]);
+
+  // Trigger an immediate bounded runtime check when LifecycleProvider observes any App change
+  const appChangeToken = lifecycle?.appChangeToken ?? 0;
+  useEffect(() => {
+    if (appChangeToken > 0 && monitorTriggerRef.current) {
+      void monitorTriggerRef.current();
+    }
+  }, [appChangeToken]);
+
+  const handleConfirmLoadNewVersion = () => {
+    const next = pendingReleaseUpdate;
+    setConfirmLoadNewOpen(false);
+    if (!next) return;
+    setPendingReleaseUpdate(null);
+    descriptorNeedsRefreshRef.current = false;
+    activeDescriptorRef.current = next;
+    setActiveDescriptor(next);
+    void loadRemote(next);
+  };
 
   const handleRetry = async () => {
     setRetrying(true);
@@ -621,10 +710,45 @@ export default function RemoteAppLoader({
       appSlug={appSlug}
       resetKey={`${appSlug}:${activeDescriptor?.observedDigest ?? workerUrl}:${subPath}`}
     >
+      {isMounted && !error && pendingReleaseUpdate && (
+        <div
+          role="status"
+          data-testid="mfe-new-version-banner"
+          className="flex flex-wrap items-center justify-between gap-2.5 px-4 py-2.5 border-b border-[var(--ws-brand-border)] bg-[var(--ws-tint)] text-[var(--ws-ink)] text-[13.5px]"
+        >
+          <span>
+            {lang === 'vi' ? 'Đã có phiên bản mới' : 'A new version is ready'}
+            {pendingReleaseUpdate.observedVersion ? ` (${pendingReleaseUpdate.observedVersion})` : ''}
+          </span>
+          <Button
+            type="button"
+            size="sm"
+            variant="primary"
+            data-testid="mfe-load-new-version-btn"
+            onClick={() => setConfirmLoadNewOpen(true)}
+          >
+            {lang === 'vi' ? 'Tải phiên bản mới' : 'Load new version'}
+          </Button>
+        </div>
+      )}
       <div
         ref={containerRef}
         data-mfe-host-container={appSlug}
         className={isMounted && !error ? 'h-full w-full' : 'hidden'}
+      />
+      <ConfirmDialog
+        isOpen={confirmLoadNewOpen}
+        onClose={() => setConfirmLoadNewOpen(false)}
+        onConfirm={handleConfirmLoadNewVersion}
+        title={lang === 'vi' ? 'Tải phiên bản mới và bỏ thay đổi chưa lưu?' : 'Discard unsaved changes and load new version?'}
+        description={
+          lang === 'vi'
+            ? 'Nội dung bạn đang nhập chưa được lưu và sẽ bị mất khi tải phiên bản mới của ứng dụng.'
+            : 'Your unsaved edits in this application will be discarded when loading the new version.'
+        }
+        confirmText={lang === 'vi' ? 'Tải phiên bản mới' : 'Load new version'}
+        cancelText={lang === 'vi' ? 'Tiếp tục chỉnh sửa' : 'Keep editing'}
+        variant="danger"
       />
       {isLoading && (
         <div className="flex items-center justify-center p-8 text-gray-500">

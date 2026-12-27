@@ -1,78 +1,71 @@
-import { useEffect, useRef, useState } from 'react';
-import {
-  AlertTriangle,
-  CheckCircle2,
-  Loader2,
-  MoreHorizontal,
-  PauseCircle,
-  RefreshCw,
-} from 'lucide-react';
-import { Button } from '@webbios/ui';
+import { Loader2, MoreHorizontal } from 'lucide-react';
+import { Badge, Button, Menu, MenuItem, MenuSeparator } from '@webbios/ui';
 import { useTranslation } from 'react-i18next';
 import type { SecondaryActionKind, UnifiedAppItem } from '../../utils/app-store-view-model';
+import {
+  getLifecycleViewCopy,
+  isOpenLifecycleView,
+  isProblemLifecycleView,
+  type LifecycleRecoverySnapshot,
+} from '../../utils/recovery-actions';
 import { AppIconBadge } from './AppIconBadge';
-import { OperationProgressBanner } from './OperationProgressBanner';
-import type { ClientLifecycleStage, LifecycleOperationRecord } from '../../utils/lifecycle-policy';
 
 export interface AppStoreCardProps {
-  item: UnifiedAppItem;
-  busy: boolean;
-  canManageApps: boolean;
-  clientStage: ClientLifecycleStage;
-  pollingExhausted: boolean;
-  onRefreshStatus: () => void;
-  onOpenDetails: (slug: string) => void;
-  onInstall: (item: UnifiedAppItem) => void;
-  onUpdate: (item: UnifiedAppItem) => void;
-  onReinstall: (item: UnifiedAppItem) => void;
-  onEnable: (item: UnifiedAppItem) => void;
-  onDisable: (item: UnifiedAppItem) => void;
-  onUninstall: (item: UnifiedAppItem) => void;
-  onReconcileReadiness: (op: LifecycleOperationRecord) => void;
-  onCancelPending: (op: LifecycleOperationRecord) => void;
+  readonly item: UnifiedAppItem;
+  readonly snapshot: LifecycleRecoverySnapshot | null;
+  readonly lang: 'en' | 'vi';
+  readonly busy: boolean;
+  readonly canManageApps: boolean;
+  readonly recoveryForbidden?: boolean;
+  readonly unapprovedPlan?: boolean;
+  readonly dispatchRefused?: boolean;
+  readonly blockedReason?: string | null;
+  readonly onOpenDetails: (slug: string) => void;
+  readonly onOpenOperation: (slug: string, opId: string) => void;
+  readonly onInstall: (item: UnifiedAppItem) => void;
+  readonly onUpdate: (item: UnifiedAppItem) => void;
+  readonly onReinstall: (item: UnifiedAppItem) => void;
+  readonly onEnable: (item: UnifiedAppItem) => void;
+  readonly onDisable: (item: UnifiedAppItem) => void;
+  readonly onUninstall: (item: UnifiedAppItem) => void;
 }
 
 export function AppStoreCard({
   item,
+  snapshot,
+  lang,
   busy,
   canManageApps,
-  clientStage,
-  pollingExhausted,
-  onRefreshStatus,
+  recoveryForbidden = false,
+  unapprovedPlan = false,
+  dispatchRefused = false,
+  blockedReason = null,
   onOpenDetails,
+  onOpenOperation,
   onInstall,
   onUpdate,
   onReinstall,
   onEnable,
   onDisable,
   onUninstall,
-  onReconcileReadiness,
-  onCancelPending,
 }: AppStoreCardProps) {
   const { t } = useTranslation();
-  const [menuOpen, setMenuOpen] = useState(false);
-  const menuRef = useRef<HTMLDivElement | null>(null);
 
-  useEffect(() => {
-    if (!menuOpen) return;
-    const handlePointerDown = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
-        setMenuOpen(false);
-      }
-    };
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setMenuOpen(false);
-    };
-    document.addEventListener('mousedown', handlePointerDown);
-    document.addEventListener('keydown', handleKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
-      document.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [menuOpen]);
+  const snapView = snapshot?.view ?? null;
+  const snapOpId = snapshot?.subject?.opId ?? item.latestOp?.opId ?? null;
+  const isSnapOpen = snapView !== null && isOpenLifecycleView(snapView);
+  const isSnapProblem = snapView !== null && isProblemLifecycleView(snapView);
+  const snapCopy = snapshot
+    ? getLifecycleViewCopy(snapshot, {
+        dispatchRefused,
+        unapprovedPlan,
+        subjectDisplayName: item.name,
+      })
+    : null;
+
+  const isBlocked = Boolean(blockedReason);
 
   const handleSecondary = (action: SecondaryActionKind) => {
-    setMenuOpen(false);
     if (action === 'details') onOpenDetails(item.slug);
     else if (action === 'enable') onEnable(item);
     else if (action === 'disable') onDisable(item);
@@ -80,234 +73,301 @@ export function AppStoreCard({
     else if (action === 'reinstall') onReinstall(item);
   };
 
-  const renderStatus = () => {
-    if (item.operationState === 'in_progress') {
-      return (
-        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-600 dark:text-blue-400">
-          <Loader2 size={13} className="animate-spin flex-shrink-0" />
-          <span>{t('lifecycle.apps.status.inProgress', 'In progress')}</span>
-        </span>
-      );
-    }
-    if (item.operationState === 'recovery_required' || item.enabledState === 'recovery_required') {
-      return (
-        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-600 dark:text-amber-400">
-          <AlertTriangle size={13} className="flex-shrink-0" />
-          <span>{t('lifecycle.apps.status.recoveryRequired', 'Recovery required')}</span>
-        </span>
-      );
-    }
-    if (item.updateAvailable) {
-      return (
-        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-600 dark:text-blue-400">
-          <RefreshCw size={12} className="flex-shrink-0" />
-          <span>{t('lifecycle.apps.status.updateAvailable', 'Update available')}</span>
-        </span>
-      );
-    }
-    if (item.installedState === 'installed' && item.enabledState === 'active') {
-      return (
-        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-600 dark:text-emerald-400">
-          <CheckCircle2 size={13} className="flex-shrink-0" />
-          <span>{t('lifecycle.apps.status.active', 'Active')}</span>
-        </span>
-      );
-    }
-    if (item.installedState === 'installed' && item.enabledState === 'disabled') {
-      return (
-        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-cf-gray-text dark:text-slate-400">
-          <PauseCircle size={13} className="flex-shrink-0" />
-          <span>{t('lifecycle.apps.status.disabled', 'Disabled')}</span>
-        </span>
-      );
-    }
-    if (item.installedState === 'uninstalled') {
-      return (
-        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-cf-gray-text dark:text-slate-400">
-          <span>{t('lifecycle.apps.status.uninstalled', 'Uninstalled')}</span>
-        </span>
-      );
-    }
-    return (
-      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-cf-gray-text dark:text-slate-400">
-        <span>{t('lifecycle.apps.status.available', 'Available')}</span>
-      </span>
-    );
-  };
-
-  const renderPrimaryAction = () => {
-    const canInstallOrUpdate =
-      canManageApps && !busy && !item.catalogRevoked && item.displayVersion !== 'unknown' && item.materialActionable;
-
-    if (item.primaryAction === 'in_progress') {
-      return (
-        <Button type="button" size="sm" variant="outline" onClick={() => onOpenDetails(item.slug)}>
-          {t('common.details', 'Details')}
-        </Button>
-      );
-    }
-    if (item.primaryAction === 'view_details_recovery') {
-      return (
-        <Button type="button" size="sm" variant="outline" onClick={() => onOpenDetails(item.slug)}>
-          {t('lifecycle.apps.actions.viewDetails', 'View Details')}
-        </Button>
-      );
-    }
-    if (item.primaryAction === 'update') {
-      return (
-        <Button
-          type="button"
-          size="sm"
-          disabled={!canInstallOrUpdate}
-          onClick={() => onUpdate(item)}
-        >
-          {busy ? t('lifecycle.apps.actions.updating', 'Updating...') : t('lifecycle.apps.actions.updateShort', 'Update')}
-        </Button>
-      );
-    }
-    if (item.primaryAction === 'enable') {
-      return (
-        <Button
-          type="button"
-          size="sm"
-          disabled={!canManageApps || busy}
-          onClick={() => onEnable(item)}
-        >
-          {t('lifecycle.apps.actions.enable', 'Enable')}
-        </Button>
-      );
-    }
-    if (item.primaryAction === 'details') {
-      return (
-        <Button type="button" size="sm" variant="outline" onClick={() => onOpenDetails(item.slug)}>
-          {t('common.details', 'Details')}
-        </Button>
-      );
-    }
-    if (item.primaryAction === 'reinstall') {
-      return (
-        <Button
-          type="button"
-          size="sm"
-          disabled={!canInstallOrUpdate}
-          onClick={() => onReinstall(item)}
-        >
-          {busy
-            ? t('lifecycle.apps.actions.reinstalling', 'Reinstalling...')
-            : t('lifecycle.apps.actions.reinstall', 'Reinstall')}
-        </Button>
-      );
-    }
-    return (
-      <Button
-        type="button"
-        size="sm"
-        disabled={!canInstallOrUpdate}
-        onClick={() => onInstall(item)}
-      >
-        {busy
-          ? t('lifecycle.apps.actions.installing', 'Installing...')
-          : t('lifecycle.apps.actions.installShort', 'Install')}
-      </Button>
-    );
-  };
-
   const secondaryLabel = (action: SecondaryActionKind): string => {
     switch (action) {
       case 'details':
         return t('common.details', 'Details');
       case 'enable':
-        return t('lifecycle.apps.actions.enable', 'Enable');
+        return lang === 'vi' ? 'Bật lại' : 'Turn on';
       case 'disable':
-        return t('lifecycle.apps.actions.disable', 'Disable');
+        return lang === 'vi' ? 'Tắt' : 'Turn off';
       case 'uninstall':
-        return t('lifecycle.apps.actions.uninstall', 'Uninstall');
+        return lang === 'vi' ? 'Gỡ bỏ' : 'Remove';
       case 'reinstall':
-        return t('lifecycle.apps.actions.reinstall', 'Reinstall');
+        return lang === 'vi' ? 'Cài lại' : 'Reinstall';
     }
   };
 
-  const showInlineOpBanner =
-    item.operationState === 'in_progress' ||
-    item.operationState === 'recovery_required' ||
-    item.operationState === 'planned';
+  const statusBadge = (() => {
+    if (recoveryForbidden && item.latestOp && item.installedState !== 'installed') {
+      return {
+        label: lang === 'vi' ? 'Cần quản trị viên kiểm tra' : 'Admin check needed',
+        variant: 'outline' as const,
+      };
+    }
+    if ((isSnapOpen || isSnapProblem) && snapCopy) {
+      return {
+        label: snapCopy.badge[lang],
+        variant: snapCopy.variant,
+      };
+    }
+    if (item.installedState === 'installed' && item.enabledState === 'disabled') {
+      return {
+        label: lang === 'vi' ? 'Đã tắt' : 'Off',
+        variant: 'warning' as const,
+      };
+    }
+    if (item.updateAvailable) {
+      return {
+        label: lang === 'vi' ? 'Có bản mới' : 'Update available',
+        variant: 'info' as const,
+      };
+    }
+    if (item.installedState === 'installed' && item.enabledState === 'active') {
+      return {
+        label: lang === 'vi' ? 'Đang bật' : 'Active',
+        variant: 'success' as const,
+      };
+    }
+    if (item.installedState === 'uninstalled') {
+      return {
+        label: lang === 'vi' ? 'Đã gỡ' : 'Removed',
+        variant: 'outline' as const,
+      };
+    }
+    return {
+      label: lang === 'vi' ? 'Sẵn sàng cài' : 'Available',
+      variant: 'outline' as const,
+    };
+  })();
+
+  const renderPrimaryAction = () => {
+    if (recoveryForbidden && item.latestOp && !snapshot) {
+      return (
+        <Button
+          type="button"
+          size="sm"
+          variant="secondary"
+          data-testid={`app-store-card-primary-${item.slug}`}
+          onClick={() => onOpenDetails(item.slug)}
+        >
+          {t('common.details', 'Details')}
+        </Button>
+      );
+    }
+
+    if (isSnapOpen && snapOpId) {
+      const showProblem = unapprovedPlan || dispatchRefused || snapView === 'not_responding';
+      return (
+        <Button
+          type="button"
+          size="sm"
+          variant={showProblem ? 'danger' : 'secondary'}
+          data-testid={`app-store-card-primary-${item.slug}`}
+          onClick={() => onOpenOperation(item.slug, snapOpId)}
+        >
+          {!showProblem && <Loader2 className="w-[14px] h-[14px] animate-spin" />}
+          <span>
+            {showProblem
+              ? lang === 'vi'
+                ? 'Xem vấn đề'
+                : 'View problem'
+              : lang === 'vi'
+                ? 'Xem tiến trình'
+                : 'View progress'}
+          </span>
+        </Button>
+      );
+    }
+
+    if (isSnapProblem && snapOpId) {
+      return (
+        <Button
+          type="button"
+          size="sm"
+          variant={snapCopy?.variant === 'error' ? 'danger' : 'secondary'}
+          data-testid={`app-store-card-primary-${item.slug}`}
+          onClick={() => onOpenOperation(item.slug, snapOpId)}
+        >
+          {lang === 'vi' ? 'Xem vấn đề' : 'View problem'}
+        </Button>
+      );
+    }
+
+    const canInstallOrUpdate =
+      canManageApps &&
+      !busy &&
+      !isBlocked &&
+      !item.catalogRevoked &&
+      item.displayVersion !== 'unknown' &&
+      item.materialActionable;
+
+    if (item.updateAvailable) {
+      return (
+        <Button
+          type="button"
+          size="sm"
+          variant="primary"
+          disabled={!canInstallOrUpdate}
+          data-testid={`app-store-card-primary-${item.slug}`}
+          onClick={() => onUpdate(item)}
+        >
+          {lang === 'vi' ? 'Xem và cập nhật' : 'Review and update'}
+        </Button>
+      );
+    }
+
+    if (item.installedState === 'installed' && item.enabledState === 'disabled') {
+      if (canManageApps) {
+        return (
+          <Button
+            type="button"
+            size="sm"
+            variant="primary"
+            disabled={busy || isBlocked}
+            data-testid={`app-store-card-primary-${item.slug}`}
+            onClick={() => onEnable(item)}
+          >
+            {lang === 'vi' ? 'Bật lại' : 'Turn on'}
+          </Button>
+        );
+      }
+      return (
+        <Button
+          type="button"
+          size="sm"
+          variant="secondary"
+          data-testid={`app-store-card-primary-${item.slug}`}
+          onClick={() => onOpenDetails(item.slug)}
+        >
+          {t('common.details', 'Details')}
+        </Button>
+      );
+    }
+
+    if (item.installedState === 'installed' && item.enabledState === 'active') {
+      return (
+        <Button
+          type="button"
+          size="sm"
+          variant="secondary"
+          data-testid={`app-store-card-primary-${item.slug}`}
+          onClick={() => onOpenDetails(item.slug)}
+        >
+          {t('common.details', 'Details')}
+        </Button>
+      );
+    }
+
+    if (item.installedState === 'uninstalled') {
+      return (
+        <Button
+          type="button"
+          size="sm"
+          variant="primary"
+          disabled={!canInstallOrUpdate}
+          data-testid={`app-store-card-primary-${item.slug}`}
+          onClick={() => onReinstall(item)}
+        >
+          {lang === 'vi' ? 'Cài lại' : 'Reinstall'}
+        </Button>
+      );
+    }
+
+    return (
+      <Button
+        type="button"
+        size="sm"
+        variant="primary"
+        disabled={!canInstallOrUpdate}
+        data-testid={`app-store-card-primary-${item.slug}`}
+        onClick={() => onInstall(item)}
+      >
+        {lang === 'vi' ? 'Xem và cài đặt' : 'Review and install'}
+      </Button>
+    );
+  };
+
+  const nonDangerActions = item.secondaryActions.filter((a) => a !== 'uninstall');
+  const hasRemoveAction = item.secondaryActions.includes('uninstall') && !isSnapOpen && !isSnapProblem;
 
   return (
     <article
-      className="bg-surface dark:bg-slate-900 border border-cf-border dark:border-slate-800 rounded-xl shadow-sm hover:shadow-md transition-shadow p-5 flex flex-col justify-between gap-4 h-full"
+      data-testid={`app-store-card-${item.slug}`}
+      data-lifecycle-view={snapView ?? 'idle'}
+      className="rounded-[13px] border border-[var(--ws-line)] bg-[var(--ws-surface)] p-5 flex flex-col justify-between gap-4 h-full transition-colors"
       aria-label={item.name}
     >
       <div className="space-y-3">
         <div className="flex items-start justify-between gap-2">
           <AppIconBadge icon={item.icon} iconBgColor={item.iconBgColor} size="md" />
 
-          <div className="relative flex-shrink-0" ref={menuRef}>
-            <button
-              type="button"
-              onClick={() => setMenuOpen((v) => !v)}
-              aria-haspopup="menu"
-              aria-expanded={menuOpen}
-              aria-label={t('lifecycle.apps.actions.moreActions', { name: item.name, defaultValue: `More actions for ${item.name}` })}
-              className="p-1.5 rounded-lg text-cf-gray-text dark:text-slate-400 hover:bg-gray-100 dark:hover:bg-slate-800 hover:text-cf-text dark:hover:text-slate-200 transition-colors"
-            >
-              <MoreHorizontal size={16} />
-            </button>
-
-            {menuOpen && (
-              <div
-                role="menu"
-                className="absolute right-0 mt-1.5 w-44 rounded-lg bg-surface dark:bg-slate-900 border border-cf-border dark:border-slate-700 shadow-lg py-1 z-30"
+          <Menu
+            align="right"
+            ariaLabel={t('lifecycle.apps.actions.moreActions', {
+              name: item.name,
+              defaultValue: `More actions for ${item.name}`,
+            })}
+            trigger={
+              <button
+                type="button"
+                data-testid={`app-store-card-menu-${item.slug}`}
+                aria-label={t('lifecycle.apps.actions.moreActions', {
+                  name: item.name,
+                  defaultValue: `More actions for ${item.name}`,
+                })}
+                className="w-[30px] h-[30px] ws-touch-icon rounded-[8px] flex items-center justify-center text-[var(--ws-muted)] hover:bg-[var(--ws-hover)] hover:text-[var(--ws-ink)] transition-colors"
               >
-                {item.secondaryActions.map((action) => (
-                  <button
-                    key={action}
-                    type="button"
-                    role="menuitem"
-                    disabled={busy}
-                    onClick={() => handleSecondary(action)}
-                    className={`w-full text-left px-3 py-2 text-xs font-medium transition-colors disabled:opacity-50 ${
-                      action === 'uninstall'
-                        ? 'text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30'
-                        : 'text-cf-text dark:text-slate-200 hover:bg-gray-100 dark:hover:bg-slate-800'
-                    }`}
-                  >
-                    {secondaryLabel(action)}
-                  </button>
-                ))}
-              </div>
+                <MoreHorizontal className="w-[16px] h-[16px]" strokeWidth={1.75} />
+              </button>
+            }
+          >
+            {nonDangerActions.map((action) => (
+              <MenuItem
+                key={action}
+                disabled={busy || ((action === 'enable' || action === 'disable' || action === 'reinstall') && (isSnapOpen || isSnapProblem || isBlocked))}
+                onClick={() => handleSecondary(action)}
+              >
+                {secondaryLabel(action)}
+              </MenuItem>
+            ))}
+            {hasRemoveAction && (
+              <>
+                {nonDangerActions.length > 0 && <MenuSeparator />}
+                <MenuItem
+                  variant="danger"
+                  disabled={busy || isBlocked}
+                  onClick={() => handleSecondary('uninstall')}
+                >
+                  {secondaryLabel('uninstall')}
+                </MenuItem>
+              </>
             )}
-          </div>
+          </Menu>
         </div>
 
         <div className="min-w-0 space-y-0.5">
-          <h3 className="text-[15px] font-semibold leading-snug text-cf-text dark:text-slate-100 break-words">
+          <h3 className="text-[15px] font-semibold leading-snug text-[var(--ws-ink)] break-words">
             {item.name}
           </h3>
-          <p className="text-xs text-cf-gray-text dark:text-slate-400 truncate">
-            {item.developerName}
-          </p>
+          <p className="text-[13px] text-[var(--ws-muted)] truncate">{item.developerName}</p>
         </div>
 
-        <p className="text-[13px] leading-relaxed text-cf-gray-text dark:text-slate-400 line-clamp-2 min-h-[2.6rem]">
+        <p className="text-[13.5px] leading-relaxed text-[var(--ws-muted)] line-clamp-2 min-h-[2.6rem]">
           {item.displayDescription || t('lifecycle.apps.noDescription', 'Official WebbiOS application.')}
         </p>
 
-        {showInlineOpBanner && item.latestOp && (
-          <OperationProgressBanner
-            targetLabel={item.name}
-            operation={item.latestOp}
-            clientStage={busy ? clientStage : 'idle'}
-            pollingExhausted={pollingExhausted}
-            onRefresh={onRefreshStatus}
-            onCancelPending={onCancelPending}
-            onReconcileReadiness={onReconcileReadiness}
-            actionBusy={busy}
-          />
+        {recoveryForbidden && item.latestOp && (
+          <p className="text-[12.5px] text-[var(--ws-muted)]" data-testid={`app-store-card-forbidden-${item.slug}`}>
+            {lang === 'vi'
+              ? 'Quản trị viên cần kiểm tra thao tác này.'
+              : 'An administrator must check this operation.'}
+          </p>
+        )}
+
+        {blockedReason && !isSnapOpen && !isSnapProblem && (
+          <p className="text-[12px] text-[var(--ws-muted)]" data-testid={`app-store-card-blocked-${item.slug}`}>
+            {blockedReason}
+          </p>
         )}
       </div>
 
-      <div className="pt-3 border-t border-cf-border/60 dark:border-slate-800 flex items-center justify-between gap-2">
-        <div className="min-w-0">{renderStatus()}</div>
+      <div className="pt-3 border-t border-[var(--ws-line-soft)] flex items-center justify-between gap-2">
+        <div className="min-w-0">
+          <Badge variant={statusBadge.variant} data-testid={`app-store-card-badge-${item.slug}`}>
+            {statusBadge.label}
+          </Badge>
+        </div>
         <div className="flex-shrink-0">{renderPrimaryAction()}</div>
       </div>
     </article>

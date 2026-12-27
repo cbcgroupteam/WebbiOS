@@ -204,6 +204,8 @@ export interface LifecycleContextValue {
   readonly watchOperation: (opId: string | null) => void;
   readonly loadOperationSnapshot: (opId: string) => Promise<LifecycleRecoverySnapshot | null>;
   readonly notifyAppLifecycleChanged: () => void;
+  readonly registerDirtyApp: (slug: string, dirty: boolean) => void;
+  readonly hasUnsavedWorkForApp: (slug: string) => boolean;
 
   /** Actions */
   readonly refreshNow: () => Promise<LifecycleRecoverySnapshot | null>;
@@ -357,6 +359,7 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [pollingSlowed, setPollingSlowed] = useState(false);
   const [dismissedTerminalOpIds, setDismissedTerminalOpIds] = useState<Set<string>>(() => new Set());
+  const [dirtyAppSlugs, setDirtyAppSlugs] = useState<Set<string>>(() => new Set());
 
   // Concurrency & ordering refs (Section 3.2: single flight, ignore stale out-of-order responses)
   const seqRef = useRef(0);
@@ -379,6 +382,7 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
   const prevInstalledAppsSigRef = useRef<string | null>(null);
   const prevAppOpViewsRef = useRef<Map<string, string>>(new Map());
   const mountedRef = useRef(true);
+  const actionBusyRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -434,6 +438,7 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
     setLastSyncedAt(null);
     setPollingSlowed(false);
     setDismissedTerminalOpIds(new Set());
+    setDirtyAppSlugs(new Set());
   }, [sessionKey, enabled]);
 
   const realCoreOperations = useMemo(
@@ -512,6 +517,24 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
   const notifyAppLifecycleChanged = useCallback(() => {
     setAppChangeToken((n) => n + 1);
   }, []);
+
+  const registerDirtyApp = useCallback((slug: string, dirty: boolean) => {
+    if (!slug) return;
+    setDirtyAppSlugs((prev) => {
+      const has = prev.has(slug);
+      if (dirty && has) return prev;
+      if (!dirty && !has) return prev;
+      const next = new Set(prev);
+      if (dirty) next.add(slug);
+      else next.delete(slug);
+      return next;
+    });
+  }, []);
+
+  const hasUnsavedWorkForApp = useCallback(
+    (slug: string): boolean => Boolean(slug && dirtyAppSlugs.has(slug)),
+    [dirtyAppSlugs]
+  );
 
   const checkAppUpdatesOnly = useCallback(
     async (appsList?: readonly InstalledAppSummary[]): Promise<{ ok: boolean }> => {
@@ -1475,9 +1498,10 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
       snapshot: LifecycleRecoverySnapshot,
       options?: { onOpenReview?: (snap: LifecycleRecoverySnapshot) => Promise<void> | void }
     ): Promise<RecoveryActionExecutionResult> => {
-      if (actionBusy) {
+      if (actionBusyRef.current || actionBusy) {
         return { ok: false, kind: 'http_error', snapshot };
       }
+      actionBusyRef.current = true;
       setActionBusy(true);
       setLastActionError(null);
       try {
@@ -1503,6 +1527,7 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
         }
         return result;
       } finally {
+        actionBusyRef.current = false;
         setActionBusy(false);
       }
     },
@@ -1511,9 +1536,10 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
 
   const redispatchOperation = useCallback(
     async (opId: string, artifactType: 'core' | 'app'): Promise<RecoveryActionExecutionResult> => {
-      if (actionBusy) {
+      if (actionBusyRef.current || actionBusy) {
         return { ok: false, kind: 'http_error' };
       }
+      actionBusyRef.current = true;
       setActionBusy(true);
       setLastActionError(null);
       try {
@@ -1538,6 +1564,7 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
         }
         return result;
       } finally {
+        actionBusyRef.current = false;
         setActionBusy(false);
       }
     },
@@ -1595,6 +1622,8 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
       watchOperation,
       loadOperationSnapshot,
       notifyAppLifecycleChanged,
+      registerDirtyApp,
+      hasUnsavedWorkForApp,
       refreshNow: performRefresh,
       checkForUpdates,
       startCoreUpdate,
@@ -1652,6 +1681,8 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
       watchOperation,
       loadOperationSnapshot,
       notifyAppLifecycleChanged,
+      registerDirtyApp,
+      hasUnsavedWorkForApp,
       performRefresh,
       checkForUpdates,
       startCoreUpdate,
@@ -1670,4 +1701,8 @@ export function useLifecycle(): LifecycleContextValue {
     throw new Error('useLifecycle must be used within a LifecycleProvider');
   }
   return ctx;
+}
+
+export function useOptionalLifecycle(): LifecycleContextValue | null {
+  return useContext(LifecycleContext);
 }

@@ -1,4 +1,4 @@
-import { useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate } from 'react-router-dom';
@@ -30,6 +30,7 @@ import {
   MenuItem,
   MenuSeparator,
   SearchInput,
+  normalizeTypeahead,
   useToast,
 } from '@webbios/ui';
 import { PublicSettingsContext, useAuth } from '../App';
@@ -54,13 +55,14 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
   const navigate = useNavigate();
   const location = useLocation();
   const { user, permissions, logout } = useAuth();
-  const { availableUpdateCount } = useLifecycle();
+  const { availableUpdateCount, appChangeToken } = useLifecycle();
   const { showToast } = useToast();
   const publicSettings = useContext(PublicSettingsContext);
   const {
     capabilities,
     conversations,
     activeConversation,
+    refreshCapabilitiesOnly,
     startNewChat,
     selectConversation,
     renameConversation,
@@ -153,18 +155,8 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
     return permissions.includes(perm);
   };
 
-  useEffect(() => {
+  const loadSidebarMenus = useCallback(() => {
     if (!user) return;
-    webbios.settings
-      .getSettings()
-      .then((s: Record<string, unknown>) => {
-        const rawCdn = decodeSettingValue(s['system.cdn_url']);
-        if (typeof rawCdn === 'string' && rawCdn.trim()) {
-          setCdnUrl(rawCdn.trim());
-        }
-      })
-      .catch(() => undefined);
-
     webbios.menus
       .getMenus()
       .then((res) => {
@@ -204,6 +196,44 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
       })
       .catch(() => undefined);
   }, [user]);
+
+  useEffect(() => {
+    if (!user) return;
+    webbios.settings
+      .getSettings()
+      .then((s: Record<string, unknown>) => {
+        const rawCdn = decodeSettingValue(s['system.cdn_url']);
+        if (typeof rawCdn === 'string' && rawCdn.trim()) {
+          setCdnUrl(rawCdn.trim());
+        }
+      })
+      .catch(() => undefined);
+
+    loadSidebarMenus();
+  }, [user, loadSidebarMenus]);
+
+  // Section 7.1 & 7.2: Reload menus and Workspace actions without reloading the page
+  // whenever an App changes (in this tab or another tab) or `menusUpdated` is dispatched.
+  useEffect(() => {
+    const onMenusUpdated = () => {
+      loadSidebarMenus();
+    };
+    window.addEventListener('menusUpdated', onMenusUpdated);
+    return () => window.removeEventListener('menusUpdated', onMenusUpdated);
+  }, [loadSidebarMenus]);
+
+  const loadSidebarMenusRef = useRef(loadSidebarMenus);
+  const refreshCapabilitiesOnlyRef = useRef(refreshCapabilitiesOnly);
+  useEffect(() => {
+    loadSidebarMenusRef.current = loadSidebarMenus;
+    refreshCapabilitiesOnlyRef.current = refreshCapabilitiesOnly;
+  }, [loadSidebarMenus, refreshCapabilitiesOnly]);
+
+  useEffect(() => {
+    if (appChangeToken <= 0) return;
+    loadSidebarMenusRef.current();
+    void refreshCapabilitiesOnlyRef.current();
+  }, [appChangeToken]);
 
   useEffect(() => {
     const onResize = () => {
@@ -381,11 +411,11 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
   const canShowMore = canShowMedia || canShowThemes;
 
   const searchResults = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
+    const q = normalizeTypeahead(searchQuery);
     const matches: Array<{ id: string; label: string; group: string; onSelect: () => void }> = [];
 
     for (const c of conversations) {
-      if (!q || c.title.toLowerCase().includes(q)) {
+      if (!q || normalizeTypeahead(c.title).includes(q)) {
         matches.push({
           id: `conv-${c.id}`,
           label: c.title,
@@ -408,7 +438,7 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
     }
 
     for (const app of installedApps) {
-      if (!q || app.name.toLowerCase().includes(q)) {
+      if (!q || normalizeTypeahead(app.name).includes(q)) {
         matches.push({
           id: `app-${app.slug}`,
           label: app.name,
@@ -435,7 +465,7 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
     ];
 
     for (const item of quickNav) {
-      if (item.show && (!q || item.label.toLowerCase().includes(q))) {
+      if (item.show && (!q || normalizeTypeahead(item.label).includes(q))) {
         matches.push({
           id: item.id,
           label: item.label,

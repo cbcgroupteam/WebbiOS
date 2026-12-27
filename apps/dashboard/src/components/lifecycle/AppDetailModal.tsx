@@ -1,60 +1,118 @@
 import { useEffect, useState } from 'react';
-import { Clock, ExternalLink, Info, ShieldCheck, Terminal, X } from 'lucide-react';
+import { Clock, ExternalLink, Info, Terminal, X } from 'lucide-react';
 import { Badge, Button } from '@webbios/ui';
 import { useTranslation } from 'react-i18next';
 import {
-  buildOwnerRecoveryReconcilePayload,
-  extractVerifiedStoppedExecutorProof,
+  formatLifecycleDate,
   type LifecycleOperationRecord,
   type SanitizedMaterialSummary,
 } from '../../utils/lifecycle-policy';
 import type { InstalledAppRecord } from '../../utils/app-store-view-model';
 import { sanitizeSafeExternalUrl } from '../../utils/security';
+import {
+  getLifecycleViewCopy,
+  isOpenLifecycleView,
+  isRecoveryPanelView,
+  type LifecycleRecoverySnapshot,
+  type RecoveryAction,
+} from '../../utils/recovery-actions';
 import { AppIconBadge } from './AppIconBadge';
 import { ReleaseNotesCard } from './ReleaseNotesCard';
 import { MaterialEffectsSummary, type ExecutorPrerequisiteSummary } from './MaterialEffectsSummary';
-import { OperationHistoryList } from './OperationHistoryList';
+import { LifecycleStepProgress, type StepProgressPhase } from './LifecycleStepProgress';
+import { RecoveryStatusPanel } from './RecoveryStatusPanel';
 
 export type AppDetailTab = 'overview' | 'history' | 'technical';
 
 export interface AppDetailModalProps {
-  open: boolean;
-  onClose: () => void;
-  slug: string;
-  name: string;
-  publisher?: string;
-  developerName?: string;
-  icon?: string | null;
-  iconBgColor?: string | null;
-  description?: string;
-  version: string;
-  updateVersion?: string | null;
-  installedVersion?: string | null;
-  installedStatus?: string | null;
-  installedRecord?: InstalledAppRecord | null;
-  materialPreview?: SanitizedMaterialSummary | null;
-  executorPrerequisite?: ExecutorPrerequisiteSummary | null;
-  latestOp?: LifecycleOperationRecord | null;
-  appOperations?: readonly LifecycleOperationRecord[];
-  primaryActionLabel?: string | null;
-  primaryActionDisabled?: boolean;
-  onPrimaryAction?: () => void;
-  onEnable?: () => void;
-  onDisable?: () => void;
-  onUninstall?: () => void;
-  onReinstall?: () => void;
-  lifecycleActionBusy?: boolean;
-  onReconcileReadiness?: (op: LifecycleOperationRecord) => void;
-  onCloseFailedRecovery?: (op: LifecycleOperationRecord, resolutionNote: string) => void;
-  onCancelUnclaimed?: (op: LifecycleOperationRecord) => void;
-  onApprovePending?: (op: LifecycleOperationRecord) => void;
-  onRetryDispatch?: (op: LifecycleOperationRecord) => void;
-  busyOpId?: string | null;
+  readonly open: boolean;
+  readonly onClose: () => void;
+  readonly lang: 'en' | 'vi';
+  readonly slug: string;
+  readonly name: string;
+  readonly publisher?: string;
+  readonly developerName?: string;
+  readonly icon?: string | null;
+  readonly iconBgColor?: string | null;
+  readonly description?: string;
+  readonly version: string;
+  readonly updateVersion?: string | null;
+  readonly installedVersion?: string | null;
+  readonly installedStatus?: string | null;
+  readonly installedRecord?: InstalledAppRecord | null;
+  readonly materialPreview?: SanitizedMaterialSummary | null;
+  readonly executorPrerequisite?: ExecutorPrerequisiteSummary | null;
+  readonly snapshot?: LifecycleRecoverySnapshot | null;
+  readonly snapshotsByOpId?: Readonly<Record<string, LifecycleRecoverySnapshot>>;
+  readonly latestOp?: LifecycleOperationRecord | null;
+  readonly appOperations?: readonly LifecycleOperationRecord[];
+  readonly recoveryForbidden?: boolean;
+  readonly canManageApps?: boolean;
+  readonly unapprovedPlan?: boolean;
+  readonly dispatchRefused?: boolean;
+  readonly dispatchAccepted?: boolean;
+  readonly primaryActionLabel?: string | null;
+  readonly primaryActionDisabled?: boolean;
+  readonly onPrimaryAction?: () => void;
+  readonly onEnable?: () => void;
+  readonly onDisable?: () => void;
+  readonly onUninstall?: () => void;
+  readonly onReinstall?: () => void;
+  readonly lifecycleActionBusy?: boolean;
+  readonly lastActionError?: {
+    readonly message: string | null;
+    readonly code: string | null;
+    readonly detail: string | null;
+  } | null;
+  readonly onRecoveryAction?: (action: NonNullable<RecoveryAction>, snap: LifecycleRecoverySnapshot) => Promise<void> | void;
+  readonly onRedispatch?: (opId: string) => Promise<void> | void;
+  readonly onReconcileReadiness?: (op: LifecycleOperationRecord) => Promise<void> | void;
+  readonly onOpenOperation?: (opId: string) => void;
+  readonly onOpenReviewAgain?: () => void;
+}
+
+function historyBadgeForAppOp(
+  op: LifecycleOperationRecord,
+  snapshot: LifecycleRecoverySnapshot | undefined,
+  lang: 'en' | 'vi'
+): { label: string; variant: 'default' | 'info' | 'success' | 'warning' | 'error' | 'outline' } {
+  const isFinished = op.state === 'succeeded' || op.state === 'compensated' || op.state === 'failed';
+  if (snapshot && snapshot.subject?.opId === op.opId && snapshot.view !== 'idle' && !isFinished) {
+    const unapprovedPlan = snapshot.view === 'waiting' && op.state === 'planned';
+    const dispatchRefused = !unapprovedPlan && snapshot.view === 'waiting' && op.dispatch?.accepted === false;
+    const copy = getLifecycleViewCopy(snapshot, { dispatchRefused, unapprovedPlan });
+    return { label: copy.badge[lang], variant: copy.variant };
+  }
+  switch (op.state) {
+    case 'succeeded':
+      return { label: lang === 'vi' ? 'Thành công' : 'Succeeded', variant: 'success' };
+    case 'planned':
+      return { label: lang === 'vi' ? 'Chưa duyệt' : 'Not approved', variant: 'warning' };
+    case 'approved':
+      return op.dispatch?.accepted === false
+        ? { label: lang === 'vi' ? 'Chưa bắt đầu' : 'Not started', variant: 'warning' }
+        : { label: lang === 'vi' ? 'Chờ tới lượt' : 'Waiting', variant: 'info' };
+    case 'locked_executing':
+      return { label: lang === 'vi' ? 'Đang xử lý' : 'Running', variant: 'info' };
+    case 'verifying':
+      return { label: lang === 'vi' ? 'Kiểm tra lại' : 'Checking result', variant: 'info' };
+    case 'recovery_required':
+      return { label: lang === 'vi' ? 'Cần khôi phục' : 'Needs recovery', variant: 'error' };
+    case 'compensated':
+      return { label: lang === 'vi' ? 'Đã đóng' : 'Closed', variant: 'outline' };
+    case 'failed':
+      return !op.claimedAt && !op.receipt && !op.reconciliation
+        ? { label: lang === 'vi' ? 'Chưa chạy' : 'Did not run', variant: 'outline' }
+        : { label: lang === 'vi' ? 'Không thành công' : 'Did not complete', variant: 'warning' };
+    default:
+      return { label: lang === 'vi' ? 'Chưa xác minh' : 'Unconfirmed', variant: 'outline' };
+  }
 }
 
 export function AppDetailModal({
   open,
   onClose,
+  lang,
   slug,
   name,
   publisher,
@@ -69,8 +127,15 @@ export function AppDetailModal({
   installedRecord,
   materialPreview,
   executorPrerequisite,
-  latestOp,
+  snapshot = null,
+  snapshotsByOpId = {},
+  latestOp = null,
   appOperations = [],
+  recoveryForbidden = false,
+  canManageApps = false,
+  unapprovedPlan = false,
+  dispatchRefused = false,
+  dispatchAccepted = false,
   primaryActionLabel,
   primaryActionDisabled,
   onPrimaryAction,
@@ -78,30 +143,26 @@ export function AppDetailModal({
   onDisable,
   onUninstall,
   onReinstall,
-  lifecycleActionBusy,
+  lifecycleActionBusy = false,
+  lastActionError = null,
+  onRecoveryAction,
+  onRedispatch,
   onReconcileReadiness,
-  onCloseFailedRecovery,
-  onCancelUnclaimed,
-  onApprovePending,
-  onRetryDispatch,
-  busyOpId = null,
+  onOpenOperation,
+  onOpenReviewAgain,
 }: AppDetailModalProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const locale = i18n.resolvedLanguage || i18n.language || 'en';
   const [activeTab, setActiveTab] = useState<AppDetailTab>('overview');
-  const [recoveryNote, setRecoveryNote] = useState('');
-  const [recoveryConfirmed, setRecoveryConfirmed] = useState(false);
 
   useEffect(() => {
     if (!open) return;
-    setActiveTab('overview');
-    setRecoveryNote('');
-    setRecoveryConfirmed(false);
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose, slug]);
+  }, [open, onClose]);
 
   if (!open) return null;
 
@@ -112,9 +173,11 @@ export function AppDetailModal({
   const statusBadgeVariant =
     installedStatus === 'active'
       ? ('success' as const)
-      : installedStatus === 'recovery_required'
-        ? ('error' as const)
-        : ('default' as const);
+      : installedStatus === 'disabled'
+        ? ('warning' as const)
+        : installedStatus === 'recovery_required'
+          ? ('error' as const)
+          : ('outline' as const);
 
   const tabs: Array<{ id: AppDetailTab; label: string; icon: typeof Info }> = [
     { id: 'overview', label: t('lifecycle.apps.tabs.overview', 'Overview'), icon: Info },
@@ -129,23 +192,37 @@ export function AppDetailModal({
     { id: 'technical', label: t('lifecycle.apps.tabs.technical', 'Technical Details'), icon: Terminal },
   ];
 
+  const snapView = snapshot?.view ?? null;
+  const showActiveOrRecovery =
+    !recoveryForbidden &&
+    snapshot &&
+    snapView &&
+    (isOpenLifecycleView(snapView) || isRecoveryPanelView(snapView));
+  const showVerifyAndActivate = Boolean(
+    canManageApps &&
+      latestOp &&
+      latestOp.state === 'recovery_required' &&
+      onReconcileReadiness
+  );
+
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
       role="dialog"
       aria-modal="true"
       aria-label={name}
+      data-testid="app-detail-modal"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="bg-surface dark:bg-slate-900 border border-cf-border dark:border-slate-700 rounded-xl shadow-xl w-full max-w-2xl max-h-[88vh] flex flex-col overflow-hidden">
-        <div className="flex items-start justify-between gap-3 px-5 pt-5 pb-4 border-b border-cf-border dark:border-slate-800">
+      <div className="bg-[var(--ws-bg)] text-[var(--ws-ink)] border border-[var(--ws-line)] rounded-[16px] shadow-[var(--ws-shadow-modal)] w-full max-w-2xl max-h-[88vh] flex flex-col overflow-hidden">
+        <div className="flex items-start justify-between gap-3 px-5 pt-5 pb-4 border-b border-[var(--ws-line)]">
           <div className="flex items-center gap-3.5 min-w-0">
             <AppIconBadge icon={icon} iconBgColor={iconBgColor} size="lg" />
             <div className="min-w-0">
-              <h2 className="text-lg font-semibold text-cf-text dark:text-slate-100 break-words">{name}</h2>
-              <div className="flex flex-wrap items-center gap-2 mt-0.5 text-xs text-cf-gray-text dark:text-slate-400">
+              <h2 className="text-[18px] font-semibold text-[var(--ws-ink)] break-words">{name}</h2>
+              <div className="flex flex-wrap items-center gap-2 mt-0.5 text-[13px] text-[var(--ws-muted)]">
                 {(developerName || publisher) && <span>{developerName || publisher}</span>}
                 {(developerName || publisher) && <span>•</span>}
                 <span>
@@ -154,7 +231,9 @@ export function AppDetailModal({
                 </span>
                 {installedVersion && (
                   <Badge variant={statusBadgeVariant}>
-                    {t('lifecycle.apps.installedBadge', { version: installedVersion })}
+                    {installedStatus === 'disabled'
+                      ? `${lang === 'vi' ? 'Đã tắt' : 'Off'} · ${installedVersion}`
+                      : t('lifecycle.apps.installedBadge', { version: installedVersion })}
                   </Badge>
                 )}
               </div>
@@ -163,17 +242,17 @@ export function AppDetailModal({
           <button
             type="button"
             onClick={onClose}
-            className="p-1.5 rounded-lg text-cf-gray-text hover:bg-gray-100 dark:hover:bg-slate-800"
+            className="w-[30px] h-[30px] ws-touch-icon rounded-[8px] flex items-center justify-center text-[var(--ws-muted)] hover:bg-[var(--ws-hover)] hover:text-[var(--ws-ink)]"
             aria-label={t('common.close', 'Close')}
           >
-            <X size={18} />
+            <X className="w-[18px] h-[18px]" strokeWidth={1.75} />
           </button>
         </div>
 
         <div
           role="tablist"
           aria-label={t('lifecycle.apps.tabs.ariaLabel', 'Application details sections')}
-          className="flex items-center gap-1 px-5 pt-2 border-b border-cf-border dark:border-slate-800 bg-gray-50/40 dark:bg-slate-900/40"
+          className="flex items-center gap-1 px-5 pt-2 border-b border-[var(--ws-line)] bg-[var(--ws-sidebar-bg)]"
         >
           {tabs.map((tab) => {
             const Icon = tab.icon;
@@ -187,13 +266,13 @@ export function AppDetailModal({
                 aria-selected={isSelected}
                 aria-controls={`app-detail-panel-${tab.id}`}
                 onClick={() => setActiveTab(tab.id)}
-                className={`inline-flex items-center gap-1.5 px-3 py-2.5 text-xs font-medium border-b-2 transition-colors -mb-px ${
+                className={`inline-flex items-center gap-1.5 px-3 py-2.5 text-[13px] font-medium border-b-2 transition-colors -mb-px ${
                   isSelected
-                    ? 'border-blue-600 text-blue-600 dark:border-blue-400 dark:text-blue-400'
-                    : 'border-transparent text-cf-gray-text dark:text-slate-400 hover:text-cf-text dark:hover:text-slate-200'
+                    ? 'border-[var(--ws-brand)] text-[var(--ws-brand)]'
+                    : 'border-transparent text-[var(--ws-muted)] hover:text-[var(--ws-ink)]'
                 }`}
               >
-                <Icon size={14} />
+                <Icon className="w-[14px] h-[14px]" strokeWidth={1.75} />
                 <span>{tab.label}</span>
               </button>
             );
@@ -204,7 +283,114 @@ export function AppDetailModal({
           {activeTab === 'overview' && (
             <div role="tabpanel" id="app-detail-panel-overview" aria-labelledby="app-detail-tab-overview" className="space-y-4">
               {description && (
-                <p className="text-sm text-cf-text dark:text-slate-200 leading-relaxed">{description}</p>
+                <p className="text-[14px] text-[var(--ws-ink)] leading-relaxed">{description}</p>
+              )}
+
+              {recoveryForbidden && latestOp && (
+                <div
+                  role="status"
+                  data-testid="app-detail-recovery-forbidden"
+                  className="rounded-[10px] border border-[var(--ws-line)] bg-[var(--ws-fill)] px-3.5 py-3 text-[13.5px] text-[var(--ws-ink)]"
+                >
+                  {lang === 'vi'
+                    ? 'Quản trị viên cần kiểm tra thao tác này.'
+                    : 'An administrator must check this operation.'}
+                </div>
+              )}
+
+              {showActiveOrRecovery && snapshot && snapView && (
+                unapprovedPlan && snapshot.subject ? (
+                  <div className="rounded-[12px] border border-[var(--ws-warn-border)] bg-[var(--ws-warn-bg)] p-4 space-y-3">
+                    <div className="text-[14px] font-semibold text-[var(--ws-ink)]">
+                      {lang === 'vi' ? 'Bản cập nhật chưa được duyệt' : 'The update has not been approved yet'}
+                    </div>
+                    {canManageApps && (
+                      <div className="flex flex-wrap items-center gap-2">
+                        {onOpenReviewAgain && (
+                          <Button type="button" size="sm" variant="primary" disabled={lifecycleActionBusy} onClick={onOpenReviewAgain}>
+                            {lang === 'vi' ? 'Xem lại' : 'Review again'}
+                          </Button>
+                        )}
+                        {onRecoveryAction && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="secondary"
+                            disabled={lifecycleActionBusy}
+                            onClick={() => void onRecoveryAction('cancel', snapshot)}
+                          >
+                            {lang === 'vi' ? 'Hủy' : 'Cancel'}
+                          </Button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                ) : dispatchRefused && snapshot.subject ? (
+                  <div className="rounded-[12px] border border-[var(--ws-warn-border)] bg-[var(--ws-warn-bg)] p-4 space-y-3">
+                    <div className="text-[14px] font-semibold text-[var(--ws-ink)]">
+                      {lang === 'vi' ? 'Bản cập nhật chưa bắt đầu.' : 'The update has not started.'}
+                    </div>
+                    {canManageApps && (
+                      <div className="flex flex-wrap items-center gap-2">
+                        {onRedispatch && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="primary"
+                            disabled={lifecycleActionBusy}
+                            onClick={() => void onRedispatch(snapshot.subject!.opId)}
+                          >
+                            {lang === 'vi' ? 'Gửi lại' : 'Send again'}
+                          </Button>
+                        )}
+                        {onRecoveryAction && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="secondary"
+                            disabled={lifecycleActionBusy}
+                            onClick={() => void onRecoveryAction('cancel', snapshot)}
+                          >
+                            {lang === 'vi' ? 'Hủy' : 'Cancel'}
+                          </Button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                ) : isRecoveryPanelView(snapView) ? (
+                  <RecoveryStatusPanel
+                    snapshot={snapshot}
+                    lang={lang}
+                    busy={lifecycleActionBusy}
+                    readOnly={!canManageApps}
+                    subjectDisplayName={name}
+                    statusMessage={lastActionError?.message ?? null}
+                    technicalError={lastActionError ? { code: lastActionError.code, detail: lastActionError.detail } : null}
+                    onAction={onRecoveryAction}
+                    onCheckAgain={
+                      canManageApps && onRecoveryAction
+                        ? () => onRecoveryAction('check_again', snapshot)
+                        : undefined
+                    }
+                    secondaryAction={
+                      showVerifyAndActivate && latestOp && onReconcileReadiness
+                        ? {
+                            label: lang === 'vi' ? 'Xác minh và kích hoạt' : 'Verify and activate',
+                            testId: 'verify-and-activate-btn',
+                            variant: 'secondary',
+                            onClick: () => onReconcileReadiness(latestOp),
+                          }
+                        : null
+                    }
+                  />
+                ) : (
+                  <LifecycleStepProgress
+                    phase={snapView as StepProgressPhase}
+                    lang={lang}
+                    serverProgress={snapshot.progress}
+                    dispatchAccepted={dispatchAccepted}
+                  />
+                )
               )}
 
               {executorPrerequisite?.required && materialPreview && (
@@ -216,151 +402,48 @@ export function AppDetailModal({
               )}
 
               {version !== 'unknown' && <ReleaseNotesCard productSlug={slug} version={version} compact />}
-
-              {latestOp?.state === 'recovery_required' && (() => {
-                const stoppedProof = extractVerifiedStoppedExecutorProof(latestOp);
-                const payloadCheck = buildOwnerRecoveryReconcilePayload({
-                  op: latestOp,
-                  resolutionNote: recoveryNote,
-                  confirmStopped: recoveryConfirmed,
-                });
-                const failureText =
-                  latestOp.receipt?.failureMessage ||
-                  latestOp.receipt?.errorDetail ||
-                  latestOp.receipt?.errorCode ||
-                  latestOp.interruptionFence?.reason ||
-                  null;
-                return (
-                  <div className="space-y-3">
-                    {failureText && (
-                      <div className="rounded-lg border border-red-200 dark:border-red-900 bg-red-50/70 dark:bg-red-950/30 p-3 text-xs space-y-1">
-                        <div className="font-semibold text-red-800 dark:text-red-200">
-                          {t('lifecycle.recovery.failureCauseLabel', 'Recorded failure reason')}
-                        </div>
-                        <div className="font-mono text-red-700 dark:text-red-300 break-words">{failureText}</div>
-                      </div>
-                    )}
-
-                    {onReconcileReadiness && (
-                      <div className="rounded-lg border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 p-3.5 space-y-2">
-                        <p className="text-xs font-medium text-amber-800 dark:text-amber-200">
-                          {t(
-                            'lifecycle.recovery.verifyPrompt',
-                            'The application service was deployed but readiness verification was interrupted. Run a read-only verification to complete activation safely.'
-                          )}
-                        </p>
-                        <Button type="button" size="sm" disabled={lifecycleActionBusy} onClick={() => onReconcileReadiness(latestOp)}>
-                          <ShieldCheck size={14} className="mr-1.5" />
-                          {t('lifecycle.recovery.verifyAndActivate', 'Verify & Activate')}
-                        </Button>
-                      </div>
-                    )}
-
-                    {onCloseFailedRecovery && (
-                      <div className="rounded-lg border border-cf-border dark:border-slate-700 bg-gray-50/60 dark:bg-slate-950/50 p-3.5 space-y-2.5">
-                        <div className="text-xs font-semibold text-cf-text dark:text-slate-100">
-                          {t('lifecycle.recovery.closeSectionTitle', 'Close Failed Operation to Allow Replacement Release')}
-                        </div>
-                        <p className="text-xs text-cf-gray-text dark:text-slate-400 leading-relaxed">
-                          {t(
-                            'lifecycle.recovery.closeSectionHint',
-                            'Use this option only when readiness verification fails due to an artifact defect that requires installing a newer release. Existing database, Worker, custom domain, and migrations are preserved.'
-                          )}
-                        </p>
-                        {stoppedProof.available ? (
-                          <div className="rounded border border-emerald-200 dark:border-emerald-900 bg-emerald-50/70 dark:bg-emerald-950/30 px-2.5 py-2 text-xs text-emerald-800 dark:text-emerald-200">
-                            {stoppedProof.source === 'signed_executor_receipt'
-                              ? t('lifecycle.recovery.proofVerifiedReceipt', {
-                                  claimId: stoppedProof.evidence.claimId,
-                                  defaultValue: `Verified technical proof: Executor signed recovery receipt (claim ${stoppedProof.evidence.claimId}).`,
-                                })
-                              : t('lifecycle.recovery.proofVerifiedFence', {
-                                  claimId: stoppedProof.evidence.claimId,
-                                  defaultValue: `Verified technical proof: Core interruption fence recorded (claim ${stoppedProof.evidence.claimId}).`,
-                                })}
-                          </div>
-                        ) : (
-                          <div className="rounded border border-red-200 dark:border-red-900 bg-red-50/70 dark:bg-red-950/30 px-2.5 py-2 text-xs text-red-700 dark:text-red-300">
-                            {t(
-                              'lifecycle.recovery.proofMissing',
-                              'Closing this operation is blocked because no signed Executor termination receipt or interruption fence proof is recorded yet.'
-                            )}
-                          </div>
-                        )}
-                        <div className="space-y-1">
-                          <label htmlFor="owner-recovery-note" className="block text-xs font-medium text-cf-text dark:text-slate-200">
-                            {t('lifecycle.recovery.resolutionNoteLabel', 'Recovery audit note (8-500 characters)')}
-                          </label>
-                          <textarea
-                            id="owner-recovery-note"
-                            rows={2}
-                            maxLength={500}
-                            disabled={!stoppedProof.available || lifecycleActionBusy}
-                            value={recoveryNote}
-                            onChange={(e) => setRecoveryNote(e.target.value)}
-                            placeholder={t(
-                              'lifecycle.recovery.resolutionNotePlaceholder',
-                              'Example: Verified T2 probe defect on rc.1; closing operation to install replacement rc.2.'
-                            )}
-                            className="w-full rounded-md border border-cf-border dark:border-slate-700 bg-surface dark:bg-slate-900 px-2.5 py-1.5 text-xs text-cf-text dark:text-slate-100"
-                          />
-                        </div>
-                        <label className="flex items-start gap-2 text-xs text-cf-text dark:text-slate-200 cursor-pointer">
-                          <input
-                            type="checkbox"
-                            disabled={!stoppedProof.available || lifecycleActionBusy}
-                            checked={recoveryConfirmed}
-                            onChange={(e) => setRecoveryConfirmed(e.target.checked)}
-                            className="mt-0.5"
-                          />
-                          <span>
-                            {t(
-                              'lifecycle.recovery.confirmStoppedLabel',
-                              'I have reviewed the technical proof above and confirm no external deployment is active.'
-                            )}
-                          </span>
-                        </label>
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="outline"
-                          disabled={lifecycleActionBusy || !payloadCheck.ok}
-                          onClick={() => onCloseFailedRecovery(latestOp, recoveryNote.trim())}
-                        >
-                          {t('lifecycle.recovery.closeOperationAction', 'Close Failed Operation')}
-                        </Button>
-                      </div>
-                    )}
-                  </div>
-                );
-              })()}
-
-              {latestOp &&
-                (latestOp.state === 'planned' || (latestOp.state === 'approved' && latestOp.dispatch?.accepted === false)) &&
-                onCancelUnclaimed && (
-                  <div className="flex items-center justify-between gap-2 rounded-lg border border-cf-border dark:border-slate-800 p-3 text-xs">
-                    <span className="text-cf-gray-text dark:text-slate-400">
-                      {t('lifecycle.recovery.cancelPendingHint', 'Pending operation was not claimed by the executor.')}
-                    </span>
-                    <Button type="button" size="sm" variant="outline" disabled={lifecycleActionBusy} onClick={() => onCancelUnclaimed(latestOp)}>
-                      {t('lifecycle.actions.cancelPending', 'Cancel Pending')}
-                    </Button>
-                  </div>
-                )}
             </div>
           )}
 
           {activeTab === 'history' && (
             <div role="tabpanel" id="app-detail-panel-history" aria-labelledby="app-detail-tab-history">
-              <OperationHistoryList
-                title={t('lifecycle.apps.appHistoryTitle', { name, defaultValue: `${name} Operation History` })}
-                operations={appOperations}
-                productNames={{ [slug]: name }}
-                emptyText={t('lifecycle.apps.appHistoryEmpty', 'No lifecycle operations recorded for this application yet.')}
-                busyOpId={busyOpId}
-                onApprove={onApprovePending}
-                onRetryDispatch={onRetryDispatch}
-              />
+              {appOperations.length === 0 ? (
+                <div className="rounded-[12px] border border-[var(--ws-line)] bg-[var(--ws-surface)] px-4 py-4 text-[13.5px] text-[var(--ws-muted)]">
+                  {t('lifecycle.apps.appHistoryEmpty', 'No lifecycle operations recorded for this application yet.')}
+                </div>
+              ) : (
+                <div className="rounded-[12px] border border-[var(--ws-line)] bg-[var(--ws-surface)] overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-[13.5px]">
+                    <thead>
+                      <tr className="border-b border-[var(--ws-line)] text-[12px] font-medium text-[var(--ws-muted)]">
+                        <th className="py-2.5 px-3.5">{lang === 'vi' ? 'Phiên bản' : 'Version'}</th>
+                        <th className="py-2.5 px-3.5">{lang === 'vi' ? 'Kết quả' : 'Result'}</th>
+                        <th className="py-2.5 px-3.5 text-right">{lang === 'vi' ? 'Thời gian' : 'Time'}</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--ws-line-soft)]">
+                      {appOperations.slice(0, 20).map((op) => {
+                        const resInfo = historyBadgeForAppOp(op, snapshotsByOpId[op.opId], lang);
+                        return (
+                          <tr
+                            key={op.opId}
+                            className={onOpenOperation ? 'hover:bg-[var(--ws-hover)] cursor-pointer' : ''}
+                            onClick={onOpenOperation ? () => onOpenOperation(op.opId) : undefined}
+                          >
+                            <td className="py-2.5 px-3.5 text-[var(--ws-ink)]">{op.targetVersion || '—'}</td>
+                            <td className="py-2.5 px-3.5">
+                              <Badge variant={resInfo.variant}>{resInfo.label}</Badge>
+                            </td>
+                            <td className="py-2.5 px-3.5 text-right text-[var(--ws-muted)] whitespace-nowrap">
+                              {formatLifecycleDate(op.updatedAt || op.createdAt, locale)}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </div>
           )}
 
@@ -374,7 +457,7 @@ export function AppDetailModal({
                 />
               )}
 
-              <div className="rounded-lg bg-gray-50 dark:bg-slate-950 border border-cf-border dark:border-slate-800 p-3.5 text-xs font-mono space-y-1.5 text-cf-gray-text dark:text-slate-400">
+              <div className="rounded-[10px] bg-[var(--ws-fill)] border border-[var(--ws-line)] p-3.5 text-[12px] font-mono space-y-1.5 text-[var(--ws-muted)] break-all">
                 <div>slug: {slug}</div>
                 <div>targetVersion: {version}</div>
                 {installedRecord && (
@@ -396,15 +479,15 @@ export function AppDetailModal({
                       href={safeWorkerUrl}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 hover:underline"
+                      className="inline-flex items-center gap-1 text-[var(--ws-brand)] hover:underline"
                     >
                       <span>{safeWorkerUrl}</span>
-                      <ExternalLink size={12} />
+                      <ExternalLink className="w-[12px] h-[12px]" />
                     </a>
                   </div>
                 )}
                 {latestOp && (
-                  <div className="pt-2 mt-2 border-t border-cf-border/60 dark:border-slate-800 space-y-1">
+                  <div className="pt-2 mt-2 border-t border-[var(--ws-line)] space-y-1">
                     <div>latestOpId: {latestOp.opId}</div>
                     <div>latestOpState: {latestOp.state}</div>
                     {latestOp.dispatch?.note && <div>dispatch: {latestOp.dispatch.note}</div>}
@@ -415,14 +498,14 @@ export function AppDetailModal({
 
               {installedRecord?.permissions && installedRecord.permissions.length > 0 && (
                 <div className="space-y-1.5">
-                  <h4 className="text-xs font-semibold text-cf-text dark:text-slate-200">
+                  <h4 className="text-[12.5px] font-semibold text-[var(--ws-ink)]">
                     {t('lifecycle.apps.technical.permissions', 'Registered Permissions')}
                   </h4>
                   <div className="flex flex-wrap gap-1.5">
                     {installedRecord.permissions.map((perm) => (
                       <span
                         key={perm}
-                        className="px-2 py-0.5 rounded bg-gray-100 dark:bg-slate-800 text-[11px] font-mono text-cf-text dark:text-slate-300"
+                        className="px-2 py-0.5 rounded-[6px] bg-[var(--ws-fill)] border border-[var(--ws-line)] text-[11.5px] font-mono text-[var(--ws-ink)]"
                       >
                         {perm}
                       </span>
@@ -434,35 +517,41 @@ export function AppDetailModal({
           )}
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-2 p-4 border-t border-cf-border dark:border-slate-800 bg-gray-50/50 dark:bg-slate-900/50">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-3.5 border-t border-[var(--ws-line)] bg-[var(--ws-sidebar-bg)]">
           <div className="flex flex-wrap items-center gap-2">
             {installedStatus === 'active' && onDisable && (
-              <Button type="button" size="sm" variant="outline" disabled={lifecycleActionBusy} onClick={onDisable}>
-                {t('lifecycle.apps.actions.disable')}
+              <Button type="button" size="sm" variant="secondary" disabled={lifecycleActionBusy} onClick={onDisable}>
+                {lang === 'vi' ? 'Tắt' : 'Turn off'}
               </Button>
             )}
             {installedStatus === 'disabled' && onEnable && (
-              <Button type="button" size="sm" variant="outline" disabled={lifecycleActionBusy} onClick={onEnable}>
-                {t('lifecycle.apps.actions.enable')}
+              <Button type="button" size="sm" variant="secondary" disabled={lifecycleActionBusy} onClick={onEnable}>
+                {lang === 'vi' ? 'Bật lại' : 'Turn on'}
               </Button>
             )}
             {installedStatus === 'uninstalled' && onReinstall && (
-              <Button type="button" size="sm" variant="outline" disabled={lifecycleActionBusy} onClick={onReinstall}>
-                {t('lifecycle.apps.actions.reinstall')}
+              <Button type="button" size="sm" variant="secondary" disabled={lifecycleActionBusy} onClick={onReinstall}>
+                {lang === 'vi' ? 'Cài lại' : 'Reinstall'}
               </Button>
             )}
             {installedStatus && installedStatus !== 'uninstalled' && onUninstall && (
-              <Button type="button" size="sm" variant="outline" disabled={lifecycleActionBusy} onClick={onUninstall}>
-                {t('lifecycle.apps.actions.uninstall')}
+              <Button type="button" size="sm" variant="danger" disabled={lifecycleActionBusy} onClick={onUninstall}>
+                {lang === 'vi' ? 'Gỡ bỏ' : 'Remove'}
               </Button>
             )}
           </div>
           <div className="flex items-center gap-2">
-            <Button type="button" size="sm" variant="outline" onClick={onClose}>
+            <Button type="button" size="sm" variant="secondary" onClick={onClose}>
               {t('common.close', 'Close')}
             </Button>
             {primaryActionLabel && onPrimaryAction && (
-              <Button type="button" size="sm" disabled={primaryActionDisabled || lifecycleActionBusy} onClick={onPrimaryAction}>
+              <Button
+                type="button"
+                size="sm"
+                variant="primary"
+                disabled={primaryActionDisabled || lifecycleActionBusy}
+                onClick={onPrimaryAction}
+              >
                 {primaryActionLabel}
               </Button>
             )}

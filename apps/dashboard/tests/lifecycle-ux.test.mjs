@@ -453,7 +453,7 @@ test('7. Lifecycle pages render pre-click MaterialEffectsSummary, hide channel s
   assert.equal(storeSrc.includes('<MaterialEffectsSummary'), true);
   assert.equal(storeSrc.includes('executeAppPlanFlow'), true);
   assert.equal(storeSrc.includes('<PlanReviewModal'), true);
-  assert.equal(storeSrc.includes('<ModalConfirm'), true);
+  assert.equal(storeSrc.includes('<ConfirmDialog'), true);
 
   // PlanReviewModal must render MaterialEffectsSummary, gate Confirm on canConfirm, and keep Cancel clickable
   assert.equal(planModalSrc.includes('<MaterialEffectsSummary'), true);
@@ -681,8 +681,9 @@ test('10. IR39-R3-01 regression: Reinstall enforces full pre-confirmation Materi
   const storeSrc = fs.readFileSync(path.join(DASHBOARD_SRC, 'pages/apps/AppsStorePage.tsx'), 'utf8');
   const vmSrc = fs.readFileSync(path.join(DASHBOARD_SRC, 'utils/app-store-view-model.ts'), 'utf8');
 
-  // Unified AppsStorePage MUST render MaterialEffectsSummary inside reinstall ModalConfirm and gate actions via isMaterialPreviewActionable
-  assert.equal(storeSrc.includes('material={confirmReinstall.materialPreview}'), true);
+  // Unified AppsStorePage MUST render MaterialEffectsSummary inside the shared review flow (install/update/reinstall) and gate actions via isMaterialPreviewActionable
+  assert.equal(storeSrc.includes('<MaterialEffectsSummary'), true);
+  assert.equal(storeSrc.includes("openReviewPage(it.slug, 'reinstall')"), true);
   assert.equal(vmSrc.includes('isMaterialPreviewActionable(cat?.materialPreview ?? null)'), true);
 
   // Behavioral Reinstall flow: complete reviewed material with retained resources approves once with exact expectedPlanHash

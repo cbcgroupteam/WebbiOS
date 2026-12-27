@@ -829,7 +829,7 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
     const handleReviewAgain = async () => {
       await checkForUpdates();
       if (artifactType === 'app' && rawSlug) {
-        navigate(`/apps/store?app=${encodeURIComponent(rawSlug)}`);
+        navigate(`/apps/store?app=${encodeURIComponent(rawSlug)}&sub=review&opType=${opRecord?.operationType === 'install' ? 'install' : 'update'}`);
       } else {
         openCoreReview();
       }
@@ -1486,7 +1486,7 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
         buttonKind: 'open_store',
         buttonDisabled: false,
         disabledReason: null,
-        onButtonClick: () => navigate(`/apps/store?app=${encodeURIComponent(app.slug)}`),
+        onButtonClick: () => navigate(`/apps/store?app=${encodeURIComponent(app.slug)}&sub=review&opType=update`),
       });
     } else if (upd) {
       const blocked = Boolean(blockedBy || executorUpgradeActive);
@@ -1505,7 +1505,7 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
         buttonKind: 'review_update',
         buttonDisabled: blocked || !canManageApps,
         disabledReason: blocked ? blockedReasonText : null,
-        onButtonClick: () => navigate(`/apps/store?app=${encodeURIComponent(app.slug)}`),
+        onButtonClick: () => navigate(`/apps/store?app=${encodeURIComponent(app.slug)}&sub=review&opType=update`),
       });
     } else if (appCheck.status !== 'checked' || appUpdatesError) {
       // D1: Only a successful App update check in this session may read as "Up to date"!
