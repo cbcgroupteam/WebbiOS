@@ -20,6 +20,34 @@ export interface VersionedReleaseNoteEntry {
  * notes for unknown versions and never includes pilot/private/infrastructure details.
  */
 const TEMPORARY_RELEASE_NOTES_INDEX: Readonly<Record<string, VersionedReleaseNoteEntry>> = {
+  'webbios-core@1.1.0-rc.13': {
+    productSlug: 'webbios-core',
+    version: '1.1.0-rc.13',
+    locales: {
+      vi: {
+        summary: 'Làm mới giao diện quản trị, trang Cài đặt, Cập nhật, Cửa hàng ứng dụng, thêm màn hình Khôi phục và tự động nâng cấp Executor.',
+        highlights: [
+          'Giao diện mới gọn gàng và đồng nhất hơn trên toàn bộ không gian quản trị.',
+          'Trang Cài đặt được sắp xếp lại rõ ràng, giúp tìm và điều chỉnh cấu hình nhanh hơn.',
+          'Trang Cập nhật và Cửa hàng ứng dụng được cải tiến, hiển thị trạng thái, tiến trình và thao tác quản lý ứng dụng trực quan hơn.',
+          'Bổ sung màn hình Khôi phục giúp kiểm tra và hoàn tất cập nhật an toàn khi quá trình cập nhật bị gián đoạn.',
+          'Tự động nâng cấp Executor trước khi cập nhật hệ thống khi phiên bản mới yêu cầu, không cần thao tác thủ công.',
+          'Không thay đổi cấu trúc cơ sở dữ liệu; dữ liệu và cài đặt hiện có được giữ nguyên.',
+        ],
+      },
+      en: {
+        summary: 'Refreshed the admin interface, Settings, Updates page, and App Store, added a Recovery screen, and enabled automatic Executor upgrades.',
+        highlights: [
+          'New, cleaner admin interface with more consistent layout and navigation across pages.',
+          'Reorganized Settings so common workspace and system options are easier to find and manage.',
+          'Improved Updates page and App Store with clearer status, progress, and app management controls.',
+          'Added a Recovery screen to inspect interrupted updates and finish them safely.',
+          'Automatically upgrades the Executor when a system update requires a newer version, with no manual steps.',
+          'No database migration is added; existing data and settings remain unchanged.',
+        ],
+      },
+    },
+  },
   'webbios-core@1.1.0-rc.12': {
     productSlug: 'webbios-core',
     version: '1.1.0-rc.12',
