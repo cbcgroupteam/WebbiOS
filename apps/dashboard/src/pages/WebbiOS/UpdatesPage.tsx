@@ -25,6 +25,11 @@ import {
 import { ReleaseNotesCard } from '../../components/lifecycle/ReleaseNotesCard';
 import { OperationProgressBanner } from '../../components/lifecycle/OperationProgressBanner';
 import { OperationHistoryList } from '../../components/lifecycle/OperationHistoryList';
+import {
+  RecoveryStatusPanel,
+  type LifecycleRecoverySnapshot,
+  type RecoveryAction,
+} from '../../components/lifecycle/RecoveryStatusPanel';
 import { PlanReviewModal } from '../../components/lifecycle/PlanReviewModal';
 import { MaterialEffectsSummary } from '../../components/lifecycle/MaterialEffectsSummary';
 
@@ -32,7 +37,7 @@ const MAX_POLL_TICKS = 60;
 const POLL_INTERVAL_MS = 3500;
 
 export const UpdatesPage = () => {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const {
     channel,
     status,
@@ -53,6 +58,20 @@ export const UpdatesPage = () => {
   const [busyOpId, setBusyOpId] = useState<string | null>(null);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [pollingExhausted, setPollingExhausted] = useState(false);
+  const [recoverySnapshot, setRecoverySnapshot] = useState<LifecycleRecoverySnapshot | null>(null);
+  const [recoveryBusy, setRecoveryBusy] = useState(false);
+  const [recoveryStatusMsg, setRecoveryStatusMsg] = useState<string | null>(null);
+
+  const loadRecoverySnapshot = useCallback(async () => {
+    try {
+      const res = (await webbios.client.get('/updates/recovery')) as { data?: LifecycleRecoverySnapshot };
+      if (res?.data) {
+        setRecoverySnapshot(res.data);
+      }
+    } catch {
+      // keep existing snapshot; handled by notice on explicit check
+    }
+  }, []);
   const [trackedOpId, setTrackedOpId] = useState<string | null>(null);
   const [reviewingPlan, setReviewingPlan] = useState<LifecycleOperationRecord | null>(null);
 
@@ -92,18 +111,90 @@ export const UpdatesPage = () => {
       return;
     }
     let ticks = 0;
+    let timerId = 0;
+    let cancelled = false;
     setPollingExhausted(false);
-    const timer = window.setInterval(() => {
-      ticks += 1;
-      void loadOperations();
-      void loadStatus();
-      if (ticks >= MAX_POLL_TICKS) {
-        window.clearInterval(timer);
-        setPollingExhausted(true);
+    const schedule = () => {
+      const delay = ticks >= MAX_POLL_TICKS ? 15000 : POLL_INTERVAL_MS;
+      timerId = window.setTimeout(() => {
+        if (cancelled) return;
+        ticks += 1;
+        if (ticks >= MAX_POLL_TICKS) {
+          setPollingExhausted(true);
+        }
+        void loadOperations();
+        void loadStatus();
+        void loadRecoverySnapshot();
+        schedule();
+      }, delay);
+    };
+    schedule();
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timerId);
+    };
+  }, [hasActiveOperation, loadOperations, loadStatus, loadRecoverySnapshot]);
+
+  useEffect(() => {
+    void loadRecoverySnapshot();
+  }, [loadRecoverySnapshot]);
+
+  const handleRecoveryCheck = async () => {
+    if (recoveryBusy) return;
+    setRecoveryBusy(true);
+    setRecoveryStatusMsg(null);
+    try {
+      const opId = recoverySnapshot?.subject?.opId;
+      if (opId) {
+        const res = (await webbios.client.post(`/updates/recovery/${encodeURIComponent(opId)}/check`, {})) as {
+          data?: LifecycleRecoverySnapshot;
+        };
+        if (res?.data) setRecoverySnapshot(res.data);
+      } else {
+        await loadRecoverySnapshot();
       }
-    }, POLL_INTERVAL_MS);
-    return () => window.clearInterval(timer);
-  }, [hasActiveOperation, loadOperations, loadStatus]);
+      await loadOperations();
+      await loadStatus();
+    } catch {
+      await loadRecoverySnapshot();
+      setRecoveryStatusMsg('Network error while checking status. Refreshed live state before retry.');
+    } finally {
+      setRecoveryBusy(false);
+    }
+  };
+
+  const handleRecoveryAction = async (action: NonNullable<RecoveryAction>, snap: LifecycleRecoverySnapshot) => {
+    if (recoveryBusy) return;
+    if (action === 'check_again') {
+      await handleRecoveryCheck();
+      return;
+    }
+    const opId = snap.subject?.opId;
+    const planHash = snap.subject?.planHash;
+    if (!opId || !planHash) return;
+    setRecoveryBusy(true);
+    setRecoveryStatusMsg(null);
+    try {
+      const res = (await webbios.client.post(`/updates/recovery/${encodeURIComponent(opId)}/resolve`, {
+        expectedPlanHash: planHash,
+        expectedView: snap.view,
+        action,
+      })) as { data?: { repairPlan?: { opId: string; planHash: string } } };
+      if (action === 'finish_update' && res?.data?.repairPlan) {
+        await webbios.client.post(`/updates/plans/${encodeURIComponent(res.data.repairPlan.opId)}/approve`, {
+          expectedPlanHash: res.data.repairPlan.planHash,
+        });
+      }
+      await loadRecoverySnapshot();
+      await loadOperations();
+      await loadStatus();
+    } catch {
+      await loadRecoverySnapshot();
+      setRecoveryStatusMsg('Connection interrupted while submitting recovery action. State has been re-read.');
+    } finally {
+      setRecoveryBusy(false);
+    }
+  };
 
   const handleManualCheck = async () => {
     setActionNotice(null);
@@ -379,6 +470,27 @@ export const UpdatesPage = () => {
           </div>
         </div>
       )}
+
+      {recoverySnapshot &&
+        ['not_responding', 'recovery_old', 'recovery_new', 'recovery_mixed', 'recovery_app', 'recovery_unknown'].includes(
+          recoverySnapshot.view
+        ) && (
+          <RecoveryStatusPanel
+            snapshot={recoverySnapshot}
+            lang={i18n.language?.toLowerCase().startsWith('vi') ? 'vi' : 'en'}
+            busy={recoveryBusy}
+            pollingNotice={
+              pollingExhausted
+                ? i18n.language?.toLowerCase().startsWith('vi')
+                  ? 'Đang tự động kiểm tra chậm hơn (mỗi 15 giây).'
+                  : 'Automatic polling slowed to every 15 seconds.'
+                : null
+            }
+            statusMessage={recoveryStatusMsg}
+            onAction={handleRecoveryAction}
+            onCheckAgain={handleRecoveryCheck}
+          />
+        )}
 
       <OperationProgressBanner
         operation={activeOperation}

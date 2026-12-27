@@ -72,6 +72,15 @@ function renderBootstrapError(code: string, message: string, recoveryRequired?: 
 async function bootstrap(forceReload = false) {
   const result = await initializeRuntimeConfig({ forceReload });
   if (!result.ok) {
+    if (result.status === 'recovery') {
+      const { default: RecoveryApp } = await import('./recovery/RecoveryApp');
+      root.render(
+        <StrictMode>
+          <RecoveryApp config={result.config} initialVersionState={result.versionState} />
+        </StrictMode>
+      );
+      return;
+    }
     renderBootstrapError(result.code, result.error, result.recoveryRequired);
     return;
   }
