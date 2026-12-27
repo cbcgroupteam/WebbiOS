@@ -194,6 +194,7 @@ export default function AppsStorePage() {
     refreshNow,
     checkForUpdates,
     runRecoveryAction,
+    cancelUnapprovedPlanForTarget,
     redispatchOperation,
     notifyAppLifecycleChanged,
     hasUnsavedWorkForApp,
@@ -220,8 +221,15 @@ export default function AppsStorePage() {
     targetVersion: string;
   } | null>(null);
   const [localActionBusy, setLocalActionBusy] = useState(false);
-  const [localActionError, setLocalActionError] = useState<string | null>(null);
-  const [verifyFeedback, setVerifyFeedback] = useState<{ kind: 'info' | 'error'; text: string } | null>(null);
+  const [localActionError, setLocalActionError] = useState<{
+    detail: string;
+    code?: string | null;
+  } | null>(null);
+  const [verifyFeedback, setVerifyFeedback] = useState<{
+    kind: 'info' | 'error';
+    text: string;
+    detail?: string | null;
+  } | null>(null);
   const [toggleNotice, setToggleNotice] = useState<{ kind: 'info' | 'error'; text: string } | null>(null);
 
   const [reviewTechOpen, setReviewTechOpen] = useState(false);
@@ -261,10 +269,20 @@ export default function AppsStorePage() {
     };
   }, [opParam, watchOperation, loadOperationSnapshot]);
 
-  // Clear transient action errors on view/route change (Section 3.3)
+  // Clear transient action errors on route/view change, EXCEPT on the automatic
+  // `preparing` -> `review` return after a failed start (E1).
   const watchedSnap = opParam ? snapshotsByOpId[opParam] ?? null : null;
   const currentOpView = watchedSnap?.view ?? null;
+  const prevSubParamRef = useRef(subParam);
+  const prevAppParamRef = useRef(appParam);
   useEffect(() => {
+    const prevSub = prevSubParamRef.current;
+    const prevApp = prevAppParamRef.current;
+    prevSubParamRef.current = subParam;
+    prevAppParamRef.current = appParam;
+    if (prevSub === 'preparing' && subParam === 'review' && prevApp === appParam) {
+      return;
+    }
     clearLastActionError();
     setLocalActionError(null);
     setVerifyFeedback(null);
@@ -423,7 +441,7 @@ export default function AppsStorePage() {
           if (approveRes?.success) {
             openOperationPage(validSlug, op.opId);
           } else {
-            setLocalActionError(approveRes?.error || t('lifecycle.progress.failed'));
+            setLocalActionError({ detail: approveRes?.error || t('lifecycle.progress.failed'), code: 'APPROVAL_FAILED' });
             openOperationPage(validSlug, op.opId);
           }
           return;
@@ -563,14 +581,25 @@ export default function AppsStorePage() {
     setPreparingApp({
       slug,
       name,
-      fromVersion: installed?.observedVersion || installed?.version || null,
+      fromVersion: operationType === 'install' ? null : (installed?.observedVersion || installed?.version || null),
       targetVersion,
     });
     navigateStore({ app: slug, sub: 'preparing', op: null, opType: operationType });
 
+    let createdPlanRecord: LifecycleOperationRecord | null = null;
     try {
+      // E2: If this App already has an unapproved `planned` plan, cancel it first through the existing cancel action.
+      const cancelPrev = await cancelUnapprovedPlanForTarget(slug);
+      if (!cancelPrev.ok) {
+        setLocalActionError({
+          detail: cancelPrev.detail || cancelPrev.error || t('lifecycle.progress.failed'),
+          code: cancelPrev.code ?? 'CANCEL_UNAPPROVED_PLAN_FAILED',
+        });
+        openReviewPage(slug, operationType);
+        return;
+      }
+
       let planExecutorPrereq: ExecutorPrerequisiteSummary | null = null;
-      let createdPlanRecord: LifecycleOperationRecord | null = null;
       let redirectedForBootstrap = false;
 
       const outcome = await executeAppPlanFlow({
@@ -583,21 +612,30 @@ export default function AppsStorePage() {
         },
         channel: authorizedChannel,
         createPlan: async () => {
-          const res = (await webbios.client.post('/apps/plans/from-catalog', {
-            slug,
-            operationType,
-            targetVersion,
-            channel: authorizedChannel,
-          })) as {
-            success?: boolean;
-            data?: LifecycleOperationRecord;
-            executorPrerequisite?: ExecutorPrerequisiteSummary | null;
-            error?: string;
-            error_code?: string;
-          };
-          planExecutorPrereq = res?.executorPrerequisite ?? null;
-          createdPlanRecord = res?.data ?? null;
-          return res;
+          try {
+            const res = (await webbios.client.post('/apps/plans/from-catalog', {
+              slug,
+              operationType,
+              targetVersion,
+              channel: authorizedChannel,
+            })) as {
+              success?: boolean;
+              data?: LifecycleOperationRecord;
+              executorPrerequisite?: ExecutorPrerequisiteSummary | null;
+              error?: string;
+              error_code?: string;
+            };
+            planExecutorPrereq = res?.executorPrerequisite ?? null;
+            createdPlanRecord = res?.data ?? null;
+            return res;
+          } catch (err: unknown) {
+            const e = err as { errorCode?: string; code?: string; message?: string };
+            return {
+              success: false,
+              error_code: e?.errorCode || e?.code || 'PLAN_CREATE_FAILED',
+              error: err instanceof Error ? err.message : t('lifecycle.progress.failed'),
+            };
+          }
         },
         approvePlan: async (opId, expectedPlanHash) => {
           if (planExecutorPrereq?.required) {
@@ -667,14 +705,23 @@ export default function AppsStorePage() {
               };
             }
           }
-          return (await webbios.client.post(`/apps/plans/${encodeURIComponent(opId)}/approve`, {
-            expectedPlanHash,
-          })) as {
-            success?: boolean;
-            dispatch?: { accepted?: boolean };
-            error?: string;
-            error_code?: string;
-          };
+          try {
+            return (await webbios.client.post(`/apps/plans/${encodeURIComponent(opId)}/approve`, {
+              expectedPlanHash,
+            })) as {
+              success?: boolean;
+              dispatch?: { accepted?: boolean };
+              error?: string;
+              error_code?: string;
+            };
+          } catch (err: unknown) {
+            const e = err as { errorCode?: string; code?: string; message?: string };
+            return {
+              success: false,
+              error_code: e?.errorCode || e?.code || 'APPROVAL_NETWORK_ERROR',
+              error: err instanceof Error ? err.message : t('lifecycle.progress.failed'),
+            };
+          }
         },
       });
 
@@ -690,18 +737,33 @@ export default function AppsStorePage() {
 
       if (outcome.opId) {
         if (outcome.status === 'error') {
-          setLocalActionError(outcome.message || t('lifecycle.progress.failed'));
+          setLocalActionError({
+            detail: outcome.message || t('lifecycle.progress.failed'),
+            code: outcome.reason ?? 'APPROVAL_FAILED',
+          });
         }
         openOperationPage(slug, outcome.opId);
         return;
       }
 
-      setLocalActionError(outcome.message || t('lifecycle.progress.failed'));
+      setLocalActionError({
+        detail: outcome.message || t('lifecycle.progress.failed'),
+        code: outcome.reason ?? 'PLAN_CREATE_FAILED',
+      });
       openReviewPage(slug, operationType);
     } catch (err: unknown) {
       await refreshNow();
-      setLocalActionError(err instanceof Error ? err.message : t('lifecycle.progress.failed'));
-      openReviewPage(slug, operationType);
+      const e = err as { errorCode?: string; code?: string; message?: string };
+      setLocalActionError({
+        detail: err instanceof Error ? err.message : t('lifecycle.progress.failed'),
+        code: e?.errorCode || e?.code || 'APP_FLOW_ERROR',
+      });
+      const createdId = (createdPlanRecord as LifecycleOperationRecord | null)?.opId ?? null;
+      if (createdId) {
+        openOperationPage(slug, createdId);
+      } else {
+        openReviewPage(slug, operationType);
+      }
     } finally {
       setPreparingApp(null);
       setLocalActionBusy(false);
@@ -733,12 +795,12 @@ export default function AppsStorePage() {
       })) as { success?: boolean; error?: string };
       await refreshNow();
       if (!res?.success) {
-        setLocalActionError(res?.error || t('lifecycle.progress.failed'));
+        setLocalActionError({ detail: res?.error || t('lifecycle.progress.failed'), code: 'APPROVAL_FAILED' });
       }
       openOperationPage(slug, plan.opId);
     } catch (err: unknown) {
       await refreshNow();
-      setLocalActionError(err instanceof Error ? err.message : t('lifecycle.progress.failed'));
+      setLocalActionError({ detail: err instanceof Error ? err.message : t('lifecycle.progress.failed'), code: 'APPROVAL_FAILED' });
     } finally {
       setLocalActionBusy(false);
     }
@@ -773,17 +835,22 @@ export default function AppsStorePage() {
         setVerifyFeedback({
           kind: 'error',
           text:
-            res?.error ||
-            (lang === 'vi'
-              ? 'Không thể kích hoạt ứng dụng lúc này.'
-              : 'Could not activate the application right now.'),
+            lang === 'vi'
+              ? 'Chưa thể xác minh và kích hoạt ứng dụng này lúc này.'
+              : 'Could not verify and activate this application right now.',
+          detail: [res?.error_code, res?.error].filter(Boolean).join(': ') || null,
         });
       }
     } catch (err: unknown) {
       await refreshNow();
+      const e = err as { errorCode?: string; code?: string; message?: string };
       setVerifyFeedback({
         kind: 'error',
-        text: err instanceof Error ? err.message : lang === 'vi' ? 'Xác minh thất bại.' : 'Verification failed.',
+        text:
+          lang === 'vi'
+            ? 'Chưa thể xác minh và kích hoạt ứng dụng này lúc này.'
+            : 'Could not verify and activate this application right now.',
+        detail: [e?.errorCode || e?.code, err instanceof Error ? err.message : null].filter(Boolean).join(': ') || null,
       });
     } finally {
       setLocalActionBusy(false);
@@ -1091,9 +1158,16 @@ export default function AppsStorePage() {
             {localActionError && (
               <div
                 role="alert"
+                data-testid="app-store-review-error"
                 className="rounded-[10px] border border-[var(--ws-danger-border)] bg-[var(--ws-danger-bg)] px-3.5 py-2.5 text-[13.5px] text-[var(--ws-danger)]"
               >
-                {localActionError}
+                {opType === 'install'
+                  ? lang === 'vi'
+                    ? 'Quá trình cài đặt chưa chạy. Chưa có gì thay đổi.'
+                    : 'The installation did not start. Nothing changed.'
+                  : lang === 'vi'
+                    ? 'Bản cập nhật chưa chạy. Chưa có gì thay đổi.'
+                    : 'The update did not start. Nothing changed.'}
               </div>
             )}
 
@@ -1127,6 +1201,14 @@ export default function AppsStorePage() {
                       <div className="sm:col-span-2">
                         <dt className="text-[var(--ws-muted)]">manifestSha256</dt>
                         <dd className="text-[var(--ws-ink)]">{material.manifestSha256}</dd>
+                      </div>
+                    )}
+                    {localActionError && (
+                      <div className="sm:col-span-2">
+                        <dt className="text-[var(--ws-muted)]">lastError</dt>
+                        <dd className="text-[var(--ws-ink)]">
+                          {[localActionError.code, localActionError.detail].filter(Boolean).join(': ')}
+                        </dd>
                       </div>
                     )}
                   </dl>
@@ -1315,7 +1397,8 @@ export default function AppsStorePage() {
       unapprovedPlan,
       subjectDisplayName: appName,
     });
-    const fromVer = opSnap.subject?.fromVersion ?? null;
+    const isFirstInstall = (opSnap.subject?.operationType ?? opRecord?.operationType) === 'install';
+    const fromVer = isFirstInstall ? null : (opSnap.subject?.fromVersion ?? null);
     const toVer = opSnap.subject?.toVersion ?? opRecord?.targetVersion ?? '';
     const scopedError =
       lastActionError && (!lastActionError.opId || lastActionError.opId === opSnap.subject?.opId)
@@ -1326,6 +1409,16 @@ export default function AppsStorePage() {
     );
 
     const handleReviewAgain = async () => {
+      if (unapprovedPlan) {
+        const cancelRes = await cancelUnapprovedPlanForTarget(appParam);
+        if (!cancelRes.ok) {
+          setLocalActionError({
+            detail: cancelRes.detail || cancelRes.error || t('lifecycle.progress.failed'),
+            code: cancelRes.code ?? 'CANCEL_UNAPPROVED_PLAN_FAILED',
+          });
+          return;
+        }
+      }
       await Promise.all([checkForUpdates(), fetchCatalog(true)]);
       const nextOpType: 'install' | 'update' | 'reinstall' =
         opRecord?.operationType === 'install'
@@ -1363,13 +1456,23 @@ export default function AppsStorePage() {
           <div
             role="status"
             data-testid="verify-and-activate-feedback"
-            className={`rounded-[10px] border px-3.5 py-2.5 text-[13.5px] ${
+            className={`rounded-[10px] border px-3.5 py-2.5 text-[13.5px] space-y-2 ${
               verifyFeedback.kind === 'error'
                 ? 'border-[var(--ws-danger-border)] bg-[var(--ws-danger-bg)] text-[var(--ws-danger)]'
                 : 'border-[var(--ws-ok-border)] bg-[var(--ws-ok-bg)] text-[var(--ws-ok)]'
             }`}
           >
-            {verifyFeedback.text}
+            <div>{verifyFeedback.text}</div>
+            {verifyFeedback.detail && (
+              <details className="text-[12.5px] text-[var(--ws-muted)]" data-testid="verify-and-activate-technical-details">
+                <summary className="cursor-pointer select-none font-medium">
+                  {lang === 'vi' ? 'Chi tiết kỹ thuật' : 'Technical details'}
+                </summary>
+                <div className="mt-1.5 font-mono text-[12px] text-[var(--ws-ink)] break-all">
+                  {verifyFeedback.detail}
+                </div>
+              </details>
+            )}
           </div>
         )}
 
@@ -1517,8 +1620,14 @@ export default function AppsStorePage() {
                   : 'Checking every 15 seconds.'
                 : null
             }
-            statusMessage={scopedError?.message ?? localActionError ?? null}
-            technicalError={scopedError ? { code: scopedError.code, detail: scopedError.detail } : null}
+            statusMessage={scopedError?.message ?? null}
+            technicalError={
+              scopedError
+                ? { code: scopedError.code, detail: scopedError.detail }
+                : localActionError
+                  ? { code: localActionError.code ?? null, detail: localActionError.detail }
+                  : null
+            }
             onAction={(action, snap) => handlePanelAction(action, snap, appParam)}
             onCheckAgain={
               canManageApps
@@ -1679,6 +1788,7 @@ export default function AppsStorePage() {
             type="button"
             variant="secondary"
             size="sm"
+            className="min-h-[42px] sm:min-h-0"
             data-testid="app-store-history-btn"
             onClick={() => setHistoryOpen(true)}
           >
@@ -1689,6 +1799,7 @@ export default function AppsStorePage() {
             type="button"
             variant="secondary"
             size="sm"
+            className="min-h-[42px] min-w-[42px] sm:min-h-0 sm:min-w-0"
             disabled={catalogLoading}
             data-testid="app-store-refresh-btn"
             aria-label={t('common.refresh', 'Refresh')}
@@ -1957,11 +2068,18 @@ export default function AppsStorePage() {
         onOpenOperation={detailApp ? (opId) => openOperationPage(detailApp.slug, opId) : undefined}
         onOpenReviewAgain={
           detailApp
-            ? () =>
-                openReviewPage(
-                  detailApp.slug,
-                  detailApp.latestOp?.operationType === 'install' ? 'install' : 'update'
-                )
+            ? () => {
+                void (async () => {
+                  if (detailUnapproved) {
+                    const cancelRes = await cancelUnapprovedPlanForTarget(detailApp.slug);
+                    if (!cancelRes.ok) return;
+                  }
+                  openReviewPage(
+                    detailApp.slug,
+                    detailApp.latestOp?.operationType === 'install' ? 'install' : 'update'
+                  );
+                })();
+              }
             : undefined
         }
       />

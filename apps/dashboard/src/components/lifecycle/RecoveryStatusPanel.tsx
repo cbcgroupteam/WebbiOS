@@ -104,17 +104,23 @@ export function RecoveryStatusPanel({
             <Badge variant={copy.variant} data-testid="recovery-view-badge">
               {copy.badge[lang]}
             </Badge>
-            {safeSnapshot.subject && (
-              <span className="text-[13px] text-[var(--ws-muted)]">
-                {subjectDisplayName ||
-                  (safeSnapshot.subject.artifactType === 'core' ? 'WebbiOS Core' : safeSnapshot.subject.targetSlug)}
-                {safeSnapshot.subject.fromVersion
-                  ? ` ${safeSnapshot.subject.fromVersion} → ${safeSnapshot.subject.toVersion}`
-                  : safeSnapshot.subject.toVersion
-                    ? ` ${safeSnapshot.subject.toVersion}`
-                    : ''}
-              </span>
-            )}
+            {safeSnapshot.subject && (() => {
+              const isFirstInstall =
+                safeSnapshot.subject.artifactType === 'app' &&
+                safeSnapshot.subject.operationType === 'install';
+              const displayFrom = isFirstInstall ? null : safeSnapshot.subject.fromVersion;
+              return (
+                <span className="text-[13px] text-[var(--ws-muted)]">
+                  {subjectDisplayName ||
+                    (safeSnapshot.subject.artifactType === 'core' ? 'WebbiOS Core' : safeSnapshot.subject.targetSlug)}
+                  {displayFrom
+                    ? ` ${displayFrom} → ${safeSnapshot.subject.toVersion}`
+                    : safeSnapshot.subject.toVersion
+                      ? ` ${safeSnapshot.subject.toVersion}`
+                      : ''}
+                </span>
+              );
+            })()}
           </div>
           <h2
             className="text-[16px] font-semibold leading-[1.35] text-[var(--ws-ink)]"

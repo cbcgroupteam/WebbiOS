@@ -217,6 +217,9 @@ export interface LifecycleContextValue {
     snapshot: LifecycleRecoverySnapshot,
     options?: { onOpenReview?: (snap: LifecycleRecoverySnapshot) => Promise<void> | void }
   ) => Promise<RecoveryActionExecutionResult>;
+  readonly cancelUnapprovedPlanForTarget: (
+    targetSlug: string
+  ) => Promise<{ ok: boolean; error?: string; code?: string | null; detail?: string | null }>;
   readonly redispatchOperation: (opId: string, artifactType: 'core' | 'app') => Promise<RecoveryActionExecutionResult>;
 }
 
@@ -1283,12 +1286,30 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
 
   const clearLastActionError = useCallback(() => setLastActionError(null), []);
 
+  const getAuthHeaders = useCallback((): Record<string, string> => {
+    const activeToken =
+      token ||
+      (typeof window !== 'undefined'
+        ? localStorage.getItem('webbios_token') || sessionStorage.getItem('webbios_token')
+        : null);
+    return activeToken ? { Authorization: `Bearer ${activeToken}` } : {};
+  }, [token]);
+
   // Core update approval flow (Section 4.4 & 4.5 — reuses `executeCoreOneClickFlow` + `verifyMaterialCorePlanBinding`)
   const startCoreUpdate = useCallback(async (): Promise<StartCoreUpdateOutcome> => {
     if (!coreCheck || !canEditUpdates || actionBusy || clientPrep.stage !== 'idle') {
       return { status: 'failed', reason: 'NOT_READY', message: 'Cannot start Core update right now.' };
     }
-    if (globalRecovery?.blockedBy) {
+    const ownPlannedCore = realCoreOperations.find(
+      (op) => op.targetSlug === 'webbios-core' && op.state === 'planned'
+    );
+    const blockedByOtherOrApproved =
+      Boolean(globalRecovery?.blockedBy) &&
+      !(
+        ownPlannedCore &&
+        globalRecovery?.blockedBy?.subject.opId === ownPlannedCore.opId
+      );
+    if (blockedByOtherOrApproved) {
       return { status: 'failed', reason: 'OPERATION_BLOCKED', message: 'Another operation is currently active or awaiting recovery.' };
     }
     const candidate = resolveSelectedCoreUpdateCandidate(coreCheck);
@@ -1316,6 +1337,56 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
     });
 
     try {
+      // E2: If an unapproved Core plan (`state === 'planned'`) exists, cancel it first through the existing cancel action.
+      if (ownPlannedCore) {
+        const snapForCancel: LifecycleRecoverySnapshot = snapshotsByOpIdRef.current[ownPlannedCore.opId] ?? {
+          schemaVersion: '1.0.0',
+          view: 'waiting',
+          subject: {
+            opId: ownPlannedCore.opId,
+            operationType: ownPlannedCore.operationType || 'core_update',
+            artifactType: 'core',
+            targetSlug: 'webbios-core',
+            fromVersion: observedCoreVersion,
+            toVersion: ownPlannedCore.targetVersion ?? '',
+            planHash: ownPlannedCore.planHash,
+          },
+          progress: null,
+          releaseCheck: { status: 'not_checked', checkedAt: null },
+          blockedBy: null,
+          liveDashboard: null,
+          action: 'cancel',
+          observation: null,
+        };
+        const cancelRes = await executeLifecycleRecoveryAction({
+          action: 'cancel',
+          snapshot: snapForCancel,
+          apiBaseUrl: resolveApiUrl(),
+          getAuthHeaders,
+          lang,
+          refreshSnapshot: performRefresh,
+          onUnauthorized: () => {
+            window.dispatchEvent(new Event('auth:logout'));
+          },
+        });
+        if (!cancelRes.ok) {
+          setLastActionError({
+            opId: ownPlannedCore.opId,
+            code: cancelRes.technicalError?.code ?? 'CANCEL_UNAPPROVED_PLAN_FAILED',
+            detail: cancelRes.technicalError?.detail ?? null,
+            message:
+              lang === 'vi'
+                ? 'Bản cập nhật chưa chạy. Chưa có gì thay đổi.'
+                : 'The update did not start. Nothing changed.',
+          });
+          return {
+            status: 'failed',
+            reason: cancelRes.technicalError?.code ?? 'CANCEL_UNAPPROVED_PLAN_FAILED',
+            message: cancelRes.statusMessage ?? 'Failed to cancel pending plan.',
+          };
+        }
+      }
+
       const flow = await executeCoreOneClickFlow({
         reviewed,
         channel: coreCheck.channel,
@@ -1439,14 +1510,14 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
         detail: flow.message ?? null,
         message:
           lang === 'vi'
-            ? 'Không thể bắt đầu bản cập nhật lúc này. Vui lòng kiểm tra trạng thái mới nhất.'
-            : 'Could not start the update right now. Please check the latest status.',
+            ? 'Bản cập nhật chưa chạy. Chưa có gì thay đổi.'
+            : 'The update did not start. Nothing changed.',
       });
       return { status: 'failed', opId: flow.opId, reason: flow.reason, message: flow.message };
     } finally {
       setClientPrep(DEFAULT_CLIENT_PREP);
     }
-  }, [coreCheck, canEditUpdates, actionBusy, clientPrep.stage, globalRecovery?.blockedBy, observedCoreVersion, performRefresh, lang]);
+  }, [coreCheck, canEditUpdates, actionBusy, clientPrep.stage, realCoreOperations, globalRecovery?.blockedBy, observedCoreVersion, getAuthHeaders, performRefresh, lang]);
 
   const approveReviewedCorePlan = useCallback(
     async (op: LifecycleOperationRecord): Promise<StartCoreUpdateOutcome> => {
@@ -1482,15 +1553,6 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
     },
     [canEditUpdates, actionBusy, observedCoreVersion, performRefresh]
   );
-
-  const getAuthHeaders = useCallback((): Record<string, string> => {
-    const activeToken =
-      token ||
-      (typeof window !== 'undefined'
-        ? localStorage.getItem('webbios_token') || sessionStorage.getItem('webbios_token')
-        : null);
-    return activeToken ? { Authorization: `Bearer ${activeToken}` } : {};
-  }, [token]);
 
   const runRecoveryAction = useCallback(
     async (
@@ -1532,6 +1594,51 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
       }
     },
     [actionBusy, getAuthHeaders, lang, performRefresh]
+  );
+
+  const cancelUnapprovedPlanForTarget = useCallback(
+    async (
+      targetSlug: string
+    ): Promise<{ ok: boolean; error?: string; code?: string | null; detail?: string | null }> => {
+      const list = targetSlug === 'webbios-core' ? realCoreOperations : appOperations;
+      // E2: ONLY cancel plans that were NEVER approved (`state === 'planned'`). Never cancel an approved plan.
+      const planned = list.find((op) => op.targetSlug === targetSlug && op.state === 'planned');
+      if (!planned) {
+        return { ok: true };
+      }
+      const artifactType: 'core' | 'app' = targetSlug === 'webbios-core' ? 'core' : 'app';
+      const snapForCancel: LifecycleRecoverySnapshot = snapshotsByOpIdRef.current[planned.opId] ?? {
+        schemaVersion: '1.0.0',
+        view: 'waiting',
+        subject: {
+          opId: planned.opId,
+          operationType: planned.operationType || (artifactType === 'core' ? 'core_update' : 'update'),
+          artifactType,
+          targetSlug: planned.targetSlug,
+          fromVersion: null,
+          toVersion: planned.targetVersion ?? '',
+          planHash: planned.planHash,
+        },
+        progress: null,
+        releaseCheck: { status: 'not_checked', checkedAt: null },
+        blockedBy: null,
+        liveDashboard: null,
+        action: 'cancel',
+        observation: null,
+      };
+      const result = await runRecoveryAction('cancel', snapForCancel);
+      if (!result.ok) {
+        return {
+          ok: false,
+          error: result.statusMessage ?? 'Failed to cancel unapproved plan.',
+          code: result.technicalError?.code ?? null,
+          detail: result.technicalError?.detail ?? null,
+        };
+      }
+      await performRefresh();
+      return { ok: true };
+    },
+    [realCoreOperations, appOperations, runRecoveryAction, performRefresh]
   );
 
   const redispatchOperation = useCallback(
@@ -1629,6 +1736,7 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
       startCoreUpdate,
       approveReviewedCorePlan,
       runRecoveryAction,
+      cancelUnapprovedPlanForTarget,
       redispatchOperation,
     }),
     [
@@ -1688,6 +1796,7 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
       startCoreUpdate,
       approveReviewedCorePlan,
       runRecoveryAction,
+      cancelUnapprovedPlanForTarget,
       redispatchOperation,
     ]
   );

@@ -6,7 +6,7 @@
  * - Core and Apps share the same row structure, review page, 4-step progress list, and `RecoveryStatusPanel`.
  */
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import {
@@ -174,6 +174,7 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
     startCoreUpdate,
     approveReviewedCorePlan,
     runRecoveryAction,
+    cancelUnapprovedPlanForTarget,
     redispatchOperation,
   } = useLifecycle();
 
@@ -211,10 +212,17 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
     };
   }, [opParam, watchOperation, loadOperationSnapshot]);
 
-  // Clear transient action error whenever the active operation view changes (Section 3.3)
+  // Clear transient action error on real route/view changes, EXCEPT on the automatic
+  // `preparing` -> `review` return after a failed start (E1).
   const watchedSnap = opParam ? snapshotsByOpId[opParam] ?? null : null;
   const currentOpView = watchedSnap?.view ?? coreRecovery?.view ?? null;
+  const prevSubParamRef = useRef(subParam);
   useEffect(() => {
+    const prevSub = prevSubParamRef.current;
+    prevSubParamRef.current = subParam;
+    if (prevSub === 'preparing' && subParam === 'review') {
+      return;
+    }
     clearLastActionError();
   }, [currentOpView, opParam, subParam, clearLastActionError]);
 
@@ -610,13 +618,16 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
               </div>
             )}
 
-            {/* Action error (plain text) */}
-            {lastActionError?.message && (
+            {/* Action error (E1: plain EN/VI sentence; raw server detail stays in Technical details) */}
+            {lastActionError && (
               <div
                 role="alert"
+                data-testid="updates-review-error"
                 className="rounded-[10px] border border-[var(--ws-danger-border)] bg-[var(--ws-danger-bg)] px-3.5 py-2.5 text-[13.5px] text-[var(--ws-danger)]"
               >
-                {lastActionError.message}
+                {lang === 'vi'
+                  ? 'Bản cập nhật chưa chạy. Chưa có gì thay đổi.'
+                  : 'The update did not start. Nothing changed.'}
               </div>
             )}
 
@@ -647,7 +658,7 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
                         <dd className="text-[var(--ws-ink)]">{candidate.bundleSha256}</dd>
                       </div>
                     )}
-                    {lastActionError?.code && (
+                    {(lastActionError?.code || lastActionError?.detail) && (
                       <div className="sm:col-span-2">
                         <dt className="text-[var(--ws-muted)]">lastError</dt>
                         <dd className="text-[var(--ws-ink)]">
@@ -733,7 +744,11 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
       (opRecord ? (opRecord.operationType === 'core_update' ? 'core' : 'app') : 'core');
     const rawSlug = opSnap?.subject?.targetSlug || opRecord?.targetSlug || null;
     const productName = getProductDisplayName(rawSlug, artifactType);
-    const fromVer = opSnap?.subject?.fromVersion ?? clientPrep.fromVersion ?? observedCoreVersion;
+    const isFirstInstall =
+      artifactType === 'app' && (opSnap?.subject?.operationType ?? opRecord?.operationType) === 'install';
+    const fromVer = isFirstInstall
+      ? null
+      : (opSnap?.subject?.fromVersion ?? clientPrep.fromVersion ?? observedCoreVersion);
     const toVer = opSnap?.subject?.toVersion ?? opRecord?.targetVersion ?? clientPrep.targetVersion ?? '';
     const canActOnThisOp = artifactType === 'core' ? canEditUpdates : canManageApps;
 
@@ -827,6 +842,13 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
         : null;
 
     const handleReviewAgain = async () => {
+      const targetSlugForCancel = rawSlug || 'webbios-core';
+      if (unapprovedPlan) {
+        const cancelRes = await cancelUnapprovedPlanForTarget(targetSlugForCancel);
+        if (!cancelRes.ok) {
+          return;
+        }
+      }
       await checkForUpdates();
       if (artifactType === 'app' && rawSlug) {
         navigate(`/apps/store?app=${encodeURIComponent(rawSlug)}&sub=review&opType=${opRecord?.operationType === 'install' ? 'install' : 'update'}`);
@@ -1486,7 +1508,7 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
         buttonKind: 'open_store',
         buttonDisabled: false,
         disabledReason: null,
-        onButtonClick: () => navigate(`/apps/store?app=${encodeURIComponent(app.slug)}&sub=review&opType=update`),
+        onButtonClick: () => navigate(`/apps/store?app=${encodeURIComponent(app.slug)}`),
       });
     } else if (upd) {
       const blocked = Boolean(blockedBy || executorUpgradeActive);

@@ -288,11 +288,25 @@ export function getLifecycleViewCopy(
 ): LifecycleViewCopy {
   const safe = normalizeLifecycleSnapshot(snapshot);
   const toVer = safe.subject?.toVersion ?? '';
-  const fromVer = safe.subject?.fromVersion ?? '';
   const isApp = safe.subject?.artifactType === 'app';
+  const isFirstInstall = isApp && safe.subject?.operationType === 'install';
+  const fromVer = isFirstInstall ? '' : (safe.subject?.fromVersion ?? '');
   const subjectName =
     options?.subjectDisplayName?.trim() ||
     (isApp ? safe.subject?.targetSlug || 'App' : 'WebbiOS Core');
+  const unchangedStillWorks = isFirstInstall
+    ? {
+        en: 'Yes. Your system is still running normally and nothing changed.',
+        vi: 'Có. Hệ thống vẫn đang hoạt động bình thường và chưa có gì thay đổi.',
+      }
+    : {
+        en: fromVer
+          ? `Yes. ${subjectName} ${fromVer} is still running normally and nothing changed.`
+          : `Yes. ${subjectName} is still running normally and nothing changed.`,
+        vi: fromVer
+          ? `Có. ${subjectName} ${fromVer} vẫn chạy bình thường và chưa có gì thay đổi.`
+          : `Có. ${subjectName} vẫn chạy bình thường và chưa có gì thay đổi.`,
+      };
 
   if (safe.view === 'waiting' && options?.unapprovedPlan) {
     return {
@@ -308,14 +322,7 @@ export function getLifecycleViewCopy(
           en: 'The update plan is still waiting for approval (for example, the approval request was lost or a prerequisite step stopped before approval).',
           vi: 'Kế hoạch cập nhật vẫn đang chờ được duyệt (ví dụ yêu cầu duyệt bị gián đoạn hoặc bước chuẩn bị trước đó đã dừng).',
         },
-        stillWorks: {
-          en: fromVer
-            ? `Yes. ${subjectName} ${fromVer} is still running normally and nothing changed.`
-            : `Yes. ${subjectName} is still running normally and nothing changed.`,
-          vi: fromVer
-            ? `Có. ${subjectName} ${fromVer} vẫn chạy bình thường và chưa có gì thay đổi.`
-            : `Có. ${subjectName} vẫn chạy bình thường và chưa có gì thay đổi.`,
-        },
+        stillWorks: unchangedStillWorks,
         nextStep: {
           en: 'Click "Review again" to review the release before approving, or "Cancel" to discard this pending plan.',
           vi: 'Bấm "Xem lại" để kiểm tra lại bản phát hành trước khi duyệt, hoặc "Hủy" để bỏ kế hoạch đang chờ này.',
@@ -338,14 +345,7 @@ export function getLifecycleViewCopy(
           en: 'The update plan was approved, but the deployment service refused or did not receive the start request.',
           vi: 'Kế hoạch cập nhật đã được duyệt, nhưng hệ thống triển khai từ chối hoặc chưa nhận được yêu cầu chạy.',
         },
-        stillWorks: {
-          en: fromVer
-            ? `Yes. ${subjectName} ${fromVer} is still running normally and nothing changed.`
-            : `Yes. ${subjectName} is still running normally and nothing changed.`,
-          vi: fromVer
-            ? `Có. ${subjectName} ${fromVer} vẫn chạy bình thường và chưa có gì thay đổi.`
-            : `Có. ${subjectName} vẫn chạy bình thường và chưa có gì thay đổi.`,
-        },
+        stillWorks: unchangedStillWorks,
         nextStep: {
           en: 'Click "Send again" to start the update, or "Cancel" to stop waiting.',
           vi: 'Bấm "Gửi lại" để bắt đầu cập nhật, hoặc "Hủy" để dừng chờ.',
@@ -423,14 +423,7 @@ export function getLifecycleViewCopy(
             en: 'The approved plan expired before the deployment service started it.',
             vi: 'Kế hoạch đã hết hạn trước khi hệ thống triển khai bắt đầu chạy.',
           },
-          stillWorks: {
-            en: fromVer
-              ? `Yes. ${subjectName} ${fromVer} is still running normally and nothing changed.`
-              : `Yes. ${subjectName} is still running normally and nothing changed.`,
-            vi: fromVer
-              ? `Có. ${subjectName} ${fromVer} vẫn hoạt động bình thường và chưa có gì thay đổi.`
-              : `Có. ${subjectName} vẫn hoạt động bình thường và chưa có gì thay đổi.`,
-          },
+          stillWorks: unchangedStillWorks,
           nextStep: {
             en: 'Click "Try again" to check the latest version and review a fresh update plan.',
             vi: 'Bấm "Thử lại" để kiểm tra phiên bản mới nhất và xem lại kế hoạch cập nhật mới.',
@@ -511,14 +504,19 @@ export function getLifecycleViewCopy(
             en: 'The update stopped before switching either the API or the Dashboard.',
             vi: 'Quá trình cập nhật đã dừng trước khi chuyển đổi API hoặc giao diện quản trị.',
           },
-          stillWorks: {
-            en: fromVer
-              ? `Yes. The previous version (${fromVer}) is still running normally.`
-              : 'Yes. The previous version is still running normally.',
-            vi: fromVer
-              ? `Có. Phiên bản cũ (${fromVer}) vẫn đang chạy bình thường.`
-              : 'Có. Phiên bản cũ vẫn đang chạy bình thường.',
-          },
+          stillWorks: isFirstInstall
+            ? {
+                en: 'Yes. Your system is still running normally.',
+                vi: 'Có. Hệ thống vẫn đang chạy bình thường.',
+              }
+            : {
+                en: fromVer
+                  ? `Yes. The previous version (${fromVer}) is still running normally.`
+                  : 'Yes. The previous version is still running normally.',
+                vi: fromVer
+                  ? `Có. Phiên bản cũ (${fromVer}) vẫn đang chạy bình thường.`
+                  : 'Có. Phiên bản cũ vẫn đang chạy bình thường.',
+              },
           nextStep: {
             en: 'Click "Close the update" to clear the stopped update and unlock future updates.',
             vi: 'Bấm "Đóng bản cập nhật" để đóng tác vụ đã dừng và mở khóa cập nhật tiếp theo.',
@@ -655,14 +653,7 @@ export function getLifecycleViewCopy(
             en: 'The update stopped during verification before applying any change.',
             vi: 'Bản cập nhật đã dừng ở bước kiểm tra trước khi áp dụng bất kỳ thay đổi nào.',
           },
-          stillWorks: {
-            en: fromVer
-              ? `Yes. ${subjectName} ${fromVer} is still running normally and nothing changed.`
-              : `Yes. ${subjectName} is still running normally and nothing changed.`,
-            vi: fromVer
-              ? `Có. ${subjectName} ${fromVer} vẫn đang chạy bình thường và chưa có gì thay đổi.`
-              : `Có. ${subjectName} vẫn đang chạy bình thường và chưa có gì thay đổi.`,
-          },
+          stillWorks: unchangedStillWorks,
           nextStep: {
             en: 'Click "Try again" to check the latest version and open its review page.',
             vi: 'Bấm "Thử lại" để kiểm tra phiên bản mới nhất và mở trang xem lại.',
@@ -719,14 +710,7 @@ export function getLifecycleViewCopy(
             en: 'The update did not run before its plan ended or was stopped.',
             vi: 'Bản cập nhật chưa chạy trước khi kế hoạch kết thúc hoặc được dừng lại.',
           },
-          stillWorks: {
-            en: fromVer
-              ? `Yes. ${subjectName} ${fromVer} is still running normally and nothing changed.`
-              : `Yes. ${subjectName} is still running normally and nothing changed.`,
-            vi: fromVer
-              ? `Có. ${subjectName} ${fromVer} vẫn chạy bình thường và chưa có gì thay đổi.`
-              : `Có. ${subjectName} vẫn chạy bình thường và chưa có gì thay đổi.`,
-          },
+          stillWorks: unchangedStillWorks,
           nextStep: {
             en: 'Return to Updates if you want to review and start a new update.',
             vi: 'Quay lại mục Cập nhật nếu bạn muốn xem và bắt đầu bản cập nhật mới.',
