@@ -152,28 +152,9 @@ export function extractVerifiedStoppedExecutorProof(
     };
   }
 
-  // 2. Fallback server-fenced proof: Core interruption fence with bound `claimId` and `fencedAt`
-  const fenceClaimId = typeof op.interruptionFence?.claimId === 'string' ? op.interruptionFence.claimId.trim() : '';
-  const fencedAt = op.interruptionFence?.fencedAt || '';
-  if (SAFE_CLAIM_ID_RE.test(fenceClaimId) && Number.isFinite(Date.parse(fencedAt))) {
-    const fencedAtMs = Date.parse(fencedAt);
-    if (Number.isFinite(claimedAtMs) && fencedAtMs < claimedAtMs) {
-      return { available: false, reason: 'INVALID_PROOF_TIMESTAMP' };
-    }
-    return {
-      available: true,
-      source: 'interruption_fence',
-      evidence: {
-        observedStatus: 'terminated',
-        claimId: fenceClaimId,
-        verifiedAt: fencedAt,
-        executorInstanceId: op.dispatch?.externalRef ?? null,
-      },
-      failureSummary,
-      deploymentId: op.receipt?.deploymentId ?? null,
-    };
-  }
-
+  // Note: An interruption fence alone is only the owner's request and proves nothing about
+  // external executor state; server-verified observation via /v1/admin/updates/recovery/:opId/check
+  // is required instead.
   return { available: false, reason: 'NO_VERIFIED_STOPPED_EXECUTOR_PROOF' };
 }
 

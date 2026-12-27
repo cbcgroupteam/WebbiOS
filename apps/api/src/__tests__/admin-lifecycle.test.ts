@@ -1061,6 +1061,21 @@ test('D-LC-01/02/04, DP-04 & LC-06: full app plan -> approve -> claim -> receipt
   );
   assert.equal(blockedEnable.status, 409);
 
+  // Seed server-verified stopped execution observation (Section 5.6: legacy reconcile requires server observation)
+  {
+    const row: any = raw.prepare(`SELECT plan_hash, steps_json FROM wb_operation_journal WHERE op_id = ?`).get(p12.data.opId);
+    const envJson = JSON.parse(row.steps_json);
+    envJson.serverObservation = {
+      checkedAt: new Date(Date.now() + 1000).toISOString(),
+      planHash: row.plan_hash,
+      claimId: envJson.claim?.claimId ?? null,
+      execution: 'stopped',
+      executionSource: 'executor_api',
+      executionStatus: 'complete',
+    };
+    raw.prepare(`UPDATE wb_operation_journal SET steps_json = ? WHERE op_id = ?`).run(JSON.stringify(envJson), p12.data.opId);
+  }
+
   // Human reconcile moves journal to 'compensated' and app to 'disabled' (never directly 'active')
   const recRes = await updatesApp.fetch(
     new Request(`https://api.example.org/operations/${p12.data.opId}/reconcile`, {
@@ -2005,6 +2020,21 @@ test('LC-F02: durable single-winner receipt reservation stops concurrent conflic
     assert.equal((failCommit as any).finalState, 'recovery_required');
     const epochInRec: any = fx.raw.prepare(`SELECT revocation_epoch FROM wb_local_installations WHERE slug = 'crm'`).get();
 
+    // Seed server-verified stopped observation (Section 5.6)
+    {
+      const jRow: any = fx.raw.prepare(`SELECT plan_hash, steps_json FROM wb_operation_journal WHERE op_id = ?`).get(fx.opId);
+      const envJson = JSON.parse(jRow.steps_json);
+      envJson.serverObservation = {
+        checkedAt: new Date(Date.now() + 1000).toISOString(),
+        planHash: jRow.plan_hash,
+        claimId: envJson.claim?.claimId ?? null,
+        execution: 'stopped',
+        executionSource: 'executor_api',
+        executionStatus: 'errored',
+      };
+      fx.raw.prepare(`UPDATE wb_operation_journal SET steps_json = ? WHERE op_id = ?`).run(JSON.stringify(envJson), fx.opId);
+    }
+
     const recBarrierDb = wrapWithReadBarrier(fx.db, 'SELECT * FROM wb_operation_journal WHERE op_id = ?1', 2);
     const stopEv = { observedStatus: 'errored' as const, claimId: 'cl_race', verifiedAt: new Date(Date.now() + 5000).toISOString() };
     const [rec1, rec2] = await Promise.all([
@@ -2434,6 +2464,19 @@ test('Interrupted claim & receipt reservation fenced recovery: fences stale exec
     const badClaimFence = await updatesApp.fetch(new Request(`https://api.example.org/operations/${p.data.opId}/fence-recovery`, { method: 'POST', headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ expectedPlanHash: p.data.planHash, expectedClaimId: 'cl_wrong', resolutionNote: 'Operator verified executor crashed.', confirmPhysicalAmbiguity: true }) }), env);
     assert.equal(badClaimFence.status, 409);
 
+    // Fencing while lease is still active is refused (Section 5.5)
+    const activeLeaseFence = await updatesApp.fetch(new Request(`https://api.example.org/operations/${p.data.opId}/fence-recovery`, { method: 'POST', headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ expectedPlanHash: p.data.planHash, expectedClaimId: 'cl_stuck_1', resolutionNote: 'Attempt fence while lease still active.', confirmPhysicalAmbiguity: true }) }), env);
+    assert.equal(activeLeaseFence.status, 409);
+    assert.equal(((await activeLeaseFence.json()) as any).error_code, 'LEASE_STILL_ACTIVE');
+
+    // Expire lease to simulate abandoned executor before human fence
+    {
+      const jRow: any = raw.prepare(`SELECT steps_json FROM wb_operation_journal WHERE op_id = ?`).get(p.data.opId);
+      const envJson = JSON.parse(jRow.steps_json);
+      envJson.claim.leaseExpiresAt = new Date(Date.now() - 60_000).toISOString();
+      raw.prepare(`UPDATE wb_operation_journal SET steps_json = ? WHERE op_id = ?`).run(JSON.stringify(envJson), p.data.opId);
+    }
+
     // Human-authenticated fence succeeds -> recovery_required (NOT unlocked!)
     const okFenceRes = await updatesApp.fetch(new Request(`https://api.example.org/operations/${p.data.opId}/fence-recovery`, { method: 'POST', headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ expectedPlanHash: p.data.planHash, expectedClaimId: 'cl_stuck_1', resolutionNote: 'Executor worker died after claim; quarantining before manual check.', confirmPhysicalAmbiguity: true }) }), env);
     assert.equal(okFenceRes.status, 200);
@@ -2454,6 +2497,21 @@ test('Interrupted claim & receipt reservation fenced recovery: fences stale exec
     const staleRcptRes = await updatesApp.fetch(new Request(`https://api.example.org/operations/${p.data.opId}/receipt`, { method: 'POST', headers: { Authorization: `Bearer ${EXECUTOR_TOKEN}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ receiptJwt: staleRcpt }) }), env);
     assert.equal(staleRcptRes.status, 409);
     assert.equal(raw.prepare(`SELECT status FROM wb_local_installations WHERE slug = 'crm'`).get(), undefined);
+
+    // Seed server-verified stopped observation (Section 5.6) before legacy reconcile checks
+    {
+      const jRow: any = raw.prepare(`SELECT plan_hash, steps_json FROM wb_operation_journal WHERE op_id = ?`).get(p.data.opId);
+      const envJson = JSON.parse(jRow.steps_json);
+      envJson.serverObservation = {
+        checkedAt: new Date(Date.now() + 1000).toISOString(),
+        planHash: jRow.plan_hash,
+        claimId: envJson.claim?.claimId ?? null,
+        execution: 'stopped',
+        executionSource: 'executor_api',
+        executionStatus: 'errored',
+      };
+      raw.prepare(`UPDATE wb_operation_journal SET steps_json = ? WHERE op_id = ?`).run(JSON.stringify(envJson), p.data.opId);
+    }
 
     // Reconciling a fenced operation WITHOUT confirmExternalExecutorStopped fails 400
     const recMissingConfirm = await updatesApp.fetch(new Request(`https://api.example.org/operations/${p.data.opId}/reconcile`, { method: 'POST', headers: { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ resolutionNote: 'Checked Cloudflare account manually.' }) }), env);
@@ -2553,7 +2611,7 @@ test('Interrupted claim & receipt reservation fenced recovery: fences stale exec
     assert.equal(retryWhileReserved.ok, false);
     assert.equal((retryWhileReserved as any).status, 409);
 
-    // Human fences the orphaned reservation -> recovery_required
+    // Human fences the orphaned reservation after lease expiry -> recovery_required
     const fenceRes = await fenceInterruptedOperationToRecovery(db, {
       opId: p.data.opId,
       expectedInstanceId: INSTANCE_ID,
@@ -2563,6 +2621,7 @@ test('Interrupted claim & receipt reservation fenced recovery: fences stale exec
       actorSid: 'sid_owner',
       resolutionNote: 'Worker crashed between Phase 1 reservation and Phase 2 commit.',
       confirmPhysicalAmbiguity: true,
+      nowIso: new Date(Date.now() + 10 * 60_000).toISOString(),
     });
     assert.equal(fenceRes.ok, true);
 
@@ -2635,6 +2694,7 @@ test('Interrupted claim & receipt reservation fenced recovery: fences stale exec
         actorSid: 'sid_owner',
         resolutionNote: 'Concurrent operator fence during late receipt arrival.',
         confirmPhysicalAmbiguity: true,
+        nowIso: new Date(Date.now() + 10 * 60_000).toISOString(),
       }),
     ]);
     assert.equal([rCommit.ok, rFence.ok].filter(Boolean).length, 1, 'Exactly one of commit or fence may win');
@@ -2949,6 +3009,14 @@ test('WP-LC-02 Stage 1 (LC-R3-01 & LC-AUD-01..10): fail-closed observed_core err
   );
   assert.equal(hbRes.status, 200);
 
+  // Expire lease before fencing stuck core update (Section 5.5)
+  {
+    const jRow: any = raw.prepare(`SELECT steps_json FROM wb_operation_journal WHERE op_id = ?`).get(corePlan.data.opId);
+    const envJson = JSON.parse(jRow.steps_json);
+    envJson.claim.leaseExpiresAt = new Date(Date.now() - 60_000).toISOString();
+    raw.prepare(`UPDATE wb_operation_journal SET steps_json = ? WHERE op_id = ?`).run(JSON.stringify(envJson), corePlan.data.opId);
+  }
+
   // Fence stuck core update -> intermediate_mismatch -> blocks app plans (LC-AUD-07)
   const fenceCore = await updatesApp.fetch(
     new Request(`https://api.example.org/operations/${corePlan.data.opId}/fence-recovery`, {
@@ -2964,6 +3032,21 @@ test('WP-LC-02 Stage 1 (LC-R3-01 & LC-AUD-01..10): fail-closed observed_core err
     execEnv
   );
   assert.equal(fenceCore.status, 200);
+
+  // Seed server-verified stopped observation (Section 5.6) before legacy reconcile checks
+  {
+    const jRow: any = raw.prepare(`SELECT plan_hash, steps_json FROM wb_operation_journal WHERE op_id = ?`).get(corePlan.data.opId);
+    const envJson = JSON.parse(jRow.steps_json);
+    envJson.serverObservation = {
+      checkedAt: new Date(Date.now() + 1000).toISOString(),
+      planHash: jRow.plan_hash,
+      claimId: envJson.claim?.claimId ?? null,
+      execution: 'stopped',
+      executionSource: 'executor_api',
+      executionStatus: 'errored',
+    };
+    raw.prepare(`UPDATE wb_operation_journal SET steps_json = ? WHERE op_id = ?`).run(JSON.stringify(envJson), corePlan.data.opId);
+  }
 
   // Reconcile with fabricated/unmatched restoreObservedCore -> 409 CORE_RESTORE_IDENTITY_UNVERIFIED
   const fakeRestore = await updatesApp.fetch(
@@ -4067,7 +4150,7 @@ test('LC2-R9-02 (Read-only GET /v1/executor/operations/:opId): strict ES256+htm+
     200
   );
 
-  // Fence Core op and verify observation reports fenced_recovery_required with 0 admin sub/sid leak
+  // Fence Core op after lease expiry and verify observation reports fenced_recovery_required with 0 admin sub/sid leak
   const fenceRes = await fenceInterruptedOperationToRecovery(execEnv.DB, {
     opId: coreOpId,
     expectedInstanceId: INSTANCE_ID,
@@ -4077,6 +4160,7 @@ test('LC2-R9-02 (Read-only GET /v1/executor/operations/:opId): strict ES256+htm+
     actorSid: 'sid_owner',
     resolutionNote: 'Simulated interrupted executor during test',
     confirmPhysicalAmbiguity: true,
+    nowIso: new Date(Date.now() + 10 * 60_000).toISOString(),
   });
   assert.equal(fenceRes.ok, true);
 

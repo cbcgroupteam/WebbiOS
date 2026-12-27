@@ -51,8 +51,18 @@ export interface RuntimeConfigMetadataSnapshot {
 }
 
 export type RuntimeConfigLoadResult =
-  | { ok: true; config: InstanceRuntimeConfig; metadata: RuntimeConfigMetadataSnapshot | null }
-  | { ok: false; code: string; error: string; recoveryRequired?: boolean };
+  | { ok: true; status?: 'aligned'; config: InstanceRuntimeConfig; metadata: RuntimeConfigMetadataSnapshot | null }
+  | {
+      ok: false;
+      status: 'recovery';
+      recovery: true;
+      code: 'CORE_INTERMEDIATE_MISMATCH';
+      error: string;
+      recoveryRequired: true;
+      config: InstanceRuntimeConfig;
+      versionState: 'updating' | 'intermediate_mismatch';
+    }
+  | { ok: false; status?: 'error'; code: string; error: string; recoveryRequired?: boolean };
 
 const ALLOWED_CONFIG_KEYS = new Set([
   'schemaVersion',
@@ -490,8 +500,30 @@ export async function loadAndVerifyRuntimeConfig(options: {
         if (typeof parsedErr.recoveryRequired === 'boolean') {
           recoveryRequired = parsedErr.recoveryRequired;
         }
+        // Only enter recovery mode when 503 carries CORE_INTERMEDIATE_MISMATCH AND all 5 identity fields match config exactly.
+        const versionState = parsedErr.versionState;
+        if (
+          errCode === 'CORE_INTERMEDIATE_MISMATCH' &&
+          (versionState === 'updating' || versionState === 'intermediate_mismatch') &&
+          parsedErr.instanceId === config.instanceId &&
+          parsedErr.domainMode === config.domainMode &&
+          parsedErr.adminOrigin === config.adminOrigin &&
+          parsedErr.apiOrigin === config.apiOrigin &&
+          parsedErr.apiBaseUrl === config.apiBaseUrl
+        ) {
+          return {
+            ok: false,
+            status: 'recovery',
+            recovery: true,
+            code: 'CORE_INTERMEDIATE_MISMATCH',
+            error: errMsg,
+            recoveryRequired: true,
+            config,
+            versionState,
+          };
+        }
       }
-      return { ok: false, code: errCode, error: errMsg, recoveryRequired };
+      return { ok: false, status: 'error', code: errCode, error: errMsg, recoveryRequired };
     }
     const metaJsonRes = await readBoundedJsonResponse(metaRes, maxBytes);
     if (!metaJsonRes.ok) {

@@ -89,7 +89,7 @@ test('Owner Recovery UI accepts signed Executor recovery receipt and builds stri
   }
 });
 
-test('Owner Recovery UI accepts server interruptionFence proof and rejects timestamps predating claim', () => {
+test('Owner Recovery UI rejects interruptionFence alone as stopped-executor proof (requires server observation)', () => {
   const fencedOp = makeRecoveryOp({
     receipt: null,
     interruptionFence: {
@@ -99,19 +99,16 @@ test('Owner Recovery UI accepts server interruptionFence proof and rejects times
     },
   });
   const proof = extractVerifiedStoppedExecutorProof(fencedOp);
-  assert.equal(proof.available, true);
-  if (proof.available) {
-    assert.equal(proof.source, 'interruption_fence');
-    assert.equal(proof.evidence.observedStatus, 'terminated');
-    assert.equal(proof.evidence.claimId, 'claim_fenced_02');
+  assert.equal(proof.available, false);
+  if (!proof.available) {
+    assert.equal(proof.reason, 'NO_VERIFIED_STOPPED_EXECUTOR_PROOF');
   }
 
   const staleTsOp = makeRecoveryOp({
-    receipt: null,
-    interruptionFence: {
-      claimId: 'claim_fenced_02',
-      fencedAt: '2026-12-26T06:40:00.000Z', // earlier than claimedAt 06:41:00
-      reason: 'Stale timestamp',
+    receipt: {
+      claimId: 'claim_exec_01',
+      outcome: 'recovery_required',
+      readinessCheckedAt: '2026-12-26T06:40:00.000Z', // earlier than claimedAt 06:41:00
     },
   });
   const staleProof = extractVerifiedStoppedExecutorProof(staleTsOp);

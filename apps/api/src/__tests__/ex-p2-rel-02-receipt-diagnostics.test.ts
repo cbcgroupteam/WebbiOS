@@ -320,6 +320,14 @@ test('Lifecycle Dependency & Recovery Integrity: Core update is blocked while an
       failureCode: 'APP_UNAUTH_PROBE_NOT_DENIED',
       failureMessage: 'T2 custom domain unauthorized probe /v1/probe-unauth returned HTTP 404, expected 401/403',
     },
+    serverObservation: {
+      checkedAt: verifiedAt,
+      planHash: appPlanHash,
+      claimId: 'cl_app_rec_01',
+      execution: 'stopped',
+      executionSource: 'executor_api',
+      executionStatus: 'errored',
+    },
     reconciliation: null,
     steps: [{ at: verifiedAt, state: 'recovery_required', event: 'RECEIPT_RECOVERY_REQUIRED' }],
   };

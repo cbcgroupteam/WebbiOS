@@ -58,6 +58,13 @@ export async function initializeRuntimeConfig(options?: {
         endpoint: result.config.apiBaseUrl,
         requireExplicitEndpoint: true,
       });
+    } else if (result.status === 'recovery') {
+      activeConfig = result.config;
+      activeMetadata = null;
+      activeSdk = new WebbiSDK({
+        endpoint: result.config.apiBaseUrl,
+        requireExplicitEndpoint: true,
+      });
     } else {
       activeConfig = null;
       activeMetadata = null;
