@@ -3904,6 +3904,7 @@ export async function claimOperationPlan(
     customDomainReady?: boolean;
     expectedInstanceBinding?: InstanceBindingSnapshot | null;
     leaseTtlSeconds?: number;
+    liveDashboardDigest?: string | null;
     nowIso?: string;
   }
 ): Promise<
@@ -4396,14 +4397,39 @@ export async function claimOperationPlan(
         };
       }
       const rep = plan.repair;
+      // Finding 1, 2, 9: Source MUST still be the latest claimed Core operation at claim time
+      const latestClaimedCore = (await db
+        .prepare(
+          `SELECT op_id FROM wb_operation_journal
+           WHERE operation_type = 'core_update'
+             AND json_extract(steps_json, '$.claim') IS NOT NULL
+           ORDER BY created_at DESC LIMIT 1`
+        )
+        .first()) as { op_id?: string } | null;
+      if (!latestClaimedCore || latestClaimedCore.op_id !== rep.sourceOpId) {
+        return {
+          ok: false,
+          status: 409,
+          code: 'REPAIR_SOURCE_NOT_LATEST',
+          error: 'Repair plan source is no longer the latest claimed Core operation.',
+        };
+      }
       const sourceRow = (await db
         .prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
         .bind(rep.sourceOpId)
         .first()) as OperationJournalRow | null;
       const sourceEnv = sourceRow ? parseOperationEnvelope(sourceRow.steps_json) : null;
       const sourceRec = (sourceEnv?.reconciliation ?? null) as { resolution?: string } | null;
-      const sourceObs = (sourceEnv as (OperationJournalEnvelope & { serverObservation?: { execution?: string } }) | null)
-        ?.serverObservation;
+      const sourceObs = (
+        sourceEnv as
+          | (OperationJournalEnvelope & {
+              serverObservation?: { execution?: string; chainStatus?: string; ledgerRunMatched?: boolean };
+            })
+          | null
+      )?.serverObservation;
+      const sourceVerifiedStopped =
+        sourceObs?.execution === 'stopped' ||
+        (sourceObs?.chainStatus === 'root_absent_or_expired' && sourceObs?.ledgerRunMatched === true);
       if (
         !sourceRow ||
         !sourceEnv ||
@@ -4411,7 +4437,7 @@ export async function claimOperationPlan(
         sourceRow.operation_type !== 'core_update' ||
         sourceRow.state !== 'failed' ||
         sourceRec?.resolution !== 'superseded_by_repair' ||
-        sourceObs?.execution !== 'stopped'
+        !sourceVerifiedStopped
       ) {
         return {
           ok: false,
@@ -4442,6 +4468,16 @@ export async function claimOperationPlan(
           status: 409,
           code: 'REPAIR_LIVE_API_DRIFT',
           error: 'Live Core API digest drifted since repair plan creation.',
+        };
+      }
+      // Finding 9: Repeat live Dashboard check at repair claim time
+      const currentLiveDashDig = (params.liveDashboardDigest ?? '').trim().toLowerCase();
+      if (!currentLiveDashDig || currentLiveDashDig !== rep.observedDashboardDigest.toLowerCase()) {
+        return {
+          ok: false,
+          status: 409,
+          code: 'REPAIR_LIVE_DASHBOARD_DRIFT',
+          error: 'Live Core Dashboard digest is unverified or drifted since repair plan creation.',
         };
       }
       if (

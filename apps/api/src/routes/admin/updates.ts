@@ -34,6 +34,7 @@ import {
   getObservedCoreState,
   hasBlockingOperation,
   markOperationVerifying,
+  parseOperationEnvelope,
   parseTrustedJwksJson,
   reconcileOperationRecovery,
   recordOperationDispatch,
@@ -47,6 +48,7 @@ import { generateToken } from '../../utils/crypto';
 import {
   checkRecoveryOperation,
   getRecoverySnapshot,
+  observeOperationFromExecutor,
   resolveRecoveryOperation,
 } from '../../foundation/recovery-engine';
 import type { LifecycleView } from '../../foundation/recovery-engine';
@@ -1568,6 +1570,31 @@ app.post(
     const customDomainReady =
       (c.env.CORE_DOMAIN_MODE || 'free_domain').trim() === 'custom_domain' &&
       (c.env.CORE_DOMAIN_READINESS || 'pending').trim() === 'verified';
+    // Finding 9: For repair plans, re-observe live Dashboard digest before claiming
+    let liveDashboardDigest: string | null = null;
+    {
+      const peekRow = (await c.env.DB
+        .prepare(`SELECT steps_json FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
+        .bind(c.req.param('opId'))
+        .first()) as { steps_json?: string } | null;
+      const peekEnv = peekRow?.steps_json ? parseOperationEnvelope(peekRow.steps_json) : null;
+      if (peekEnv?.plan?.repair) {
+        const obsRes = await observeOperationFromExecutor(c.env, {
+          instanceId: identity.instanceId,
+          opId: peekEnv.plan.repair.sourceOpId,
+          planHash: peekEnv.plan.repair.sourcePlanHash,
+        });
+        if (!obsRes.ok) {
+          const err = obsRes as { ok: false; status: 502 | 503; code: string; error: string };
+          return jsonResponse(err.status, { success: false, error_code: err.code, error: err.error });
+        }
+        const dash = obsRes.observation.live.dashboard;
+        if (dash.status === 'verified' && dash.htmlSha256 && dash.dashboardReleaseDigest && dash.htmlSha256 === dash.dashboardReleaseDigest) {
+          liveDashboardDigest = dash.dashboardReleaseDigest;
+        }
+      }
+    }
+
     const res = await claimOperationPlan(c.env.DB, {
       opId: c.req.param('opId'),
       expectedInstanceId: identity.instanceId,
@@ -1585,6 +1612,7 @@ app.post(
       customDomainReady,
       expectedInstanceBinding: resolveInstanceBindingSnapshot(c.env),
       leaseTtlSeconds: typeof body.leaseTtlSeconds === 'number' ? body.leaseTtlSeconds : undefined,
+      liveDashboardDigest,
     });
     if (!res.ok) {
       const err = res as { ok: false; status: 400 | 401 | 404 | 409 | 500 | 503; code: string; error: string };

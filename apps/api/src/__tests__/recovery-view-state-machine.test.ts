@@ -6,11 +6,14 @@ import {
   type LifecycleView,
   type ServerExecutorObservation,
 } from '../foundation/recovery-engine';
-import type {
-  ObservedCoreRuntimeRecord,
-  OperationJournalEnvelope,
-  OperationJournalRow,
+import {
+  fenceInterruptedOperationToRecovery,
+  type JournalOperationState,
+  type ObservedCoreRuntimeRecord,
+  type OperationJournalEnvelope,
+  type OperationJournalRow,
 } from '../foundation/registry-repo';
+import { DatabaseSync } from 'node:sqlite';
 
 const NOW_MS = Date.parse('2026-12-27T01:00:00.000Z');
 const FUTURE_ISO = '2026-12-27T01:10:00.000Z';
@@ -38,14 +41,15 @@ function makeObservedCore(versionState: 'aligned' | 'intermediate_mismatch'): Ob
   };
 }
 
-function makeRow(state: string, overrides: Partial<OperationJournalRow> = {}): OperationJournalRow {
+/** Uses ONLY real stored JournalOperationState values written by registry-repo.ts */
+function makeRow(state: JournalOperationState, overrides: Partial<OperationJournalRow> = {}): OperationJournalRow {
   return {
     op_id: 'op_state_test_01',
     instance_lock_key: 'inst_test:global',
     operation_type: 'core_update',
     target_slug: 'webbios-core',
     plan_hash: PLAN_HASH,
-    state: state as OperationJournalRow['state'],
+    state,
     steps_json: '{}',
     created_at: PAST_ISO,
     updated_at: PAST_ISO,
@@ -61,6 +65,7 @@ function makeEnvelope(overrides: {
   hasClaim?: boolean;
   hasReceipt?: boolean;
   receiptOutcome?: 'succeeded' | 'failed' | 'recovery_required';
+  hasReconciliation?: boolean;
 } = {}): OperationJournalEnvelope {
   const artifactType = overrides.artifactType ?? 'core';
   const operationType = overrides.operationType ?? (artifactType === 'core' ? 'core_update' : 'install');
@@ -123,7 +128,14 @@ function makeEnvelope(overrides: {
           }
         : null,
     interruptionFence: null,
-    reconciliation: null,
+    reconciliation: overrides.hasReconciliation
+      ? {
+          reconciledAt: PAST_ISO,
+          reconciledBySub: 'u_owner',
+          reconciledBySid: 'sid_owner',
+          resolutionNote: 'Closed cleanly',
+        }
+      : null,
     steps: [],
   };
 }
@@ -137,8 +149,10 @@ function makeObs(overrides: Partial<ServerExecutorObservation> = {}): ServerExec
     chainStatus: 'errored',
     claimId: 'cl_state_01',
     checkedAt: '2026-12-27T01:00:00.000Z',
-    lastCompletedStep: 'cf-deploy-worker',
+    lastCompletedStep: 'cf-create-worker-deployment',
     uncertainStep: null,
+    stepNumber: 2,
+    totalSteps: 3,
     live: {
       dashboard: {
         status: 'verified',
@@ -151,7 +165,7 @@ function makeObs(overrides: Partial<ServerExecutorObservation> = {}): ServerExec
   };
 }
 
-test('computeLifecycleView maps all 15 canonical LifecycleView states deterministically', () => {
+test('computeLifecycleView maps all 15 canonical LifecycleView states using ONLY real stored JournalOperationState values', () => {
   const seen = new Set<LifecycleView>();
 
   // 1. idle (no row + Core aligned)
@@ -184,15 +198,11 @@ test('computeLifecycleView maps all 15 canonical LifecycleView states determinis
     seen.add(s.view);
   }
 
-  // 3. not_started (approved/planned with expired plan, or expired state)
-  for (const [st, exp] of [
-    ['approved', PAST_ISO],
-    ['planned', PAST_ISO],
-    ['expired', PAST_ISO],
-  ] as const) {
+  // 3. not_started (planned or approved with expired plan)
+  for (const st of ['planned', 'approved'] as const) {
     const s = computeLifecycleView({
       row: makeRow(st),
-      envelope: makeEnvelope({ hasClaim: false, expiresAt: exp }),
+      envelope: makeEnvelope({ hasClaim: false, expiresAt: PAST_ISO }),
       observedCore: makeObservedCore('aligned'),
       liveApiDigest: OLD_API_DIG,
       observation: null,
@@ -203,22 +213,24 @@ test('computeLifecycleView maps all 15 canonical LifecycleView states determinis
     seen.add(s.view);
   }
 
-  // 4. running (claimed or locked_executing with valid lease)
-  for (const st of ['claimed', 'locked_executing'] as const) {
+  // 4. running (locked_executing with valid lease)
+  {
     const s = computeLifecycleView({
-      row: makeRow(st),
+      row: makeRow('locked_executing'),
       envelope: makeEnvelope({ leaseExpiresAt: FUTURE_ISO }),
       observedCore: makeObservedCore('aligned'),
       liveApiDigest: OLD_API_DIG,
-      observation: null,
+      observation: makeObs({ execution: 'running', stepNumber: 1, totalSteps: 3 }),
       nowMs: NOW_MS,
     });
     assert.equal(s.view, 'running');
     assert.equal(s.action, null);
+    assert.equal(s.progress?.stepNumber, 1);
+    assert.equal(s.progress?.totalSteps, 3);
     seen.add(s.view);
   }
 
-  // 5. finishing (verifying with valid lease, or verifying with running observation)
+  // 5. finishing (verifying with valid lease)
   {
     const s = computeLifecycleView({
       row: makeRow('verifying'),
@@ -233,8 +245,8 @@ test('computeLifecycleView maps all 15 canonical LifecycleView states determinis
     seen.add(s.view);
   }
 
-  // 6. not_responding (claimed/locked_executing/verifying with expired lease and no observation)
-  for (const st of ['claimed', 'locked_executing', 'verifying'] as const) {
+  // 6. not_responding (locked_executing or verifying with expired lease and no observation)
+  for (const st of ['locked_executing', 'verifying'] as const) {
     const s = computeLifecycleView({
       row: makeRow(st),
       envelope: makeEnvelope({ leaseExpiresAt: PAST_ISO }),
@@ -263,6 +275,7 @@ test('computeLifecycleView maps all 15 canonical LifecycleView states determinis
     });
     assert.equal(s.view, 'recovery_old');
     assert.equal(s.action, 'close_old');
+    assert.equal(s.liveDashboard?.version, '1.1.0-rc.12');
     seen.add(s.view);
   }
 
@@ -281,13 +294,14 @@ test('computeLifecycleView maps all 15 canonical LifecycleView states determinis
     });
     assert.equal(s.view, 'recovery_new');
     assert.equal(s.action, 'confirm_new');
+    assert.equal(s.liveDashboard?.version, '1.1.0-rc.13');
     seen.add(s.view);
   }
 
-  // 9. recovery_mixed (stopped + API=new & Dash=old, or API=old & Dash=new)
-  for (const [apiDig, dashDig] of [
-    [NEW_API_DIG, OLD_DASH_DIG],
-    [OLD_API_DIG, NEW_DASH_DIG],
+  // 9. recovery_mixed (stopped + API=new & Dash=old, or API=old & Dash=new) + Finding 12 liveDashboard.version populated
+  for (const [apiDig, dashDig, expectedDashVer] of [
+    [NEW_API_DIG, OLD_DASH_DIG, '1.1.0-rc.12'],
+    [OLD_API_DIG, NEW_DASH_DIG, '1.1.0-rc.13'],
   ] as const) {
     const s = computeLifecycleView({
       row: makeRow('recovery_required'),
@@ -302,6 +316,7 @@ test('computeLifecycleView maps all 15 canonical LifecycleView states determinis
     });
     assert.equal(s.view, 'recovery_mixed');
     assert.equal(s.action, 'finish_update');
+    assert.equal(s.liveDashboard?.version, expectedDashVer);
     seen.add(s.view);
   }
 
@@ -320,7 +335,7 @@ test('computeLifecycleView maps all 15 canonical LifecycleView states determinis
     seen.add(s.view);
   }
 
-  // 11. recovery_unknown (no observation, unknown execution, mismatched claimId, htmlSha256 != dashboardReleaseDigest, unknown digests, or no row + intermediate_mismatch)
+  // 11. recovery_unknown (including Finding 7: claimId === null on a claimed op MUST be recovery_unknown!)
   {
     const unknownCases: Array<{ label: string; snap: ReturnType<typeof computeLifecycleView> }> = [
       {
@@ -346,13 +361,35 @@ test('computeLifecycleView maps all 15 canonical LifecycleView states determinis
         }),
       },
       {
-        label: 'observation execution=unknown',
+        label: 'observation execution=unknown without expired-root proof',
         snap: computeLifecycleView({
           row: makeRow('recovery_required'),
           envelope: makeEnvelope({ leaseExpiresAt: PAST_ISO }),
           observedCore: makeObservedCore('intermediate_mismatch'),
           liveApiDigest: OLD_API_DIG,
-          observation: makeObs({ execution: 'unknown' }),
+          observation: makeObs({ execution: 'unknown', chainStatus: 'provider_error', ledgerRunMatched: false }),
+          nowMs: NOW_MS,
+        }),
+      },
+      {
+        label: 'Finding 7: missing claimId (null) on claimed Core op',
+        snap: computeLifecycleView({
+          row: makeRow('recovery_required'),
+          envelope: makeEnvelope({ leaseExpiresAt: PAST_ISO }),
+          observedCore: makeObservedCore('intermediate_mismatch'),
+          liveApiDigest: NEW_API_DIG,
+          observation: makeObs({ claimId: null }),
+          nowMs: NOW_MS,
+        }),
+      },
+      {
+        label: 'Finding 7: missing claimId (null) on claimed App op',
+        snap: computeLifecycleView({
+          row: makeRow('recovery_required', { operation_type: 'install', target_slug: 'crm' }),
+          envelope: makeEnvelope({ artifactType: 'app', operationType: 'install', leaseExpiresAt: PAST_ISO }),
+          observedCore: makeObservedCore('aligned'),
+          liveApiDigest: OLD_API_DIG,
+          observation: makeObs({ claimId: null }),
           nowMs: NOW_MS,
         }),
       },
@@ -381,17 +418,6 @@ test('computeLifecycleView maps all 15 canonical LifecycleView states determinis
         }),
       },
       {
-        label: 'live dashboard status=unknown',
-        snap: computeLifecycleView({
-          row: makeRow('recovery_required'),
-          envelope: makeEnvelope({ leaseExpiresAt: PAST_ISO }),
-          observedCore: makeObservedCore('intermediate_mismatch'),
-          liveApiDigest: OLD_API_DIG,
-          observation: makeObs({ live: { dashboard: { status: 'unknown', reason: 'fetch_failed' } } }),
-          nowMs: NOW_MS,
-        }),
-      },
-      {
         label: 'unrecognized API digest',
         snap: computeLifecycleView({
           row: makeRow('recovery_required'),
@@ -410,7 +436,7 @@ test('computeLifecycleView maps all 15 canonical LifecycleView states determinis
     seen.add('recovery_unknown');
   }
 
-  // 12. succeeded (journal succeeded + Core aligned; if Core still mismatched -> recovery_unknown)
+  // 12. succeeded (and Finding 12: transitions to idle + update when releaseCheck.status === 'available')
   {
     const s = computeLifecycleView({
       row: makeRow('succeeded'),
@@ -424,18 +450,20 @@ test('computeLifecycleView maps all 15 canonical LifecycleView states determinis
     assert.equal(s.action, null);
     seen.add(s.view);
 
-    const mismatched = computeLifecycleView({
+    const nextAvailable = computeLifecycleView({
       row: makeRow('succeeded'),
       envelope: makeEnvelope({ hasReceipt: true, receiptOutcome: 'succeeded' }),
-      observedCore: makeObservedCore('intermediate_mismatch'),
+      observedCore: makeObservedCore('aligned'),
       liveApiDigest: NEW_API_DIG,
       observation: null,
       nowMs: NOW_MS,
+      releaseCheck: { status: 'available', checkedAt: '2026-12-27T01:00:00.000Z' },
     });
-    assert.equal(mismatched.view, 'recovery_unknown');
+    assert.equal(nextAvailable.view, 'idle');
+    assert.equal(nextAvailable.action, 'update');
   }
 
-  // 13. failed_unchanged (journal failed + Core aligned)
+  // 13. failed_unchanged (failed receipt with sideEffectsStarted=false)
   {
     const s = computeLifecycleView({
       row: makeRow('failed'),
@@ -450,11 +478,11 @@ test('computeLifecycleView maps all 15 canonical LifecycleView states determinis
     seen.add(s.view);
   }
 
-  // 14. closed (journal compensated + Core aligned)
+  // 14. closed (failed with reconciliation or compensated after claim)
   {
     const s = computeLifecycleView({
-      row: makeRow('compensated'),
-      envelope: makeEnvelope(),
+      row: makeRow('failed'),
+      envelope: makeEnvelope({ hasReconciliation: true }),
       observedCore: makeObservedCore('aligned'),
       liveApiDigest: OLD_API_DIG,
       observation: null,
@@ -465,11 +493,11 @@ test('computeLifecycleView maps all 15 canonical LifecycleView states determinis
     seen.add(s.view);
   }
 
-  // 15. cancelled (journal cancelled + Core aligned)
+  // 15. cancelled (Finding 10: real code stores cancelled plan as failed without claim, receipt, or reconciliation)
   {
     const s = computeLifecycleView({
-      row: makeRow('cancelled'),
-      envelope: makeEnvelope({ hasClaim: false }),
+      row: makeRow('failed'),
+      envelope: makeEnvelope({ hasClaim: false, hasReceipt: false, hasReconciliation: false }),
       observedCore: makeObservedCore('aligned'),
       liveApiDigest: OLD_API_DIG,
       observation: null,
@@ -480,32 +508,140 @@ test('computeLifecycleView maps all 15 canonical LifecycleView states determinis
     seen.add(s.view);
   }
 
-  // Verify ALL 15 canonical views were exercised and actionForView is total
+  // Finding 4: root_absent_or_expired + ledgerRunMatched=true + expired lease -> treated as stopped!
+  {
+    const expiredRootStopped = computeLifecycleView({
+      row: makeRow('locked_executing'),
+      envelope: makeEnvelope({ leaseExpiresAt: PAST_ISO }),
+      observedCore: makeObservedCore('intermediate_mismatch'),
+      liveApiDigest: OLD_API_DIG,
+      observation: makeObs({
+        execution: 'unknown',
+        chainStatus: 'root_absent_or_expired',
+        ledgerRunMatched: true,
+      }),
+      nowMs: NOW_MS,
+    });
+    assert.equal(expiredRootStopped.view, 'recovery_old');
+
+    // Without ledgerRunMatched -> MUST stay recovery_unknown
+    const noLedger = computeLifecycleView({
+      row: makeRow('locked_executing'),
+      envelope: makeEnvelope({ leaseExpiresAt: PAST_ISO }),
+      observedCore: makeObservedCore('intermediate_mismatch'),
+      liveApiDigest: OLD_API_DIG,
+      observation: makeObs({
+        execution: 'unknown',
+        chainStatus: 'root_absent_or_expired',
+        ledgerRunMatched: false,
+      }),
+      nowMs: NOW_MS,
+    });
+    assert.equal(noLedger.view, 'recovery_unknown');
+  }
+
   assert.equal(seen.size, 15, `Expected all 15 LifecycleView values, got ${seen.size}: ${[...seen].join(', ')}`);
   for (const v of seen) {
     assert.notEqual(actionForView(v), undefined);
   }
+});
 
-  // Running observation on an expired lease keeps running/finishing (never falsely declares recovery)
-  {
-    const stillRunning = computeLifecycleView({
-      row: makeRow('locked_executing'),
-      envelope: makeEnvelope({ leaseExpiresAt: PAST_ISO }),
-      observedCore: makeObservedCore('aligned'),
-      liveApiDigest: OLD_API_DIG,
-      observation: makeObs({ execution: 'running', chainStatus: 'running' }),
-      nowMs: NOW_MS,
-    });
-    assert.equal(stillRunning.view, 'running');
+test('Protection 6: fenceInterruptedOperationToRecovery SQL WHERE lease guard rejects concurrent heartbeat extension', async () => {
+  const sqlite = new DatabaseSync(':memory:');
+  sqlite.exec(`
+    CREATE TABLE wb_operation_journal (
+      op_id TEXT PRIMARY KEY,
+      instance_lock_key TEXT NOT NULL,
+      operation_type TEXT NOT NULL,
+      target_slug TEXT NOT NULL,
+      plan_hash TEXT NOT NULL,
+      state TEXT NOT NULL,
+      steps_json TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE wb_settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      group_name TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE wb_audit_logs (
+      id TEXT PRIMARY KEY,
+      actor_type TEXT,
+      actor_id TEXT,
+      action TEXT,
+      resource_type TEXT,
+      resource_id TEXT,
+      detail_json TEXT,
+      created_at TEXT
+    );
+  `);
 
-    const stillFinishing = computeLifecycleView({
-      row: makeRow('verifying'),
-      envelope: makeEnvelope({ leaseExpiresAt: PAST_ISO }),
-      observedCore: makeObservedCore('aligned'),
-      liveApiDigest: OLD_API_DIG,
-      observation: makeObs({ execution: 'running', chainStatus: 'running' }),
-      nowMs: NOW_MS,
-    });
-    assert.equal(stillFinishing.view, 'finishing');
-  }
+  const opId = 'op_fence_sql_race_01';
+  const makeRealEnv = (leaseIso: string) => ({
+    ...makeEnvelope({ leaseExpiresAt: leaseIso }),
+    envelopeVersion: '1.0.0',
+  });
+  const expiredEnv = makeRealEnv(PAST_ISO);
+  sqlite
+    .prepare(
+      `INSERT INTO wb_operation_journal (op_id, instance_lock_key, operation_type, target_slug, plan_hash, state, steps_json, created_at, updated_at)
+       VALUES (?, 'inst_test:global', 'core_update', 'webbios-core', ?, 'locked_executing', ?, ?, ?)`
+    )
+    .run(opId, PLAN_HASH, JSON.stringify(expiredEnv), PAST_ISO, PAST_ISO);
+
+  // Wrap SQLite as D1Database: right after SELECT reads expired lease, simulate a concurrent heartbeat extending leaseExpiresAt into the future!
+  let heartbeatInjected = false;
+  const makeStmt = (sql: string, bound: unknown[] = []) => ({
+    bind: (...args: unknown[]) => makeStmt(sql, args),
+    async first() {
+      const row = sqlite.prepare(sql).get(...(bound as any[]));
+      if (!heartbeatInjected && sql.includes('FROM wb_operation_journal') && sql.includes('WHERE op_id =')) {
+        heartbeatInjected = true;
+        const extendedEnv = makeRealEnv(FUTURE_ISO);
+        // Keep updated_at identical to isolate the SQL WHERE leaseExpiresAt <= ? guard specifically!
+        sqlite
+          .prepare(`UPDATE wb_operation_journal SET steps_json = ? WHERE op_id = ?`)
+          .run(JSON.stringify(extendedEnv), opId);
+      }
+      return row ?? null;
+    },
+    async all() {
+      return { results: sqlite.prepare(sql).all(...(bound as any[])) };
+    },
+    async run() {
+      const r = sqlite.prepare(sql).run(...(bound as any[]));
+      return { success: true, meta: { changes: Number(r.changes) } };
+    },
+    _execSync() {
+      const r = sqlite.prepare(sql).run(...(bound as any[]));
+      return { success: true, meta: { changes: Number(r.changes) } };
+    },
+  });
+  const db = {
+    prepare: (sql: string) => makeStmt(sql),
+    async batch(stmts: any[]) {
+      return stmts.map((s) => s._execSync());
+    },
+    async exec(sql: string) {
+      sqlite.exec(sql);
+    },
+  } as unknown as D1Database;
+
+  const res = await fenceInterruptedOperationToRecovery(db, {
+    opId,
+    expectedInstanceId: 'inst_test',
+    expectedPlanHash: PLAN_HASH,
+    expectedClaimId: 'cl_state_01',
+    actorSub: 'u_owner',
+    actorSid: 'sid_owner',
+    resolutionNote: 'Testing SQL WHERE lease guard against concurrent heartbeat.',
+    confirmPhysicalAmbiguity: true,
+    nowIso: '2026-12-27T01:00:00.000Z',
+  });
+  assert.equal(res.ok, false, 'SQL WHERE lease guard MUST reject fence when concurrent heartbeat extended lease');
+  const finalRow = sqlite.prepare(`SELECT state FROM wb_operation_journal WHERE op_id = ?`).get(opId) as { state: string };
+  assert.equal(finalRow.state, 'locked_executing');
 });

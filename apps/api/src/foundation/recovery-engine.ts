@@ -84,6 +84,9 @@ export interface ServerExecutorObservation {
   readonly checkedAt: string;
   readonly lastCompletedStep: string | null;
   readonly uncertainStep: string | null;
+  readonly stepNumber?: number | null;
+  readonly totalSteps?: number | null;
+  readonly ledgerRunMatched?: boolean;
   readonly uploadedWorkerVersionId?: string | null;
   readonly live: {
     readonly dashboard: {
@@ -235,11 +238,31 @@ export function computeLifecycleView(input: ComputeViewInput): LifecycleRecovery
 
   const progress: LifecycleProgress = {
     currentStep: input.observation?.lastCompletedStep ?? null,
-    stepNumber: null,
-    totalSteps: null,
+    stepNumber: typeof input.observation?.stepNumber === 'number' ? input.observation.stepNumber : null,
+    totalSteps: typeof input.observation?.totalSteps === 'number' ? input.observation.totalSteps : null,
     startedAt: env.claim?.claimedAt ?? null,
     lastHeartbeatAt: env.claim?.lastHeartbeatAt ?? null,
   };
+
+  // Derive liveDashboard.version from stored plan digests when Core is mismatched
+  const resolvedLiveDashboard: { version: string | null; digest: string | null } | null = (() => {
+    if (input.observedCore.versionState === 'aligned') {
+      return liveDashFromCore;
+    }
+    const dashDig = input.observation?.live?.dashboard?.status === 'verified'
+      ? (input.observation.live.dashboard.dashboardReleaseDigest ?? '').trim().toLowerCase()
+      : '';
+    if (!dashDig) return null;
+    const oldDashDig = (plan.expectedPrevCoreDashboardDigest ?? '').trim().toLowerCase();
+    const targetDashDig = (plan.coreDashboardReleaseDigest ?? '').trim().toLowerCase();
+    let version: string | null = null;
+    if (oldDashDig && dashDig === oldDashDig) {
+      version = plan.expectedCoreReleaseVersion ?? plan.expectedObservedVersion ?? null;
+    } else if (targetDashDig && dashDig === targetDashDig) {
+      version = plan.coreDashboardVersion ?? plan.targetVersion ?? null;
+    }
+    return { version, digest: dashDig };
+  })();
 
   const build = (view: LifecycleView, isBlocking = false): LifecycleRecoverySnapshot => ({
     schemaVersion: '1.0.0',
@@ -248,10 +271,29 @@ export function computeLifecycleView(input: ComputeViewInput): LifecycleRecovery
     progress,
     releaseCheck,
     blockedBy: isBlocking ? { subject, view } : null,
-    liveDashboard: liveDashFromCore,
+    liveDashboard: resolvedLiveDashboard,
     action: actionForView(view),
     observation: input.observation,
   });
+
+  // Helper: resolve effective execution state including Finding 4 (expired workflow record with ledger proof + expired lease/fence)
+  const resolveEffectiveExecution = (obs: ServerExecutorObservation): 'running' | 'stopped' | 'unknown' => {
+    if (obs.execution === 'running' || obs.execution === 'stopped') {
+      return obs.execution;
+    }
+    if (
+      (obs.chainStatus === 'root_absent_or_expired' || obs.chainStatus === 'child_missing_after_start') &&
+      obs.ledgerRunMatched === true
+    ) {
+      const leaseMs = env.claim?.leaseExpiresAt ? Date.parse(env.claim.leaseExpiresAt) : NaN;
+      const leaseExpired = Number.isFinite(leaseMs) && leaseMs <= input.nowMs;
+      const isFencedOrRecovery = Boolean(env.interruptionFence) || row.state === 'recovery_required' || row.state === 'failed';
+      if (leaseExpired || isFencedOrRecovery) {
+        return 'stopped';
+      }
+    }
+    return 'unknown';
+  };
 
   // Helper: classify Core recovery state strictly from server-verified observation + live API & Dashboard digests
   const classifyCoreRecovery = (): LifecycleView => {
@@ -259,15 +301,18 @@ export function computeLifecycleView(input: ComputeViewInput): LifecycleRecovery
     if (!obs || obs.opId !== row.op_id || obs.planHash !== row.plan_hash) {
       return 'recovery_unknown';
     }
-    if (obs.execution === 'running') {
+    const effExec = resolveEffectiveExecution(obs);
+    if (effExec === 'running') {
       return row.state === 'verifying' ? 'finishing' : 'running';
     }
-    if (obs.execution !== 'stopped') {
+    if (effExec !== 'stopped') {
       return 'recovery_unknown';
     }
-    // If operation was claimed, observation claimId MUST match Core's own journal claimId
-    if (env.claim?.claimId && obs.claimId && obs.claimId !== env.claim.claimId) {
-      return 'recovery_unknown';
+    // Finding 7: if operation was claimed, observation claimId MUST be present AND match Core's journal claimId
+    if (env.claim?.claimId) {
+      if (!obs.claimId || obs.claimId !== env.claim.claimId) {
+        return 'recovery_unknown';
+      }
     }
     const dash = obs.live?.dashboard;
     if (!dash || dash.status !== 'verified' || !dash.dashboardReleaseDigest || !dash.htmlSha256) {
@@ -305,45 +350,45 @@ export function computeLifecycleView(input: ComputeViewInput): LifecycleRecovery
     if (!obs || obs.opId !== row.op_id || obs.planHash !== row.plan_hash) {
       return 'recovery_unknown';
     }
-    if (obs.execution === 'running') {
+    const effExec = resolveEffectiveExecution(obs);
+    if (effExec === 'running') {
       return row.state === 'verifying' ? 'finishing' : 'running';
     }
-    if (obs.execution !== 'stopped') {
+    if (effExec !== 'stopped') {
       return 'recovery_unknown';
     }
-    if (env.claim?.claimId && obs.claimId && obs.claimId !== env.claim.claimId) {
-      return 'recovery_unknown';
+    // Finding 7: claimed App op MUST have matching non-null claimId in observation
+    if (env.claim?.claimId) {
+      if (!obs.claimId || obs.claimId !== env.claim.claimId) {
+        return 'recovery_unknown';
+      }
     }
     return 'recovery_app';
   };
 
-  const state: string = row.state;
-
-  // 1. Active claimed states (`claimed`, `locked_executing`, `verifying`)
-  if (state === 'claimed' || state === 'locked_executing' || state === 'verifying') {
+  // 1. Active claimed states (`locked_executing`, `verifying`)
+  if (row.state === 'locked_executing' || row.state === 'verifying') {
     const leaseMs = env.claim?.leaseExpiresAt ? Date.parse(env.claim.leaseExpiresAt) : NaN;
     if (Number.isFinite(leaseMs) && leaseMs > input.nowMs) {
-      return build(state === 'verifying' ? 'finishing' : 'running', true);
+      return build(row.state === 'verifying' ? 'finishing' : 'running', true);
     }
     // Lease expired with no receipt -> if we already have a fresh server observation showing stopped, classify recovery!
     if (input.observation && input.observation.opId === row.op_id && input.observation.planHash === row.plan_hash) {
-      if (input.observation.execution === 'stopped') {
+      const effExec = resolveEffectiveExecution(input.observation);
+      if (effExec === 'stopped') {
         const recView = plan.artifactType === 'core' ? classifyCoreRecovery() : classifyAppRecovery();
         return build(recView, true);
       }
-      if (input.observation.execution === 'running') {
-        return build(state === 'verifying' ? 'finishing' : 'running', true);
+      if (effExec === 'running') {
+        return build(row.state === 'verifying' ? 'finishing' : 'running', true);
       }
       return build('recovery_unknown', true);
     }
     return build('not_responding', true);
   }
 
-  // 2. Pre-claim states (`planned`, `approved`, `expired`)
-  if (state === 'expired') {
-    return build('not_started', false);
-  }
-  if (state === 'planned' || state === 'approved') {
+  // 2. Pre-claim states (`planned`, `approved`)
+  if (row.state === 'planned' || row.state === 'approved') {
     const planExpMs = Date.parse(plan.expiresAt);
     const appExpMs = env.approval?.approvalExpiresAt ? Date.parse(env.approval.approvalExpiresAt) : Infinity;
     if ((Number.isFinite(planExpMs) && planExpMs <= input.nowMs) || (Number.isFinite(appExpMs) && appExpMs <= input.nowMs)) {
@@ -353,24 +398,34 @@ export function computeLifecycleView(input: ComputeViewInput): LifecycleRecovery
   }
 
   // 3. Explicit recovery_required state
-  if (state === 'recovery_required') {
+  if (row.state === 'recovery_required') {
     const recView = plan.artifactType === 'core' ? classifyCoreRecovery() : classifyAppRecovery();
     return build(recView, true);
   }
 
-  // 4. Terminal states (`succeeded`, `failed`, `compensated`, `cancelled`)
-  if (state === 'succeeded') {
+  // 4. Terminal states (`succeeded`, `failed`, `compensated`)
+  if (row.state === 'succeeded') {
     if (input.observedCore.versionState !== 'aligned' && plan.artifactType === 'core') {
       return build(classifyCoreRecovery(), true);
+    }
+    // Finding 12: when Core is aligned and a newer release is available, transition to idle so owner can Update
+    if (releaseCheck.status === 'available') {
+      return {
+        schemaVersion: '1.0.0',
+        view: 'idle',
+        subject: null,
+        progress: null,
+        releaseCheck,
+        blockedBy: null,
+        liveDashboard: resolvedLiveDashboard,
+        action: actionForView('idle'),
+        observation: null,
+      };
     }
     return build('succeeded', false);
   }
 
-  if (state === 'cancelled') {
-    return build('cancelled', false);
-  }
-
-  if (state === 'compensated') {
+  if (row.state === 'compensated') {
     if (plan.artifactType === 'core' && input.observedCore.versionState !== 'aligned') {
       return build(classifyCoreRecovery(), true);
     }
@@ -381,9 +436,13 @@ export function computeLifecycleView(input: ComputeViewInput): LifecycleRecovery
   }
 
   if (row.state === 'failed') {
-    // Already-closed Core op while Core is STILL mismatched -> recovery using this latest Core op as source!
+    // Already-closed Core op while Core is STILL mismatched -> recovery using this latest claimed Core op as source!
     if (plan.artifactType === 'core' && input.observedCore.versionState !== 'aligned') {
       return build(classifyCoreRecovery(), true);
+    }
+    // Finding 10: cancelled before claim is stored as failed without claim, receipt, or reconciliation
+    if (!env.claim && !env.receipt && !env.reconciliation) {
+      return build('cancelled', false);
     }
     if (env.reconciliation) {
       return build('closed', false);
@@ -492,6 +551,9 @@ export async function observeOperationFromExecutor(
     checkedAt: body.checkedAt,
     lastCompletedStep: typeof body.lastCompletedStep === 'string' ? body.lastCompletedStep : null,
     uncertainStep: typeof body.uncertainStep === 'string' ? body.uncertainStep : null,
+    stepNumber: typeof body.stepNumber === 'number' ? body.stepNumber : null,
+    totalSteps: typeof body.totalSteps === 'number' ? body.totalSteps : null,
+    ledgerRunMatched: body.ledgerRunMatched === true,
     uploadedWorkerVersionId: typeof body.uploadedWorkerVersionId === 'string' ? body.uploadedWorkerVersionId : null,
     live: {
       dashboard: {
@@ -508,26 +570,126 @@ export async function observeOperationFromExecutor(
   return { ok: true, observation };
 }
 
-async function selectRelevantOperationForRecovery(db: D1Database): Promise<OperationJournalRow | null> {
-  // 1. Prefer any open active / recovery_required operation
-  const openRow = (await db
-    .prepare(
-      `SELECT * FROM wb_operation_journal
-       WHERE state IN ('recovery_required', 'locked_executing', 'verifying', 'approved', 'planned')
-       ORDER BY created_at DESC LIMIT 1`
-    )
-    .first()) as OperationJournalRow | null;
-  if (openRow) return openRow;
+function isPlanUnexpired(env: OperationJournalEnvelope | null, nowMs: number): boolean {
+  if (!env) return false;
+  const planExpMs = Date.parse(env.plan.expiresAt);
+  if (Number.isFinite(planExpMs) && planExpMs <= nowMs) return false;
+  const appExpMs = env.approval?.approvalExpiresAt ? Date.parse(env.approval.approvalExpiresAt) : Infinity;
+  if (Number.isFinite(appExpMs) && appExpMs <= nowMs) return false;
+  return true;
+}
 
-  // 2. Otherwise return the latest Core operation (handles Fault 2: already-closed op while Core is mismatched)
-  const latestCore = (await db
+/**
+ * Authoritative source selection rule for mixed Core recovery (Findings 1, 2, 8, 9):
+ * The latest Core operation that was actually claimed. Unclaimed plans (abandoned, expired,
+ * or cancelled) can never have changed live resources and are never the source.
+ */
+export async function selectLatestClaimedCoreOp(db: D1Database): Promise<OperationJournalRow | null> {
+  return (await db
     .prepare(
       `SELECT * FROM wb_operation_journal
        WHERE operation_type = 'core_update'
+         AND json_extract(steps_json, '$.claim') IS NOT NULL
        ORDER BY created_at DESC LIMIT 1`
     )
     .first()) as OperationJournalRow | null;
-  return latestCore;
+}
+
+async function selectRelevantOperationForRecovery(
+  db: D1Database,
+  observedCore: ObservedCoreRuntimeRecord,
+  nowMs: number
+): Promise<OperationJournalRow | null> {
+  if (observedCore.versionState !== 'aligned') {
+    // 1. When Core is mismatched, first check for a really active operation:
+    //    (a) any claimed active operation (locked_executing / verifying)
+    const activeClaimed = (await db
+      .prepare(
+        `SELECT * FROM wb_operation_journal
+         WHERE state IN ('locked_executing', 'verifying')
+         ORDER BY created_at DESC LIMIT 1`
+      )
+      .first()) as OperationJournalRow | null;
+    if (activeClaimed) return activeClaimed;
+
+    //    (b) any unexpired repair plan (planned / approved with plan.repair)
+    const repairCandidates = (await db
+      .prepare(
+        `SELECT * FROM wb_operation_journal
+         WHERE operation_type = 'core_update'
+           AND state IN ('planned', 'approved')
+           AND json_extract(steps_json, '$.plan.repair') IS NOT NULL
+         ORDER BY created_at DESC LIMIT 5`
+      )
+      .all()) as { results?: OperationJournalRow[] };
+    for (const cand of repairCandidates.results ?? []) {
+      const env = parseOperationEnvelope(cand.steps_json);
+      if (isPlanUnexpired(env, nowMs)) {
+        return cand;
+      }
+    }
+
+    // 2. Otherwise, the source is ALWAYS the latest Core operation that was claimed.
+    //    Abandoned App plans or expired/cancelled repair plans NEVER hide a mixed Core!
+    return selectLatestClaimedCoreOp(db);
+  }
+
+  // Core is aligned:
+  // 1. Prefer any recovery_required or active claimed operation
+  const urgentRow = (await db
+    .prepare(
+      `SELECT * FROM wb_operation_journal
+       WHERE state IN ('recovery_required', 'locked_executing', 'verifying')
+       ORDER BY created_at DESC LIMIT 1`
+    )
+    .first()) as OperationJournalRow | null;
+  if (urgentRow) return urgentRow;
+
+  // 2. Next prefer any unexpired planned / approved operation
+  const openPlans = (await db
+    .prepare(
+      `SELECT * FROM wb_operation_journal
+       WHERE state IN ('approved', 'planned')
+       ORDER BY created_at DESC LIMIT 5`
+    )
+    .all()) as { results?: OperationJournalRow[] };
+  for (const cand of openPlans.results ?? []) {
+    const env = parseOperationEnvelope(cand.steps_json);
+    if (isPlanUnexpired(env, nowMs)) {
+      return cand;
+    }
+  }
+
+  // 3. Otherwise return the most recent operation (succeeded, failed, expired, cancelled, closed)
+  const latestAny = (await db
+    .prepare(`SELECT * FROM wb_operation_journal ORDER BY created_at DESC LIMIT 1`)
+    .first()) as OperationJournalRow | null;
+  return latestAny;
+}
+
+async function readStoredReleaseCheck(db: D1Database): Promise<ReleaseCheckSummary> {
+  try {
+    const row = (await db
+      .prepare(`SELECT value FROM wb_settings WHERE key = 'instance.updates.last_release_check' LIMIT 1`)
+      .first()) as { value?: string } | null;
+    if (row?.value) {
+      const parsed = JSON.parse(row.value) as { status?: unknown; checkedAt?: unknown };
+      if (
+        parsed.status === 'up_to_date' ||
+        parsed.status === 'available' ||
+        parsed.status === 'failed' ||
+        parsed.status === 'not_checked'
+      ) {
+        return {
+          status: parsed.status,
+          checkedAt: typeof parsed.checkedAt === 'string' ? parsed.checkedAt : null,
+        };
+      }
+    }
+  } catch {
+    // ignore malformed setting
+  }
+  return { status: 'not_checked', checkedAt: null };
 }
 
 export async function getRecoverySnapshot(
@@ -535,10 +697,12 @@ export async function getRecoverySnapshot(
   env: Env,
   opId?: string | null
 ): Promise<LifecycleRecoverySnapshot> {
+  const nowMs = Date.now();
   const observedCore = await getObservedCoreState(db, env);
+  const releaseCheck = await readStoredReleaseCheck(db);
   const row = opId
     ? ((await db.prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`).bind(opId).first()) as OperationJournalRow | null)
-    : await selectRelevantOperationForRecovery(db);
+    : await selectRelevantOperationForRecovery(db, observedCore, nowMs);
   const envelope = row ? parseOperationEnvelope(row.steps_json) : null;
   const storedObs = (envelope as (OperationJournalEnvelope & { serverObservation?: ServerExecutorObservation | null }) | null)
     ?.serverObservation ?? null;
@@ -549,7 +713,8 @@ export async function getRecoverySnapshot(
     observedCore,
     liveApiDigest: env.CORE_API_RELEASE_DIGEST ?? null,
     observation: storedObs,
-    nowMs: Date.now(),
+    nowMs,
+    releaseCheck,
   });
 }
 
@@ -583,24 +748,82 @@ export async function checkRecoveryOperation(
     return err;
   }
 
-  const nowIso = new Date().toISOString();
-  const nextEnvelope = {
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const observedCore = await getObservedCoreState(db, env);
+  const releaseCheck = await readStoredReleaseCheck(db);
+  const nextEnvelope: Record<string, unknown> = {
     ...envelope,
     serverObservation: obsRes.observation,
   };
-  await db
-    .prepare(`UPDATE wb_operation_journal SET steps_json = ?1, updated_at = ?2 WHERE op_id = ?3 AND updated_at = ?4`)
-    .bind(JSON.stringify(nextEnvelope), nowIso, row.op_id, row.updated_at)
-    .run();
 
-  const observedCore = await getObservedCoreState(db, env);
-  const snapshot = computeLifecycleView({
-    row: { ...row, steps_json: JSON.stringify(nextEnvelope), updated_at: nowIso },
-    envelope: nextEnvelope as OperationJournalEnvelope,
+  // Compute preview view to detect Finding 11: verified-stopped App op must switch App off immediately!
+  const previewSnap = computeLifecycleView({
+    row,
+    envelope: nextEnvelope as unknown as OperationJournalEnvelope,
     observedCore,
     liveApiDigest: env.CORE_API_RELEASE_DIGEST ?? null,
     observation: obsRes.observation,
-    nowMs: Date.now(),
+    nowMs,
+    releaseCheck,
+  });
+
+  let nextState = row.state;
+  const stmts: D1PreparedStatement[] = [];
+  if (
+    envelope.plan.artifactType === 'app' &&
+    previewSnap.view === 'recovery_app' &&
+    (row.state === 'locked_executing' || row.state === 'verifying' || row.state === 'recovery_required')
+  ) {
+    nextState = 'recovery_required';
+    if (row.state !== 'recovery_required') {
+      nextEnvelope.steps = [
+        ...envelope.steps,
+        {
+          at: nowIso,
+          state: 'recovery_required',
+          event: 'RECOVERY_CHECK_VERIFIED_STOPPED_APP',
+          detail: 'Server verified Executor stopped; App switched off pending close',
+        },
+      ];
+    }
+    stmts.push(
+      db
+        .prepare(`UPDATE wb_operation_journal SET state = 'recovery_required', steps_json = ?1, updated_at = ?2 WHERE op_id = ?3 AND updated_at = ?4`)
+        .bind(JSON.stringify(nextEnvelope), nowIso, row.op_id, row.updated_at),
+      db
+        .prepare(
+          `UPDATE wb_local_installations
+           SET status = 'recovery_required', updated_at = ?1
+           WHERE slug = ?2 AND status != 'disabled'
+             AND EXISTS (SELECT 1 FROM wb_operation_journal WHERE op_id = ?3 AND updated_at = ?1 AND state = 'recovery_required')`
+        )
+        .bind(nowIso, envelope.plan.targetSlug, row.op_id),
+      db
+        .prepare(
+          `UPDATE wb_provisioned_hosts
+           SET status = 'revoked', revoked_at = ?1
+           WHERE slug = ?2 AND status IN ('active', 'provisioned')
+             AND EXISTS (SELECT 1 FROM wb_operation_journal WHERE op_id = ?3 AND updated_at = ?1 AND state = 'recovery_required')`
+        )
+        .bind(nowIso, envelope.plan.targetSlug, row.op_id)
+    );
+    await db.batch(stmts);
+  } else {
+    await db
+      .prepare(`UPDATE wb_operation_journal SET steps_json = ?1, updated_at = ?2 WHERE op_id = ?3 AND updated_at = ?4`)
+      .bind(JSON.stringify(nextEnvelope), nowIso, row.op_id, row.updated_at)
+      .run();
+  }
+
+  const snapshot = computeLifecycleView({
+    row: { ...row, state: nextState, steps_json: JSON.stringify(nextEnvelope), updated_at: nowIso },
+    envelope: nextEnvelope as unknown as OperationJournalEnvelope,
+    observedCore,
+    liveApiDigest: env.CORE_API_RELEASE_DIGEST ?? null,
+    observation: obsRes.observation,
+    nowMs,
+    releaseCheck,
   });
   return { ok: true, snapshot };
 }
@@ -696,7 +919,37 @@ export async function resolveRecoveryOperation(
 
   const plan = envelope.plan;
 
-  // Case 1: recovery_old -> restore old aligned baseline from stored plan & close op atomically
+  // Findings 1, 2, 8: For ALL Core recovery resolutions, verify row is the latest CLAIMED Core op
+  // and no other active claimed operation exists.
+  if (plan.artifactType === 'core' && (params.action === 'close_old' || params.action === 'confirm_new' || params.action === 'finish_update')) {
+    const latestClaimedCore = await selectLatestClaimedCoreOp(db);
+    if (!latestClaimedCore || latestClaimedCore.op_id !== row.op_id) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'SOURCE_NOT_LATEST_CORE_OP',
+        error: 'Core recovery can only be resolved on the latest claimed Core operation.',
+      };
+    }
+    const otherActive = (await db
+      .prepare(
+        `SELECT op_id FROM wb_operation_journal
+         WHERE op_id != ?1 AND state IN ('locked_executing', 'verifying')
+         LIMIT 1`
+      )
+      .bind(row.op_id)
+      .first()) as { op_id?: string } | null;
+    if (otherActive?.op_id) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'ANOTHER_OPERATION_ACTIVE',
+        error: `Another operation (${otherActive.op_id}) is currently active.`,
+      };
+    }
+  }
+
+  // Case 1: recovery_old -> restore old aligned baseline from stored plan & close op atomically (Finding 6: WHERE EXISTS on every write)
   if (liveSnapshot.view === 'recovery_old' && params.action === 'close_old') {
     const oldVer = plan.expectedCoreReleaseVersion ?? plan.expectedObservedVersion;
     const oldApiDig = plan.expectedPrevCoreApiDigest ?? plan.expectedObservedDigest;
@@ -744,10 +997,14 @@ export async function resolveRecoveryOperation(
       db
         .prepare(
           `INSERT INTO wb_settings (key, value, group_name, created_at, updated_at)
-           VALUES ('instance.runtime.observed_core', ?1, 'system', ?2, ?2)
+           SELECT 'instance.runtime.observed_core', ?1, 'system', ?2, ?2
+           WHERE EXISTS (
+             SELECT 1 FROM wb_operation_journal
+             WHERE op_id = ?3 AND state = 'failed' AND updated_at = ?2
+           )
            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
         )
-        .bind(restoredObserved, nowIso),
+        .bind(restoredObserved, nowIso, row.op_id),
     ]);
     if (Number((batchOut[0] as { meta?: { changes?: number } })?.meta?.changes ?? 0) !== 1) {
       return { ok: false, status: 409, code: 'CONCURRENT_RECOVERY_MODIFICATION', error: 'Operation was modified concurrently.' };
@@ -756,7 +1013,7 @@ export async function resolveRecoveryOperation(
     return { ok: true, snapshot: afterSnap };
   }
 
-  // Case 2: recovery_new -> verify overlay + target migrations, then confirm succeeded atomically
+  // Case 2: recovery_new -> verify overlay + target migrations, then confirm succeeded atomically (Finding 6: WHERE EXISTS on every write)
   if (liveSnapshot.view === 'recovery_new' && params.action === 'confirm_new') {
     const dash = obsRes.observation.live.dashboard;
     if (!plan.coreApiVersion || !plan.coreApiReleaseDigest || !plan.coreDashboardVersion || !plan.coreDashboardReleaseDigest) {
@@ -822,10 +1079,14 @@ export async function resolveRecoveryOperation(
       db
         .prepare(
           `INSERT INTO wb_settings (key, value, group_name, created_at, updated_at)
-           VALUES ('instance.runtime.observed_core', ?1, 'system', ?2, ?2)
+           SELECT 'instance.runtime.observed_core', ?1, 'system', ?2, ?2
+           WHERE EXISTS (
+             SELECT 1 FROM wb_operation_journal
+             WHERE op_id = ?3 AND state = 'succeeded' AND updated_at = ?2
+           )
            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
         )
-        .bind(alignedTarget, nowIso),
+        .bind(alignedTarget, nowIso, row.op_id),
     ]);
     if (Number((batchOut[0] as { meta?: { changes?: number } })?.meta?.changes ?? 0) !== 1) {
       return { ok: false, status: 409, code: 'CONCURRENT_RECOVERY_MODIFICATION', error: 'Operation was modified concurrently.' };
@@ -834,7 +1095,7 @@ export async function resolveRecoveryOperation(
     return { ok: true, snapshot: afterSnap };
   }
 
-  // Case 3: recovery_app -> close failed App op, keep App disabled with data intact, revoke active host, release lock
+  // Case 3: recovery_app -> close failed App op, keep App disabled with data intact, revoke active host, release lock (Finding 6: WHERE EXISTS)
   if (liveSnapshot.view === 'recovery_app' && params.action === 'close_failed_app') {
     const closedEnv = {
       ...envelopeWithObs,
@@ -855,11 +1116,27 @@ export async function resolveRecoveryOperation(
         .prepare(`UPDATE wb_operation_journal SET state = 'failed', steps_json = ?1, updated_at = ?2 WHERE op_id = ?3 AND updated_at = ?4`)
         .bind(JSON.stringify(closedEnv), nowIso, row.op_id, row.updated_at),
       db
-        .prepare(`UPDATE wb_local_installations SET status = 'disabled', updated_at = ?1 WHERE slug = ?2`)
-        .bind(nowIso, plan.targetSlug),
+        .prepare(
+          `UPDATE wb_local_installations
+           SET status = 'disabled', updated_at = ?1
+           WHERE slug = ?2
+             AND EXISTS (
+               SELECT 1 FROM wb_operation_journal
+               WHERE op_id = ?3 AND state = 'failed' AND updated_at = ?1
+             )`
+        )
+        .bind(nowIso, plan.targetSlug, row.op_id),
       db
-        .prepare(`UPDATE wb_provisioned_hosts SET status = 'revoked', revoked_at = ?1 WHERE slug = ?2 AND status = 'active'`)
-        .bind(nowIso, plan.targetSlug),
+        .prepare(
+          `UPDATE wb_provisioned_hosts
+           SET status = 'revoked', revoked_at = ?1
+           WHERE slug = ?2 AND status IN ('active', 'provisioned')
+             AND EXISTS (
+               SELECT 1 FROM wb_operation_journal
+               WHERE op_id = ?3 AND state = 'failed' AND updated_at = ?1
+             )`
+        )
+        .bind(nowIso, plan.targetSlug, row.op_id),
     ]);
     if (Number((batchOut[0] as { meta?: { changes?: number } })?.meta?.changes ?? 0) !== 1) {
       return { ok: false, status: 409, code: 'CONCURRENT_RECOVERY_MODIFICATION', error: 'Operation was modified concurrently.' };
@@ -870,26 +1147,13 @@ export async function resolveRecoveryOperation(
 
   // Case 4: recovery_mixed -> Section 6 Narrow Signed Repair Path!
   if (liveSnapshot.view === 'recovery_mixed' && params.action === 'finish_update') {
-    // 1. Source MUST be the latest Core operation
-    const latestCore = (await db
-      .prepare(`SELECT op_id FROM wb_operation_journal WHERE operation_type = 'core_update' ORDER BY created_at DESC LIMIT 1`)
-      .first()) as { op_id?: string } | null;
-    if (!latestCore || latestCore.op_id !== row.op_id) {
-      return {
-        ok: false,
-        status: 409,
-        code: 'SOURCE_NOT_LATEST_CORE_OP',
-        error: 'Repair plan can only be created from the latest Core operation.',
-      };
-    }
-
-    // 2. Re-verify descriptor signature (and revocation if configured)
+    // 1. Re-verify descriptor signature (and revocation if configured)
     const descVerify = await verifyDescriptorWithEnv(plan.descriptorJwt, env);
     if (!descVerify.ok) {
       return { ok: false, status: 409, code: 'DESCRIPTOR_VERIFICATION_FAILED', error: descVerify.error };
     }
 
-    // 3. Compute strictly higher expectedOverlayConfigVersion than both recorded & live overlay versions (Section 6 Item 7)
+    // 2. Compute strictly higher expectedOverlayConfigVersion than both recorded & live overlay versions (Section 6 Item 7)
     const liveOvVer = obsRes.observation.live.dashboard.configVersion ?? 0;
     const storedOvVer = typeof observedCore.overlayConfigVersion === 'number' ? observedCore.overlayConfigVersion : 0;
     const sourceOvVer = typeof plan.expectedOverlayConfigVersion === 'number' ? plan.expectedOverlayConfigVersion : 0;
@@ -959,7 +1223,10 @@ export async function resolveRecoveryOperation(
       ],
     };
 
-    // Atomic single D1 batch: supersede source op AND insert repair plan (if either fails, neither remains — Section 6 Item 3!)
+    // Atomic single D1 batch (Findings 1, 2, 6):
+    // 1) Supersede source op
+    // 2) Close any unclaimed repair plans for the same source (expired/abandoned/dispatch-refused)
+    // 3) Insert new repair plan
     const batchOut = await db.batch([
       db
         .prepare(
@@ -968,6 +1235,21 @@ export async function resolveRecoveryOperation(
            WHERE op_id = ?3 AND updated_at = ?4`
         )
         .bind(JSON.stringify(supersededEnv), createdAtIso, row.op_id, row.updated_at),
+      db
+        .prepare(
+          `UPDATE wb_operation_journal
+           SET state = 'failed', updated_at = ?1
+           WHERE operation_type = 'core_update'
+             AND state IN ('planned', 'approved')
+             AND json_extract(steps_json, '$.claim') IS NULL
+             AND json_extract(steps_json, '$.plan.repair.sourceOpId') = ?2
+             AND EXISTS (
+               SELECT 1 FROM wb_operation_journal
+               WHERE op_id = ?2 AND state = 'failed' AND updated_at = ?1
+                 AND json_extract(steps_json, '$.reconciliation.resolution') = 'superseded_by_repair'
+             )`
+        )
+        .bind(createdAtIso, row.op_id),
       db
         .prepare(
           `INSERT INTO wb_operation_journal
@@ -990,7 +1272,7 @@ export async function resolveRecoveryOperation(
     ]);
 
     const sourceChanges = Number((batchOut[0] as { meta?: { changes?: number } })?.meta?.changes ?? 0);
-    const insertChanges = Number((batchOut[1] as { meta?: { changes?: number } })?.meta?.changes ?? 0);
+    const insertChanges = Number((batchOut[2] as { meta?: { changes?: number } })?.meta?.changes ?? 0);
     if (sourceChanges !== 1 || insertChanges !== 1) {
       return {
         ok: false,

@@ -25,12 +25,14 @@ import {
   markOperationVerifying,
   observeCoreUpdateCandidate,
   observeExecutorOperationStatus,
+  parseOperationEnvelope,
   parseTrustedJwksJson,
   readApprovedOperationPlanForSigner,
   renewOperationLease,
   resolveInstanceBindingSnapshot,
   sanitizeOperationForAdmin,
 } from '../foundation/registry-repo';
+import { observeOperationFromExecutor } from '../foundation/recovery-engine';
 
 const ALLOWED_CLAIM_FIELDS = new Set(['expectedPlanHash', 'claimId', 'claimedBy', 'claimNonce', 'leaseTtlSeconds']);
 const ALLOWED_HEARTBEAT_FIELDS = new Set(['claimId', 'planHash', 'leaseTtlSeconds']);
@@ -164,6 +166,31 @@ executorApp.post(
         ? body.leaseTtlSeconds
         : resolveDefaultLeaseTtl(c.env);
 
+    // Finding 9: For repair plans, re-observe live Dashboard digest before claiming
+    let liveDashboardDigest: string | null = null;
+    {
+      const peekRow = (await c.env.DB
+        .prepare(`SELECT steps_json FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
+        .bind(c.req.param('opId'))
+        .first()) as { steps_json?: string } | null;
+      const peekEnv = peekRow?.steps_json ? parseOperationEnvelope(peekRow.steps_json) : null;
+      if (peekEnv?.plan?.repair) {
+        const obsRes = await observeOperationFromExecutor(c.env, {
+          instanceId,
+          opId: peekEnv.plan.repair.sourceOpId,
+          planHash: peekEnv.plan.repair.sourcePlanHash,
+        });
+        if (!obsRes.ok) {
+          const err = obsRes as { ok: false; status: 502 | 503; code: string; error: string };
+          return jsonResponse(503, { success: false, error_code: err.code, error: err.error });
+        }
+        const dash = obsRes.observation.live.dashboard;
+        if (dash.status === 'verified' && dash.htmlSha256 && dash.dashboardReleaseDigest && dash.htmlSha256 === dash.dashboardReleaseDigest) {
+          liveDashboardDigest = dash.dashboardReleaseDigest;
+        }
+      }
+    }
+
     const res = await claimOperationPlan(c.env.DB, {
       opId: c.req.param('opId'),
       expectedInstanceId: instanceId,
@@ -176,6 +203,7 @@ executorApp.post(
       customDomainReady,
       expectedInstanceBinding: resolveInstanceBindingSnapshot(c.env),
       leaseTtlSeconds,
+      liveDashboardDigest,
     });
     if (!res.ok) {
       const err = res as { ok: false; status: 400 | 404 | 409 | 500 | 503; code: string; error: string };
