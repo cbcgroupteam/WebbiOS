@@ -104,6 +104,7 @@ test('[UI Foundation] Converted screens and shared Select contain no browser <se
     path.join(root, 'src/components/settings/AccountSection.tsx'),
     path.join(root, 'src/components/settings/AppearanceSection.tsx'),
     path.join(root, 'src/components/settings/GeneralSection.tsx'),
+    path.join(root, 'src/components/settings/UpdatesSection.tsx'),
     path.join(root, 'src/components/settings/AiSettingsSection.tsx'),
     path.join(root, 'src/components/settings/AiUsageSection.tsx'),
   ];
@@ -140,6 +141,7 @@ test('[UI Foundation] Settings routing helpers distinguish dialog sections from 
   assert.equal(isSettingsDialogPath('/apps/store'), false);
 
   assert.equal(isValidSettingsSection('account'), true);
+  assert.equal(isValidSettingsSection('updates'), true);
   assert.equal(isValidSettingsSection('ai-usage'), true);
   assert.equal(isValidSettingsSection('bogus'), false);
   assert.equal(extractSettingsSection('/settings/general'), 'general');

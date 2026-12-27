@@ -1422,8 +1422,13 @@
       "account": "Account",
       "appearance": "Appearance",
       "general": "General",
+      "updates": "Updates",
       "ai": "AI settings",
       "aiUsage": "AI usage"
+    },
+    "updates": {
+      "history": "Update history",
+      "availableDot": "New updates available"
     },
     "account": {
       "description": "Your profile and sign-in details.",

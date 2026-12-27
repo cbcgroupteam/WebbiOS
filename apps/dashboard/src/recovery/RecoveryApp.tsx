@@ -2,9 +2,9 @@
  * Standalone Recovery Entry (loaded dynamically by `main.tsx` ONLY when Core reports
  * `CORE_INTERMEDIATE_MISMATCH` with all 5 instance identity fields verified).
  *
- * Isolation invariant (Guide Section 7.2):
- * - MUST NOT import `App.tsx`, `react-router-dom`, `RemoteAppLoader`, or any remote MFE modules.
- * - Uses `@webbios/ui` primitives and the existing `webbios.auth` login/session code.
+ * Isolation invariant:
+ * - MUST NOT import `App.tsx`, `react-router-dom`, `i18next`, `RemoteAppLoader`, or any remote MFE modules.
+ * - Uses `@webbios/ui` primitives, the shared `executeLifecycleRecoveryAction` helper, and `webbios.auth`.
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -16,6 +16,10 @@ import {
   type LifecycleRecoverySnapshot,
   type RecoveryAction,
 } from '../components/lifecycle/RecoveryStatusPanel';
+import {
+  executeLifecycleRecoveryAction,
+  normalizeLifecycleSnapshot,
+} from '../utils/recovery-actions';
 
 const POLL_BACKOFF_MS = [3000, 5000, 8000, 12000, 15000] as const;
 const RELOAD_GUARD_KEY = 'wb_recovery_aligned_reload_ts';
@@ -104,7 +108,6 @@ export default function RecoveryApp({ config, initialVersionState }: RecoveryApp
       const prev = Number(sessionStorage.getItem(RELOAD_GUARD_KEY) || '0');
       const now = Date.now();
       if (Number.isFinite(prev) && prev > 0 && now - prev < RELOAD_GUARD_WINDOW_MS) {
-        // Reload loop protection: browser or CDN still served old index.html after a recent reload
         setMode('aligned_stale_cache');
         return;
       }
@@ -181,15 +184,15 @@ export default function RecoveryApp({ config, initialVersionState }: RecoveryApp
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}`);
       }
-      const json = (await res.json()) as { data?: LifecycleRecoverySnapshot };
-      if (json.data) {
-        setSnapshot(json.data);
+      const json = (await res.json()) as { data?: unknown };
+      if (json && 'data' in json) {
+        const normalized = normalizeLifecycleSnapshot(json.data);
+        setSnapshot(normalized);
         setAuthState('authorized');
-        if (json.data.view === 'idle' || json.data.view === 'succeeded' || json.data.view === 'closed') {
-          // Check if Core is now aligned so we can reload into normal Dashboard
+        if (normalized.view === 'idle' || normalized.view === 'succeeded' || normalized.view === 'closed') {
           void checkPublicMetadata();
         }
-        return json.data;
+        return normalized;
       }
       return null;
     },
@@ -311,234 +314,106 @@ export default function RecoveryApp({ config, initialVersionState }: RecoveryApp
     }
   };
 
-  // Section 7.6 & 7.8: Server-verified check & resolve; disable while running; re-read state on unclear network error
-  const handleCheckAgain = async () => {
+  // Shared recovery action execution (one function shared with Dashboard)
+  const runSharedAction = async (action: NonNullable<RecoveryAction>, snap: LifecycleRecoverySnapshot) => {
     if (!token || actionBusy) return;
     setActionBusy(true);
     setStatusMessage(null);
     setTechnicalError(null);
     setPollingNotice(null);
     try {
-      const opId = snapshot?.subject?.opId;
-      if (opId) {
-        const res = await fetch(`${config.apiBaseUrl}/updates/recovery/${encodeURIComponent(opId)}/check`, {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
-        });
-        const json = (await res.json().catch(() => null)) as {
-          data?: LifecycleRecoverySnapshot;
-          error_code?: string;
-          error?: string;
-        } | null;
-        if (res.ok && json?.data) {
-          setSnapshot(json.data);
-          return;
-        }
-        // C7: Plain localized text in main UI, raw error code/detail in Technical details only
-        setTechnicalError({ code: json?.error_code ?? `HTTP_${res.status}`, detail: json?.error ?? null });
-        setStatusMessage(
-          lang === 'vi'
-            ? 'Chưa thể kiểm tra trạng thái từ máy chủ triển khai. Vui lòng thử lại sau.'
-            : 'Could not verify live status right now. Please try again shortly.'
-        );
-        return;
+      const result = await executeLifecycleRecoveryAction({
+        action,
+        snapshot: snap,
+        apiBaseUrl: config.apiBaseUrl,
+        getAuthHeaders: () => ({ Authorization: `Bearer ${token}` }),
+        lang,
+        refreshSnapshot: () => fetchRecoverySnapshot(token),
+        onUnauthorized: () => {
+          clearStoredTokens();
+          setToken(null);
+          setAuthState('signed_out');
+        },
+      });
+      if (result.snapshot) {
+        setSnapshot(result.snapshot);
       }
-      await fetchRecoverySnapshot(token);
-    } catch (err) {
-      // Section 7.8: re-read state after an unclear network error before allowing retry
-      try {
-        await fetchRecoverySnapshot(token);
-      } catch {
-        // keep message below
+      if (!result.ok) {
+        if (result.technicalError) setTechnicalError(result.technicalError);
+        if (result.statusMessage) setStatusMessage(result.statusMessage);
       }
-      setTechnicalError({ code: 'NETWORK_ERROR', detail: err instanceof Error ? err.message : null });
-      setStatusMessage(
-        lang === 'vi'
-          ? 'Lỗi kết nối khi kiểm tra trạng thái. Hệ thống đã đọc lại trạng thái mới nhất.'
-          : 'Network error while checking status. State was refreshed before retrying.'
-      );
     } finally {
       setActionBusy(false);
     }
   };
 
-  const handleAction = async (action: NonNullable<RecoveryAction>, snap: LifecycleRecoverySnapshot) => {
-    if (!token || actionBusy) return;
-    if (action === 'check_again') {
-      await handleCheckAgain();
+  const handleCheckAgain = async () => {
+    if (!snapshot) {
+      if (token) await fetchRecoverySnapshot(token);
       return;
     }
-    const opId = snap.subject?.opId;
-    const planHash = snap.subject?.planHash;
-    if (!opId || !planHash) return;
-
-    setActionBusy(true);
-    setStatusMessage(null);
-    setTechnicalError(null);
-    try {
-      // C1: Cancel sends to POST /updates/plans/:opId/cancel with expectedPlanHash, then re-reads /recovery
-      if (action === 'cancel') {
-        const cancelRes = await fetch(`${config.apiBaseUrl}/updates/plans/${encodeURIComponent(opId)}/cancel`, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${token}`,
-            'Content-Type': 'application/json',
-            Accept: 'application/json',
-          },
-          body: JSON.stringify({ expectedPlanHash: planHash }),
-        });
-        const cancelJson = (await cancelRes.json().catch(() => null)) as { error_code?: string; error?: string } | null;
-        await fetchRecoverySnapshot(token);
-        if (!cancelRes.ok) {
-          setTechnicalError({ code: cancelJson?.error_code ?? `HTTP_${cancelRes.status}`, detail: cancelJson?.error ?? null });
-          setStatusMessage(
-            lang === 'vi'
-              ? 'Không thể hủy kế hoạch vì trạng thái đã thay đổi. Vui lòng xem trạng thái mới nhất.'
-              : 'Could not cancel the plan because its status changed. Please review the refreshed status.'
-          );
-        }
-        return;
-      }
-
-      const res = await fetch(`${config.apiBaseUrl}/updates/recovery/${encodeURIComponent(opId)}/resolve`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
-        body: JSON.stringify({
-          expectedPlanHash: planHash,
-          expectedView: snap.view,
-          action,
-        }),
-      });
-      const json = (await res.json().catch(() => null)) as {
-        data?: {
-          snapshot?: LifecycleRecoverySnapshot;
-          repairPlan?: { opId: string; planHash: string; alreadyApproved?: boolean };
-        };
-        error_code?: string;
-        error?: string;
-      } | null;
-
-      if (!res.ok) {
-        await fetchRecoverySnapshot(token);
-        setTechnicalError({ code: json?.error_code ?? `HTTP_${res.status}`, detail: json?.error ?? null });
-        setStatusMessage(
-          lang === 'vi'
-            ? 'Không thể thực hiện bước này lúc này. Trạng thái mới nhất đã được cập nhật.'
-            : 'This action could not be completed right now. The latest status has been refreshed.'
-        );
-        return;
-      }
-
-      // C2: Approve or redispatch the repair plan and strictly verify HTTP status AND dispatch.accepted!
-      if (action === 'finish_update' && json?.data?.repairPlan) {
-        const { opId: repOpId, planHash: repPlanHash, alreadyApproved } = json.data.repairPlan;
-        const startUrl = alreadyApproved
-          ? `${config.apiBaseUrl}/updates/plans/${encodeURIComponent(repOpId)}/redispatch`
-          : `${config.apiBaseUrl}/updates/plans/${encodeURIComponent(repOpId)}/approve`;
-        const startRes = await fetch(startUrl, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${token}`,
-            'Content-Type': 'application/json',
-            Accept: 'application/json',
-          },
-          body: alreadyApproved ? JSON.stringify({}) : JSON.stringify({ expectedPlanHash: repPlanHash }),
-        });
-        const startJson = (await startRes.json().catch(() => null)) as {
-          dispatch?: { accepted?: boolean; note?: string | null };
-          error_code?: string;
-          error?: string;
-        } | null;
-        await fetchRecoverySnapshot(token);
-        if (!startRes.ok || startJson?.dispatch?.accepted !== true) {
-          setTechnicalError({
-            code: startJson?.error_code ?? (startRes.ok ? 'DISPATCH_NOT_ACCEPTED' : `HTTP_${startRes.status}`),
-            detail: startJson?.error ?? startJson?.dispatch?.note ?? null,
-          });
-          setStatusMessage(
-            lang === 'vi'
-              ? 'Kế hoạch hoàn tất đã được tạo nhưng chưa thể bắt đầu. Hãy bấm "Hoàn tất cập nhật" để thử tiếp tục.'
-              : 'The repair plan could not be started yet. Click "Finish the update" to retry starting it.'
-          );
-          return;
-        }
-        return;
-      }
-
-      await fetchRecoverySnapshot(token);
-    } catch (err) {
-      // Section 7.8: After an unclear network error, read the state again before allowing a retry
-      try {
-        await fetchRecoverySnapshot(token);
-      } catch {
-        // ignore secondary failure
-      }
-      setTechnicalError({ code: 'NETWORK_ERROR', detail: err instanceof Error ? err.message : null });
-      setStatusMessage(
-        lang === 'vi'
-          ? 'Mất kết nối trong khi gửi yêu cầu. Trạng thái đã được đọc lại trước khi bạn thử lại.'
-          : 'Connection lost while submitting. The latest state has been re-read before allowing a retry.'
-      );
-    } finally {
-      setActionBusy(false);
-    }
+    await runSharedAction('check_again', snapshot);
   };
 
   return (
     <div
-      className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950 p-6 text-slate-900 dark:text-slate-100"
+      className="min-h-screen flex items-center justify-center bg-[var(--ws-bg)] p-6 text-[var(--ws-ink)]"
       data-testid="recovery-app-root"
     >
-      <div className="w-full max-w-xl space-y-4">
+      <div className="max-w-xl w-full space-y-4">
         <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <span className="text-lg font-bold tracking-tight">WebbiOS</span>
-            <span className="text-xs px-2 py-0.5 rounded-full bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
-              {lang === 'vi' ? 'Chế độ khôi phục' : 'Recovery Mode'}
-            </span>
-          </div>
+          <div className="text-[14px] font-semibold tracking-tight text-[var(--ws-ink)]">WebbiOS</div>
           <Button
             type="button"
+            variant="ghost"
             size="sm"
-            variant="outline"
             onClick={() => setLang((prev) => (prev === 'vi' ? 'en' : 'vi'))}
             data-testid="recovery-lang-toggle"
           >
-            {lang === 'vi' ? 'EN' : 'VI'}
+            {lang === 'vi' ? 'English' : 'Tiếng Việt'}
           </Button>
         </div>
 
         {mode === 'updating' && (
-          <Card collapsible={false} className="p-6 space-y-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800" data-testid="recovery-updating-view">
-            <h1 className="text-lg font-semibold">
-              {lang === 'vi' ? 'Hệ thống đang cập nhật' : 'Update in progress'}
+          <Card
+            collapsible={false}
+            className="rounded-[12px] bg-[var(--ws-surface)] border border-[var(--ws-line)] shadow-none"
+            data-testid="recovery-updating-view"
+          >
+            <h1 className="text-[18px] font-semibold text-[var(--ws-ink)]">
+              {lang === 'vi' ? 'Đang cập nhật hệ thống' : 'Update in progress'}
             </h1>
-            <p className="text-sm text-slate-600 dark:text-slate-300">
+            <p className="text-[14px] text-[var(--ws-muted)]">
               {lang === 'vi'
-                ? 'Không cần đăng nhập. Trang này sẽ tự động tải lại một lần ngay khi bản cập nhật hoàn tất.'
-                : 'No sign-in is needed. This page will automatically reload once the update finishes.'}
+                ? 'WebbiOS đang hoàn tất bản cập nhật. Trang sẽ tự động tải lại khi quá trình hoàn thành.'
+                : 'WebbiOS is finishing an update. This page will reload once the update completes.'}
             </p>
             {pollError && (
-              <p className="text-xs text-amber-700 dark:text-amber-300" data-testid="recovery-updating-error">
+              <div
+                data-testid="recovery-updating-error"
+                className="rounded-[10px] border border-[var(--ws-warn)]/30 bg-[var(--ws-warn-bg)] px-3 py-2 text-[13px] text-[var(--ws-warn)]"
+              >
                 {pollError}
-              </p>
+              </div>
             )}
-            <Button type="button" variant="outline" onClick={() => void checkPublicMetadata()} data-testid="recovery-updating-check">
-              {lang === 'vi' ? 'Kiểm tra lại' : 'Check again'}
-            </Button>
+            <div className="flex items-center gap-3">
+              <Button type="button" variant="secondary" onClick={() => void checkPublicMetadata()} data-testid="recovery-updating-check">
+                {lang === 'vi' ? 'Kiểm tra lại' : 'Check again'}
+              </Button>
+            </div>
           </Card>
         )}
 
         {mode === 'aligned_stale_cache' && (
-          <Card collapsible={false} className="p-6 space-y-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800" data-testid="recovery-stale-cache-view">
-            <h1 className="text-lg font-semibold">
-              {lang === 'vi' ? 'Cập nhật đã xong — cần tải lại trang mới' : 'Update complete — refresh needed'}
+          <Card
+            collapsible={false}
+            className="rounded-[12px] bg-[var(--ws-surface)] border border-[var(--ws-line)] shadow-none"
+            data-testid="recovery-stale-cache-view"
+          >
+            <h1 className="text-[18px] font-semibold text-[var(--ws-ink)]">
+              {lang === 'vi' ? 'Bản cập nhật đã xong — cần tải lại trang mới' : 'Update complete — refresh required'}
             </h1>
-            <p className="text-sm text-slate-600 dark:text-slate-300">
+            <p className="text-[14px] text-[var(--ws-muted)]">
               {lang === 'vi'
                 ? 'Hệ thống đã đồng bộ nhưng trình duyệt hoặc bộ nhớ đệm vẫn giữ tệp giao diện cũ. Vui lòng tải lại cứng (Ctrl+Shift+R) hoặc bấm nút bên dưới.'
                 : 'The system is aligned, but your browser or CDN cache still served an older page. Please hard-refresh or click below.'}
@@ -561,26 +436,33 @@ export default function RecoveryApp({ config, initialVersionState }: RecoveryApp
         )}
 
         {mode === 'recovery' && authState === 'signed_out' && (
-          <Card collapsible={false} className="p-6 space-y-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800" data-testid="recovery-login-card">
+          <Card
+            collapsible={false}
+            className="rounded-[12px] bg-[var(--ws-surface)] border border-[var(--ws-line)] shadow-none"
+            data-testid="recovery-login-card"
+          >
             <div className="space-y-1">
-              <h1 className="text-lg font-semibold">
+              <h1 className="text-[18px] font-semibold text-[var(--ws-ink)]">
                 {lang === 'vi' ? 'Cần khôi phục cập nhật' : 'Recovery needed'}
               </h1>
-              <p className="text-sm text-slate-600 dark:text-slate-300">
+              <p className="text-[14px] text-[var(--ws-muted)]">
                 {lang === 'vi'
                   ? 'Đăng nhập bằng tài khoản chủ sở hữu để kiểm tra và hoàn tất khôi phục.'
                   : 'Sign in with an owner account to inspect and complete recovery.'}
               </p>
             </div>
             {loginError && (
-              <div role="alert" className="rounded-lg bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 p-3 text-xs text-red-700 dark:text-red-300">
+              <div
+                role="alert"
+                className="rounded-[10px] bg-[var(--ws-danger-bg)] border border-[var(--ws-danger)]/30 p-3 text-[13px] text-[var(--ws-danger)]"
+              >
                 {loginError}
               </div>
             )}
             <form onSubmit={handleLogin} className="space-y-4">
               <div>
-                <label htmlFor="recovery-email" className="block text-xs font-medium mb-1">
-                  {lang === 'vi' ? 'Email' : 'Email'}
+                <label htmlFor="recovery-email" className="block text-[13px] font-medium mb-1 text-[var(--ws-ink)]">
+                  Email
                 </label>
                 <Input
                   id="recovery-email"
@@ -591,7 +473,7 @@ export default function RecoveryApp({ config, initialVersionState }: RecoveryApp
                 />
               </div>
               <div>
-                <label htmlFor="recovery-password" className="block text-xs font-medium mb-1">
+                <label htmlFor="recovery-password" className="block text-[13px] font-medium mb-1 text-[var(--ws-ink)]">
                   {lang === 'vi' ? 'Mật khẩu' : 'Password'}
                 </label>
                 <Input
@@ -616,11 +498,15 @@ export default function RecoveryApp({ config, initialVersionState }: RecoveryApp
         )}
 
         {mode === 'recovery' && authState === 'no_permission' && (
-          <Card collapsible={false} className="p-6 space-y-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800" data-testid="recovery-no-permission">
-            <h1 className="text-lg font-semibold">
+          <Card
+            collapsible={false}
+            className="p-6 space-y-3 rounded-[12px] bg-[var(--ws-surface)] border border-[var(--ws-line)] shadow-none"
+            data-testid="recovery-no-permission"
+          >
+            <h1 className="text-[18px] font-semibold text-[var(--ws-ink)]">
               {lang === 'vi' ? 'Cần quyền chủ sở hữu' : 'Owner action required'}
             </h1>
-            <p className="text-sm text-slate-600 dark:text-slate-300">
+            <p className="text-[14px] text-[var(--ws-muted)]">
               {lang === 'vi'
                 ? 'Hệ thống đang cần khôi phục sau cập nhật. Vui lòng liên hệ chủ sở hữu hệ thống để xử lý.'
                 : 'This system requires update recovery. An owner must sign in to continue.'}
@@ -629,11 +515,15 @@ export default function RecoveryApp({ config, initialVersionState }: RecoveryApp
         )}
 
         {mode === 'recovery' && authState === 'connection_error' && (
-          <Card collapsible={false} className="p-6 space-y-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800" data-testid="recovery-connection-error">
-            <h1 className="text-lg font-semibold">
+          <Card
+            collapsible={false}
+            className="rounded-[12px] bg-[var(--ws-surface)] border border-[var(--ws-line)] shadow-none"
+            data-testid="recovery-connection-error"
+          >
+            <h1 className="text-[18px] font-semibold text-[var(--ws-ink)]">
               {lang === 'vi' ? 'Không thể kết nối máy chủ' : 'Connection error'}
             </h1>
-            <p className="text-sm text-slate-600 dark:text-slate-300">
+            <p className="text-[14px] text-[var(--ws-muted)]">
               {lang === 'vi'
                 ? 'Phiên đăng nhập của bạn vẫn được giữ nguyên. Vui lòng kiểm tra kết nối mạng và thử lại.'
                 : 'Your session is still active. Please check your connection and try again.'}
@@ -650,7 +540,10 @@ export default function RecoveryApp({ config, initialVersionState }: RecoveryApp
         )}
 
         {mode === 'recovery' && authState === 'checking' && (
-          <Card collapsible={false} className="p-6 text-sm text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+          <Card
+            collapsible={false}
+            className="p-6 text-[14px] text-[var(--ws-muted)] rounded-[12px] bg-[var(--ws-surface)] border border-[var(--ws-line)] shadow-none"
+          >
             {lang === 'vi' ? 'Đang kiểm tra phiên làm việc...' : 'Checking session...'}
           </Card>
         )}
@@ -664,7 +557,7 @@ export default function RecoveryApp({ config, initialVersionState }: RecoveryApp
             statusMessage={statusMessage}
             technicalError={technicalError}
             hideActions={['update', 'try_again']}
-            onAction={handleAction}
+            onAction={runSharedAction}
             onCheckAgain={handleCheckAgain}
           />
         )}

@@ -1441,8 +1441,13 @@
       "account": "Tài khoản",
       "appearance": "Giao diện",
       "general": "Cài đặt chung",
+      "updates": "Cập nhật",
       "ai": "Cài đặt AI",
       "aiUsage": "Mức sử dụng AI"
+    },
+    "updates": {
+      "history": "Lịch sử cập nhật",
+      "availableDot": "Có bản cập nhật mới"
     },
     "account": {
       "description": "Thông tin cá nhân và đăng nhập của bạn.",

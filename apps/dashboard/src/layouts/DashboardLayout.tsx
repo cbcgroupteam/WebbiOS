@@ -33,6 +33,7 @@ import {
   useToast,
 } from '@webbios/ui';
 import { PublicSettingsContext, useAuth } from '../App';
+import { useLifecycle } from '../contexts/LifecycleContext';
 import { useWorkspace } from '../contexts/WorkspaceContext';
 import type { AiConversation } from '../services/aiWorkspaceService';
 import { webbios, resolveApiUrl } from '../api';
@@ -53,6 +54,7 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
   const navigate = useNavigate();
   const location = useLocation();
   const { user, permissions, logout } = useAuth();
+  const { availableUpdateCount } = useLifecycle();
   const { showToast } = useToast();
   const publicSettings = useContext(PublicSettingsContext);
   const {
@@ -428,7 +430,7 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
       { id: 'nav-domains', label: t('settingsModal.links.domains', 'Domains'), onSelect: () => go('/settings/domains'), show: hasPerm('settings:view') },
       { id: 'nav-media', label: t('workspace.admin.media', 'Media Library'), onSelect: () => go('/media'), show: canShowMedia },
       { id: 'nav-themes', label: t('workspace.admin.themes', 'Website Themes'), onSelect: () => go('/themes'), show: canShowThemes },
-      { id: 'nav-updates', label: t('workspace.admin.updates', 'Updates'), onSelect: () => go('/webbios/updates'), show: hasPerm('settings:edit') },
+      { id: 'nav-updates', label: t('workspace.admin.updates', 'Updates'), onSelect: () => openSettings('/settings/updates'), show: hasPerm('settings:view') },
       { id: 'nav-audit', label: t('settingsModal.auditLog', 'Audit log'), onSelect: () => go('/audit'), show: hasPerm('audit:view') },
     ];
 
@@ -835,21 +837,32 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
             trigger={
               <button
                 type="button"
+                data-testid="account-menu-trigger"
                 aria-label={`${t('workspace.account.profile', 'Account')} ${displayName}`}
                 className={`w-full min-h-[40px] ws-touch-target px-[8px] py-[5px] rounded-[8px] flex items-center gap-[10px] text-[14px] text-[var(--ws-ink)] hover:bg-[var(--ws-hover)] transition-colors ${
                   isCollapsedDesktop ? 'justify-center px-0' : ''
                 }`}
               >
-                <span className="w-[26px] h-[26px] rounded-full bg-[var(--ws-tint)] text-[var(--ws-brand)] font-semibold text-[11px] flex items-center justify-center flex-none overflow-hidden">
-                  {avatarSrc && !avatarFailed ? (
-                    <img
-                      src={avatarSrc}
-                      alt={displayName}
-                      className="w-full h-full object-cover"
-                      onError={() => setAvatarFailed(true)}
+                <span className="relative w-[26px] h-[26px] flex-none">
+                  <span className="w-[26px] h-[26px] rounded-full bg-[var(--ws-tint)] text-[var(--ws-brand)] font-semibold text-[11px] flex items-center justify-center overflow-hidden">
+                    {avatarSrc && !avatarFailed ? (
+                      <img
+                        src={avatarSrc}
+                        alt={displayName}
+                        className="w-full h-full object-cover"
+                        onError={() => setAvatarFailed(true)}
+                      />
+                    ) : (
+                      initials
+                    )}
+                  </span>
+                  {hasPerm('settings:view') && availableUpdateCount > 0 && (
+                    <span
+                      role="img"
+                      aria-label={t('settingsModal.updates.availableDot', 'New updates available')}
+                      data-testid="account-avatar-update-dot"
+                      className="absolute -top-[1px] -right-[1px] w-[8px] h-[8px] rounded-full bg-[var(--ws-brand)] ring-2 ring-[var(--ws-sidebar-bg)]"
                     />
-                  ) : (
-                    initials
                   )}
                 </span>
                 {!isCollapsedDesktop && (
@@ -869,12 +882,22 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
             >
               {t('settingsModal.title', 'Settings')}
             </MenuItem>
-            {hasPerm('settings:edit') && (
+            {hasPerm('settings:view') && (
               <MenuItem
                 icon={<RefreshCw strokeWidth={1.75} />}
-                onClick={() => go('/webbios/updates')}
+                onClick={() => openSettings('/settings/updates')}
               >
-                {t('workspace.admin.updates', 'Updates')}
+                <span className="flex items-center justify-between gap-2 w-full">
+                  <span>{t('workspace.admin.updates', 'Updates')}</span>
+                  {availableUpdateCount > 0 && (
+                    <span
+                      data-testid="account-menu-updates-count"
+                      className="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1.5 rounded-full bg-[var(--ws-brand)] text-[var(--ws-on-primary)] text-[11px] font-semibold"
+                    >
+                      {availableUpdateCount}
+                    </span>
+                  )}
+                </span>
               </MenuItem>
             )}
             <MenuItem
