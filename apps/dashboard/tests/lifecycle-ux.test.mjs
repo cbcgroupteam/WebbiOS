@@ -365,6 +365,7 @@ test('4. Real progress mapping uses indeterminate phases when backend % is unkno
 
 test('5. Temporary VI/EN release notes are version-keyed, public-safe, and never fabricate unknown versions', () => {
   for (const [slug, ver] of [
+    ['webbios-core', '1.1.0-rc.13'],
     ['webbios-core', '1.1.0-rc.12'],
     ['webbios-core', '1.1.0-rc.10'],
     ['webbios-core', '1.0.0-rc.3'],

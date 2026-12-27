@@ -6,6 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [1.1.0-rc.13] — 2026-12-27 (Release Candidate Preparation — Preview Channel)
+
+### Added & Improved
+- **Refreshed Interface:** Updated the admin workspace layout, typography, navigation, and shared UI components for a cleaner, more consistent experience across pages.
+- **Redesigned Settings:** Reorganized system and workspace settings into clearer sections so common configuration tasks are easier to find and manage.
+- **Improved Updates Page:** Simplified the System Updates view with clearer status, progress, and update details.
+- **Improved App Store:** Refreshed the App Store and Installed Apps views to make browsing, installing, and managing applications simpler.
+- **Recovery Screen:** Added a guided recovery screen when an update is interrupted or components are out of sync, allowing owners to inspect the situation and finish the update safely.
+- **Automatic Executor Upgrade:** Core updates can now automatically upgrade the Executor first when a newer Executor version is required, without manual steps.
+- **Database Migrations:** No database migration is added in this release; existing schemas and data remain unchanged.
+
+### Verification
+- Verified `@webbios/ui`, `@webbios/api`, and `@webbios/dashboard` typecheck, builds, and unit/integration test suites.
+
+---
+
 ## [1.1.0-rc.12] — 2026-12-26 (Release Candidate Preparation — Preview Channel)
 
 > *Note: `1.1.0-rc.11` was not released and is superseded by `1.1.0-rc.12`.*
