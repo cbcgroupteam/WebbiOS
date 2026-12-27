@@ -26,7 +26,6 @@ import { Badge, Button } from '@webbios/ui';
 import { useLifecycle } from '../../contexts/LifecycleContext';
 import { useWorkspace } from '../../contexts/WorkspaceContext';
 import {
-  executeCoreOneClickFlow,
   formatLifecycleDate,
   isCompleteMaterialSummary,
   type LifecycleOperationRecord,
@@ -44,9 +43,6 @@ import { MaterialEffectsSummary } from '../lifecycle/MaterialEffectsSummary';
 import { ReleaseNotesCard } from '../lifecycle/ReleaseNotesCard';
 import { PlanReviewModal } from '../lifecycle/PlanReviewModal';
 import { SettingsNoPermissionState } from './SettingsRow';
-
-// Keep reference to executeCoreOneClickFlow for plan-binding protection verification
-void executeCoreOneClickFlow;
 
 interface UpdatesSectionProps {
   readonly highlightedRow?: string | null;
@@ -66,9 +62,14 @@ function plainHistoryResultLabel(
   snapshot: LifecycleRecoverySnapshot | undefined,
   lang: 'en' | 'vi'
 ): { label: string; variant: 'default' | 'info' | 'success' | 'warning' | 'error' | 'outline' } {
-  if (snapshot) {
-    const dispatchRefused = snapshot.view === 'waiting' && op.dispatch?.accepted === false;
-    const copy = getLifecycleViewCopy(snapshot, { dispatchRefused });
+  // D5: For finished operations or when the server returns `idle` (which carries Core releaseCheck),
+  // ALWAYS show this operation's own result — never "Update available" from an unrelated Core release.
+  const isFinishedState =
+    op.state === 'succeeded' || op.state === 'compensated' || op.state === 'failed';
+  if (snapshot && snapshot.subject?.opId === op.opId && snapshot.view !== 'idle' && !isFinishedState) {
+    const unapprovedPlan = snapshot.view === 'waiting' && op.state === 'planned';
+    const dispatchRefused = !unapprovedPlan && snapshot.view === 'waiting' && op.dispatch?.accepted === false;
+    const copy = getLifecycleViewCopy(snapshot, { dispatchRefused, unapprovedPlan });
     return { label: copy.badge[lang], variant: copy.variant };
   }
   if (op.targetSlug === 'webbios-executor') {
@@ -93,6 +94,7 @@ function plainHistoryResultLabel(
     case 'succeeded':
       return { label: lang === 'vi' ? 'Thành công' : 'Succeeded', variant: 'success' };
     case 'planned':
+      return { label: lang === 'vi' ? 'Chưa duyệt' : 'Not approved', variant: 'warning' };
     case 'approved':
       if (op.dispatch?.accepted === false) {
         return { label: lang === 'vi' ? 'Chưa bắt đầu' : 'Not started', variant: 'warning' };
@@ -139,6 +141,7 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
     executorUpgradeActive,
     coreStatus,
     observedCoreVersion,
+    coreReadFailed,
     allOperations,
     installedApps,
     channel,
@@ -147,6 +150,8 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
     selectedCoreCandidate,
     offeredCoreVersion,
     appUpdates,
+    appUpdatesError,
+    appCheckBySlug,
     checkingUpdates,
     availableUpdateCount,
     clientPrep,
@@ -158,9 +163,13 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
     pollingSlowed,
     dashboardReload,
     isOperationDispatchRefused,
+    isOperationDispatchAccepted,
+    isOperationUnapprovedPlan,
     getOperationRecord,
+    getProductDisplayName,
     watchOperation,
     loadOperationSnapshot,
+    refreshNow,
     checkForUpdates,
     startCoreUpdate,
     approveReviewedCorePlan,
@@ -249,7 +258,7 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
     );
   }
 
-  // Helper: describe why new operations are blocked using server `blockedBy` (Section 4.6)
+  // Helper: describe why new operations are blocked using server `blockedBy` (Section 4.6 & D10)
   const blockedBy = globalRecovery?.blockedBy ?? coreRecovery?.blockedBy ?? null;
   const blockedReasonText = (() => {
     if (executorUpgradeActive) {
@@ -258,25 +267,30 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
         : 'Preparing the update system. Wait for this step to finish.';
     }
     if (!blockedBy) return null;
-    const subjectLabel =
-      blockedBy.subject.artifactType === 'core' ? 'WebbiOS Core' : blockedBy.subject.targetSlug;
-    const viewCopy = getLifecycleViewCopy({
-      schemaVersion: '1.0.0',
-      view: blockedBy.view,
-      subject: blockedBy.subject,
-      progress: null,
-      releaseCheck: { status: 'not_checked', checkedAt: null },
-      blockedBy: null,
-      liveDashboard: null,
-      action: null,
-      observation: null,
-    });
+    const subjectLabel = getProductDisplayName(
+      blockedBy.subject.targetSlug,
+      blockedBy.subject.artifactType
+    );
+    const viewCopy = getLifecycleViewCopy(
+      {
+        schemaVersion: '1.0.0',
+        view: blockedBy.view,
+        subject: blockedBy.subject,
+        progress: null,
+        releaseCheck: { status: 'not_checked', checkedAt: null },
+        blockedBy: null,
+        liveDashboard: null,
+        action: null,
+        observation: null,
+      },
+      { subjectDisplayName: subjectLabel }
+    );
     return lang === 'vi'
       ? `Tạm khóa vì ${subjectLabel} đang ở trạng thái: ${viewCopy.badge.vi}.`
       : `Unavailable while ${subjectLabel} is: ${viewCopy.badge.en}.`;
   })();
 
-  // Connection lost banner (Section 3.2 & Test T7)
+  // Connection lost banner (Section 3.2 & Test T7 & D9)
   const renderConnectionBanner = () => {
     if (!connectionLost) return null;
     const hhmm = formatTimeHHMM(lastSyncedAt);
@@ -284,7 +298,7 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
       <div
         role="status"
         data-testid="lifecycle-connection-lost"
-        className="rounded-[10px] border border-[var(--ws-warn)]/30 bg-[var(--ws-warn-bg)] px-3.5 py-2.5 text-[13.5px] text-[var(--ws-warn)] flex items-center gap-2.5"
+        className="rounded-[10px] border border-[var(--ws-warn-border)] bg-[var(--ws-warn-bg)] px-3.5 py-2.5 text-[13.5px] text-[var(--ws-warn)] flex items-center gap-2.5"
       >
         <WifiOff className="w-[16px] h-[16px] flex-none" />
         <span>
@@ -304,7 +318,7 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
       <div
         role="status"
         data-testid="updates-dashboard-reload-banner"
-        className="rounded-[10px] border border-[var(--ws-brand)]/30 bg-[var(--ws-tint)] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3"
+        className="rounded-[10px] border border-[var(--ws-brand-border)] bg-[var(--ws-tint)] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3"
       >
         <div className="text-[13.5px] text-[var(--ws-ink)]">
           {lang === 'vi'
@@ -570,7 +584,7 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
             {coreCheck?.executorPrerequisite?.required && (
               <div
                 role="status"
-                className="rounded-[10px] border border-[var(--ws-brand)]/30 bg-[var(--ws-tint)] px-3.5 py-2.5 text-[13.5px] text-[var(--ws-ink)]"
+                className="rounded-[10px] border border-[var(--ws-brand-border)] bg-[var(--ws-tint)] px-3.5 py-2.5 text-[13.5px] text-[var(--ws-ink)]"
               >
                 {coreCheck.executorPrerequisite.mode === 'self_update'
                   ? t('lifecycle.material.executorSelfUpdateTitle', {
@@ -588,7 +602,7 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
             {driftReason && (
               <div
                 role="alert"
-                className="rounded-[10px] border border-[var(--ws-danger)]/30 bg-[var(--ws-danger-bg)] px-3.5 py-2.5 text-[13.5px] text-[var(--ws-danger)]"
+                className="rounded-[10px] border border-[var(--ws-danger-border)] bg-[var(--ws-danger-bg)] px-3.5 py-2.5 text-[13.5px] text-[var(--ws-danger)]"
               >
                 {lang === 'vi'
                   ? 'Kế hoạch máy chủ tạo ra khác với bản bạn vừa xem. Cập nhật đã dừng để bạn kiểm tra lại.'
@@ -600,7 +614,7 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
             {lastActionError?.message && (
               <div
                 role="alert"
-                className="rounded-[10px] border border-[var(--ws-danger)]/30 bg-[var(--ws-danger-bg)] px-3.5 py-2.5 text-[13.5px] text-[var(--ws-danger)]"
+                className="rounded-[10px] border border-[var(--ws-danger-border)] bg-[var(--ws-danger-bg)] px-3.5 py-2.5 text-[13.5px] text-[var(--ws-danger)]"
               >
                 {lastActionError.message}
               </div>
@@ -703,23 +717,22 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
   }
 
   // =========================================================================
-  // SUB-VIEW 2: OPERATION PROGRESS / RESULT / RECOVERY (`?op=` or `?sub=preparing`)
+  // SUB-VIEW 2: OPERATION PROGRESS / RESULT / RECOVERY (`?op=`, `?sub=preparing`, or `?sub=recovery` for D8)
   // =========================================================================
-  if (subParam === 'preparing' || opParam) {
+  if (subParam === 'preparing' || subParam === 'recovery' || opParam) {
     const isPreparingLocal = subParam === 'preparing' && clientPrep.stage !== 'idle';
     const opSnap: LifecycleRecoverySnapshot | null = opParam
       ? snapshotsByOpId[opParam] ??
         (coreRecovery?.subject?.opId === opParam ? coreRecovery : null) ??
         (globalRecovery?.subject?.opId === opParam ? globalRecovery : null)
-      : coreRecovery;
+      : coreRecovery ?? globalRecovery;
 
     const opRecord = opParam ? getOperationRecord(opParam) : null;
     const artifactType: 'core' | 'app' =
-      opSnap?.subject?.artifactType ?? (opRecord?.operationType === 'core_update' ? 'core' : 'app');
-    const productName =
-      artifactType === 'core'
-        ? 'WebbiOS Core'
-        : opSnap?.subject?.targetSlug || opRecord?.targetSlug || 'App';
+      opSnap?.subject?.artifactType ??
+      (opRecord ? (opRecord.operationType === 'core_update' ? 'core' : 'app') : 'core');
+    const rawSlug = opSnap?.subject?.targetSlug || opRecord?.targetSlug || null;
+    const productName = getProductDisplayName(rawSlug, artifactType);
     const fromVer = opSnap?.subject?.fromVersion ?? clientPrep.fromVersion ?? observedCoreVersion;
     const toVer = opSnap?.subject?.toVersion ?? opRecord?.targetVersion ?? clientPrep.targetVersion ?? '';
     const canActOnThisOp = artifactType === 'core' ? canEditUpdates : canManageApps;
@@ -799,12 +812,28 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
     }
 
     const view = opSnap.view;
-    const dispatchRefused = view === 'waiting' && isOperationDispatchRefused(opSnap.subject?.opId);
-    const copy = getLifecycleViewCopy(opSnap, { dispatchRefused });
+    const effectiveOpId = opSnap.subject?.opId ?? opParam;
+    const unapprovedPlan = view === 'waiting' && isOperationUnapprovedPlan(effectiveOpId);
+    const dispatchRefused = !unapprovedPlan && view === 'waiting' && isOperationDispatchRefused(effectiveOpId);
+    const dispatchAccepted = !unapprovedPlan && isOperationDispatchAccepted(effectiveOpId);
+    const copy = getLifecycleViewCopy(opSnap, {
+      dispatchRefused,
+      unapprovedPlan,
+      subjectDisplayName: productName,
+    });
     const scopedError =
       lastActionError && (!lastActionError.opId || lastActionError.opId === opSnap.subject?.opId)
         ? lastActionError
         : null;
+
+    const handleReviewAgain = async () => {
+      await checkForUpdates();
+      if (artifactType === 'app' && rawSlug) {
+        navigate(`/apps/store?app=${encodeURIComponent(rawSlug)}`);
+      } else {
+        openCoreReview();
+      }
+    };
 
     return (
       <div
@@ -829,8 +858,116 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
 
         {renderConnectionBanner()}
 
-        {/* Case A: Section 5.2 Start Request Refused (`waiting` + `dispatch.accepted === false`) */}
-        {dispatchRefused && opSnap.subject ? (
+        {/* Case A0: D4 Unapproved Plan (`waiting` + `op.state === 'planned'`) */}
+        {unapprovedPlan && opSnap.subject ? (
+          <div
+            className="rounded-[12px] border border-[var(--ws-line)] bg-[var(--ws-surface)] p-5 space-y-4"
+            data-testid="lifecycle-unapproved-plan"
+            data-lifecycle-view="waiting"
+          >
+            <div className="space-y-1.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <Badge variant={copy.variant} data-testid="updates-op-badge">
+                  {copy.badge[lang]}
+                </Badge>
+                <span className="text-[13px] text-[var(--ws-muted)]">
+                  {productName}
+                  {fromVer ? ` ${fromVer} → ${toVer}` : toVer ? ` ${toVer}` : ''}
+                </span>
+              </div>
+              <h2 className="text-[16px] font-semibold text-[var(--ws-ink)]" data-testid="unapproved-plan-title">
+                {copy.title[lang]}
+              </h2>
+              <p className="text-[14px] text-[var(--ws-muted)]">{copy.description[lang]}</p>
+            </div>
+
+            {copy.threeAnswers && (
+              <dl className="rounded-[10px] border border-[var(--ws-warn-border)] bg-[var(--ws-warn-bg)] p-3.5 space-y-2.5 text-[13.5px]">
+                <div>
+                  <dt className="text-[12px] font-medium text-[var(--ws-muted)]">
+                    {lang === 'vi' ? 'Chuyện gì xảy ra' : 'What happened'}
+                  </dt>
+                  <dd className="text-[var(--ws-ink)]">{copy.threeAnswers.whatHappened[lang]}</dd>
+                </div>
+                <div>
+                  <dt className="text-[12px] font-medium text-[var(--ws-muted)]">
+                    {lang === 'vi' ? 'Hệ thống còn dùng được không' : 'Does the system still work'}
+                  </dt>
+                  <dd className="text-[var(--ws-ink)]">{copy.threeAnswers.stillWorks[lang]}</dd>
+                </div>
+                <div>
+                  <dt className="text-[12px] font-medium text-[var(--ws-muted)]">
+                    {lang === 'vi' ? 'Bước tiếp theo' : 'What to do next'}
+                  </dt>
+                  <dd className="text-[var(--ws-ink)]">{copy.threeAnswers.nextStep[lang]}</dd>
+                </div>
+              </dl>
+            )}
+
+            {scopedError?.message && (
+              <div
+                role="status"
+                className="rounded-[10px] border border-[var(--ws-line)] bg-[var(--ws-fill)] px-3 py-2 text-[13px] text-[var(--ws-ink)]"
+              >
+                {scopedError.message}
+              </div>
+            )}
+
+            {canActOnThisOp && (
+              <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                <Button
+                  type="button"
+                  variant="primary"
+                  disabled={actionBusy}
+                  data-testid="lifecycle-review-again-btn"
+                  onClick={() => void handleReviewAgain()}
+                >
+                  {lang === 'vi' ? 'Xem lại' : 'Review again'}
+                </Button>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  disabled={actionBusy}
+                  data-testid="lifecycle-cancel-btn"
+                  onClick={() => void handlePanelAction('cancel', opSnap)}
+                >
+                  {lang === 'vi' ? 'Hủy' : 'Cancel'}
+                </Button>
+              </div>
+            )}
+
+            <details
+              className="pt-2.5 border-t border-[var(--ws-line)] text-[13px] text-[var(--ws-muted)]"
+              open={opTechOpen}
+              onToggle={(e) => setOpTechOpen((e.currentTarget as HTMLDetailsElement).open)}
+            >
+              <summary className="cursor-pointer select-none font-medium text-[var(--ws-muted)] hover:text-[var(--ws-ink)]">
+                {lang === 'vi' ? 'Chi tiết kỹ thuật' : 'Technical details'}
+              </summary>
+              {opTechOpen && (
+                <dl className="mt-2.5 grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1.5 font-mono text-[12px] break-all">
+                  <div>
+                    <dt className="text-[var(--ws-muted)]">view</dt>
+                    <dd className="text-[var(--ws-ink)]">{view}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-[var(--ws-muted)]">state</dt>
+                    <dd className="text-[var(--ws-ink)]">{opRecord?.state ?? 'planned'}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-[var(--ws-muted)]">opId</dt>
+                    <dd className="text-[var(--ws-ink)]">{opSnap.subject.opId}</dd>
+                  </div>
+                  <div className="sm:col-span-2">
+                    <dt className="text-[var(--ws-muted)]">planHash</dt>
+                    <dd className="text-[var(--ws-ink)]">{opSnap.subject.planHash}</dd>
+                  </div>
+                </dl>
+              )}
+            </details>
+          </div>
+        ) : dispatchRefused && opSnap.subject ? (
+          /* Case A: Section 5.2 Start Request Refused (`waiting` + `dispatch.accepted === false`) */
           <div
             className="rounded-[12px] border border-[var(--ws-line)] bg-[var(--ws-surface)] p-5 space-y-4"
             data-testid="lifecycle-dispatch-refused"
@@ -853,7 +990,7 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
             </div>
 
             {copy.threeAnswers && (
-              <dl className="rounded-[10px] border border-[var(--ws-warn)]/30 bg-[var(--ws-warn-bg)] p-3.5 space-y-2.5 text-[13.5px]">
+              <dl className="rounded-[10px] border border-[var(--ws-warn-border)] bg-[var(--ws-warn-bg)] p-3.5 space-y-2.5 text-[13.5px]">
                 <div>
                   <dt className="text-[12px] font-medium text-[var(--ws-muted)]">
                     {lang === 'vi' ? 'Chuyện gì xảy ra' : 'What happened'}
@@ -960,6 +1097,7 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
             lang={lang}
             busy={actionBusy}
             readOnly={!canActOnThisOp}
+            subjectDisplayName={productName}
             pollingNotice={
               pollingSlowed
                 ? lang === 'vi'
@@ -971,7 +1109,12 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
             technicalError={scopedError ? { code: scopedError.code, detail: scopedError.detail } : null}
             onAction={handlePanelAction}
             onCheckAgain={
-              canActOnThisOp ? () => handlePanelAction('check_again', opSnap) : undefined
+              canActOnThisOp
+                ? () =>
+                    opSnap.subject?.opId
+                      ? handlePanelAction('check_again', opSnap)
+                      : void refreshNow()
+                : undefined
             }
           />
         ) : (
@@ -1007,6 +1150,7 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
               phase={view as StepProgressPhase}
               lang={lang}
               serverProgress={opSnap.progress}
+              dispatchAccepted={dispatchAccepted}
             />
 
             {pollingSlowed && view !== 'succeeded' && (
@@ -1090,7 +1234,8 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
   // =========================================================================
   const coreView = coreRecovery?.view ?? null;
   const coreOpId = coreRecovery?.subject?.opId ?? null;
-  const coreDispatchRefused = coreView === 'waiting' && isOperationDispatchRefused(coreOpId);
+  const coreUnapprovedPlan = coreView === 'waiting' && isOperationUnapprovedPlan(coreOpId);
+  const coreDispatchRefused = !coreUnapprovedPlan && coreView === 'waiting' && isOperationDispatchRefused(coreOpId);
   const coreIsOpen =
     (clientPrep.stage !== 'idle' && clientPrep.artifactType === 'core') ||
     (coreView !== null && (coreView === 'waiting' || coreView === 'running' || coreView === 'finishing'));
@@ -1098,7 +1243,11 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
   const coreReleaseCheckStatus = coreRecovery?.releaseCheck.status ?? 'not_checked';
 
   const coreCopy = coreRecovery
-    ? getLifecycleViewCopy(coreRecovery, { dispatchRefused: coreDispatchRefused })
+    ? getLifecycleViewCopy(coreRecovery, {
+        dispatchRefused: coreDispatchRefused,
+        unapprovedPlan: coreUnapprovedPlan,
+        subjectDisplayName: 'WebbiOS Core',
+      })
     : null;
 
   interface UnifiedProductRow {
@@ -1108,12 +1257,20 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
     readonly isCore: boolean;
     readonly currentVersion: string | null;
     readonly newVersion: string | null;
+    readonly extraHint?: string | null;
     readonly view: LifecycleRecoverySnapshot['view'] | 'preparing' | null;
     readonly badgeLabel: string | null;
     readonly badgeVariant: 'default' | 'info' | 'success' | 'warning' | 'error' | 'outline';
     readonly opId: string | null;
-    readonly bucket: 'active' | 'new' | 'check_status' | 'up_to_date';
-    readonly buttonKind: 'review_update' | 'view_progress' | 'view_problem' | 'check_now' | 'none';
+    readonly bucket: 'active' | 'new' | 'off' | 'check_status' | 'up_to_date';
+    readonly buttonKind:
+      | 'review_update'
+      | 'view_progress'
+      | 'view_problem'
+      | 'check_now'
+      | 'open_store'
+      | 'retry_read'
+      | 'none';
     readonly buttonDisabled: boolean;
     readonly disabledReason: string | null;
     readonly onButtonClick: () => void;
@@ -1122,7 +1279,30 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
   const productRows: UnifiedProductRow[] = [];
 
   // 1. WebbiOS Core row (appears ONCE in its single truthful bucket)
-  if (coreIsOpen) {
+  if (coreReadFailed && !coreRecovery) {
+    // D7: Failed to read Core operation while latest op is an App — never invent Up to date or Update available
+    productRows.push({
+      id: 'webbios-core',
+      slug: 'webbios-core',
+      name: 'WebbiOS Core',
+      isCore: true,
+      currentVersion: observedCoreVersion,
+      newVersion: null,
+      extraHint:
+        lang === 'vi'
+          ? 'Không thể đọc trạng thái cập nhật của WebbiOS Core.'
+          : 'Could not read WebbiOS Core update status.',
+      view: null,
+      badgeLabel: lang === 'vi' ? 'Không đọc được' : 'Could not read',
+      badgeVariant: 'warning',
+      opId: null,
+      bucket: 'check_status',
+      buttonKind: 'retry_read',
+      buttonDisabled: loading,
+      disabledReason: null,
+      onButtonClick: () => void refreshNow(),
+    });
+  } else if (coreIsOpen) {
     productRows.push({
       id: 'webbios-core',
       slug: 'webbios-core',
@@ -1140,7 +1320,7 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
       badgeVariant: coreCopy?.variant ?? 'info',
       opId: coreOpId,
       bucket: 'active',
-      buttonKind: 'view_progress',
+      buttonKind: coreUnapprovedPlan || coreDispatchRefused ? 'view_problem' : 'view_progress',
       buttonDisabled: false,
       disabledReason: null,
       onButtonClick: () => (coreOpId ? openOperation(coreOpId) : navigateUpdates('?sub=preparing')),
@@ -1161,7 +1341,8 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
       buttonKind: 'view_problem',
       buttonDisabled: false,
       disabledReason: null,
-      onButtonClick: () => (coreOpId ? openOperation(coreOpId) : undefined),
+      // D8: When recovery_unknown has no subject/opId, still open the recovery panel with "Check again"
+      onButtonClick: () => (coreOpId ? openOperation(coreOpId) : navigateUpdates('?sub=recovery')),
     });
   } else if (offeredCoreVersion) {
     const blocked = Boolean(blockedBy || executorUpgradeActive);
@@ -1228,22 +1409,31 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
     });
   }
 
-  // 2. Installed App rows (same unified row component — Section 4.2 & 4.3)
+  // 2. Installed App rows (same unified row component — Section 4.2, 4.3, D1, D3)
   const appUpdateBySlug = new Map(appUpdates.map((u) => [u.slug, u]));
   for (const app of installedApps) {
     if (app.status === 'uninstalled') continue;
     const snap = appRecoveries[app.slug] ?? null;
     const snapView = snap?.view ?? null;
     const snapOpId = snap?.subject?.opId ?? null;
-    const appDispatchRefused = snapView === 'waiting' && isOperationDispatchRefused(snapOpId);
-    const appCopy = snap ? getLifecycleViewCopy(snap, { dispatchRefused: appDispatchRefused }) : null;
+    const appUnapprovedPlan = snapView === 'waiting' && isOperationUnapprovedPlan(snapOpId);
+    const appDispatchRefused = !appUnapprovedPlan && snapView === 'waiting' && isOperationDispatchRefused(snapOpId);
+    const appDisplayName = app.name || app.slug;
+    const appCopy = snap
+      ? getLifecycleViewCopy(snap, {
+          dispatchRefused: appDispatchRefused,
+          unapprovedPlan: appUnapprovedPlan,
+          subjectDisplayName: appDisplayName,
+        })
+      : null;
     const upd = appUpdateBySlug.get(app.slug) ?? null;
+    const appCheck = appCheckBySlug[app.slug] ?? { status: 'not_checked' as const, checkedAt: null };
 
     if (snapView && (snapView === 'waiting' || snapView === 'running' || snapView === 'finishing')) {
       productRows.push({
         id: app.slug,
         slug: app.slug,
-        name: app.name || app.slug,
+        name: appDisplayName,
         isCore: false,
         currentVersion: app.observedVersion || app.version,
         newVersion: snap?.subject?.toVersion ?? null,
@@ -1252,7 +1442,7 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
         badgeVariant: appCopy?.variant ?? 'info',
         opId: snapOpId,
         bucket: 'active',
-        buttonKind: 'view_progress',
+        buttonKind: appUnapprovedPlan || appDispatchRefused ? 'view_problem' : 'view_progress',
         buttonDisabled: false,
         disabledReason: null,
         onButtonClick: () => (snapOpId ? openOperation(snapOpId) : undefined),
@@ -1261,7 +1451,7 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
       productRows.push({
         id: app.slug,
         slug: app.slug,
-        name: app.name || app.slug,
+        name: appDisplayName,
         isCore: false,
         currentVersion: app.observedVersion || app.version,
         newVersion: snap?.subject?.toVersion ?? null,
@@ -1273,14 +1463,37 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
         buttonKind: 'view_problem',
         buttonDisabled: false,
         disabledReason: null,
-        onButtonClick: () => (snapOpId ? openOperation(snapOpId) : undefined),
+        onButtonClick: () => (snapOpId ? openOperation(snapOpId) : navigateUpdates('?sub=recovery')),
+      });
+    } else if (app.status === 'disabled') {
+      // D3: Disabled App MUST show "Off" with next step — NEVER "Up to date" or part of "Everything is up to date"!
+      productRows.push({
+        id: app.slug,
+        slug: app.slug,
+        name: appDisplayName,
+        isCore: false,
+        currentVersion: app.observedVersion || app.version,
+        newVersion: null,
+        extraHint:
+          lang === 'vi'
+            ? 'Ứng dụng đang tắt. Mở Kho ứng dụng để bật lại hoặc cài phiên bản thay thế.'
+            : 'App is off. Open App Store to turn it back on or install a replacement version.',
+        view: 'idle',
+        badgeLabel: lang === 'vi' ? 'Đã tắt' : 'Off',
+        badgeVariant: 'warning',
+        opId: null,
+        bucket: 'off',
+        buttonKind: 'open_store',
+        buttonDisabled: false,
+        disabledReason: null,
+        onButtonClick: () => navigate(`/apps/store?app=${encodeURIComponent(app.slug)}`),
       });
     } else if (upd) {
       const blocked = Boolean(blockedBy || executorUpgradeActive);
       productRows.push({
         id: app.slug,
         slug: app.slug,
-        name: app.name || app.slug,
+        name: appDisplayName,
         isCore: false,
         currentVersion: upd.currentVersion || app.version,
         newVersion: upd.candidateVersion,
@@ -1294,14 +1507,50 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
         disabledReason: blocked ? blockedReasonText : null,
         onButtonClick: () => navigate(`/apps/store?app=${encodeURIComponent(app.slug)}`),
       });
+    } else if (appCheck.status !== 'checked' || appUpdatesError) {
+      // D1: Only a successful App update check in this session may read as "Up to date"!
+      const isChecking = appCheck.status === 'checking';
+      const isFailed = appCheck.status === 'failed' || Boolean(appUpdatesError);
+      productRows.push({
+        id: app.slug,
+        slug: app.slug,
+        name: appDisplayName,
+        isCore: false,
+        currentVersion: app.observedVersion || app.version,
+        newVersion: null,
+        view: 'idle',
+        badgeLabel: isChecking
+          ? lang === 'vi'
+            ? 'Đang kiểm tra...'
+            : 'Checking...'
+          : isFailed
+            ? lang === 'vi'
+              ? 'Không kiểm tra được'
+              : 'Could not check'
+            : lang === 'vi'
+              ? 'Chưa kiểm tra'
+              : 'Not checked yet',
+        badgeVariant: isFailed ? 'warning' : 'outline',
+        opId: null,
+        bucket: 'check_status',
+        buttonKind: 'check_now',
+        buttonDisabled: checkingUpdates || isChecking,
+        disabledReason: null,
+        onButtonClick: () => void checkForUpdates(),
+      });
     } else {
       productRows.push({
         id: app.slug,
         slug: app.slug,
-        name: app.name || app.slug,
+        name: appDisplayName,
         isCore: false,
         currentVersion: app.observedVersion || app.version,
         newVersion: null,
+        extraHint: appCheck.checkedAt
+          ? lang === 'vi'
+            ? `Đã kiểm tra lúc ${formatTimeHHMM(appCheck.checkedAt)}`
+            : `Checked at ${formatTimeHHMM(appCheck.checkedAt)}`
+          : null,
         view: 'idle',
         badgeLabel: lang === 'vi' ? 'Đang mới nhất' : 'Up to date',
         badgeVariant: 'success',
@@ -1317,8 +1566,18 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
 
   const activeRows = productRows.filter((r) => r.bucket === 'active');
   const newRows = productRows.filter((r) => r.bucket === 'new');
+  const offRows = productRows.filter((r) => r.bucket === 'off');
   const checkStatusRows = productRows.filter((r) => r.bucket === 'check_status');
   const upToDateRows = productRows.filter((r) => r.bucket === 'up_to_date');
+
+  const anyCheckFailed =
+    coreReleaseCheckStatus === 'failed' ||
+    Boolean(coreCheckError) ||
+    Boolean(appUpdatesError) ||
+    Object.values(appCheckBySlug).some((st) => st.status === 'failed');
+  const anyCheckPending =
+    coreReleaseCheckStatus === 'not_checked' ||
+    checkStatusRows.length > 0;
 
   const headerSubtitle = (() => {
     if (executorUpgradeActive) {
@@ -1329,17 +1588,28 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
         ? `${availableUpdateCount} bản mới. Bạn duyệt từng bản, hệ thống không tự cập nhật.`
         : `${availableUpdateCount} new version(s). You approve each update individually.`;
     }
-    if (coreReleaseCheckStatus === 'failed' || coreCheckError) {
-      return lang === 'vi' ? 'Không thể kiểm tra bản cập nhật.' : 'Could not check for updates.';
-    }
-    if (coreReleaseCheckStatus === 'not_checked') {
-      return lang === 'vi' ? 'Chưa kiểm tra bản cập nhật.' : 'Updates have not been checked yet.';
-    }
     if (activeRows.length > 0) {
       return lang === 'vi'
         ? 'Theo dõi tiến trình và xử lý sự cố từ trạng thái thực tế của máy chủ.'
         : 'Track progress and recovery from authoritative server status.';
     }
+    if (coreReadFailed && !coreRecovery) {
+      return lang === 'vi'
+        ? 'Không thể đọc trạng thái cập nhật của WebbiOS Core.'
+        : 'Could not read WebbiOS Core update status.';
+    }
+    if (anyCheckFailed) {
+      return lang === 'vi' ? 'Không thể kiểm tra bản cập nhật.' : 'Could not check for updates.';
+    }
+    if (anyCheckPending) {
+      return lang === 'vi' ? 'Chưa kiểm tra hết bản cập nhật.' : 'Updates have not been checked yet.';
+    }
+    if (offRows.length > 0) {
+      return lang === 'vi'
+        ? `${offRows.length} ứng dụng đang tắt.`
+        : `${offRows.length} App(s) turned off.`;
+    }
+    // D1 & D3: Only say "Everything is up to date" when Core and every App are active and checked successfully
     return lang === 'vi' ? 'Mọi thứ đều ở phiên bản mới nhất.' : 'Everything is up to date.';
   })();
 
@@ -1358,10 +1628,22 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
               ? 'Xem vấn đề'
               : 'View problem'
             : row.buttonKind === 'check_now'
-              ? lang === 'vi'
-                ? 'Kiểm tra ngay'
-                : 'Check now'
-              : null;
+              ? row.badgeLabel === 'Checking...' || row.badgeLabel === 'Đang kiểm tra...'
+                ? lang === 'vi'
+                  ? 'Đang kiểm tra...'
+                  : 'Checking...'
+                : lang === 'vi'
+                  ? 'Kiểm tra ngay'
+                  : 'Check now'
+              : row.buttonKind === 'open_store'
+                ? lang === 'vi'
+                  ? 'Mở Kho ứng dụng'
+                  : 'Open App Store'
+                : row.buttonKind === 'retry_read'
+                  ? lang === 'vi'
+                    ? 'Thử lại'
+                    : 'Retry'
+                  : null;
 
     return (
       <div
@@ -1398,6 +1680,9 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
                       ? 'Phiên bản chưa xác minh'
                       : 'Version unverified'}
             </p>
+            {row.extraHint && (
+              <p className="text-[12px] text-[var(--ws-muted)] mt-0.5">{row.extraHint}</p>
+            )}
             {row.disabledReason && (
               <p className="text-[12px] text-[var(--ws-muted)] mt-0.5" data-testid={`updates-row-blocked-${row.slug}`}>
                 {row.disabledReason}
@@ -1490,7 +1775,7 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
         <div
           role="status"
           data-testid="updates-executor-preparing-banner"
-          className="rounded-[10px] border border-[var(--ws-brand)]/30 bg-[var(--ws-tint)] px-3.5 py-2.5 text-[13.5px] text-[var(--ws-ink)] flex items-center gap-2.5"
+          className="rounded-[10px] border border-[var(--ws-brand-border)] bg-[var(--ws-tint)] px-3.5 py-2.5 text-[13.5px] text-[var(--ws-ink)] flex items-center gap-2.5"
         >
           <Loader2 className="w-[16px] h-[16px] animate-spin text-[var(--ws-brand)] flex-none" />
           <span>
@@ -1528,11 +1813,21 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
             </div>
           )}
 
-          {/* Check status (`not_checked` or `failed` — NEVER placed under "Up to date"!) */}
+          {/* Turned off Apps (D3: never under "Up to date") */}
+          {offRows.length > 0 && (
+            <div className="space-y-2.5" data-testid="updates-group-off">
+              <h3 className="text-[13px] font-medium text-[var(--ws-muted)]">
+                {lang === 'vi' ? 'Đã tắt' : 'Turned off'}
+              </h3>
+              <div className="space-y-2">{offRows.map(renderProductRow)}</div>
+            </div>
+          )}
+
+          {/* Check status (`not_checked`, `checking`, or `failed` — NEVER placed under "Up to date"!) */}
           {checkStatusRows.length > 0 && (
             <div className="space-y-2.5" data-testid="updates-group-check-status">
               <h3 className="text-[13px] font-medium text-[var(--ws-muted)]">
-                {coreReleaseCheckStatus === 'failed' || coreCheckError
+                {anyCheckFailed
                   ? lang === 'vi'
                     ? 'Không kiểm tra được'
                     : 'Could not check'
@@ -1541,7 +1836,7 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
                     : 'Not checked yet'}
               </h3>
               <div className="space-y-2">{checkStatusRows.map(renderProductRow)}</div>
-              {coreCheckError && (
+              {(coreCheckError || appUpdatesError) && (
                 <details
                   className="rounded-[10px] border border-[var(--ws-line)] bg-[var(--ws-surface)] px-3.5 py-2.5 text-[13px] text-[var(--ws-muted)]"
                   open={checkErrOpen}
@@ -1552,8 +1847,17 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
                     {lang === 'vi' ? 'Chi tiết lỗi kiểm tra' : 'Check error details'}
                   </summary>
                   {checkErrOpen && (
-                    <div className="mt-2 font-mono text-[12px] text-[var(--ws-ink)] break-all">
-                      {coreCheckError.code}: {coreCheckError.message}
+                    <div className="mt-2 font-mono text-[12px] text-[var(--ws-ink)] break-all space-y-1">
+                      {coreCheckError && (
+                        <div>
+                          core: {coreCheckError.code}: {coreCheckError.message}
+                        </div>
+                      )}
+                      {appUpdatesError && (
+                        <div>
+                          apps: {appUpdatesError.code}: {appUpdatesError.message}
+                        </div>
+                      )}
                     </div>
                   )}
                 </details>

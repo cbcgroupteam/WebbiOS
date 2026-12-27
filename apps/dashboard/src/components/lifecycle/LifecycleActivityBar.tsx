@@ -1,4 +1,4 @@
-import { useContext, useEffect, useRef } from 'react';
+import { useContext, useEffect, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Loader2, X } from 'lucide-react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
@@ -38,19 +38,22 @@ export function LifecycleActivityBar() {
     dismissedTerminalOpIds,
     dismissTerminalOp,
     isOperationDispatchRefused,
+    isOperationUnapprovedPlan,
+    getProductDisplayName,
   } = useLifecycle();
 
   // Track operations that were observed open during this browser session so we show
   // a dismissible completion/failure bar outside Settings when they finish, without
   // showing old historical terminal operations on fresh sign-in.
-  const seenOpenOpsRef = useRef<Set<string>>(new Set());
+  const [seenOpenOpIds, setSeenOpenOpIds] = useState<string[]>([]);
 
   const opId = globalRecovery?.subject?.opId ?? null;
+  const globalView = globalRecovery?.view ?? null;
   useEffect(() => {
-    if (opId && globalRecovery && isOpenLifecycleView(globalRecovery.view)) {
-      seenOpenOpsRef.current.add(opId);
+    if (opId && globalView && isOpenLifecycleView(globalView)) {
+      setSeenOpenOpIds((prev) => (prev.includes(opId) ? prev : [...prev, opId]));
     }
-  }, [opId, globalRecovery]);
+  }, [opId, globalView]);
 
   if (!canViewUpdates && !canViewApps) return null;
   if (recoveryForbidden) return null;
@@ -104,8 +107,7 @@ export function LifecycleActivityBar() {
 
   // 2. Local step-1 preparation ("Prepare / Chuẩn bị")
   if (clientPrep.stage !== 'idle') {
-    const targetName =
-      clientPrep.artifactType === 'core' ? 'WebbiOS Core' : clientPrep.targetSlug || 'App';
+    const targetName = getProductDisplayName(clientPrep.targetSlug, clientPrep.artifactType ?? undefined);
     return (
       <div
         role="status"
@@ -135,7 +137,7 @@ export function LifecycleActivityBar() {
   const view = globalRecovery.view;
   const isOpen = isOpenLifecycleView(view);
   const isProblem = isProblemLifecycleView(view);
-  const wasSeenOpen = Boolean(opId && seenOpenOpsRef.current.has(opId));
+  const wasSeenOpen = Boolean(opId && seenOpenOpIds.includes(opId));
   const isDismissed = Boolean(opId && dismissedTerminalOpIds.has(opId));
 
   // Show when open, or when blocking/needing recovery (and not dismissed), or when a session-observed op just ended (and not dismissed)
@@ -147,12 +149,20 @@ export function LifecycleActivityBar() {
 
   if (!shouldShow) return null;
 
-  const dispatchRefused = view === 'waiting' && isOperationDispatchRefused(opId);
-  const copy = getLifecycleViewCopy(globalRecovery, { dispatchRefused });
-  const targetName =
-    globalRecovery.subject.artifactType === 'core' ? 'WebbiOS Core' : globalRecovery.subject.targetSlug;
-  const stepLabel = !dispatchRefused ? getStepLabelForView(view, lang) : null;
-  const isRunningActive = (view === 'waiting' && !dispatchRefused) || view === 'running' || view === 'finishing';
+  const unapprovedPlan = view === 'waiting' && isOperationUnapprovedPlan(opId);
+  const dispatchRefused = !unapprovedPlan && view === 'waiting' && isOperationDispatchRefused(opId);
+  const targetName = getProductDisplayName(
+    globalRecovery.subject.targetSlug,
+    globalRecovery.subject.artifactType
+  );
+  const copy = getLifecycleViewCopy(globalRecovery, {
+    dispatchRefused,
+    unapprovedPlan,
+    subjectDisplayName: targetName,
+  });
+  const stepLabel = !dispatchRefused && !unapprovedPlan ? getStepLabelForView(view, lang) : null;
+  const isRunningActive =
+    (view === 'waiting' && !dispatchRefused && !unapprovedPlan) || view === 'running' || view === 'finishing';
 
   const syncedTime =
     connectionLost && lastSyncedAt

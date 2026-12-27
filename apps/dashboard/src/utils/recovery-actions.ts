@@ -284,13 +284,45 @@ export interface LifecycleViewCopy {
 
 export function getLifecycleViewCopy(
   snapshot: LifecycleRecoverySnapshot,
-  options?: { dispatchRefused?: boolean }
+  options?: { dispatchRefused?: boolean; unapprovedPlan?: boolean; subjectDisplayName?: string | null }
 ): LifecycleViewCopy {
   const safe = normalizeLifecycleSnapshot(snapshot);
   const toVer = safe.subject?.toVersion ?? '';
   const fromVer = safe.subject?.fromVersion ?? '';
   const isApp = safe.subject?.artifactType === 'app';
-  const subjectName = isApp ? safe.subject?.targetSlug || 'App' : 'WebbiOS Core';
+  const subjectName =
+    options?.subjectDisplayName?.trim() ||
+    (isApp ? safe.subject?.targetSlug || 'App' : 'WebbiOS Core');
+
+  if (safe.view === 'waiting' && options?.unapprovedPlan) {
+    return {
+      badge: { en: 'Not approved', vi: 'Chưa duyệt' },
+      variant: 'warning',
+      title: { en: 'The update has not been approved yet', vi: 'Bản cập nhật chưa được duyệt' },
+      description: {
+        en: 'An update plan was created, but approval did not complete. Nothing has changed.',
+        vi: 'Kế hoạch cập nhật đã được tạo nhưng chưa hoàn tất bước duyệt. Hệ thống chưa thay đổi gì.',
+      },
+      threeAnswers: {
+        whatHappened: {
+          en: 'The update plan is still waiting for approval (for example, the approval request was lost or a prerequisite step stopped before approval).',
+          vi: 'Kế hoạch cập nhật vẫn đang chờ được duyệt (ví dụ yêu cầu duyệt bị gián đoạn hoặc bước chuẩn bị trước đó đã dừng).',
+        },
+        stillWorks: {
+          en: fromVer
+            ? `Yes. ${subjectName} ${fromVer} is still running normally and nothing changed.`
+            : `Yes. ${subjectName} is still running normally and nothing changed.`,
+          vi: fromVer
+            ? `Có. ${subjectName} ${fromVer} vẫn chạy bình thường và chưa có gì thay đổi.`
+            : `Có. ${subjectName} vẫn chạy bình thường và chưa có gì thay đổi.`,
+        },
+        nextStep: {
+          en: 'Click "Review again" to review the release before approving, or "Cancel" to discard this pending plan.',
+          vi: 'Bấm "Xem lại" để kiểm tra lại bản phát hành trước khi duyệt, hoặc "Hủy" để bỏ kế hoạch đang chờ này.',
+        },
+      },
+    };
+  }
 
   if (safe.view === 'waiting' && options?.dispatchRefused) {
     return {

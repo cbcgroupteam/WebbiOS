@@ -94,7 +94,10 @@ export default function RecoveryApp({ config, initialVersionState }: RecoveryApp
   const [pollingNotice, setPollingNotice] = useState<string | null>(null);
   const mountedRef = useRef(true);
   const langRef = useRef(lang);
-  langRef.current = lang;
+
+  useEffect(() => {
+    langRef.current = lang;
+  }, [lang]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -391,7 +394,7 @@ export default function RecoveryApp({ config, initialVersionState }: RecoveryApp
             {pollError && (
               <div
                 data-testid="recovery-updating-error"
-                className="rounded-[10px] border border-[var(--ws-warn)]/30 bg-[var(--ws-warn-bg)] px-3 py-2 text-[13px] text-[var(--ws-warn)]"
+                className="rounded-[10px] border border-[var(--ws-warn-border)] bg-[var(--ws-warn-bg)] px-3 py-2 text-[13px] text-[var(--ws-warn)]"
               >
                 {pollError}
               </div>
@@ -454,7 +457,7 @@ export default function RecoveryApp({ config, initialVersionState }: RecoveryApp
             {loginError && (
               <div
                 role="alert"
-                className="rounded-[10px] bg-[var(--ws-danger-bg)] border border-[var(--ws-danger)]/30 p-3 text-[13px] text-[var(--ws-danger)]"
+                className="rounded-[10px] bg-[var(--ws-danger-bg)] border border-[var(--ws-danger-border)] p-3 text-[13px] text-[var(--ws-danger)]"
               >
                 {loginError}
               </div>

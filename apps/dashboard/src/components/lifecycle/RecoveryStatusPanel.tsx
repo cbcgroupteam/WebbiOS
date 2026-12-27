@@ -25,6 +25,7 @@ export interface RecoveryStatusPanelProps {
   readonly busy?: boolean;
   readonly readOnly?: boolean;
   readonly dispatchRefused?: boolean;
+  readonly subjectDisplayName?: string | null;
   readonly pollingNotice?: string | null;
   readonly statusMessage?: string | null;
   readonly technicalError?: { readonly code?: string | null; readonly detail?: string | null } | null;
@@ -41,6 +42,7 @@ export function RecoveryStatusPanel({
   busy = false,
   readOnly = false,
   dispatchRefused = false,
+  subjectDisplayName = null,
   pollingNotice = null,
   statusMessage = null,
   technicalError = null,
@@ -52,7 +54,7 @@ export function RecoveryStatusPanel({
 }: RecoveryStatusPanelProps) {
   const [detailsOpen, setDetailsOpen] = useState(false);
   const safeSnapshot = normalizeLifecycleSnapshot(snapshot);
-  const copy = getLifecycleViewCopy(safeSnapshot, { dispatchRefused });
+  const copy = getLifecycleViewCopy(safeSnapshot, { dispatchRefused, subjectDisplayName });
   const rawAction = safeSnapshot.action;
   const primaryAction =
     readOnly || !rawAction || hideActions?.includes(rawAction) ? null : rawAction;
@@ -82,11 +84,11 @@ export function RecoveryStatusPanel({
 
   const toneBoxClass =
     copy.variant === 'error'
-      ? 'border-[var(--ws-danger)]/30 bg-[var(--ws-danger-bg)] text-[var(--ws-ink)]'
+      ? 'border-[var(--ws-danger-border)] bg-[var(--ws-danger-bg)] text-[var(--ws-ink)]'
       : copy.variant === 'warning'
-        ? 'border-[var(--ws-warn)]/30 bg-[var(--ws-warn-bg)] text-[var(--ws-ink)]'
+        ? 'border-[var(--ws-warn-border)] bg-[var(--ws-warn-bg)] text-[var(--ws-ink)]'
         : copy.variant === 'success'
-          ? 'border-[var(--ws-ok)]/30 bg-[var(--ws-ok-bg)] text-[var(--ws-ink)]'
+          ? 'border-[var(--ws-ok-border)] bg-[var(--ws-ok-bg)] text-[var(--ws-ink)]'
           : 'border-[var(--ws-line)] bg-[var(--ws-fill)] text-[var(--ws-ink)]';
 
   return (
@@ -104,7 +106,8 @@ export function RecoveryStatusPanel({
             </Badge>
             {safeSnapshot.subject && (
               <span className="text-[13px] text-[var(--ws-muted)]">
-                {safeSnapshot.subject.artifactType === 'core' ? 'WebbiOS Core' : safeSnapshot.subject.targetSlug}
+                {subjectDisplayName ||
+                  (safeSnapshot.subject.artifactType === 'core' ? 'WebbiOS Core' : safeSnapshot.subject.targetSlug)}
                 {safeSnapshot.subject.fromVersion
                   ? ` ${safeSnapshot.subject.fromVersion} → ${safeSnapshot.subject.toVersion}`
                   : safeSnapshot.subject.toVersion
@@ -160,7 +163,7 @@ export function RecoveryStatusPanel({
 
       {pollingNotice && (
         <div
-          className="rounded-[10px] border border-[var(--ws-warn)]/30 bg-[var(--ws-warn-bg)] px-3 py-2 text-[13px] text-[var(--ws-warn)] flex items-center justify-between gap-2"
+          className="rounded-[10px] border border-[var(--ws-warn-border)] bg-[var(--ws-warn-bg)] px-3 py-2 text-[13px] text-[var(--ws-warn)] flex items-center justify-between gap-2"
           data-testid="recovery-polling-notice"
         >
           <span>{pollingNotice}</span>

@@ -51,7 +51,23 @@ const POLL_OPEN_SLOW_AFTER_MS = 5 * 60 * 1000;
 const POLL_OPEN_SLOW_MS = 15_000;
 const POLL_IDLE_VISIBLE_MS = 60_000;
 const AUTO_CHECK_TTL_MS = 24 * 60 * 60 * 1000;
+const STATUS_REQUEST_TIMEOUT_MS = 10_000;
 const ZERO_DEV_DIGEST = '0'.repeat(64);
+
+async function getJsonWithTimeout<T>(path: string, timeoutMs = STATUS_REQUEST_TIMEOUT_MS): Promise<T> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return (await webbios.client.get(path, { signal: controller.signal })) as T;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+export interface AppUpdateCheckState {
+  readonly status: 'not_checked' | 'checking' | 'failed' | 'checked';
+  readonly checkedAt: string | null;
+}
 
 export interface InstalledAppSummary {
   readonly id: string;
@@ -129,6 +145,8 @@ export interface LifecycleContextValue {
   /** Raw Core runtime status for current version & collapsed technical diagnostics ONLY (never maps `versionState`). */
   readonly coreStatus: CoreRuntimeStatusData | null;
   readonly observedCoreVersion: string | null;
+  /** True when reading the Core operation failed while the latest global operation is an App (D7). */
+  readonly coreReadFailed: boolean;
 
   /** Joined & separated operation records (for History, dispatch refusal lookup, and latest opId resolution). */
   readonly coreOperations: readonly LifecycleOperationRecord[];
@@ -136,6 +154,8 @@ export interface LifecycleContextValue {
   readonly appOperations: readonly LifecycleOperationRecord[];
   readonly allOperations: readonly LifecycleOperationRecord[];
   readonly installedApps: readonly InstalledAppSummary[];
+  /** Increments whenever an App operation finishes or installed Apps change (including from another tab). */
+  readonly appChangeToken: number;
 
   /** Update check state (`GET /updates/check` and `GET /apps/check-updates`). */
   readonly channel: DiscoveryChannel;
@@ -146,6 +166,7 @@ export interface LifecycleContextValue {
   readonly offeredCoreVersion: string | null;
   readonly appUpdates: readonly AppUpdateCandidate[];
   readonly appUpdatesError: { readonly code: string; readonly message: string } | null;
+  readonly appCheckBySlug: Readonly<Record<string, AppUpdateCheckState>>;
   readonly checkingUpdates: boolean;
   /** Number of genuine new versions (Core + Apps) for Account menu badge & avatar dot. 0 if failed/unchecked. */
   readonly availableUpdateCount: number;
@@ -174,11 +195,15 @@ export interface LifecycleContextValue {
   readonly dismissedTerminalOpIds: ReadonlySet<string>;
   readonly dismissTerminalOp: (opId: string) => void;
 
-  /** Helpers for dispatch refusal & watched opId lookup. */
+  /** Helpers for dispatch refusal, unapproved plan detection, & watched opId lookup. */
   readonly isOperationDispatchRefused: (opId: string | null | undefined) => boolean;
+  readonly isOperationDispatchAccepted: (opId: string | null | undefined) => boolean;
+  readonly isOperationUnapprovedPlan: (opId: string | null | undefined) => boolean;
   readonly getOperationRecord: (opId: string | null | undefined) => LifecycleOperationRecord | null;
+  readonly getProductDisplayName: (slug: string | null | undefined, artifactType?: 'core' | 'app') => string;
   readonly watchOperation: (opId: string | null) => void;
   readonly loadOperationSnapshot: (opId: string) => Promise<LifecycleRecoverySnapshot | null>;
+  readonly notifyAppLifecycleChanged: () => void;
 
   /** Actions */
   readonly refreshNow: () => Promise<LifecycleRecoverySnapshot | null>;
@@ -306,14 +331,17 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
   const [appRecoveries, setAppRecoveries] = useState<Record<string, LifecycleRecoverySnapshot>>({});
   const [snapshotsByOpId, setSnapshotsByOpId] = useState<Record<string, LifecycleRecoverySnapshot>>({});
   const [coreStatus, setCoreStatus] = useState<CoreRuntimeStatusData | null>(null);
+  const [coreReadFailed, setCoreReadFailed] = useState(false);
   const [coreOperations, setCoreOperations] = useState<LifecycleOperationRecord[]>([]);
   const [appOperations, setAppOperations] = useState<LifecycleOperationRecord[]>([]);
   const [installedApps, setInstalledApps] = useState<InstalledAppSummary[]>([]);
+  const [appChangeToken, setAppChangeToken] = useState(0);
 
   const [coreCheck, setCoreCheck] = useState<CoreUpdateCheckData | null>(null);
   const [coreCheckError, setCoreCheckError] = useState<{ code: string; message: string } | null>(null);
   const [appUpdates, setAppUpdates] = useState<AppUpdateCandidate[]>([]);
   const [appUpdatesError, setAppUpdatesError] = useState<{ code: string; message: string } | null>(null);
+  const [appCheckBySlug, setAppCheckBySlug] = useState<Record<string, AppUpdateCheckState>>({});
   const [checkingUpdates, setCheckingUpdates] = useState(false);
 
   const [clientPrep, setClientPrep] = useState<ClientPrepState>(DEFAULT_CLIENT_PREP);
@@ -339,9 +367,17 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
   const openSinceMsRef = useRef<number | null>(null);
   const hydratedAvailableCheckRef = useRef(false);
   const autoChecked24hRef = useRef(false);
+  const autoCheckedAppsRef = useRef(false);
+  const appCheckInFlightRef = useRef(false);
   const prevObservedCoreVerRef = useRef<string | null>(null);
+  const coreRecoveryRef = useRef<LifecycleRecoverySnapshot | null>(null);
+  const snapshotsByOpIdRef = useRef<Record<string, LifecycleRecoverySnapshot>>({});
   const coreOperationsRef = useRef<LifecycleOperationRecord[]>([]);
   const appOperationsRef = useRef<LifecycleOperationRecord[]>([]);
+  const installedAppsRef = useRef<InstalledAppSummary[]>([]);
+  const appCheckBySlugRef = useRef<Record<string, AppUpdateCheckState>>({});
+  const prevInstalledAppsSigRef = useRef<string | null>(null);
+  const prevAppOpViewsRef = useRef<Map<string, string>>(new Map());
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -361,7 +397,17 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
     openSinceMsRef.current = null;
     hydratedAvailableCheckRef.current = false;
     autoChecked24hRef.current = false;
+    autoCheckedAppsRef.current = false;
+    appCheckInFlightRef.current = false;
     prevObservedCoreVerRef.current = null;
+    coreRecoveryRef.current = null;
+    snapshotsByOpIdRef.current = {};
+    coreOperationsRef.current = [];
+    appOperationsRef.current = [];
+    installedAppsRef.current = [];
+    appCheckBySlugRef.current = {};
+    prevInstalledAppsSigRef.current = null;
+    prevAppOpViewsRef.current = new Map();
 
     setLoading(false);
     setInitialized(false);
@@ -371,6 +417,7 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
     setAppRecoveries({});
     setSnapshotsByOpId({});
     setCoreStatus(null);
+    setCoreReadFailed(false);
     setCoreOperations([]);
     setAppOperations([]);
     setInstalledApps([]);
@@ -378,6 +425,7 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
     setCoreCheckError(null);
     setAppUpdates([]);
     setAppUpdatesError(null);
+    setAppCheckBySlug({});
     setCheckingUpdates(false);
     setClientPrep(DEFAULT_CLIENT_PREP);
     setActionBusy(false);
@@ -432,6 +480,129 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
     [operationsById]
   );
 
+  const isOperationDispatchAccepted = useCallback(
+    (opId: string | null | undefined): boolean => {
+      if (!opId) return false;
+      const rec = operationsById.get(opId);
+      return Boolean(rec && rec.state !== 'planned' && rec.dispatch && rec.dispatch.accepted === true);
+    },
+    [operationsById]
+  );
+
+  const isOperationUnapprovedPlan = useCallback(
+    (opId: string | null | undefined): boolean => {
+      if (!opId) return false;
+      const rec = operationsById.get(opId);
+      return Boolean(rec && rec.state === 'planned');
+    },
+    [operationsById]
+  );
+
+  const getProductDisplayName = useCallback(
+    (slug: string | null | undefined, artifactType?: 'core' | 'app'): string => {
+      if (artifactType === 'core' || slug === 'webbios-core') return 'WebbiOS Core';
+      if (slug === 'webbios-executor') return lang === 'vi' ? 'Hệ thống cập nhật' : 'Update system';
+      if (!slug) return 'App';
+      const found = installedApps.find((a) => a.slug === slug);
+      return found?.name || slug;
+    },
+    [installedApps, lang]
+  );
+
+  const notifyAppLifecycleChanged = useCallback(() => {
+    setAppChangeToken((n) => n + 1);
+  }, []);
+
+  const checkAppUpdatesOnly = useCallback(
+    async (appsList?: readonly InstalledAppSummary[]): Promise<{ ok: boolean }> => {
+      if (!enabled || !canViewApps) return { ok: false };
+      if (appCheckInFlightRef.current) return { ok: false };
+      appCheckInFlightRef.current = true;
+      const activeSlugs = (appsList ?? installedAppsRef.current)
+        .filter((a) => a.status === 'active')
+        .map((a) => a.slug);
+
+      if (activeSlugs.length > 0) {
+        setAppCheckBySlug((prev) => {
+          const next = { ...prev };
+          for (const slug of activeSlugs) {
+            next[slug] = { status: 'checking', checkedAt: prev[slug]?.checkedAt ?? null };
+          }
+          appCheckBySlugRef.current = next;
+          return next;
+        });
+      }
+
+      try {
+        const res = await getJsonWithTimeout<{
+          success?: boolean;
+          data?: AppUpdateCandidate[];
+          error?: string;
+          error_code?: string;
+        }>(`/apps/check-updates?channel=${encodeURIComponent(channel)}`, STATUS_REQUEST_TIMEOUT_MS);
+
+        if (!mountedRef.current) return { ok: false };
+        const nowIso = new Date().toISOString();
+        const latestActiveSlugs = installedAppsRef.current
+          .filter((a) => a.status === 'active')
+          .map((a) => a.slug);
+        const slugsToStamp = Array.from(new Set([...activeSlugs, ...latestActiveSlugs]));
+
+        if (res?.success && Array.isArray(res.data)) {
+          setAppUpdates(res.data);
+          setAppUpdatesError(null);
+          setAppCheckBySlug((prev) => {
+            const next = { ...prev };
+            for (const slug of slugsToStamp) {
+              next[slug] = { status: 'checked', checkedAt: nowIso };
+            }
+            appCheckBySlugRef.current = next;
+            return next;
+          });
+          return { ok: true };
+        }
+
+        setAppUpdates([]);
+        setAppUpdatesError({
+          code: res?.error_code || 'APP_UPDATE_CHECK_FAILED',
+          message: res?.error || 'Could not check for App updates.',
+        });
+        setAppCheckBySlug((prev) => {
+          const next = { ...prev };
+          for (const slug of slugsToStamp) {
+            next[slug] = { status: 'failed', checkedAt: null };
+          }
+          appCheckBySlugRef.current = next;
+          return next;
+        });
+        return { ok: false };
+      } catch (err: unknown) {
+        if (!mountedRef.current) return { ok: false };
+        const latestActiveSlugs = installedAppsRef.current
+          .filter((a) => a.status === 'active')
+          .map((a) => a.slug);
+        const slugsToStamp = Array.from(new Set([...activeSlugs, ...latestActiveSlugs]));
+        setAppUpdates([]);
+        setAppUpdatesError({
+          code: getErrorCode(err, 'APP_UPDATE_CHECK_FAILED'),
+          message: getErrorMessage(err, 'Could not check for App updates.'),
+        });
+        setAppCheckBySlug((prev) => {
+          const next = { ...prev };
+          for (const slug of slugsToStamp) {
+            next[slug] = { status: 'failed', checkedAt: null };
+          }
+          appCheckBySlugRef.current = next;
+          return next;
+        });
+        return { ok: false };
+      } finally {
+        appCheckInFlightRef.current = false;
+      }
+    },
+    [enabled, canViewApps, channel]
+  );
+
   const checkForUpdatesInternal = useCallback(
     async (options?: { silent?: boolean }): Promise<{ ok: boolean; coreError?: { code: string; message: string } | null }> => {
       if (!enabled || (!canViewUpdates && !canViewApps)) {
@@ -442,11 +613,13 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
       }
       let coreErr: { code: string; message: string } | null = null;
       try {
-        const [coreCheckOutcome, appCheckOutcome] = await Promise.all([
+        const [coreCheckOutcome] = await Promise.all([
           canViewUpdates
-            ? webbios.client
-                .get(`/updates/check?channel=${encodeURIComponent(channel)}`)
-                .then((res: { success?: boolean; data?: CoreUpdateCheckData; error?: string; error_code?: string }) => ({
+            ? getJsonWithTimeout<{ success?: boolean; data?: CoreUpdateCheckData; error?: string; error_code?: string }>(
+                `/updates/check?channel=${encodeURIComponent(channel)}`,
+                STATUS_REQUEST_TIMEOUT_MS
+              )
+                .then((res) => ({
                   ok: Boolean(res?.success && res.data),
                   data: res?.data ?? null,
                   code: res?.error_code || 'UPDATE_CHECK_FAILED',
@@ -459,22 +632,7 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
                   message: getErrorMessage(err, 'Could not check for Core updates.'),
                 }))
             : Promise.resolve(null),
-          canViewApps
-            ? webbios.client
-                .get(`/apps/check-updates?channel=${encodeURIComponent(channel)}`)
-                .then((res: { success?: boolean; data?: AppUpdateCandidate[]; error?: string; error_code?: string }) => ({
-                  ok: Boolean(res?.success && Array.isArray(res.data)),
-                  data: Array.isArray(res?.data) ? res.data : [],
-                  code: res?.error_code || 'APP_UPDATE_CHECK_FAILED',
-                  message: res?.error || 'Could not check for App updates.',
-                }))
-                .catch((err: unknown) => ({
-                  ok: false,
-                  data: [] as AppUpdateCandidate[],
-                  code: getErrorCode(err, 'APP_UPDATE_CHECK_FAILED'),
-                  message: getErrorMessage(err, 'Could not check for App updates.'),
-                }))
-            : Promise.resolve(null),
+          canViewApps ? checkAppUpdatesOnly() : Promise.resolve(null),
         ]);
 
         if (!mountedRef.current) return { ok: false };
@@ -490,16 +648,6 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
           }
         }
 
-        if (appCheckOutcome) {
-          if (appCheckOutcome.ok) {
-            setAppUpdates(appCheckOutcome.data);
-            setAppUpdatesError(null);
-          } else {
-            setAppUpdates([]);
-            setAppUpdatesError({ code: appCheckOutcome.code, message: appCheckOutcome.message });
-          }
-        }
-
         return { ok: !coreErr, coreError: coreErr };
       } finally {
         if (!options?.silent && mountedRef.current) {
@@ -507,7 +655,7 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
         }
       }
     },
-    [enabled, canViewUpdates, canViewApps, channel]
+    [enabled, canViewUpdates, canViewApps, channel, checkAppUpdatesOnly]
   );
 
   const performRefresh = useCallback(async (): Promise<LifecycleRecoverySnapshot | null> => {
@@ -531,10 +679,9 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
 
       const [recoveryOut, fetchedCoreOps, fetchedCoreStatus, fetchedAppOps, fetchedApps] = await Promise.all([
         canViewUpdates
-          ? webbios.client
-              .get('/updates/recovery')
+          ? getJsonWithTimeout<{ data?: unknown }>('/updates/recovery', STATUS_REQUEST_TIMEOUT_MS)
               .then(
-                (res: { data?: unknown }): RecoveryFetchOut => ({
+                (res): RecoveryFetchOut => ({
                   kind: 'ok',
                   snapshot:
                     res && 'data' in res
@@ -548,35 +695,35 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
               )
           : Promise.resolve<RecoveryFetchOut>({ kind: 'forbidden' }),
         canViewUpdates
-          ? webbios.client
-              .get('/updates/operations')
-              .then((res: { success?: boolean; data?: LifecycleOperationRecord[] }) =>
-                res?.success && Array.isArray(res.data) ? res.data : null
-              )
+          ? getJsonWithTimeout<{ success?: boolean; data?: LifecycleOperationRecord[] }>(
+              '/updates/operations',
+              STATUS_REQUEST_TIMEOUT_MS
+            )
+              .then((res) => (res?.success && Array.isArray(res.data) ? res.data : null))
               .catch(() => null)
           : Promise.resolve<LifecycleOperationRecord[] | null>(null),
         canViewUpdates
-          ? webbios.client
-              .get('/updates/status')
-              .then((res: { success?: boolean; data?: CoreRuntimeStatusData }) =>
-                res?.success && res.data ? res.data : null
-              )
+          ? getJsonWithTimeout<{ success?: boolean; data?: CoreRuntimeStatusData }>(
+              '/updates/status',
+              STATUS_REQUEST_TIMEOUT_MS
+            )
+              .then((res) => (res?.success && res.data ? res.data : null))
               .catch(() => null)
           : Promise.resolve<CoreRuntimeStatusData | null>(null),
         canViewApps
-          ? webbios.client
-              .get('/apps/operations')
-              .then((res: { success?: boolean; data?: LifecycleOperationRecord[] }) =>
-                res?.success && Array.isArray(res.data) ? res.data : null
-              )
+          ? getJsonWithTimeout<{ success?: boolean; data?: LifecycleOperationRecord[] }>(
+              '/apps/operations',
+              STATUS_REQUEST_TIMEOUT_MS
+            )
+              .then((res) => (res?.success && Array.isArray(res.data) ? res.data : null))
               .catch(() => null)
           : Promise.resolve<LifecycleOperationRecord[] | null>(null),
         canViewApps
-          ? webbios.client
-              .get('/apps')
-              .then((res: { success?: boolean; data?: InstalledAppSummary[] }) =>
-                res?.success && Array.isArray(res.data) ? res.data : null
-              )
+          ? getJsonWithTimeout<{ success?: boolean; data?: InstalledAppSummary[] }>(
+              '/apps',
+              STATUS_REQUEST_TIMEOUT_MS
+            )
+              .then((res) => (res?.success && Array.isArray(res.data) ? res.data : null))
               .catch(() => null)
           : Promise.resolve<InstalledAppSummary[] | null>(null),
       ]);
@@ -586,7 +733,7 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
       }
 
       if (recoveryOut.kind === 'error') {
-        // Section 3.2: Keep last known state, show "Connection lost. Showing the state from HH:MM", never flip to failed!
+        // Section 3.2 & D2: Keep last known state, show "Connection lost. Showing the state from HH:MM", never flip to failed!
         setConnectionLost(true);
         return null;
       }
@@ -596,10 +743,26 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
         setRecoveryForbidden(true);
         setGlobalRecovery(null);
         setCoreRecovery(null);
+        coreRecoveryRef.current = null;
         setAppRecoveries({});
         setSnapshotsByOpId({});
-        if (fetchedAppOps !== null) setAppOperations(fetchedAppOps);
-        if (fetchedApps !== null) setInstalledApps(fetchedApps);
+        snapshotsByOpIdRef.current = {};
+        if (fetchedAppOps !== null) {
+          appOperationsRef.current = fetchedAppOps;
+          setAppOperations(fetchedAppOps);
+        }
+        if (fetchedApps !== null) {
+          installedAppsRef.current = fetchedApps;
+          setInstalledApps(fetchedApps);
+          const sig = fetchedApps
+            .map((a) => `${a.slug}:${a.status}:${a.version}:${a.observedVersion ?? ''}`)
+            .sort()
+            .join('|');
+          if (prevInstalledAppsSigRef.current !== null && prevInstalledAppsSigRef.current !== sig) {
+            setAppChangeToken((n) => n + 1);
+          }
+          prevInstalledAppsSigRef.current = sig;
+        }
         setConnectionLost(false);
         setLastSyncedAt(new Date().toISOString());
         setInitialized(true);
@@ -613,6 +776,7 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
       const effectiveAppOps: LifecycleOperationRecord[] = fetchedAppOps ?? appOperationsRef.current;
       if (fetchedCoreOps !== null) coreOperationsRef.current = fetchedCoreOps;
       if (fetchedAppOps !== null) appOperationsRef.current = fetchedAppOps;
+      if (fetchedApps !== null) installedAppsRef.current = fetchedApps;
       const nextByOpId: Record<string, LifecycleRecoverySnapshot> = {};
 
       if (fetchedGlobal?.subject?.opId) {
@@ -620,6 +784,7 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
       }
 
       let resolvedCoreSnap: LifecycleRecoverySnapshot | null = fetchedGlobal;
+      let nextCoreReadFailed = false;
 
       // Collect additional `GET /updates/recovery?opId=...` queries needed in this tick
       const opIdsToQuery = new Set<string>();
@@ -651,14 +816,15 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
         await Promise.all(
           Array.from(opIdsToQuery).map(async (opId) => {
             try {
-              const res = (await webbios.client.get(
-                `/updates/recovery?opId=${encodeURIComponent(opId)}`
-              )) as { data?: unknown };
+              const res = await getJsonWithTimeout<{ data?: unknown }>(
+                `/updates/recovery?opId=${encodeURIComponent(opId)}`,
+                STATUS_REQUEST_TIMEOUT_MS
+              );
               if (res && 'data' in res) {
                 nextByOpId[opId] = normalizeLifecycleSnapshot(res.data);
               }
             } catch {
-              // Ignore secondary per-op lookup errors on transient failure
+              // Secondary per-op failure handled explicitly below (D7: never invent idle Core state)
             }
           })
         );
@@ -669,16 +835,26 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
       }
 
       if (fetchedGlobal && fetchedGlobal.subject?.artifactType === 'app') {
-        if (latestRealCoreOp && nextByOpId[latestRealCoreOp.opId]) {
-          const coreIndiv = nextByOpId[latestRealCoreOp.opId];
-          resolvedCoreSnap = {
-            ...coreIndiv,
-            releaseCheck: fetchedGlobal.releaseCheck,
-            blockedBy: coreIndiv.blockedBy ?? fetchedGlobal.blockedBy,
-            liveDashboard: fetchedGlobal.liveDashboard ?? coreIndiv.liveDashboard,
-          };
+        if (fetchedCoreOps === null) {
+          // D7: Failed to read Core operations list — keep last known Core state or report read failure
+          nextCoreReadFailed = true;
+          resolvedCoreSnap = coreRecoveryRef.current;
+        } else if (latestRealCoreOp) {
+          if (nextByOpId[latestRealCoreOp.opId]) {
+            const coreIndiv = nextByOpId[latestRealCoreOp.opId];
+            resolvedCoreSnap = {
+              ...coreIndiv,
+              releaseCheck: fetchedGlobal.releaseCheck,
+              blockedBy: coreIndiv.blockedBy ?? fetchedGlobal.blockedBy,
+              liveDashboard: fetchedGlobal.liveDashboard ?? coreIndiv.liveDashboard,
+            };
+          } else {
+            // D7: Failed to read the Core operation snapshot — never invent idle/update!
+            nextCoreReadFailed = true;
+            resolvedCoreSnap = coreRecoveryRef.current;
+          }
         } else {
-          // No prior real Core operation; global snapshot's subject is an App while Core is aligned
+          // Server proved zero prior real Core operations exist; global subject is an App while Core is idle
           resolvedCoreSnap = {
             schemaVersion: '1.0.0',
             view: 'idle',
@@ -687,13 +863,14 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
             releaseCheck: fetchedGlobal.releaseCheck,
             blockedBy: fetchedGlobal.blockedBy,
             liveDashboard: fetchedGlobal.liveDashboard,
-            action: 'update',
+            action: fetchedGlobal.releaseCheck.status === 'available' ? 'update' : null,
             observation: null,
           };
         }
       }
 
       const nextAppRecs: Record<string, LifecycleRecoverySnapshot> = {};
+      let appOpJustEnded = false;
       for (const [slug, opId] of latestOpIdByAppSlug.entries()) {
         const snap = nextByOpId[opId];
         if (snap) {
@@ -701,22 +878,52 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
             ...snap,
             blockedBy: snap.blockedBy ?? fetchedGlobal?.blockedBy ?? null,
           };
+          const prevView = prevAppOpViewsRef.current.get(opId);
+          const isTerminal =
+            snap.view === 'succeeded' ||
+            snap.view === 'closed' ||
+            snap.view === 'cancelled' ||
+            snap.view === 'failed_unchanged';
+          if (prevView && prevView !== snap.view && isTerminal) {
+            appOpJustEnded = true;
+          }
+          prevAppOpViewsRef.current.set(opId, snap.view);
         }
       }
 
+      // Detect installed Apps changes across refreshes (including from another tab — Section 7.1)
+      let installedAppsChanged = false;
+      if (fetchedApps !== null) {
+        const sig = fetchedApps
+          .map((a) => `${a.slug}:${a.status}:${a.version}:${a.observedVersion ?? ''}`)
+          .sort()
+          .join('|');
+        if (prevInstalledAppsSigRef.current !== null && prevInstalledAppsSigRef.current !== sig) {
+          installedAppsChanged = true;
+        }
+        prevInstalledAppsSigRef.current = sig;
+      }
+
       appliedSeqRef.current = reqSeq;
+      coreRecoveryRef.current = resolvedCoreSnap;
+      snapshotsByOpIdRef.current = { ...snapshotsByOpIdRef.current, ...nextByOpId };
       setRecoveryForbidden(false);
       setGlobalRecovery(fetchedGlobal);
       setCoreRecovery(resolvedCoreSnap);
+      setCoreReadFailed(nextCoreReadFailed);
       setAppRecoveries(nextAppRecs);
-      setSnapshotsByOpId((prev) => ({ ...prev, ...nextByOpId }));
+      setSnapshotsByOpId(snapshotsByOpIdRef.current);
       if (fetchedCoreOps !== null) setCoreOperations(fetchedCoreOps);
       if (fetchedCoreStatus !== null) setCoreStatus(fetchedCoreStatus);
       if (fetchedAppOps !== null) setAppOperations(fetchedAppOps);
       if (fetchedApps !== null) setInstalledApps(fetchedApps);
-      setConnectionLost(false);
+      setConnectionLost(nextCoreReadFailed);
       setLastSyncedAt(new Date().toISOString());
       setInitialized(true);
+
+      if (appOpJustEnded || installedAppsChanged) {
+        setAppChangeToken((n) => n + 1);
+      }
 
       // Invalidate stale `coreCheck` immediately when observed Core version advances or Core update succeeds
       const newObservedVer =
@@ -736,24 +943,32 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
         hydratedAvailableCheckRef.current = false;
       }
 
-      // Hydrate candidate details ONLY when server already recorded `releaseCheck.status === 'available'`
-      // (never auto-call `/updates/check` when `status === 'not_checked'` or `'failed'`, preserving Test T8!).
+      // D1(c): Re-read App updates automatically after page load/reload or when a newly active App appears
+      const activeApps = (fetchedApps ?? installedAppsRef.current).filter((a) => a.status === 'active');
+      const hasUncheckedActiveApp = activeApps.some((a) => !appCheckBySlugRef.current[a.slug]);
+      const shouldAutoCheckApps =
+        canViewApps &&
+        activeApps.length > 0 &&
+        (!autoCheckedAppsRef.current || hasUncheckedActiveApp || appOpJustEnded || installedAppsChanged);
+
+      // D6: For users with `settings:edit`, auto-check when never checked (`not_checked`) and at most once
+      // every 24 hours (also after `failed` or `up_to_date`). Also hydrate when server says `available`.
+      let triggeredCoreCheck = false;
       if (
         fetchedGlobal &&
         fetchedGlobal.releaseCheck.status === 'available' &&
         !hydratedAvailableCheckRef.current
       ) {
         hydratedAvailableCheckRef.current = true;
+        triggeredCoreCheck = true;
+        autoCheckedAppsRef.current = true;
         void checkForUpdatesInternal({ silent: true });
       } else if (
         fetchedGlobal &&
         canEditUpdates &&
-        fetchedGlobal.releaseCheck.status === 'up_to_date' &&
-        fetchedGlobal.releaseCheck.checkedAt &&
         !autoChecked24hRef.current &&
         !isOpenLifecycleView(fetchedGlobal.view)
       ) {
-        const lastCheckMs = Date.parse(fetchedGlobal.releaseCheck.checkedAt);
         const instanceId = isRuntimeConfigInitialized() ? getRuntimeConfig().instanceId : 'default';
         const storageKey = `wb_auto_update_check_ts:${instanceId}`;
         let lastAutoMs = 0;
@@ -763,8 +978,18 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
           lastAutoMs = 0;
         }
         const now = Date.now();
-        if (Number.isFinite(lastCheckMs) && now - lastCheckMs >= AUTO_CHECK_TTL_MS && now - lastAutoMs >= AUTO_CHECK_TTL_MS) {
+        const serverCheckedMs = fetchedGlobal.releaseCheck.checkedAt
+          ? Date.parse(fetchedGlobal.releaseCheck.checkedAt)
+          : NaN;
+        const staleOrNeverChecked =
+          fetchedGlobal.releaseCheck.status === 'not_checked' ||
+          !Number.isFinite(serverCheckedMs) ||
+          now - serverCheckedMs >= AUTO_CHECK_TTL_MS;
+
+        if (staleOrNeverChecked && now - lastAutoMs >= AUTO_CHECK_TTL_MS) {
           autoChecked24hRef.current = true;
+          autoCheckedAppsRef.current = true;
+          triggeredCoreCheck = true;
           try {
             localStorage.setItem(storageKey, String(now));
           } catch {
@@ -772,8 +997,17 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
           }
           void checkForUpdatesInternal({ silent: true }).then(() => {
             queuedRefreshRef.current = true;
+            if (!inFlightRef.current && mountedRef.current) {
+              queuedRefreshRef.current = false;
+              void performRefresh();
+            }
           });
         }
+      }
+
+      if (!triggeredCoreCheck && shouldAutoCheckApps) {
+        autoCheckedAppsRef.current = true;
+        void checkAppUpdatesOnly(activeApps);
       }
 
       return resolvedCoreSnap ?? fetchedGlobal;
@@ -792,6 +1026,7 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
     canViewApps,
     initialized,
     checkForUpdatesInternal,
+    checkAppUpdatesOnly,
   ]);
 
   const checkForUpdates = useCallback(async () => {
@@ -804,15 +1039,21 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
     async (opId: string): Promise<LifecycleRecoverySnapshot | null> => {
       if (!canViewUpdates || recoveryForbidden || !opId) return null;
       try {
-        const res = (await webbios.client.get(
-          `/updates/recovery?opId=${encodeURIComponent(opId)}`
-        )) as { data?: unknown };
+        const res = await getJsonWithTimeout<{ data?: unknown }>(
+          `/updates/recovery?opId=${encodeURIComponent(opId)}`,
+          STATUS_REQUEST_TIMEOUT_MS
+        );
         if (res && 'data' in res) {
           const snap = normalizeLifecycleSnapshot(res.data);
-          setSnapshotsByOpId((prev) => ({ ...prev, [opId]: snap }));
+          snapshotsByOpIdRef.current = { ...snapshotsByOpIdRef.current, [opId]: snap };
+          setSnapshotsByOpId(snapshotsByOpIdRef.current);
           // Keep globalRecovery and coreRecovery atomically in sync when refreshing the same opId
           setGlobalRecovery((prev) => (prev?.subject?.opId === opId ? snap : prev));
-          setCoreRecovery((prev) => (prev?.subject?.opId === opId ? snap : prev));
+          setCoreRecovery((prev) => {
+            const next = prev?.subject?.opId === opId ? snap : prev;
+            coreRecoveryRef.current = next;
+            return next;
+          });
           if (snap.view === 'succeeded' || snap.view === 'closed' || snap.view === 'cancelled') {
             queuedRefreshRef.current = true;
           }
@@ -829,11 +1070,11 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
   const watchOperation = useCallback(
     (opId: string | null) => {
       watchedOpIdRef.current = opId;
-      if (opId && !snapshotsByOpId[opId]) {
+      if (opId && !snapshotsByOpIdRef.current[opId]) {
         void loadOperationSnapshot(opId);
       }
     },
-    [snapshotsByOpId, loadOperationSnapshot]
+    [loadOperationSnapshot]
   );
 
   // Determine whether any operation is currently open (Section 3.2)
@@ -1319,11 +1560,13 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
       executorUpgradeActive,
       coreStatus,
       observedCoreVersion,
+      coreReadFailed,
       coreOperations,
       realCoreOperations,
       appOperations,
       allOperations,
       installedApps,
+      appChangeToken,
       channel,
       coreCheck,
       coreCheckError,
@@ -1331,6 +1574,7 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
       offeredCoreVersion,
       appUpdates: filteredAppUpdates,
       appUpdatesError,
+      appCheckBySlug,
       checkingUpdates,
       availableUpdateCount,
       clientPrep,
@@ -1344,9 +1588,13 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
       dismissedTerminalOpIds,
       dismissTerminalOp,
       isOperationDispatchRefused,
+      isOperationDispatchAccepted,
+      isOperationUnapprovedPlan,
       getOperationRecord,
+      getProductDisplayName,
       watchOperation,
       loadOperationSnapshot,
+      notifyAppLifecycleChanged,
       refreshNow: performRefresh,
       checkForUpdates,
       startCoreUpdate,
@@ -1369,11 +1617,13 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
       executorUpgradeActive,
       coreStatus,
       observedCoreVersion,
+      coreReadFailed,
       coreOperations,
       realCoreOperations,
       appOperations,
       allOperations,
       installedApps,
+      appChangeToken,
       channel,
       coreCheck,
       coreCheckError,
@@ -1381,6 +1631,7 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
       offeredCoreVersion,
       filteredAppUpdates,
       appUpdatesError,
+      appCheckBySlug,
       checkingUpdates,
       availableUpdateCount,
       clientPrep,
@@ -1394,9 +1645,13 @@ export function LifecycleProvider({ enabled, sessionKey, children }: LifecyclePr
       dismissedTerminalOpIds,
       dismissTerminalOp,
       isOperationDispatchRefused,
+      isOperationDispatchAccepted,
+      isOperationUnapprovedPlan,
       getOperationRecord,
+      getProductDisplayName,
       watchOperation,
       loadOperationSnapshot,
+      notifyAppLifecycleChanged,
       performRefresh,
       checkForUpdates,
       startCoreUpdate,

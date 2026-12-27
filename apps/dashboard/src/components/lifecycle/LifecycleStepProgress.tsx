@@ -20,6 +20,7 @@ export interface LifecycleStepProgressProps {
   readonly phase: StepProgressPhase;
   readonly lang: 'en' | 'vi';
   readonly serverProgress?: LifecycleRecoverySnapshot['progress'];
+  readonly dispatchAccepted?: boolean;
 }
 
 interface StepDef {
@@ -89,9 +90,12 @@ export function LifecycleStepProgress({
   phase,
   lang,
   serverProgress = null,
+  dispatchAccepted = false,
 }: LifecycleStepProgressProps) {
   const currentIdx = resolveStepIndex(phase);
   const allDone = phase === 'succeeded';
+  const showAcceptedSubtitle =
+    dispatchAccepted || phase === 'running' || phase === 'finishing' || phase === 'succeeded';
 
   // Section 5.1: Show "Step x of y" and filled bar ONLY when server returns both stepNumber and totalSteps.
   const hasRealServerSteps =
@@ -163,7 +167,13 @@ export function LifecycleStepProgress({
                 >
                   {step.title[lang]}
                 </div>
-                <div className="text-[13px] text-[var(--ws-muted)] mt-0.5">{step.subtitle[lang]}</div>
+                <div className="text-[13px] text-[var(--ws-muted)] mt-0.5">
+                  {step.key === 'wait' && !showAcceptedSubtitle
+                    ? lang === 'vi'
+                      ? 'Đang chờ hệ thống triển khai tiếp nhận yêu cầu'
+                      : 'Waiting for the deployment service to start'
+                    : step.subtitle[lang]}
+                </div>
               </div>
             </li>
           );
