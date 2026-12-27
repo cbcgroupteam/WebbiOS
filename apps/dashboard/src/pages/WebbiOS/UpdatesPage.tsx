@@ -175,22 +175,45 @@ export const UpdatesPage = () => {
     setRecoveryBusy(true);
     setRecoveryStatusMsg(null);
     try {
+      if (action === 'cancel') {
+        await webbios.client.post(`/updates/plans/${encodeURIComponent(opId)}/cancel`, {
+          expectedPlanHash: planHash,
+        });
+        await loadRecoverySnapshot();
+        await loadOperations();
+        await loadStatus();
+        return;
+      }
       const res = (await webbios.client.post(`/updates/recovery/${encodeURIComponent(opId)}/resolve`, {
         expectedPlanHash: planHash,
         expectedView: snap.view,
         action,
-      })) as { data?: { repairPlan?: { opId: string; planHash: string } } };
+      })) as { data?: { repairPlan?: { opId: string; planHash: string; alreadyApproved?: boolean } } };
       if (action === 'finish_update' && res?.data?.repairPlan) {
-        await webbios.client.post(`/updates/plans/${encodeURIComponent(res.data.repairPlan.opId)}/approve`, {
-          expectedPlanHash: res.data.repairPlan.planHash,
-        });
+        const rep = res.data.repairPlan;
+        const startRes = (rep.alreadyApproved
+          ? await webbios.client.post(`/updates/operations/${encodeURIComponent(rep.opId)}/redispatch`, {})
+          : await webbios.client.post(`/updates/plans/${encodeURIComponent(rep.opId)}/approve`, {
+              expectedPlanHash: rep.planHash,
+            })) as { dispatch?: { accepted?: boolean } };
+        if (startRes?.dispatch?.accepted !== true) {
+          setRecoveryStatusMsg(
+            i18n.language?.toLowerCase().startsWith('vi')
+              ? 'Kế hoạch hoàn tất chưa thể bắt đầu. Hãy bấm "Hoàn tất cập nhật" để thử lại.'
+              : 'The repair plan could not be started yet. Click "Finish the update" to retry.'
+          );
+        }
       }
       await loadRecoverySnapshot();
       await loadOperations();
       await loadStatus();
     } catch {
       await loadRecoverySnapshot();
-      setRecoveryStatusMsg('Connection interrupted while submitting recovery action. State has been re-read.');
+      setRecoveryStatusMsg(
+        i18n.language?.toLowerCase().startsWith('vi')
+          ? 'Mất kết nối trong khi gửi yêu cầu. Trạng thái đã được đọc lại.'
+          : 'Connection interrupted while submitting recovery action. State has been re-read.'
+      );
     } finally {
       setRecoveryBusy(false);
     }

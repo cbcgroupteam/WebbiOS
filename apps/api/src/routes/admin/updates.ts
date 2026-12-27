@@ -288,6 +288,31 @@ app.get('/status', authMiddleware, checkPermission('settings:view'), async (c) =
  * Read-only signed Core release discovery via authenticated Control Plane (`dev` | `preview` only).
  * Uses canonical slug `webbios-core` (since `core` is reserved) and reports installed App compatibility.
  */
+async function persistLastReleaseCheck(
+  db: D1Database,
+  status: 'up_to_date' | 'available' | 'failed',
+  offeredVersion: string | null
+): Promise<void> {
+  const nowIso = new Date().toISOString();
+  const value = JSON.stringify({
+    status,
+    checkedAt: nowIso,
+    offeredVersion,
+  });
+  try {
+    await db
+      .prepare(
+        `INSERT INTO wb_settings (key, value, group_name, created_at, updated_at)
+         VALUES ('instance.updates.last_release_check', ?1, 'system', ?2, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+      )
+      .bind(value, nowIso)
+      .run();
+  } catch {
+    // non-fatal if settings write fails on read-only DB
+  }
+}
+
 app.get('/check', authMiddleware, checkPermission('settings:view'), async (c) => {
   const rawChannel = (c.req.query('channel') || 'preview').trim().toLowerCase();
   if (rawChannel === 'stable') {
@@ -319,6 +344,7 @@ app.get('/check', authMiddleware, checkPermission('settings:view'), async (c) =>
     bearerToken: readToken,
   });
   if (!res.ok) {
+    await persistLastReleaseCheck(c.env.DB, 'failed', null);
     const status = (res.status === 404 || res.status === 410 || res.status === 502 || res.status === 503 || res.status === 504
       ? res.status
       : 502) as 400 | 401 | 403 | 404 | 409 | 500 | 502 | 503;
@@ -330,6 +356,7 @@ app.get('/check', authMiddleware, checkPermission('settings:view'), async (c) =>
   const candidateVersion = typeof payload.version === 'string' ? payload.version.trim() : '';
   const descriptorJwt = typeof payload.descriptorJwt === 'string' ? payload.descriptorJwt.trim() : '';
   if (!candidateVersion) {
+    await persistLastReleaseCheck(c.env.DB, 'failed', null);
     return jsonResponse(502, { success: false, error_code: 'INVALID_CHANNEL_RECORD', error: 'Channel record missing version' });
   }
 
@@ -340,6 +367,7 @@ app.get('/check', authMiddleware, checkPermission('settings:view'), async (c) =>
   const publisherKeys = parseTrustedJwksJson(c.env.RELEASE_PUBLISHER_JWKS_JSON);
   if (publisherKeys) {
     if (!descriptorJwt) {
+      await persistLastReleaseCheck(c.env.DB, 'failed', null);
       return jsonResponse(502, { success: false, error_code: 'MISSING_DESCRIPTOR_JWT', error: 'Channel record missing signed descriptorJwt' });
     }
     const verifyRes = await verifySignedReleaseDescriptor({
@@ -347,10 +375,12 @@ app.get('/check', authMiddleware, checkPermission('settings:view'), async (c) =>
       resolvePublisherKey: async (kid) => publisherKeys.get(kid) ?? null,
     });
     if (!verifyRes.ok) {
+      await persistLastReleaseCheck(c.env.DB, 'failed', null);
       const err = verifyRes as { ok: false; code: string; error: string };
       return jsonResponse(502, { success: false, error_code: err.code, error: err.error });
     }
     if (verifyRes.descriptor.artifactType !== 'core' || verifyRes.descriptor.slug !== DEFAULT_CORE_RELEASE_SLUG || verifyRes.descriptor.version !== candidateVersion) {
+      await persistLastReleaseCheck(c.env.DB, 'failed', null);
       return jsonResponse(502, { success: false, error_code: 'DESCRIPTOR_CHANNEL_MISMATCH', error: 'Signed descriptor does not match channel metadata' });
     }
     signatureVerified = true;
@@ -549,6 +579,8 @@ app.get('/check', authMiddleware, checkPermission('settings:view'), async (c) =>
   });
 
   const executorPrerequisite = primaryExecutorPrerequisite;
+
+  await persistLastReleaseCheck(c.env.DB, comparison === 1 ? 'available' : 'up_to_date', candidateVersion);
 
   return jsonResponse(200, {
     success: true,
@@ -1511,12 +1543,27 @@ app.post(
       return jsonResponse(403, { success: false, error_code: 'HUMAN_SESSION_REQUIRED', error: 'Cancelling plans requires a human session JWT.' });
     }
     const opId = c.req.param('opId');
+    let expectedPlanHash: string | null = null;
+    try {
+      const rawText = await c.req.text();
+      if (rawText.trim()) {
+        const parsed = JSON.parse(rawText) as Record<string, unknown>;
+        if (parsed && typeof parsed === 'object' && typeof parsed.expectedPlanHash === 'string' && parsed.expectedPlanHash.trim()) {
+          expectedPlanHash = parsed.expectedPlanHash.trim().toLowerCase();
+        }
+      }
+    } catch {
+      return jsonResponse(400, { success: false, error_code: 'INVALID_JSON_BODY', error: 'Malformed JSON body.' });
+    }
     const row = (await c.env.DB.prepare(
-      `SELECT * FROM wb_operation_journal WHERE op_id = ?1 AND operation_type = 'core_update' LIMIT 1`
+      `SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`
     )
       .bind(opId)
       .first()) as OperationJournalRow | null;
     if (!row) return jsonResponse(404, { success: false, error_code: 'OPERATION_NOT_FOUND', error: 'Operation not found' });
+    if (expectedPlanHash && row.plan_hash.toLowerCase() !== expectedPlanHash) {
+      return jsonResponse(409, { success: false, error_code: 'PLAN_HASH_MISMATCH', error: 'expectedPlanHash does not match plan.' });
+    }
     const cancelled = await cancelUnclaimedOperationPlan(c.env.DB, row, actor.sub, new Date().toISOString());
     if (!cancelled.ok) {
       const err = cancelled as { ok: false; code: string; error: string };

@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   actionForView,
   computeLifecycleView,
+  resolveRecoveryOperation,
   type LifecycleView,
   type ServerExecutorObservation,
 } from '../foundation/recovery-engine';
@@ -87,6 +88,8 @@ function makeEnvelope(overrides: {
       expectedCoreReleaseVersion: '1.1.0-rc.12',
       expectedPrevCoreApiDigest: OLD_API_DIG,
       expectedPrevCoreDashboardDigest: OLD_DASH_DIG,
+      expectedPrevOverlayConfigVersion: 1,
+      expectedPrevOverlayDigest: 'f'.repeat(64),
       coreApiVersion: '1.1.0-rc.13',
       coreDashboardVersion: '1.1.0-rc.13',
       coreApiReleaseDigest: NEW_API_DIG,
@@ -644,4 +647,268 @@ test('Protection 6: fenceInterruptedOperationToRecovery SQL WHERE lease guard re
   assert.equal(res.ok, false, 'SQL WHERE lease guard MUST reject fence when concurrent heartbeat extended lease');
   const finalRow = sqlite.prepare(`SELECT state FROM wb_operation_journal WHERE op_id = ?`).get(opId) as { state: string };
   assert.equal(finalRow.state, 'locked_executing');
+});
+
+function createResolveTestSqlite() {
+  const sqlite = new DatabaseSync(':memory:');
+  sqlite.exec(`
+    CREATE TABLE wb_operation_journal (
+      op_id TEXT PRIMARY KEY,
+      instance_lock_key TEXT NOT NULL,
+      operation_type TEXT NOT NULL,
+      target_slug TEXT NOT NULL,
+      plan_hash TEXT NOT NULL,
+      state TEXT NOT NULL,
+      steps_json TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE wb_settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      group_name TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE wb_local_installations (
+      slug TEXT PRIMARY KEY,
+      status TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE wb_provisioned_hosts (
+      slug TEXT PRIMARY KEY,
+      status TEXT NOT NULL,
+      revoked_at TEXT
+    );
+  `);
+  return sqlite;
+}
+
+function wrapSqliteAsD1(sqlite: DatabaseSync, onBeforeBatch?: () => void): D1Database {
+  const makeStmt = (sql: string, bound: unknown[] = []) => ({
+    bind: (...args: unknown[]) => makeStmt(sql, args),
+    async first() {
+      return sqlite.prepare(sql).get(...(bound as any[])) ?? null;
+    },
+    async all() {
+      return { results: sqlite.prepare(sql).all(...(bound as any[])) };
+    },
+    async run() {
+      const r = sqlite.prepare(sql).run(...(bound as any[]));
+      return { success: true, meta: { changes: Number(r.changes) } };
+    },
+    _execSync() {
+      const r = sqlite.prepare(sql).run(...(bound as any[]));
+      return { success: true, meta: { changes: Number(r.changes) } };
+    },
+  });
+  return {
+    prepare: (sql: string) => makeStmt(sql),
+    async batch(stmts: any[]) {
+      if (onBeforeBatch) onBeforeBatch();
+      return stmts.map((s) => s._execSync());
+    },
+    async exec(sql: string) {
+      sqlite.exec(sql);
+    },
+  } as unknown as D1Database;
+}
+
+test('C4-1: close_failed_app EXISTS guards leave wb_local_installations and wb_provisioned_hosts untouched on concurrent modification', async () => {
+  const sqlite = createResolveTestSqlite();
+  const opId = 'op_c4_app_race_01';
+  const appEnv = {
+    ...makeEnvelope({ artifactType: 'app', operationType: 'install', leaseExpiresAt: PAST_ISO }),
+    envelopeVersion: '1.0.0',
+  };
+  sqlite
+    .prepare(
+      `INSERT INTO wb_operation_journal (op_id, instance_lock_key, operation_type, target_slug, plan_hash, state, steps_json, created_at, updated_at)
+       VALUES (?, 'inst_test:global', 'install', 'crm', ?, 'recovery_required', ?, ?, ?)`
+    )
+    .run(opId, PLAN_HASH, JSON.stringify(appEnv), PAST_ISO, PAST_ISO);
+  sqlite
+    .prepare(`INSERT INTO wb_local_installations (slug, status, updated_at) VALUES ('crm', 'recovery_required', ?)`)
+    .run(PAST_ISO);
+  sqlite
+    .prepare(`INSERT INTO wb_provisioned_hosts (slug, status, revoked_at) VALUES ('crm', 'provisioned', NULL)`)
+    .run();
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response(
+      JSON.stringify({
+        success: true,
+        schemaVersion: '1.0.0',
+        opId,
+        planHash: PLAN_HASH,
+        execution: 'stopped',
+        chainStatus: 'errored',
+        claimId: 'cl_state_01',
+        checkedAt: '2026-12-27T01:00:00.000Z',
+        lastCompletedStep: null,
+        uncertainStep: null,
+        live: { dashboard: { status: 'unknown' } },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    )) as typeof fetch;
+
+  try {
+    // Inject a concurrent updated_at bump right before db.batch() runs!
+    const db = wrapSqliteAsD1(sqlite, () => {
+      sqlite
+        .prepare(`UPDATE wb_operation_journal SET updated_at = '2026-12-27T01:05:00.000Z' WHERE op_id = ?`)
+        .run(opId);
+    });
+    const res = await resolveRecoveryOperation(db, {
+      CORE_INSTANCE_ID: 'inst_test',
+      CORE_API_RELEASE_DIGEST: OLD_API_DIG,
+      EXECUTOR_DISPATCH_URL: 'https://executor.example.invalid/v1/dispatch/approved',
+      EXECUTOR_DISPATCH_TOKEN: 'tok_test',
+    } as any, {
+      instanceId: 'inst_test',
+      opId,
+      expectedPlanHash: PLAN_HASH,
+      expectedView: 'recovery_app',
+      action: 'close_failed_app',
+      actorSub: 'u_owner',
+      actorSid: 'sid_owner',
+    });
+    assert.equal(res.ok, false);
+    if (!res.ok) assert.equal(res.code, 'CONCURRENT_RECOVERY_MODIFICATION');
+    const instRow = sqlite.prepare(`SELECT status FROM wb_local_installations WHERE slug = 'crm'`).get() as { status: string };
+    const hostRow = sqlite.prepare(`SELECT status FROM wb_provisioned_hosts WHERE slug = 'crm'`).get() as { status: string };
+    assert.equal(instRow.status, 'recovery_required', 'C4-1: wb_local_installations MUST remain untouched on concurrent modification');
+    assert.equal(hostRow.status, 'provisioned', 'C4-1: wb_provisioned_hosts MUST remain untouched on concurrent modification');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('C4-2 & C4-3: resolveRecoveryOperation enforces ANOTHER_OPERATION_ACTIVE and SOURCE_NOT_LATEST_CORE_OP', async () => {
+  const origFetch = globalThis.fetch;
+  const mockStoppedOldFetch = (opId: string) =>
+    (async () =>
+      new Response(
+        JSON.stringify({
+          success: true,
+          schemaVersion: '1.0.0',
+          opId,
+          planHash: PLAN_HASH,
+          execution: 'stopped',
+          chainStatus: 'errored',
+          claimId: 'cl_state_01',
+          checkedAt: '2026-12-27T01:00:00.000Z',
+          lastCompletedStep: null,
+          uncertainStep: null,
+          live: {
+            dashboard: {
+              status: 'verified',
+              htmlSha256: OLD_DASH_DIG,
+              dashboardReleaseDigest: OLD_DASH_DIG,
+              configVersion: 1,
+              overlayDigest: 'f'.repeat(64),
+            },
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )) as typeof fetch;
+
+  // C4-2: Another active operation blocks Core recovery resolve (409 ANOTHER_OPERATION_ACTIVE)
+  {
+    const sqlite = createResolveTestSqlite();
+    const opMain = 'op_c4_main_01';
+    const opOther = 'op_c4_other_active_02';
+    const coreEnv = {
+      ...makeEnvelope({ artifactType: 'core', operationType: 'core_update', leaseExpiresAt: PAST_ISO }),
+      envelopeVersion: '1.0.0',
+    };
+    const appEnv = {
+      ...makeEnvelope({ artifactType: 'app', operationType: 'install', leaseExpiresAt: FUTURE_ISO }),
+      envelopeVersion: '1.0.0',
+    };
+    sqlite
+      .prepare(
+        `INSERT INTO wb_operation_journal (op_id, instance_lock_key, operation_type, target_slug, plan_hash, state, steps_json, created_at, updated_at)
+         VALUES (?, 'inst_test:global', 'core_update', 'webbios-core', ?, 'recovery_required', ?, ?, ?)`
+      )
+      .run(opMain, PLAN_HASH, JSON.stringify(coreEnv), '2026-12-27T00:50:00.000Z', PAST_ISO);
+    sqlite
+      .prepare(
+        `INSERT INTO wb_operation_journal (op_id, instance_lock_key, operation_type, target_slug, plan_hash, state, steps_json, created_at, updated_at)
+         VALUES (?, 'inst_test:global', 'install', 'crm', ?, 'locked_executing', ?, ?, ?)`
+      )
+      .run(opOther, '2'.repeat(64), JSON.stringify(appEnv), '2026-12-27T00:55:00.000Z', FUTURE_ISO);
+
+    globalThis.fetch = mockStoppedOldFetch(opMain);
+    try {
+      const res = await resolveRecoveryOperation(wrapSqliteAsD1(sqlite), {
+        CORE_INSTANCE_ID: 'inst_test',
+        CORE_API_RELEASE_DIGEST: OLD_API_DIG,
+        EXECUTOR_DISPATCH_URL: 'https://executor.example.invalid/v1/dispatch/approved',
+        EXECUTOR_DISPATCH_TOKEN: 'tok_test',
+      } as any, {
+        instanceId: 'inst_test',
+        opId: opMain,
+        expectedPlanHash: PLAN_HASH,
+        expectedView: 'recovery_old',
+        action: 'close_old',
+        actorSub: 'u_owner',
+        actorSid: 'sid_owner',
+      });
+      assert.equal(res.ok, false, 'C4-2: Another active operation MUST block Core recovery resolve');
+      if (!res.ok) assert.equal(res.code, 'ANOTHER_OPERATION_ACTIVE');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  }
+
+  // C4-3: Older claimed Core op cannot be resolved when a newer claimed Core op exists (409 SOURCE_NOT_LATEST_CORE_OP)
+  {
+    const sqlite = createResolveTestSqlite();
+    const opOlder = 'op_c4_older_core_01';
+    const opNewer = 'op_c4_newer_core_02';
+    const olderEnv = {
+      ...makeEnvelope({ artifactType: 'core', operationType: 'core_update', leaseExpiresAt: PAST_ISO }),
+      envelopeVersion: '1.0.0',
+    };
+    const newerEnv = {
+      ...makeEnvelope({ artifactType: 'core', operationType: 'core_update', leaseExpiresAt: PAST_ISO }),
+      envelopeVersion: '1.0.0',
+    };
+    sqlite
+      .prepare(
+        `INSERT INTO wb_operation_journal (op_id, instance_lock_key, operation_type, target_slug, plan_hash, state, steps_json, created_at, updated_at)
+         VALUES (?, 'inst_test:global', 'core_update', 'webbios-core', ?, 'recovery_required', ?, ?, ?)`
+      )
+      .run(opOlder, PLAN_HASH, JSON.stringify(olderEnv), '2026-12-27T00:40:00.000Z', PAST_ISO);
+    sqlite
+      .prepare(
+        `INSERT INTO wb_operation_journal (op_id, instance_lock_key, operation_type, target_slug, plan_hash, state, steps_json, created_at, updated_at)
+         VALUES (?, 'inst_test:global', 'core_update', 'webbios-core', ?, 'recovery_required', ?, ?, ?)`
+      )
+      .run(opNewer, '3'.repeat(64), JSON.stringify(newerEnv), '2026-12-27T00:50:00.000Z', PAST_ISO);
+
+    globalThis.fetch = mockStoppedOldFetch(opOlder);
+    try {
+      const res = await resolveRecoveryOperation(wrapSqliteAsD1(sqlite), {
+        CORE_INSTANCE_ID: 'inst_test',
+        CORE_API_RELEASE_DIGEST: OLD_API_DIG,
+        EXECUTOR_DISPATCH_URL: 'https://executor.example.invalid/v1/dispatch/approved',
+        EXECUTOR_DISPATCH_TOKEN: 'tok_test',
+      } as any, {
+        instanceId: 'inst_test',
+        opId: opOlder,
+        expectedPlanHash: PLAN_HASH,
+        expectedView: 'recovery_old',
+        action: 'close_old',
+        actorSub: 'u_owner',
+        actorSid: 'sid_owner',
+      });
+      assert.equal(res.ok, false, 'C4-3: Older claimed Core op MUST be rejected with SOURCE_NOT_LATEST_CORE_OP');
+      if (!res.ok) assert.equal(res.code, 'SOURCE_NOT_LATEST_CORE_OP');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  }
 });

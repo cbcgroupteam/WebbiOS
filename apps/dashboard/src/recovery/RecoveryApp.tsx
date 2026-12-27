@@ -75,7 +75,8 @@ export default function RecoveryApp({ config, initialVersionState }: RecoveryApp
 
   // Auth & permission state (reuses existing webbios.auth endpoints)
   const [token, setToken] = useState<string | null>(readStoredToken);
-  const [authState, setAuthState] = useState<'checking' | 'signed_out' | 'authorized' | 'no_permission'>('checking');
+  const [authState, setAuthState] = useState<'checking' | 'signed_out' | 'authorized' | 'no_permission' | 'connection_error'>('checking');
+  const [authCheckNonce, setAuthCheckNonce] = useState(0);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [loginError, setLoginError] = useState<string | null>(null);
@@ -85,6 +86,7 @@ export default function RecoveryApp({ config, initialVersionState }: RecoveryApp
   const [snapshot, setSnapshot] = useState<LifecycleRecoverySnapshot | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [technicalError, setTechnicalError] = useState<{ code?: string | null; detail?: string | null } | null>(null);
   const [pollingNotice, setPollingNotice] = useState<string | null>(null);
   const mountedRef = useRef(true);
   const langRef = useRef(lang);
@@ -233,15 +235,16 @@ export default function RecoveryApp({ config, initialVersionState }: RecoveryApp
         }
         await fetchRecoverySnapshot(token);
       } catch {
+        // C6: Network error on /auth/me keeps the valid session and shows connection error with "Check again"
         if (!cancelled) {
-          setAuthState('signed_out');
+          setAuthState('connection_error');
         }
       }
     })();
     return () => {
       cancelled = true;
     };
-  }, [mode, token, config.apiBaseUrl, fetchRecoverySnapshot]);
+  }, [mode, token, authCheckNonce, config.apiBaseUrl, fetchRecoverySnapshot]);
 
   // Poll while an operation is actively running/finishing/waiting inside recovery mode (never stops silently)
   useEffect(() => {
@@ -313,6 +316,7 @@ export default function RecoveryApp({ config, initialVersionState }: RecoveryApp
     if (!token || actionBusy) return;
     setActionBusy(true);
     setStatusMessage(null);
+    setTechnicalError(null);
     setPollingNotice(null);
     try {
       const opId = snapshot?.subject?.opId;
@@ -321,20 +325,33 @@ export default function RecoveryApp({ config, initialVersionState }: RecoveryApp
           method: 'POST',
           headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
         });
-        if (res.ok) {
-          const json = (await res.json()) as { data?: LifecycleRecoverySnapshot };
-          if (json.data) setSnapshot(json.data);
+        const json = (await res.json().catch(() => null)) as {
+          data?: LifecycleRecoverySnapshot;
+          error_code?: string;
+          error?: string;
+        } | null;
+        if (res.ok && json?.data) {
+          setSnapshot(json.data);
           return;
         }
+        // C7: Plain localized text in main UI, raw error code/detail in Technical details only
+        setTechnicalError({ code: json?.error_code ?? `HTTP_${res.status}`, detail: json?.error ?? null });
+        setStatusMessage(
+          lang === 'vi'
+            ? 'Chưa thể kiểm tra trạng thái từ máy chủ triển khai. Vui lòng thử lại sau.'
+            : 'Could not verify live status right now. Please try again shortly.'
+        );
+        return;
       }
       await fetchRecoverySnapshot(token);
-    } catch {
+    } catch (err) {
       // Section 7.8: re-read state after an unclear network error before allowing retry
       try {
         await fetchRecoverySnapshot(token);
       } catch {
         // keep message below
       }
+      setTechnicalError({ code: 'NETWORK_ERROR', detail: err instanceof Error ? err.message : null });
       setStatusMessage(
         lang === 'vi'
           ? 'Lỗi kết nối khi kiểm tra trạng thái. Hệ thống đã đọc lại trạng thái mới nhất.'
@@ -357,7 +374,32 @@ export default function RecoveryApp({ config, initialVersionState }: RecoveryApp
 
     setActionBusy(true);
     setStatusMessage(null);
+    setTechnicalError(null);
     try {
+      // C1: Cancel sends to POST /updates/plans/:opId/cancel with expectedPlanHash, then re-reads /recovery
+      if (action === 'cancel') {
+        const cancelRes = await fetch(`${config.apiBaseUrl}/updates/plans/${encodeURIComponent(opId)}/cancel`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify({ expectedPlanHash: planHash }),
+        });
+        const cancelJson = (await cancelRes.json().catch(() => null)) as { error_code?: string; error?: string } | null;
+        await fetchRecoverySnapshot(token);
+        if (!cancelRes.ok) {
+          setTechnicalError({ code: cancelJson?.error_code ?? `HTTP_${cancelRes.status}`, detail: cancelJson?.error ?? null });
+          setStatusMessage(
+            lang === 'vi'
+              ? 'Không thể hủy kế hoạch vì trạng thái đã thay đổi. Vui lòng xem trạng thái mới nhất.'
+              : 'Could not cancel the plan because its status changed. Please review the refreshed status.'
+          );
+        }
+        return;
+      }
+
       const res = await fetch(`${config.apiBaseUrl}/updates/recovery/${encodeURIComponent(opId)}/resolve`, {
         method: 'POST',
         headers: {
@@ -374,44 +416,68 @@ export default function RecoveryApp({ config, initialVersionState }: RecoveryApp
       const json = (await res.json().catch(() => null)) as {
         data?: {
           snapshot?: LifecycleRecoverySnapshot;
-          repairPlan?: { opId: string; planHash: string };
+          repairPlan?: { opId: string; planHash: string; alreadyApproved?: boolean };
         };
+        error_code?: string;
         error?: string;
       } | null;
 
       if (!res.ok) {
         await fetchRecoverySnapshot(token);
+        setTechnicalError({ code: json?.error_code ?? `HTTP_${res.status}`, detail: json?.error ?? null });
         setStatusMessage(
-          json?.error ||
-            (lang === 'vi'
-              ? 'Trạng thái đã thay đổi. Vui lòng xem trạng thái mới nhất.'
-              : 'Status changed while processing. Please review the refreshed status.')
+          lang === 'vi'
+            ? 'Không thể thực hiện bước này lúc này. Trạng thái mới nhất đã được cập nhật.'
+            : 'This action could not be completed right now. The latest status has been refreshed.'
         );
         return;
       }
 
-      // If finish_update created a narrow repair plan, approve it immediately with its exact expectedPlanHash
+      // C2: Approve or redispatch the repair plan and strictly verify HTTP status AND dispatch.accepted!
       if (action === 'finish_update' && json?.data?.repairPlan) {
-        const { opId: repOpId, planHash: repPlanHash } = json.data.repairPlan;
-        await fetch(`${config.apiBaseUrl}/updates/plans/${encodeURIComponent(repOpId)}/approve`, {
+        const { opId: repOpId, planHash: repPlanHash, alreadyApproved } = json.data.repairPlan;
+        const startUrl = alreadyApproved
+          ? `${config.apiBaseUrl}/updates/operations/${encodeURIComponent(repOpId)}/redispatch`
+          : `${config.apiBaseUrl}/updates/plans/${encodeURIComponent(repOpId)}/approve`;
+        const startRes = await fetch(startUrl, {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${token}`,
             'Content-Type': 'application/json',
             Accept: 'application/json',
           },
-          body: JSON.stringify({ expectedPlanHash: repPlanHash }),
+          body: alreadyApproved ? JSON.stringify({}) : JSON.stringify({ expectedPlanHash: repPlanHash }),
         });
+        const startJson = (await startRes.json().catch(() => null)) as {
+          dispatch?: { accepted?: boolean; note?: string | null };
+          error_code?: string;
+          error?: string;
+        } | null;
+        await fetchRecoverySnapshot(token);
+        if (!startRes.ok || startJson?.dispatch?.accepted !== true) {
+          setTechnicalError({
+            code: startJson?.error_code ?? (startRes.ok ? 'DISPATCH_NOT_ACCEPTED' : `HTTP_${startRes.status}`),
+            detail: startJson?.error ?? startJson?.dispatch?.note ?? null,
+          });
+          setStatusMessage(
+            lang === 'vi'
+              ? 'Kế hoạch hoàn tất đã được tạo nhưng chưa thể bắt đầu. Hãy bấm "Hoàn tất cập nhật" để thử tiếp tục.'
+              : 'The repair plan could not be started yet. Click "Finish the update" to retry starting it.'
+          );
+          return;
+        }
+        return;
       }
 
       await fetchRecoverySnapshot(token);
-    } catch {
+    } catch (err) {
       // Section 7.8: After an unclear network error, read the state again before allowing a retry
       try {
         await fetchRecoverySnapshot(token);
       } catch {
         // ignore secondary failure
       }
+      setTechnicalError({ code: 'NETWORK_ERROR', detail: err instanceof Error ? err.message : null });
       setStatusMessage(
         lang === 'vi'
           ? 'Mất kết nối trong khi gửi yêu cầu. Trạng thái đã được đọc lại trước khi bạn thử lại.'
@@ -447,7 +513,7 @@ export default function RecoveryApp({ config, initialVersionState }: RecoveryApp
         </div>
 
         {mode === 'updating' && (
-          <Card className="p-6 space-y-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800" data-testid="recovery-updating-view">
+          <Card collapsible={false} className="p-6 space-y-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800" data-testid="recovery-updating-view">
             <h1 className="text-lg font-semibold">
               {lang === 'vi' ? 'Hệ thống đang cập nhật' : 'Update in progress'}
             </h1>
@@ -468,7 +534,7 @@ export default function RecoveryApp({ config, initialVersionState }: RecoveryApp
         )}
 
         {mode === 'aligned_stale_cache' && (
-          <Card className="p-6 space-y-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800" data-testid="recovery-stale-cache-view">
+          <Card collapsible={false} className="p-6 space-y-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800" data-testid="recovery-stale-cache-view">
             <h1 className="text-lg font-semibold">
               {lang === 'vi' ? 'Cập nhật đã xong — cần tải lại trang mới' : 'Update complete — refresh needed'}
             </h1>
@@ -495,7 +561,7 @@ export default function RecoveryApp({ config, initialVersionState }: RecoveryApp
         )}
 
         {mode === 'recovery' && authState === 'signed_out' && (
-          <Card className="p-6 space-y-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800" data-testid="recovery-login-card">
+          <Card collapsible={false} className="p-6 space-y-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800" data-testid="recovery-login-card">
             <div className="space-y-1">
               <h1 className="text-lg font-semibold">
                 {lang === 'vi' ? 'Cần khôi phục cập nhật' : 'Recovery needed'}
@@ -550,7 +616,7 @@ export default function RecoveryApp({ config, initialVersionState }: RecoveryApp
         )}
 
         {mode === 'recovery' && authState === 'no_permission' && (
-          <Card className="p-6 space-y-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800" data-testid="recovery-no-permission">
+          <Card collapsible={false} className="p-6 space-y-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800" data-testid="recovery-no-permission">
             <h1 className="text-lg font-semibold">
               {lang === 'vi' ? 'Cần quyền chủ sở hữu' : 'Owner action required'}
             </h1>
@@ -562,8 +628,29 @@ export default function RecoveryApp({ config, initialVersionState }: RecoveryApp
           </Card>
         )}
 
+        {mode === 'recovery' && authState === 'connection_error' && (
+          <Card collapsible={false} className="p-6 space-y-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800" data-testid="recovery-connection-error">
+            <h1 className="text-lg font-semibold">
+              {lang === 'vi' ? 'Không thể kết nối máy chủ' : 'Connection error'}
+            </h1>
+            <p className="text-sm text-slate-600 dark:text-slate-300">
+              {lang === 'vi'
+                ? 'Phiên đăng nhập của bạn vẫn được giữ nguyên. Vui lòng kiểm tra kết nối mạng và thử lại.'
+                : 'Your session is still active. Please check your connection and try again.'}
+            </p>
+            <Button
+              type="button"
+              variant="primary"
+              onClick={() => setAuthCheckNonce((n) => n + 1)}
+              data-testid="recovery-connection-retry"
+            >
+              {lang === 'vi' ? 'Kiểm tra lại' : 'Check again'}
+            </Button>
+          </Card>
+        )}
+
         {mode === 'recovery' && authState === 'checking' && (
-          <Card className="p-6 text-sm text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+          <Card collapsible={false} className="p-6 text-sm text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
             {lang === 'vi' ? 'Đang kiểm tra phiên làm việc...' : 'Checking session...'}
           </Card>
         )}
@@ -575,6 +662,8 @@ export default function RecoveryApp({ config, initialVersionState }: RecoveryApp
             busy={actionBusy}
             pollingNotice={pollingNotice}
             statusMessage={statusMessage}
+            technicalError={technicalError}
+            hideActions={['update', 'try_again']}
             onAction={handleAction}
             onCheckAgain={handleCheckAgain}
           />

@@ -78,6 +78,8 @@ export interface RecoveryStatusPanelProps {
   readonly busy?: boolean;
   readonly pollingNotice?: string | null;
   readonly statusMessage?: string | null;
+  readonly technicalError?: { readonly code?: string | null; readonly detail?: string | null } | null;
+  readonly hideActions?: ReadonlyArray<NonNullable<RecoveryAction>>;
   readonly onAction?: (action: NonNullable<RecoveryAction>, snapshot: LifecycleRecoverySnapshot) => Promise<void> | void;
   readonly onCheckAgain?: () => Promise<void> | void;
 }
@@ -117,6 +119,17 @@ function getCopyForSnapshot(snapshot: LifecycleRecoverySnapshot): ViewCopy {
           },
         };
       }
+      if (snapshot.releaseCheck.status === 'not_checked') {
+        return {
+          badge: { en: 'Not checked', vi: 'Chưa kiểm tra' },
+          variant: 'outline',
+          title: { en: 'Updates have not been checked yet', vi: 'Chưa kiểm tra bản cập nhật' },
+          description: {
+            en: 'Your system is aligned. Check for updates when you are ready.',
+            vi: 'Hệ thống đang đồng bộ. Bạn có thể kiểm tra bản cập nhật bất cứ lúc nào.',
+          },
+        };
+      }
       return {
         badge: { en: 'Up to date', vi: 'Đã mới nhất' },
         variant: 'outline',
@@ -147,19 +160,32 @@ function getCopyForSnapshot(snapshot: LifecycleRecoverySnapshot): ViewCopy {
           vi: 'Kế hoạch đã hết hạn trước khi chạy. Hệ thống chưa có thay đổi nào.',
         },
       };
-    case 'running':
+    case 'running': {
+      const isAppUpdate = isApp && snapshot.subject?.operationType === 'update';
       return {
-        badge: { en: isApp ? 'Installing' : 'Updating', vi: isApp ? 'Đang cài đặt' : 'Đang cập nhật' },
+        badge: {
+          en: isApp ? (isAppUpdate ? 'Updating' : 'Installing') : 'Updating',
+          vi: isApp ? (isAppUpdate ? 'Đang cập nhật' : 'Đang cài đặt') : 'Đang cập nhật',
+        },
         variant: 'default',
         title: {
-          en: isApp ? 'Installing application' : 'Update in progress',
-          vi: isApp ? 'Đang cài đặt ứng dụng' : 'Đang cập nhật hệ thống',
+          en: isApp
+            ? isAppUpdate
+              ? 'Updating application'
+              : 'Installing application'
+            : 'Update in progress',
+          vi: isApp
+            ? isAppUpdate
+              ? 'Đang cập nhật ứng dụng'
+              : 'Đang cài đặt ứng dụng'
+            : 'Đang cập nhật hệ thống',
         },
         description: {
           en: 'Changes are being applied safely. Keep this page open or check back shortly.',
           vi: 'Hệ thống đang áp dụng thay đổi an toàn. Vui lòng giữ trang mở hoặc kiểm tra lại sau giây lát.',
         },
       };
+    }
     case 'finishing':
       return {
         badge: { en: 'Finishing', vi: 'Đang hoàn tất' },
@@ -299,12 +325,15 @@ export function RecoveryStatusPanel({
   busy = false,
   pollingNotice = null,
   statusMessage = null,
+  technicalError = null,
+  hideActions,
   onAction,
   onCheckAgain,
 }: RecoveryStatusPanelProps) {
   const [detailsOpen, setDetailsOpen] = useState(false);
   const copy = getCopyForSnapshot(snapshot);
-  const primaryAction = snapshot.action;
+  const rawAction = snapshot.action;
+  const primaryAction = rawAction && hideActions?.includes(rawAction) ? null : rawAction;
 
   const handlePrimaryClick = () => {
     if (!primaryAction || busy) return;
@@ -328,6 +357,7 @@ export function RecoveryStatusPanel({
 
   return (
     <Card
+      collapsible={false}
       className="p-6 space-y-4 border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900"
       data-testid="recovery-status-panel"
       data-lifecycle-view={snapshot.view}
@@ -444,6 +474,14 @@ export function RecoveryStatusPanel({
               <dt className="text-slate-400">liveDashboard</dt>
               <dd>
                 {snapshot.liveDashboard.version ?? 'unknown'} / {snapshot.liveDashboard.digest ?? 'unknown'}
+              </dd>
+            </div>
+          )}
+          {technicalError && (technicalError.code || technicalError.detail) && (
+            <div className="sm:col-span-2">
+              <dt className="text-slate-400">lastError</dt>
+              <dd>
+                {[technicalError.code, technicalError.detail].filter(Boolean).join(': ')}
               </dd>
             </div>
           )}

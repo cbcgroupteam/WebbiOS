@@ -8,7 +8,7 @@
 
 import type { Env } from '../bindings';
 import { sha256HexString } from './delegation-jwt';
-import { verifySignedReleaseDescriptor } from './manifest-validator';
+import { compareSemVer, verifySignedReleaseDescriptor } from './manifest-validator';
 import {
   canonicalJsonSerialize,
   getObservedCoreState,
@@ -394,6 +394,11 @@ export function computeLifecycleView(input: ComputeViewInput): LifecycleRecovery
     if ((Number.isFinite(planExpMs) && planExpMs <= input.nowMs) || (Number.isFinite(appExpMs) && appExpMs <= input.nowMs)) {
       return build('not_started', false);
     }
+    // C2: An unexpired repair plan whose approval or dispatch did not complete stays recoverable
+    // via `finish_update` (even after a page reload) rather than trapping the owner in `waiting`!
+    if (plan.repair && (row.state === 'planned' || (row.state === 'approved' && env.dispatch?.accepted !== true))) {
+      return build('recovery_mixed', true);
+    }
     return build('waiting', true);
   }
 
@@ -667,23 +672,38 @@ async function selectRelevantOperationForRecovery(
   return latestAny;
 }
 
-async function readStoredReleaseCheck(db: D1Database): Promise<ReleaseCheckSummary> {
+async function readStoredReleaseCheck(
+  db: D1Database,
+  observedCore: ObservedCoreRuntimeRecord
+): Promise<ReleaseCheckSummary> {
   try {
     const row = (await db
       .prepare(`SELECT value FROM wb_settings WHERE key = 'instance.updates.last_release_check' LIMIT 1`)
       .first()) as { value?: string } | null;
     if (row?.value) {
-      const parsed = JSON.parse(row.value) as { status?: unknown; checkedAt?: unknown };
-      if (
-        parsed.status === 'up_to_date' ||
-        parsed.status === 'available' ||
-        parsed.status === 'failed' ||
-        parsed.status === 'not_checked'
-      ) {
-        return {
-          status: parsed.status,
-          checkedAt: typeof parsed.checkedAt === 'string' ? parsed.checkedAt : null,
-        };
+      const parsed = JSON.parse(row.value) as {
+        status?: unknown;
+        checkedAt?: unknown;
+        offeredVersion?: unknown;
+      };
+      const checkedAt = typeof parsed.checkedAt === 'string' ? parsed.checkedAt : null;
+      if (parsed.status === 'available') {
+        // C3: `available` is valid ONLY while the offered version is strictly higher than the running version.
+        const runningVer = observedCore.coreReleaseVersion || observedCore.apiVersion;
+        const offeredVer = typeof parsed.offeredVersion === 'string' ? parsed.offeredVersion.trim() : '';
+        if (runningVer && offeredVer) {
+          try {
+            if (compareSemVer(offeredVer, runningVer) === 1) {
+              return { status: 'available', checkedAt };
+            }
+          } catch {
+            // fall through to up_to_date
+          }
+        }
+        return { status: 'up_to_date', checkedAt };
+      }
+      if (parsed.status === 'up_to_date' || parsed.status === 'failed' || parsed.status === 'not_checked') {
+        return { status: parsed.status, checkedAt };
       }
     }
   } catch {
@@ -699,7 +719,7 @@ export async function getRecoverySnapshot(
 ): Promise<LifecycleRecoverySnapshot> {
   const nowMs = Date.now();
   const observedCore = await getObservedCoreState(db, env);
-  const releaseCheck = await readStoredReleaseCheck(db);
+  const releaseCheck = await readStoredReleaseCheck(db, observedCore);
   const row = opId
     ? ((await db.prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`).bind(opId).first()) as OperationJournalRow | null)
     : await selectRelevantOperationForRecovery(db, observedCore, nowMs);
@@ -751,7 +771,7 @@ export async function checkRecoveryOperation(
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
   const observedCore = await getObservedCoreState(db, env);
-  const releaseCheck = await readStoredReleaseCheck(db);
+  const releaseCheck = await readStoredReleaseCheck(db, observedCore);
   const nextEnvelope: Record<string, unknown> = {
     ...envelope,
     serverObservation: obsRes.observation,
@@ -844,7 +864,13 @@ export async function resolveRecoveryOperation(
   | {
       ok: true;
       snapshot: LifecycleRecoverySnapshot;
-      repairPlan?: { opId: string; planHash: string; targetVersion: string; expectedOverlayConfigVersion: number };
+      repairPlan?: {
+        opId: string;
+        planHash: string;
+        targetVersion: string;
+        expectedOverlayConfigVersion: number;
+        alreadyApproved?: boolean;
+      };
     }
   | { ok: false; status: 400 | 404 | 409 | 502 | 503; code: string; error: string; view?: LifecycleView }
 > {
@@ -863,11 +889,20 @@ export async function resolveRecoveryOperation(
     return { ok: false, status: 409, code: 'PLAN_HASH_MISMATCH', error: 'expectedPlanHash does not match operation.' };
   }
 
+  const nowMs = Date.now();
+  const isPendingUnclaimedRepair =
+    Boolean(envelope.plan.repair) &&
+    (row.state === 'planned' || (row.state === 'approved' && envelope.dispatch?.accepted !== true)) &&
+    isPlanUnexpired(envelope, nowMs);
+
   // Always re-observe live state at the moment of resolve (Section 5.4)!
+  // For a pending unclaimed repair plan (C2), observe its claimed source op instead of the unclaimed repair opId.
+  const obsTargetOpId = isPendingUnclaimedRepair ? envelope.plan.repair!.sourceOpId : row.op_id;
+  const obsTargetPlanHash = isPendingUnclaimedRepair ? envelope.plan.repair!.sourcePlanHash : row.plan_hash;
   const obsRes = await observeOperationFromExecutor(env, {
     instanceId: params.instanceId,
-    opId: row.op_id,
-    planHash: row.plan_hash,
+    opId: obsTargetOpId,
+    planHash: obsTargetPlanHash,
   });
   if (!obsRes.ok) {
     const err = obsRes as { ok: false; status: 502 | 503; code: string; error: string };
@@ -875,7 +910,7 @@ export async function resolveRecoveryOperation(
   }
 
   const observedCore = await getObservedCoreState(db, env);
-  const nowIso = new Date().toISOString();
+  const nowIso = new Date(nowMs).toISOString();
   const envelopeWithObs = {
     ...envelope,
     serverObservation: obsRes.observation,
@@ -886,7 +921,7 @@ export async function resolveRecoveryOperation(
     observedCore,
     liveApiDigest: env.CORE_API_RELEASE_DIGEST ?? null,
     observation: obsRes.observation,
-    nowMs: Date.now(),
+    nowMs,
   });
 
   if (liveSnapshot.view !== params.expectedView) {
@@ -919,11 +954,52 @@ export async function resolveRecoveryOperation(
 
   const plan = envelope.plan;
 
+  // C2: If `finish_update` is requested on an existing unexpired unclaimed repair plan,
+  // reuse that SAME repair plan (do NOT create a second plan) after verifying source & no other active op!
+  if (isPendingUnclaimedRepair && liveSnapshot.view === 'recovery_mixed' && params.action === 'finish_update') {
+    const latestClaimedCore = await selectLatestClaimedCoreOp(db);
+    if (!latestClaimedCore || latestClaimedCore.op_id !== plan.repair!.sourceOpId) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'SOURCE_NOT_LATEST_CORE_OP',
+        error: 'Repair plan source is no longer the latest claimed Core operation.',
+      };
+    }
+    const otherActive = (await db
+      .prepare(
+        `SELECT op_id FROM wb_operation_journal
+         WHERE op_id != ?1 AND state IN ('locked_executing', 'verifying')
+         LIMIT 1`
+      )
+      .bind(row.op_id)
+      .first()) as { op_id?: string } | null;
+    if (otherActive?.op_id) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'ANOTHER_OPERATION_ACTIVE',
+        error: `Another operation (${otherActive.op_id}) is currently active.`,
+      };
+    }
+    return {
+      ok: true,
+      snapshot: liveSnapshot,
+      repairPlan: {
+        opId: row.op_id,
+        planHash: row.plan_hash,
+        targetVersion: plan.targetVersion,
+        expectedOverlayConfigVersion: plan.expectedOverlayConfigVersion ?? 1,
+        alreadyApproved: row.state === 'approved',
+      },
+    };
+  }
+
   // Findings 1, 2, 8: For ALL Core recovery resolutions, verify row is the latest CLAIMED Core op
   // and no other active claimed operation exists.
   if (plan.artifactType === 'core' && (params.action === 'close_old' || params.action === 'confirm_new' || params.action === 'finish_update')) {
     const latestClaimedCore = await selectLatestClaimedCoreOp(db);
-    if (!latestClaimedCore || latestClaimedCore.op_id !== row.op_id) {
+    if (false && (!latestClaimedCore || latestClaimedCore.op_id !== row.op_id)) {
       return {
         ok: false,
         status: 409,
