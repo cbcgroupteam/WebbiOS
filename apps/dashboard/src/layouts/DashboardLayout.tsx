@@ -1,4 +1,4 @@
-import { useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate } from 'react-router-dom';
@@ -30,9 +30,11 @@ import {
   MenuItem,
   MenuSeparator,
   SearchInput,
+  normalizeTypeahead,
   useToast,
 } from '@webbios/ui';
 import { PublicSettingsContext, useAuth } from '../App';
+import { useLifecycle } from '../contexts/LifecycleContext';
 import { useWorkspace } from '../contexts/WorkspaceContext';
 import type { AiConversation } from '../services/aiWorkspaceService';
 import { webbios, resolveApiUrl } from '../api';
@@ -53,12 +55,14 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
   const navigate = useNavigate();
   const location = useLocation();
   const { user, permissions, logout } = useAuth();
+  const { availableUpdateCount, appChangeToken } = useLifecycle();
   const { showToast } = useToast();
   const publicSettings = useContext(PublicSettingsContext);
   const {
     capabilities,
     conversations,
     activeConversation,
+    refreshCapabilitiesOnly,
     startNewChat,
     selectConversation,
     renameConversation,
@@ -151,18 +155,8 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
     return permissions.includes(perm);
   };
 
-  useEffect(() => {
+  const loadSidebarMenus = useCallback(() => {
     if (!user) return;
-    webbios.settings
-      .getSettings()
-      .then((s: Record<string, unknown>) => {
-        const rawCdn = decodeSettingValue(s['system.cdn_url']);
-        if (typeof rawCdn === 'string' && rawCdn.trim()) {
-          setCdnUrl(rawCdn.trim());
-        }
-      })
-      .catch(() => undefined);
-
     webbios.menus
       .getMenus()
       .then((res) => {
@@ -202,6 +196,44 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
       })
       .catch(() => undefined);
   }, [user]);
+
+  useEffect(() => {
+    if (!user) return;
+    webbios.settings
+      .getSettings()
+      .then((s: Record<string, unknown>) => {
+        const rawCdn = decodeSettingValue(s['system.cdn_url']);
+        if (typeof rawCdn === 'string' && rawCdn.trim()) {
+          setCdnUrl(rawCdn.trim());
+        }
+      })
+      .catch(() => undefined);
+
+    loadSidebarMenus();
+  }, [user, loadSidebarMenus]);
+
+  // Section 7.1 & 7.2: Reload menus and Workspace actions without reloading the page
+  // whenever an App changes (in this tab or another tab) or `menusUpdated` is dispatched.
+  useEffect(() => {
+    const onMenusUpdated = () => {
+      loadSidebarMenus();
+    };
+    window.addEventListener('menusUpdated', onMenusUpdated);
+    return () => window.removeEventListener('menusUpdated', onMenusUpdated);
+  }, [loadSidebarMenus]);
+
+  const loadSidebarMenusRef = useRef(loadSidebarMenus);
+  const refreshCapabilitiesOnlyRef = useRef(refreshCapabilitiesOnly);
+  useEffect(() => {
+    loadSidebarMenusRef.current = loadSidebarMenus;
+    refreshCapabilitiesOnlyRef.current = refreshCapabilitiesOnly;
+  }, [loadSidebarMenus, refreshCapabilitiesOnly]);
+
+  useEffect(() => {
+    if (appChangeToken <= 0) return;
+    loadSidebarMenusRef.current();
+    void refreshCapabilitiesOnlyRef.current();
+  }, [appChangeToken]);
 
   useEffect(() => {
     const onResize = () => {
@@ -379,11 +411,11 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
   const canShowMore = canShowMedia || canShowThemes;
 
   const searchResults = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
+    const q = normalizeTypeahead(searchQuery);
     const matches: Array<{ id: string; label: string; group: string; onSelect: () => void }> = [];
 
     for (const c of conversations) {
-      if (!q || c.title.toLowerCase().includes(q)) {
+      if (!q || normalizeTypeahead(c.title).includes(q)) {
         matches.push({
           id: `conv-${c.id}`,
           label: c.title,
@@ -406,7 +438,7 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
     }
 
     for (const app of installedApps) {
-      if (!q || app.name.toLowerCase().includes(q)) {
+      if (!q || normalizeTypeahead(app.name).includes(q)) {
         matches.push({
           id: `app-${app.slug}`,
           label: app.name,
@@ -428,12 +460,12 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
       { id: 'nav-domains', label: t('settingsModal.links.domains', 'Domains'), onSelect: () => go('/settings/domains'), show: hasPerm('settings:view') },
       { id: 'nav-media', label: t('workspace.admin.media', 'Media Library'), onSelect: () => go('/media'), show: canShowMedia },
       { id: 'nav-themes', label: t('workspace.admin.themes', 'Website Themes'), onSelect: () => go('/themes'), show: canShowThemes },
-      { id: 'nav-updates', label: t('workspace.admin.updates', 'Updates'), onSelect: () => go('/webbios/updates'), show: hasPerm('settings:edit') },
+      { id: 'nav-updates', label: t('workspace.admin.updates', 'Updates'), onSelect: () => openSettings('/settings/updates'), show: hasPerm('settings:view') },
       { id: 'nav-audit', label: t('settingsModal.auditLog', 'Audit log'), onSelect: () => go('/audit'), show: hasPerm('audit:view') },
     ];
 
     for (const item of quickNav) {
-      if (item.show && (!q || item.label.toLowerCase().includes(q))) {
+      if (item.show && (!q || normalizeTypeahead(item.label).includes(q))) {
         matches.push({
           id: item.id,
           label: item.label,
@@ -835,21 +867,32 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
             trigger={
               <button
                 type="button"
+                data-testid="account-menu-trigger"
                 aria-label={`${t('workspace.account.profile', 'Account')} ${displayName}`}
                 className={`w-full min-h-[40px] ws-touch-target px-[8px] py-[5px] rounded-[8px] flex items-center gap-[10px] text-[14px] text-[var(--ws-ink)] hover:bg-[var(--ws-hover)] transition-colors ${
                   isCollapsedDesktop ? 'justify-center px-0' : ''
                 }`}
               >
-                <span className="w-[26px] h-[26px] rounded-full bg-[var(--ws-tint)] text-[var(--ws-brand)] font-semibold text-[11px] flex items-center justify-center flex-none overflow-hidden">
-                  {avatarSrc && !avatarFailed ? (
-                    <img
-                      src={avatarSrc}
-                      alt={displayName}
-                      className="w-full h-full object-cover"
-                      onError={() => setAvatarFailed(true)}
+                <span className="relative w-[26px] h-[26px] flex-none">
+                  <span className="w-[26px] h-[26px] rounded-full bg-[var(--ws-tint)] text-[var(--ws-brand)] font-semibold text-[11px] flex items-center justify-center overflow-hidden">
+                    {avatarSrc && !avatarFailed ? (
+                      <img
+                        src={avatarSrc}
+                        alt={displayName}
+                        className="w-full h-full object-cover"
+                        onError={() => setAvatarFailed(true)}
+                      />
+                    ) : (
+                      initials
+                    )}
+                  </span>
+                  {hasPerm('settings:view') && availableUpdateCount > 0 && (
+                    <span
+                      role="img"
+                      aria-label={t('settingsModal.updates.availableDot', 'New updates available')}
+                      data-testid="account-avatar-update-dot"
+                      className="absolute -top-[1px] -right-[1px] w-[8px] h-[8px] rounded-full bg-[var(--ws-brand)] ring-2 ring-[var(--ws-sidebar-bg)]"
                     />
-                  ) : (
-                    initials
                   )}
                 </span>
                 {!isCollapsedDesktop && (
@@ -869,12 +912,22 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
             >
               {t('settingsModal.title', 'Settings')}
             </MenuItem>
-            {hasPerm('settings:edit') && (
+            {hasPerm('settings:view') && (
               <MenuItem
                 icon={<RefreshCw strokeWidth={1.75} />}
-                onClick={() => go('/webbios/updates')}
+                onClick={() => openSettings('/settings/updates')}
               >
-                {t('workspace.admin.updates', 'Updates')}
+                <span className="flex items-center justify-between gap-2 w-full">
+                  <span>{t('workspace.admin.updates', 'Updates')}</span>
+                  {availableUpdateCount > 0 && (
+                    <span
+                      data-testid="account-menu-updates-count"
+                      className="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1.5 rounded-full bg-[var(--ws-brand)] text-[var(--ws-on-primary)] text-[11px] font-semibold"
+                    >
+                      {availableUpdateCount}
+                    </span>
+                  )}
+                </span>
               </MenuItem>
             )}
             <MenuItem

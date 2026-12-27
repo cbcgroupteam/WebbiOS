@@ -4,6 +4,7 @@ export const SETTINGS_DIALOG_SECTIONS = [
   'account',
   'appearance',
   'general',
+  'updates',
   'ai',
   'ai-usage',
 ] as const;

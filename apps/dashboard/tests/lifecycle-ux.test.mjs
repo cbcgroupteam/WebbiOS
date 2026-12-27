@@ -426,33 +426,34 @@ test('6. VI and EN locale bundles have 100% key parity under lifecycle namespace
 });
 
 test('7. Lifecycle pages render pre-click MaterialEffectsSummary, hide channel selectors, isolate diagnostics, and keep ModalConfirm/PlanReviewModal fail-closed', () => {
-  const updatesSrc = fs.readFileSync(path.join(DASHBOARD_SRC, 'pages/WebbiOS/UpdatesPage.tsx'), 'utf8');
+  const updatesSrc = fs.readFileSync(path.join(DASHBOARD_SRC, 'components/settings/UpdatesSection.tsx'), 'utf8');
+  const lifecycleCtxSrc = fs.readFileSync(path.join(DASHBOARD_SRC, 'contexts/LifecycleContext.tsx'), 'utf8');
   const storeSrc = fs.readFileSync(path.join(DASHBOARD_SRC, 'pages/apps/AppsStorePage.tsx'), 'utf8');
   const detailModalSrc = fs.readFileSync(path.join(DASHBOARD_SRC, 'components/lifecycle/AppDetailModal.tsx'), 'utf8');
   const planModalSrc = fs.readFileSync(path.join(DASHBOARD_SRC, 'components/lifecycle/PlanReviewModal.tsx'), 'utf8');
 
   // No customer-facing channel dropdowns
-  assert.equal(updatesSrc.includes('<select'), false, 'UpdatesPage must not render customer channel selector');
+  assert.equal(updatesSrc.includes('<select'), false, 'UpdatesSection must not render customer channel selector');
   assert.equal(storeSrc.includes('<select'), false, 'AppsStorePage must not render customer channel selector');
 
   // No raw protocol warning in Store default UI
   assert.equal(storeSrc.includes('POST /v1/admin/apps/plans'), false, 'AppsStorePage must not expose raw API paths');
 
   // Conditional diagnostics (not CSS display:none)
-  assert.equal(updatesSrc.includes('{showDiagnostics && ('), true);
+  assert.equal(updatesSrc.includes('{diagOpen && ('), true);
   assert.equal(detailModalSrc.includes("activeTab === 'technical' && ("), true);
 
   // Pre-click MaterialEffectsSummary + True One-Click flows + PlanReviewModal + destructive ModalConfirm
   assert.equal(updatesSrc.includes('<MaterialEffectsSummary'), true);
-  assert.equal(updatesSrc.includes('executeCoreOneClickFlow'), true);
-  assert.equal(updatesSrc.includes('expectedPlanHash'), true);
+  assert.equal(lifecycleCtxSrc.includes('executeCoreOneClickFlow'), true);
+  assert.equal(lifecycleCtxSrc.includes('expectedPlanHash'), true);
   assert.equal(updatesSrc.includes('<PlanReviewModal'), true);
 
   assert.equal(detailModalSrc.includes('<MaterialEffectsSummary'), true);
   assert.equal(storeSrc.includes('<MaterialEffectsSummary'), true);
   assert.equal(storeSrc.includes('executeAppPlanFlow'), true);
   assert.equal(storeSrc.includes('<PlanReviewModal'), true);
-  assert.equal(storeSrc.includes('<ModalConfirm'), true);
+  assert.equal(storeSrc.includes('<ConfirmDialog'), true);
 
   // PlanReviewModal must render MaterialEffectsSummary, gate Confirm on canConfirm, and keep Cancel clickable
   assert.equal(planModalSrc.includes('<MaterialEffectsSummary'), true);
@@ -680,8 +681,9 @@ test('10. IR39-R3-01 regression: Reinstall enforces full pre-confirmation Materi
   const storeSrc = fs.readFileSync(path.join(DASHBOARD_SRC, 'pages/apps/AppsStorePage.tsx'), 'utf8');
   const vmSrc = fs.readFileSync(path.join(DASHBOARD_SRC, 'utils/app-store-view-model.ts'), 'utf8');
 
-  // Unified AppsStorePage MUST render MaterialEffectsSummary inside reinstall ModalConfirm and gate actions via isMaterialPreviewActionable
-  assert.equal(storeSrc.includes('material={confirmReinstall.materialPreview}'), true);
+  // Unified AppsStorePage MUST render MaterialEffectsSummary inside the shared review flow (install/update/reinstall) and gate actions via isMaterialPreviewActionable
+  assert.equal(storeSrc.includes('<MaterialEffectsSummary'), true);
+  assert.equal(storeSrc.includes("openReviewPage(it.slug, 'reinstall')"), true);
   assert.equal(vmSrc.includes('isMaterialPreviewActionable(cat?.materialPreview ?? null)'), true);
 
   // Behavioral Reinstall flow: complete reviewed material with retained resources approves once with exact expectedPlanHash
@@ -939,10 +941,12 @@ test('12. IR39-R3-03 regression: MaterialEffectsSummary exposes component/host/c
   assert.equal(cardSrc.includes('disabled={!canInstallOrUpdate}'), true);
 });
 
-test('13. IR39-R3-04 regression: UpdatesPage evaluates selected-version compatibility independently of top-level candidateVersion and preserves rc.2 compatibility', async () => {
-  const updatesSrc = fs.readFileSync(path.join(DASHBOARD_SRC, 'pages/WebbiOS/UpdatesPage.tsx'), 'utf8');
-  assert.equal(updatesSrc.includes('resolveSelectedCoreUpdateCandidate(checkResult)'), true);
-  assert.equal(updatesSrc.includes('checkResult.allAppsCompatible'), false, 'UpdatesPage must not rely on top-level checkResult.allAppsCompatible');
+test('13. IR39-R3-04 regression: UpdatesSection/LifecycleContext evaluates selected-version compatibility independently of top-level candidateVersion and preserves rc.2 compatibility', async () => {
+  const updatesSrc = fs.readFileSync(path.join(DASHBOARD_SRC, 'components/settings/UpdatesSection.tsx'), 'utf8');
+  const lifecycleCtxSrc = fs.readFileSync(path.join(DASHBOARD_SRC, 'contexts/LifecycleContext.tsx'), 'utf8');
+  assert.equal(lifecycleCtxSrc.includes('resolveSelectedCoreUpdateCandidate(coreCheck)'), true);
+  assert.equal(updatesSrc.includes('coreCheck.allAppsCompatible'), false, 'UpdatesSection must not rely on top-level coreCheck.allAppsCompatible');
+  assert.equal(lifecycleCtxSrc.includes('coreCheck.allAppsCompatible'), false, 'LifecycleContext must not rely on top-level coreCheck.allAppsCompatible');
 
   // Case A: Top-level 2.0.0 is incompatible with installed CRM, while availableReleases[1] (1.0.0-rc.3) IS compatible & eligible
   const rc3Mat = makeCompleteCoreMaterial({ targetReleaseId: 'rel_core_rc3', targetDigest: 'b'.repeat(64) });

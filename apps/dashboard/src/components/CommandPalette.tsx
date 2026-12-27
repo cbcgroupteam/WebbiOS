@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Search, Package, Users, ShoppingCart, Settings, FileText, ArrowRight } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
+import { normalizeTypeahead } from '@webbios/ui';
 
 interface CommandPaletteProps {
   isOpen: boolean;
@@ -19,8 +20,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ isOpen, onClose 
     { id: 5, title: 'View revenue report', section: 'Reports', icon: <FileText size={16} />, path: '/crm/reports' },
   ];
 
-  const filtered = query
-    ? mockResults.filter(r => r.title.toLowerCase().includes(query.toLowerCase()))
+  const normalizedQuery = normalizeTypeahead(query);
+  const filtered = normalizedQuery
+    ? mockResults.filter(r => normalizeTypeahead(r.title).includes(normalizedQuery))
     : mockResults;
 
   useEffect(() => {

@@ -16,7 +16,7 @@ export const ReleaseNotesCard = ({ productSlug, version, compact = false }: Rele
 
   if (!notes) {
     return (
-      <div className="rounded-lg border border-cf-border dark:border-slate-800 bg-gray-50/70 dark:bg-slate-800/40 px-3.5 py-2.5 text-xs text-cf-gray-text dark:text-slate-400">
+      <div className="rounded-[10px] border border-[var(--ws-line)] bg-[var(--ws-fill)] px-3.5 py-2.5 text-[13px] text-[var(--ws-muted)]">
         {t('lifecycle.releaseNotes.unavailable')}
       </div>
     );
@@ -24,16 +24,16 @@ export const ReleaseNotesCard = ({ productSlug, version, compact = false }: Rele
 
   return (
     <div
-      className={`rounded-lg border border-cf-border dark:border-slate-800 bg-gray-50/70 dark:bg-slate-800/40 ${
+      className={`rounded-[10px] border border-[var(--ws-line)] bg-[var(--ws-fill)] ${
         compact ? 'p-3 space-y-1.5' : 'p-4 space-y-2'
       }`}
     >
-      <div className="flex items-center gap-2 text-xs font-semibold text-cf-text dark:text-slate-100">
-        <FileText size={14} className="text-blue-600 dark:text-blue-400 flex-shrink-0" />
+      <div className="flex items-center gap-2 text-[13px] font-semibold text-[var(--ws-ink)]">
+        <FileText size={14} className="text-[var(--ws-brand)] flex-shrink-0" />
         <span>{t('lifecycle.releaseNotes.heading', { version: notes.version })}</span>
       </div>
-      <p className="text-xs text-cf-gray-text dark:text-slate-300">{notes.summary}</p>
-      <ul className="list-disc pl-4 space-y-1 text-xs text-cf-gray-text dark:text-slate-400">
+      <p className="text-[13px] text-[var(--ws-ink)]">{notes.summary}</p>
+      <ul className="list-disc pl-4 space-y-1 text-[13px] text-[var(--ws-muted)]">
         {notes.highlights.map((item, idx) => (
           <li key={idx}>{item}</li>
         ))}

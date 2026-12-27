@@ -256,6 +256,26 @@ export class WorkspaceStore {
     }
   }
 
+  /**
+   * Lightweight capabilities-only refresh triggered when an App is installed, updated,
+   * enabled, disabled, or removed (Section 7.1). Updates Workspace actions/handoff targets
+   * in place WITHOUT reloading or moving the chat list or open conversation.
+   */
+  async refreshCapabilitiesOnly(): Promise<void> {
+    if (!this.enabled || !this.sessionKey) return;
+    const mySessionEpoch = this.sessionEpoch;
+    try {
+      const caps = await this.service.getCapabilities();
+      if (!this.enabled || mySessionEpoch !== this.sessionEpoch) return;
+      this.setState((prev) => ({
+        ...prev,
+        capabilities: caps,
+      }));
+    } catch {
+      // Non-fatal background capability refresh; preserve existing Workspace state
+    }
+  }
+
   async refreshWorkspace(): Promise<void> {
     if (!this.enabled || !this.sessionKey) return;
     const mySessionEpoch = this.sessionEpoch;

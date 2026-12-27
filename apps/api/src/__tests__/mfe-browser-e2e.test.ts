@@ -21,8 +21,8 @@
  * 6. Tampered upstream MFE fails closed (`502 MFE_INTEGRITY_MISMATCH`), then restoring valid bytes and clicking
  *    Retry refreshes `/runtime` and recovers cleanly.
  * 7. Concurrent navigation race away from a slow load cleans up without rendering stale MFE DOM.
- * 8. Version transition (`v1.0.0 -> v1.1.0`) triggers bounded lifecycle revocation (`MFE_RELEASE_OR_STATUS_CHANGED`),
- *    auto-unmounts `v1.0.0`, and Retry loads fresh SRI-verified `v1.1.0` bundle.
+ * 8. Version transition (`v1.0.0 -> v1.1.0`) without unsaved work automatically loads the fresh SRI-verified
+ *    `v1.1.0` bundle in place without showing an error alert.
  * Local Verification Disclosure (Honest Boundaries):
  * - Runs locally against an ephemeral self-signed TLS certificate (`--ignore-certificate-errors`,
  *   `--host-resolver-rules`) and a local fixture app worker `fetch()` transport. This is local AE
@@ -813,16 +813,12 @@ test('[REAL-BROWSER-E2E] Built Dashboard + Core API/Gateway + Strict CSP + Chrom
     await cdp.evalExpr('document.querySelector("[role=\\"alert\\"] button").click(); true;');
     await cdp.waitFor('document.querySelector("[data-testid=\\"sample-mfe-title\\"]")?.textContent === "Sample App 1.0.0"');
 
-    // 7. Bounded lifecycle revocation on REAL signed version upgrade (v1.0.0 -> v1.1.0 while mounted) + Retry recovery
+    // 7. Pure version upgrade (v1.0.0 -> v1.1.0 while mounted without unsaved work) auto-loads v1.1.0 without an alert
     await commitSignedAppRelease('update', '1.1.0', relDigestV2, mfeV2, shaV2, 'v2');
 
     await cdp.evalExpr('document.dispatchEvent(new Event("visibilitychange")); true;');
     await cdp.waitFor(
-      '!document.querySelector("[data-testid=\\"sample-mfe-root\\"]") && document.querySelector("[role=\\"alert\\"]")?.textContent?.includes("MFE_RELEASE_OR_STATUS_CHANGED")'
-    );
-    await cdp.evalExpr('document.querySelector("[role=\\"alert\\"] button").click(); true;');
-    await cdp.waitFor(
-      'document.querySelector("[data-testid=\\"sample-mfe-title\\"]")?.textContent === "Sample App 1.1.0" && document.querySelector("[data-testid=\\"sample-mfe-api\\"]")?.textContent?.includes("items=2")'
+      'document.querySelector("[data-testid=\\"sample-mfe-title\\"]")?.textContent === "Sample App 1.1.0" && document.querySelector("[data-testid=\\"sample-mfe-api\\"]")?.textContent?.includes("items=2") && !document.querySelector("[role=\\"alert\\"]")'
     );
     const v2Api = await cdp.evalExpr('document.querySelector("[data-testid=\\"sample-mfe-api\\"]")?.textContent');
     assert.equal(v2Api, 'items=2|hasTokenProp=false');

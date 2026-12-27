@@ -6,6 +6,7 @@ import ForgotPassword from './pages/ForgotPassword';
 import SetupOwnerPage from './pages/SetupOwnerPage';
 import WorkspacePage from './pages/workspace/WorkspacePage';
 import { WorkspaceProvider } from './contexts/WorkspaceContext';
+import { LifecycleProvider } from './contexts/LifecycleContext';
 import { webbios, resolveApiUrl, getRuntimeConfig, isRuntimeConfigInitialized } from './api';
 import { resolveSafeMediaUrl } from './utils/security';
 import { decodeSettingsMap, resolveEffectiveLanguage, toBooleanSetting } from './utils/settings-codec';
@@ -39,6 +40,7 @@ const AuthContext = createContext<AuthContextType>({
 export const useAuth = () => useContext(AuthContext);
 
 export const PublicSettingsContext = createContext<any>({});
+export const SettingsOverlayOpenContext = createContext<boolean>(false);
 const BackgroundPathContext = createContext<string | undefined>(undefined);
 
 import MenusPage from './pages/system/MenusPage';
@@ -127,6 +129,13 @@ const DEFAULT_BACKGROUND_LOCATION: Location = {
   key: 'default',
 };
 
+const NON_DASHBOARD_BG_PATHS = new Set([
+  '/login',
+  '/forgot-password',
+  '/setup-owner',
+  '/webbios/updates',
+]);
+
 function AppRoutes() {
   const location = useLocation();
   const { isAuthenticated, user } = useAuth();
@@ -134,13 +143,13 @@ function AppRoutes() {
   const isSettingsOverlay = isSettingsDialogPath(location.pathname);
   const lastNonSettingsRef = useRef<Location | null>(null);
 
-  if (!isSettingsOverlay) {
+  if (!isSettingsOverlay && !NON_DASHBOARD_BG_PATHS.has(location.pathname)) {
     lastNonSettingsRef.current = location;
   }
 
   const stateBg = (location.state as { backgroundLocation?: Location } | null)?.backgroundLocation;
   const effectiveBackground: Location = isSettingsOverlay
-    ? stateBg && !isSettingsDialogPath(stateBg.pathname)
+    ? stateBg && !isSettingsDialogPath(stateBg.pathname) && !NON_DASHBOARD_BG_PATHS.has(stateBg.pathname)
       ? stateBg
       : lastNonSettingsRef.current || DEFAULT_BACKGROUND_LOCATION
     : location;
@@ -150,7 +159,10 @@ function AppRoutes() {
     user?.role !== 'owner' &&
     user?.role !== 'admin';
 
+  const isSettingsDialogOpen = isSettingsOverlay && isAuthenticated && Boolean(user) && !isMaintenanceBlocked;
+
   return (
+    <SettingsOverlayOpenContext.Provider value={isSettingsDialogOpen}>
     <BackgroundPathContext.Provider value={effectiveBackground.pathname}>
       <Routes location={effectiveBackground}>
         <Route path="/login" element={<Login />} />
@@ -172,7 +184,7 @@ function AppRoutes() {
         <Route path="/platform/licenses" element={<Navigate to="/" replace />} />
         <Route path="/platform/shops" element={<Navigate to="/" replace />} />
         <Route path="/platform/versions" element={<Navigate to="/" replace />} />
-        <Route path="/webbios/updates" element={<ProtectedRoute requiredPermission="settings:edit"><UpdatesPage /></ProtectedRoute>} />
+        <Route path="/webbios/updates" element={<UpdatesPage />} />
         <Route path="/webbios/backup-restore" element={<Navigate to="/" replace />} />
         <Route path="/webbios/cloudflare-quotas" element={<Navigate to="/" replace />} />
         <Route path="/media" element={<ProtectedRoute requiredPermission="media:view"><MediaPage /></ProtectedRoute>} />
@@ -195,10 +207,11 @@ function AppRoutes() {
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
 
-      {isSettingsOverlay && isAuthenticated && user && !isMaintenanceBlocked && (
+      {isSettingsDialogOpen && (
         <SettingsDialog backgroundLocation={effectiveBackground} />
       )}
     </BackgroundPathContext.Provider>
+    </SettingsOverlayOpenContext.Provider>
   );
 }
 
@@ -462,7 +475,16 @@ function App() {
             : null
         }
       >
-        <RouterProvider router={router} />
+        <LifecycleProvider
+          enabled={isAuthenticated && Boolean(user?.id)}
+          sessionKey={
+            isAuthenticated && user?.id
+              ? `${isRuntimeConfigInitialized() ? getRuntimeConfig().instanceId : 'unknown'}:${user.id}:${authGeneration}`
+              : null
+          }
+        >
+          <RouterProvider router={router} />
+        </LifecycleProvider>
       </WorkspaceProvider>
     </AuthContext.Provider>
     </PublicSettingsContext.Provider>

@@ -41,7 +41,7 @@ export function Card({
   return (
     <div
       className={cn(
-        "bg-white dark:bg-slate-900 rounded-xl border border-cf-border dark:border-slate-800 shadow-xs transition-all duration-200 overflow-hidden",
+        "bg-[var(--ws-surface)] text-[var(--ws-ink)] rounded-[12px] border border-[var(--ws-line)] transition-all duration-200 overflow-hidden",
         className
       )}
       {...props}
@@ -50,9 +50,9 @@ export function Card({
         <div
           onClick={collapsible ? toggleCollapse : undefined}
           className={cn(
-            "px-6 py-4 flex items-center justify-between rounded-t-xl",
-            !isCollapsed && "border-b border-cf-border dark:border-slate-800",
-            collapsible && "cursor-pointer select-none hover:bg-gray-50/70 dark:hover:bg-slate-800/50 transition-colors"
+            "px-6 py-4 flex items-center justify-between rounded-t-[12px]",
+            !isCollapsed && "border-b border-[var(--ws-line)]",
+            collapsible && "cursor-pointer select-none hover:bg-[var(--ws-hover)] transition-colors"
           )}
         >
           <div>

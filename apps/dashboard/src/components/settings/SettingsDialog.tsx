@@ -10,6 +10,7 @@ import {
   Globe,
   Key,
   Palette,
+  RefreshCw,
   ScrollText,
   Shield,
   SlidersHorizontal,
@@ -25,6 +26,7 @@ import {
   useDialogBehavior,
 } from '@webbios/ui';
 import { useAuth } from '../../App';
+import { useLifecycle } from '../../contexts/LifecycleContext';
 import {
   extractSettingsSection,
   isValidSettingsSection,
@@ -33,6 +35,7 @@ import {
 import { AccountSection } from './AccountSection';
 import { AppearanceSection } from './AppearanceSection';
 import { GeneralSection } from './GeneralSection';
+import { UpdatesSection } from './UpdatesSection';
 import { AiSettingsSection } from './AiSettingsSection';
 import { AiUsageSection } from './AiUsageSection';
 import { SettingsNoPermissionState } from './SettingsRow';
@@ -63,6 +66,7 @@ export function SettingsDialog({ backgroundLocation }: SettingsDialogProps) {
   const navigate = useNavigate();
   const { t } = useTranslation();
   const { user, permissions } = useAuth();
+  const { availableUpdateCount } = useLifecycle();
 
   const routeSection = extractSettingsSection(location.pathname);
 
@@ -75,6 +79,7 @@ export function SettingsDialog({ backgroundLocation }: SettingsDialogProps) {
   );
 
   const canViewGeneral = hasPerm('settings:view');
+  const canViewUpdates = hasPerm('settings:view');
   const canViewUsers = hasPerm('users:view');
   const canViewRoles = hasPerm('roles:view');
   const canViewApiKeys = hasPerm('api_keys:view');
@@ -90,6 +95,7 @@ export function SettingsDialog({ backgroundLocation }: SettingsDialogProps) {
   const [highlightedRow, setHighlightedRow] = useState<string | null>(null);
   const [isDirty, setIsDirty] = useState(false);
   const [pendingMobileBack, setPendingMobileBack] = useState(false);
+  const [discardEpoch, setDiscardEpoch] = useState(0);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const paneRef = useRef<HTMLElement | null>(null);
 
@@ -193,6 +199,17 @@ export function SettingsDialog({ backgroundLocation }: SettingsDialogProps) {
         ],
       },
       {
+        id: 'updates',
+        group: 'system',
+        label: t('settingsModal.sections.updates', 'Updates'),
+        icon: <RefreshCw className="w-[18px] h-[18px] flex-none" strokeWidth={1.75} />,
+        visible: canViewUpdates,
+        keywords: [
+          { rowId: 'updates', title: t('settingsModal.sections.updates', 'Updates'), subtitle: t('settingsModal.sections.updates', 'Updates') },
+          { rowId: 'history', title: t('settingsModal.updates.history', 'Update history'), subtitle: t('settingsModal.sections.updates', 'Updates') },
+        ],
+      },
+      {
         id: 'ai',
         group: 'ai',
         label: t('settingsModal.sections.ai', 'AI settings'),
@@ -216,7 +233,7 @@ export function SettingsDialog({ backgroundLocation }: SettingsDialogProps) {
         ],
       },
     ],
-    [canViewAi, canViewGeneral, t]
+    [canViewAi, canViewGeneral, canViewUpdates, t]
   );
 
   // A3: External admin page links shown in Settings nav (same style as Audit log) and Settings search
@@ -339,21 +356,32 @@ export function SettingsDialog({ backgroundLocation }: SettingsDialogProps) {
   const inMobileDetail = isSmallScreen && !mobileShowList;
 
   const renderSectionContent = () => {
+    // C1: Do not keep hidden mobile detail forms mounted when showing the section list
+    if (isSmallScreen && mobileShowList) {
+      return null;
+    }
     if (activeSection === 'account') {
-      return <AccountSection onDirtyChange={setIsDirty} highlightedRow={highlightedRow} />;
+      return <AccountSection key={`account-${discardEpoch}`} onDirtyChange={setIsDirty} highlightedRow={highlightedRow} />;
     }
     if (activeSection === 'appearance') {
       return <AppearanceSection highlightedRow={highlightedRow} />;
     }
     if (activeSection === 'general') {
       return canViewGeneral ? (
-        <GeneralSection onDirtyChange={setIsDirty} highlightedRow={highlightedRow} />
+        <GeneralSection key={`general-${discardEpoch}`} onDirtyChange={setIsDirty} highlightedRow={highlightedRow} />
+      ) : (
+        <SettingsNoPermissionState />
+      );
+    }
+    if (activeSection === 'updates') {
+      return canViewUpdates ? (
+        <UpdatesSection highlightedRow={highlightedRow} />
       ) : (
         <SettingsNoPermissionState />
       );
     }
     if (activeSection === 'ai') {
-      return <AiSettingsSection onDirtyChange={setIsDirty} highlightedRow={highlightedRow} />;
+      return <AiSettingsSection key={`ai-${discardEpoch}`} onDirtyChange={setIsDirty} highlightedRow={highlightedRow} />;
     }
     if (activeSection === 'ai-usage') {
       return <AiUsageSection highlightedRow={highlightedRow} />;
@@ -365,6 +393,7 @@ export function SettingsDialog({ backgroundLocation }: SettingsDialogProps) {
 
   const handleConfirmDiscard = () => {
     setIsDirty(false);
+    setDiscardEpoch((n) => n + 1);
     if (pendingMobileBack) {
       setPendingMobileBack(false);
       setMobileShowList(true);
@@ -496,6 +525,14 @@ export function SettingsDialog({ backgroundLocation }: SettingsDialogProps) {
                         >
                           {sec.icon}
                           <span className="flex-1 truncate">{sec.label}</span>
+                          {sec.id === 'updates' && availableUpdateCount > 0 && (
+                            <span
+                              role="img"
+                              aria-label={t('settingsModal.updates.availableDot', 'New updates available')}
+                              data-testid="settings-nav-updates-dot"
+                              className="w-[7px] h-[7px] rounded-full bg-[var(--ws-brand)] flex-none"
+                            />
+                          )}
                         </button>
                       );
                     })}
