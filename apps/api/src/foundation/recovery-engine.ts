@@ -1,0 +1,1022 @@
+/**
+ * Authoritative server-derived lifecycle state machine (`view`) and
+ * server-verified update recovery engine for WebbiOS Core & Apps.
+ *
+ * All screens render the single `view` computed here; no client re-derives
+ * recovery state or supplies claim/digest/version proof.
+ */
+
+import type { Env } from '../bindings';
+import { sha256HexString } from './delegation-jwt';
+import { verifySignedReleaseDescriptor } from './manifest-validator';
+import {
+  canonicalJsonSerialize,
+  getObservedCoreState,
+  parseOperationEnvelope,
+  parseTrustedJwksJson,
+} from './registry-repo';
+import type {
+  ImmutableOperationPlanPayload,
+  ObservedCoreRuntimeRecord,
+  OperationJournalEnvelope,
+  OperationJournalRow,
+} from './registry-repo';
+
+function newRecoveryOpId(): string {
+  return `op_${crypto.randomUUID().replace(/-/g, '').toUpperCase().slice(0, 26)}`;
+}
+
+async function verifyDescriptorWithEnv(descriptorJwt: string, env: Env) {
+  const jwks = parseTrustedJwksJson(env.RELEASE_PUBLISHER_JWKS_JSON);
+  if (!jwks) {
+    return { ok: false as const, error: 'RELEASE_PUBLISHER_JWKS_JSON is not configured.' };
+  }
+  const verified = await verifySignedReleaseDescriptor({
+    descriptorJwt,
+    resolvePublisherKey: async (kid: string) => {
+      const key = jwks.get(kid);
+      if (!key) throw new Error(`Unknown publisher key id: ${kid}`);
+      return key;
+    },
+  });
+  if (!verified.ok) {
+    const err = verified as { ok: false; code: string; error: string };
+    return { ok: false as const, error: err.error };
+  }
+  return { ok: true as const, payload: verified.descriptor };
+}
+
+export type LifecycleView =
+  | 'idle'
+  | 'waiting'
+  | 'not_started'
+  | 'running'
+  | 'finishing'
+  | 'not_responding'
+  | 'recovery_old'
+  | 'recovery_new'
+  | 'recovery_mixed'
+  | 'recovery_app'
+  | 'recovery_unknown'
+  | 'succeeded'
+  | 'failed_unchanged'
+  | 'closed'
+  | 'cancelled';
+
+export type RecoveryAction =
+  | 'update'
+  | 'check_again'
+  | 'cancel'
+  | 'try_again'
+  | 'close_old'
+  | 'confirm_new'
+  | 'finish_update'
+  | 'close_failed_app'
+  | null;
+
+export interface ServerExecutorObservation {
+  readonly schemaVersion: '1.0.0';
+  readonly opId: string;
+  readonly planHash: string;
+  readonly execution: 'running' | 'stopped' | 'unknown';
+  readonly chainStatus: string;
+  readonly claimId: string | null;
+  readonly checkedAt: string;
+  readonly lastCompletedStep: string | null;
+  readonly uncertainStep: string | null;
+  readonly uploadedWorkerVersionId?: string | null;
+  readonly live: {
+    readonly dashboard: {
+      readonly status: 'verified' | 'unknown';
+      readonly htmlSha256?: string;
+      readonly dashboardReleaseDigest?: string;
+      readonly configVersion?: number;
+      readonly overlayDigest?: string;
+      readonly reason?: string;
+    };
+  };
+}
+
+export interface LifecycleSubject {
+  readonly opId: string;
+  readonly operationType: string;
+  readonly artifactType: 'core' | 'app';
+  readonly targetSlug: string;
+  readonly fromVersion: string | null;
+  readonly toVersion: string;
+  readonly planHash: string;
+}
+
+export interface LifecycleProgress {
+  readonly currentStep: string | null;
+  readonly stepNumber: number | null;
+  readonly totalSteps: number | null;
+  readonly startedAt: string | null;
+  readonly lastHeartbeatAt: string | null;
+}
+
+export interface ReleaseCheckSummary {
+  readonly status: 'up_to_date' | 'available' | 'failed' | 'not_checked';
+  readonly checkedAt: string | null;
+}
+
+export interface LifecycleRecoverySnapshot {
+  readonly schemaVersion: '1.0.0';
+  readonly view: LifecycleView;
+  readonly subject: LifecycleSubject | null;
+  readonly progress: LifecycleProgress | null;
+  readonly releaseCheck: ReleaseCheckSummary;
+  readonly blockedBy: { readonly subject: LifecycleSubject; readonly view: LifecycleView } | null;
+  readonly liveDashboard: { readonly version: string | null; readonly digest: string | null } | null;
+  readonly action: RecoveryAction;
+  readonly observation: ServerExecutorObservation | null;
+}
+
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
+
+export function actionForView(view: LifecycleView): RecoveryAction {
+  switch (view) {
+    case 'idle':
+      return 'update';
+    case 'waiting':
+      return 'cancel';
+    case 'not_started':
+    case 'failed_unchanged':
+      return 'try_again';
+    case 'not_responding':
+    case 'recovery_unknown':
+      return 'check_again';
+    case 'recovery_old':
+      return 'close_old';
+    case 'recovery_new':
+      return 'confirm_new';
+    case 'recovery_mixed':
+      return 'finish_update';
+    case 'recovery_app':
+      return 'close_failed_app';
+    case 'running':
+    case 'finishing':
+    case 'succeeded':
+    case 'closed':
+    case 'cancelled':
+      return null;
+  }
+}
+
+export interface ComputeViewInput {
+  readonly row: OperationJournalRow | null;
+  readonly envelope: OperationJournalEnvelope | null;
+  readonly observedCore: ObservedCoreRuntimeRecord;
+  readonly liveApiDigest: string | null;
+  readonly observation: ServerExecutorObservation | null;
+  readonly nowMs: number;
+  readonly releaseCheck?: ReleaseCheckSummary;
+}
+
+/**
+ * Pure authoritative state machine mapping journal row + lease + server observation +
+ * live API/Dashboard digests to one of the 15 canonical `LifecycleView` values.
+ */
+export function computeLifecycleView(input: ComputeViewInput): LifecycleRecoverySnapshot {
+  const releaseCheck: ReleaseCheckSummary = input.releaseCheck ?? { status: 'not_checked', checkedAt: null };
+  const liveDashFromCore: { version: string | null; digest: string | null } | null =
+    input.observedCore.versionState === 'aligned'
+      ? {
+          version: input.observedCore.dashboardVersion ?? null,
+          digest: input.observedCore.dashboardReleaseDigest ?? null,
+        }
+      : input.observation?.live?.dashboard?.status === 'verified'
+        ? {
+            version: null,
+            digest: input.observation.live.dashboard.dashboardReleaseDigest ?? null,
+          }
+        : null;
+
+  const row = input.row;
+  const env = input.envelope;
+
+  if (!row || !env) {
+    if (input.observedCore.versionState === 'aligned') {
+      return {
+        schemaVersion: '1.0.0',
+        view: 'idle',
+        subject: null,
+        progress: null,
+        releaseCheck,
+        blockedBy: null,
+        liveDashboard: liveDashFromCore,
+        action: actionForView('idle'),
+        observation: null,
+      };
+    }
+    return {
+      schemaVersion: '1.0.0',
+      view: 'recovery_unknown',
+      subject: null,
+      progress: null,
+      releaseCheck,
+      blockedBy: null,
+      liveDashboard: liveDashFromCore,
+      action: actionForView('recovery_unknown'),
+      observation: input.observation,
+    };
+  }
+
+  const plan = env.plan;
+  const subject: LifecycleSubject = {
+    opId: row.op_id,
+    operationType: plan.operationType,
+    artifactType: plan.artifactType,
+    targetSlug: plan.targetSlug,
+    fromVersion: plan.expectedObservedVersion ?? plan.expectedCoreReleaseVersion ?? null,
+    toVersion: plan.targetVersion,
+    planHash: row.plan_hash,
+  };
+
+  const progress: LifecycleProgress = {
+    currentStep: input.observation?.lastCompletedStep ?? null,
+    stepNumber: null,
+    totalSteps: null,
+    startedAt: env.claim?.claimedAt ?? null,
+    lastHeartbeatAt: env.claim?.lastHeartbeatAt ?? null,
+  };
+
+  const build = (view: LifecycleView, isBlocking = false): LifecycleRecoverySnapshot => ({
+    schemaVersion: '1.0.0',
+    view,
+    subject,
+    progress,
+    releaseCheck,
+    blockedBy: isBlocking ? { subject, view } : null,
+    liveDashboard: liveDashFromCore,
+    action: actionForView(view),
+    observation: input.observation,
+  });
+
+  // Helper: classify Core recovery state strictly from server-verified observation + live API & Dashboard digests
+  const classifyCoreRecovery = (): LifecycleView => {
+    const obs = input.observation;
+    if (!obs || obs.opId !== row.op_id || obs.planHash !== row.plan_hash) {
+      return 'recovery_unknown';
+    }
+    if (obs.execution === 'running') {
+      return row.state === 'verifying' ? 'finishing' : 'running';
+    }
+    if (obs.execution !== 'stopped') {
+      return 'recovery_unknown';
+    }
+    // If operation was claimed, observation claimId MUST match Core's own journal claimId
+    if (env.claim?.claimId && obs.claimId && obs.claimId !== env.claim.claimId) {
+      return 'recovery_unknown';
+    }
+    const dash = obs.live?.dashboard;
+    if (!dash || dash.status !== 'verified' || !dash.dashboardReleaseDigest || !dash.htmlSha256) {
+      return 'recovery_unknown';
+    }
+    if (dash.htmlSha256 !== dash.dashboardReleaseDigest) {
+      return 'recovery_unknown';
+    }
+
+    const liveApiDig = (input.liveApiDigest ?? '').trim().toLowerCase();
+    const liveDashDig = dash.dashboardReleaseDigest.trim().toLowerCase();
+    const oldApiDig = (plan.expectedPrevCoreApiDigest ?? plan.expectedObservedDigest ?? '').trim().toLowerCase();
+    const oldDashDig = (plan.expectedPrevCoreDashboardDigest ?? '').trim().toLowerCase();
+    const targetApiDig = (plan.coreApiReleaseDigest ?? '').trim().toLowerCase();
+    const targetDashDig = (plan.coreDashboardReleaseDigest ?? '').trim().toLowerCase();
+
+    if (!SHA256_HEX_RE.test(liveApiDig) || !SHA256_HEX_RE.test(liveDashDig)) {
+      return 'recovery_unknown';
+    }
+
+    const apiIsOld = Boolean(oldApiDig) && liveApiDig === oldApiDig;
+    const apiIsTarget = Boolean(targetApiDig) && liveApiDig === targetApiDig;
+    const dashIsOld = Boolean(oldDashDig) && liveDashDig === oldDashDig;
+    const dashIsTarget = Boolean(targetDashDig) && liveDashDig === targetDashDig;
+
+    if (apiIsOld && dashIsOld) return 'recovery_old';
+    if (apiIsTarget && dashIsTarget) return 'recovery_new';
+    if ((apiIsTarget && dashIsOld) || (apiIsOld && dashIsTarget)) return 'recovery_mixed';
+    return 'recovery_unknown';
+  };
+
+  // Helper: classify App recovery state strictly from server-verified observation
+  const classifyAppRecovery = (): LifecycleView => {
+    const obs = input.observation;
+    if (!obs || obs.opId !== row.op_id || obs.planHash !== row.plan_hash) {
+      return 'recovery_unknown';
+    }
+    if (obs.execution === 'running') {
+      return row.state === 'verifying' ? 'finishing' : 'running';
+    }
+    if (obs.execution !== 'stopped') {
+      return 'recovery_unknown';
+    }
+    if (env.claim?.claimId && obs.claimId && obs.claimId !== env.claim.claimId) {
+      return 'recovery_unknown';
+    }
+    return 'recovery_app';
+  };
+
+  const state: string = row.state;
+
+  // 1. Active claimed states (`claimed`, `locked_executing`, `verifying`)
+  if (state === 'claimed' || state === 'locked_executing' || state === 'verifying') {
+    const leaseMs = env.claim?.leaseExpiresAt ? Date.parse(env.claim.leaseExpiresAt) : NaN;
+    if (Number.isFinite(leaseMs) && leaseMs > input.nowMs) {
+      return build(state === 'verifying' ? 'finishing' : 'running', true);
+    }
+    // Lease expired with no receipt -> if we already have a fresh server observation showing stopped, classify recovery!
+    if (input.observation && input.observation.opId === row.op_id && input.observation.planHash === row.plan_hash) {
+      if (input.observation.execution === 'stopped') {
+        const recView = plan.artifactType === 'core' ? classifyCoreRecovery() : classifyAppRecovery();
+        return build(recView, true);
+      }
+      if (input.observation.execution === 'running') {
+        return build(state === 'verifying' ? 'finishing' : 'running', true);
+      }
+      return build('recovery_unknown', true);
+    }
+    return build('not_responding', true);
+  }
+
+  // 2. Pre-claim states (`planned`, `approved`, `expired`)
+  if (state === 'expired') {
+    return build('not_started', false);
+  }
+  if (state === 'planned' || state === 'approved') {
+    const planExpMs = Date.parse(plan.expiresAt);
+    const appExpMs = env.approval?.approvalExpiresAt ? Date.parse(env.approval.approvalExpiresAt) : Infinity;
+    if ((Number.isFinite(planExpMs) && planExpMs <= input.nowMs) || (Number.isFinite(appExpMs) && appExpMs <= input.nowMs)) {
+      return build('not_started', false);
+    }
+    return build('waiting', true);
+  }
+
+  // 3. Explicit recovery_required state
+  if (state === 'recovery_required') {
+    const recView = plan.artifactType === 'core' ? classifyCoreRecovery() : classifyAppRecovery();
+    return build(recView, true);
+  }
+
+  // 4. Terminal states (`succeeded`, `failed`, `compensated`, `cancelled`)
+  if (state === 'succeeded') {
+    if (input.observedCore.versionState !== 'aligned' && plan.artifactType === 'core') {
+      return build(classifyCoreRecovery(), true);
+    }
+    return build('succeeded', false);
+  }
+
+  if (state === 'cancelled') {
+    return build('cancelled', false);
+  }
+
+  if (state === 'compensated') {
+    if (plan.artifactType === 'core' && input.observedCore.versionState !== 'aligned') {
+      return build(classifyCoreRecovery(), true);
+    }
+    if (!env.claim && !env.reconciliation) {
+      return build('cancelled', false);
+    }
+    return build('closed', false);
+  }
+
+  if (row.state === 'failed') {
+    // Already-closed Core op while Core is STILL mismatched -> recovery using this latest Core op as source!
+    if (plan.artifactType === 'core' && input.observedCore.versionState !== 'aligned') {
+      return build(classifyCoreRecovery(), true);
+    }
+    if (env.reconciliation) {
+      return build('closed', false);
+    }
+    if (env.receipt && env.receipt.sideEffectsStarted === false) {
+      return build('failed_unchanged', false);
+    }
+    return build('closed', false);
+  }
+
+  return build('recovery_unknown', true);
+}
+
+/**
+ * Derive Executor `/v1/operations/observe` URL from Core's `EXECUTOR_DISPATCH_URL`.
+ * Uses Core's `EXECUTOR_DISPATCH_TOKEN` (never an operator token).
+ */
+function resolveExecutorObserveUrl(env: Env): string | null {
+  const dispatchUrl = (env.EXECUTOR_DISPATCH_URL ?? '').trim();
+  if (!dispatchUrl) return null;
+  try {
+    const u = new URL(dispatchUrl);
+    if (u.protocol !== 'https:') return null;
+    return `${u.origin}/v1/operations/observe`;
+  } catch {
+    return null;
+  }
+}
+
+export async function observeOperationFromExecutor(
+  env: Env,
+  params: { instanceId: string; opId: string; planHash: string }
+): Promise<
+  | { ok: true; observation: ServerExecutorObservation }
+  | { ok: false; status: 502 | 503; code: string; error: string }
+> {
+  const observeUrl = resolveExecutorObserveUrl(env);
+  const dispatchToken = (env.EXECUTOR_DISPATCH_TOKEN ?? '').trim();
+  if (!observeUrl || !dispatchToken) {
+    return {
+      ok: false,
+      status: 503,
+      code: 'EXECUTOR_OBSERVE_UNCONFIGURED',
+      error: 'Executor dispatch URL or token is not configured for server-side observation.',
+    };
+  }
+  let res: Response;
+  try {
+    res = await fetch(observeUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${dispatchToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        schemaVersion: '1.0.0',
+        instanceId: params.instanceId,
+        opId: params.opId,
+        planHash: params.planHash,
+      }),
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      status: 502,
+      code: 'EXECUTOR_OBSERVE_UNREACHABLE',
+      error: `Executor observation request failed: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+  if (!res.ok) {
+    return {
+      ok: false,
+      status: 502,
+      code: 'EXECUTOR_OBSERVE_HTTP_ERROR',
+      error: `Executor observation endpoint returned HTTP ${res.status}`,
+    };
+  }
+  const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+  if (
+    !body ||
+    body.success !== true ||
+    body.opId !== params.opId ||
+    body.planHash !== params.planHash ||
+    (body.execution !== 'running' && body.execution !== 'stopped' && body.execution !== 'unknown') ||
+    typeof body.checkedAt !== 'string'
+  ) {
+    return {
+      ok: false,
+      status: 502,
+      code: 'EXECUTOR_OBSERVE_MALFORMED',
+      error: 'Executor observation response was malformed or mismatched.',
+    };
+  }
+  const liveObj = (body.live && typeof body.live === 'object' ? body.live : {}) as Record<string, unknown>;
+  const dashObj = (liveObj.dashboard && typeof liveObj.dashboard === 'object' ? liveObj.dashboard : {}) as Record<
+    string,
+    unknown
+  >;
+  const observation: ServerExecutorObservation = {
+    schemaVersion: '1.0.0',
+    opId: params.opId,
+    planHash: params.planHash,
+    execution: body.execution,
+    chainStatus: typeof body.chainStatus === 'string' ? body.chainStatus : 'unknown',
+    claimId: typeof body.claimId === 'string' ? body.claimId : null,
+    checkedAt: body.checkedAt,
+    lastCompletedStep: typeof body.lastCompletedStep === 'string' ? body.lastCompletedStep : null,
+    uncertainStep: typeof body.uncertainStep === 'string' ? body.uncertainStep : null,
+    uploadedWorkerVersionId: typeof body.uploadedWorkerVersionId === 'string' ? body.uploadedWorkerVersionId : null,
+    live: {
+      dashboard: {
+        status: dashObj.status === 'verified' ? 'verified' : 'unknown',
+        htmlSha256: typeof dashObj.htmlSha256 === 'string' ? dashObj.htmlSha256 : undefined,
+        dashboardReleaseDigest:
+          typeof dashObj.dashboardReleaseDigest === 'string' ? dashObj.dashboardReleaseDigest : undefined,
+        configVersion: typeof dashObj.configVersion === 'number' ? dashObj.configVersion : undefined,
+        overlayDigest: typeof dashObj.overlayDigest === 'string' ? dashObj.overlayDigest : undefined,
+        reason: typeof dashObj.reason === 'string' ? dashObj.reason : undefined,
+      },
+    },
+  };
+  return { ok: true, observation };
+}
+
+async function selectRelevantOperationForRecovery(db: D1Database): Promise<OperationJournalRow | null> {
+  // 1. Prefer any open active / recovery_required operation
+  const openRow = (await db
+    .prepare(
+      `SELECT * FROM wb_operation_journal
+       WHERE state IN ('recovery_required', 'locked_executing', 'verifying', 'approved', 'planned')
+       ORDER BY created_at DESC LIMIT 1`
+    )
+    .first()) as OperationJournalRow | null;
+  if (openRow) return openRow;
+
+  // 2. Otherwise return the latest Core operation (handles Fault 2: already-closed op while Core is mismatched)
+  const latestCore = (await db
+    .prepare(
+      `SELECT * FROM wb_operation_journal
+       WHERE operation_type = 'core_update'
+       ORDER BY created_at DESC LIMIT 1`
+    )
+    .first()) as OperationJournalRow | null;
+  return latestCore;
+}
+
+export async function getRecoverySnapshot(
+  db: D1Database,
+  env: Env,
+  opId?: string | null
+): Promise<LifecycleRecoverySnapshot> {
+  const observedCore = await getObservedCoreState(db, env);
+  const row = opId
+    ? ((await db.prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`).bind(opId).first()) as OperationJournalRow | null)
+    : await selectRelevantOperationForRecovery(db);
+  const envelope = row ? parseOperationEnvelope(row.steps_json) : null;
+  const storedObs = (envelope as (OperationJournalEnvelope & { serverObservation?: ServerExecutorObservation | null }) | null)
+    ?.serverObservation ?? null;
+
+  return computeLifecycleView({
+    row,
+    envelope,
+    observedCore,
+    liveApiDigest: env.CORE_API_RELEASE_DIGEST ?? null,
+    observation: storedObs,
+    nowMs: Date.now(),
+  });
+}
+
+export async function checkRecoveryOperation(
+  db: D1Database,
+  env: Env,
+  params: { instanceId: string; opId: string }
+): Promise<
+  | { ok: true; snapshot: LifecycleRecoverySnapshot }
+  | { ok: false; status: 404 | 409 | 502 | 503; code: string; error: string }
+> {
+  const row = (await db
+    .prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
+    .bind(params.opId)
+    .first()) as OperationJournalRow | null;
+  if (!row) {
+    return { ok: false, status: 404, code: 'OPERATION_NOT_FOUND', error: 'Operation not found.' };
+  }
+  const envelope = parseOperationEnvelope(row.steps_json);
+  if (!envelope || envelope.plan.instanceId !== params.instanceId) {
+    return { ok: false, status: 409, code: 'INSTANCE_MISMATCH', error: 'Operation does not belong to this instance.' };
+  }
+
+  const obsRes = await observeOperationFromExecutor(env, {
+    instanceId: params.instanceId,
+    opId: row.op_id,
+    planHash: row.plan_hash,
+  });
+  if (!obsRes.ok) {
+    const err = obsRes as { ok: false; status: 502 | 503; code: string; error: string };
+    return err;
+  }
+
+  const nowIso = new Date().toISOString();
+  const nextEnvelope = {
+    ...envelope,
+    serverObservation: obsRes.observation,
+  };
+  await db
+    .prepare(`UPDATE wb_operation_journal SET steps_json = ?1, updated_at = ?2 WHERE op_id = ?3 AND updated_at = ?4`)
+    .bind(JSON.stringify(nextEnvelope), nowIso, row.op_id, row.updated_at)
+    .run();
+
+  const observedCore = await getObservedCoreState(db, env);
+  const snapshot = computeLifecycleView({
+    row: { ...row, steps_json: JSON.stringify(nextEnvelope), updated_at: nowIso },
+    envelope: nextEnvelope as OperationJournalEnvelope,
+    observedCore,
+    liveApiDigest: env.CORE_API_RELEASE_DIGEST ?? null,
+    observation: obsRes.observation,
+    nowMs: Date.now(),
+  });
+  return { ok: true, snapshot };
+}
+
+export async function resolveRecoveryOperation(
+  db: D1Database,
+  env: Env,
+  params: {
+    instanceId: string;
+    opId: string;
+    expectedPlanHash: string;
+    expectedView: LifecycleView;
+    action: string;
+    actorSub: string;
+    actorSid: string;
+  }
+): Promise<
+  | {
+      ok: true;
+      snapshot: LifecycleRecoverySnapshot;
+      repairPlan?: { opId: string; planHash: string; targetVersion: string; expectedOverlayConfigVersion: number };
+    }
+  | { ok: false; status: 400 | 404 | 409 | 502 | 503; code: string; error: string; view?: LifecycleView }
+> {
+  const row = (await db
+    .prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
+    .bind(params.opId)
+    .first()) as OperationJournalRow | null;
+  if (!row) {
+    return { ok: false, status: 404, code: 'OPERATION_NOT_FOUND', error: 'Operation not found.' };
+  }
+  const envelope = parseOperationEnvelope(row.steps_json);
+  if (!envelope || envelope.plan.instanceId !== params.instanceId) {
+    return { ok: false, status: 409, code: 'INSTANCE_MISMATCH', error: 'Operation does not belong to this instance.' };
+  }
+  if (row.plan_hash !== params.expectedPlanHash.trim().toLowerCase()) {
+    return { ok: false, status: 409, code: 'PLAN_HASH_MISMATCH', error: 'expectedPlanHash does not match operation.' };
+  }
+
+  // Always re-observe live state at the moment of resolve (Section 5.4)!
+  const obsRes = await observeOperationFromExecutor(env, {
+    instanceId: params.instanceId,
+    opId: row.op_id,
+    planHash: row.plan_hash,
+  });
+  if (!obsRes.ok) {
+    const err = obsRes as { ok: false; status: 502 | 503; code: string; error: string };
+    return err;
+  }
+
+  const observedCore = await getObservedCoreState(db, env);
+  const nowIso = new Date().toISOString();
+  const envelopeWithObs = {
+    ...envelope,
+    serverObservation: obsRes.observation,
+  };
+  const liveSnapshot = computeLifecycleView({
+    row,
+    envelope: envelopeWithObs as OperationJournalEnvelope,
+    observedCore,
+    liveApiDigest: env.CORE_API_RELEASE_DIGEST ?? null,
+    observation: obsRes.observation,
+    nowMs: Date.now(),
+  });
+
+  if (liveSnapshot.view !== params.expectedView) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'RECOVERY_VIEW_CHANGED',
+      error: `Live recovery view is "${liveSnapshot.view}", not expected "${params.expectedView}".`,
+      view: liveSnapshot.view,
+    };
+  }
+  if (liveSnapshot.view === 'recovery_unknown') {
+    return {
+      ok: false,
+      status: 409,
+      code: 'RECOVERY_STATE_UNKNOWN',
+      error: 'Cannot resolve while Executor or live state is unknown.',
+      view: 'recovery_unknown',
+    };
+  }
+  const expectedAction = actionForView(liveSnapshot.view);
+  if (!expectedAction || params.action !== expectedAction) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'INVALID_RECOVERY_ACTION',
+      error: `Action "${params.action}" is not allowed for view "${liveSnapshot.view}" (expected "${expectedAction}").`,
+    };
+  }
+
+  const plan = envelope.plan;
+
+  // Case 1: recovery_old -> restore old aligned baseline from stored plan & close op atomically
+  if (liveSnapshot.view === 'recovery_old' && params.action === 'close_old') {
+    const oldVer = plan.expectedCoreReleaseVersion ?? plan.expectedObservedVersion;
+    const oldApiDig = plan.expectedPrevCoreApiDigest ?? plan.expectedObservedDigest;
+    const oldDashDig = plan.expectedPrevCoreDashboardDigest;
+    const oldOvVer = plan.expectedPrevOverlayConfigVersion ?? 1;
+    const oldOvDig = plan.expectedPrevOverlayDigest;
+    if (!oldVer || !oldApiDig || !oldDashDig || !oldOvDig) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'BASELINE_IDENTITY_INCOMPLETE',
+        error: 'Stored plan is missing baseline Core digests required to restore old state.',
+      };
+    }
+    const closedEnv = {
+      ...envelopeWithObs,
+      reconciliation: {
+        reconciledAt: nowIso,
+        reconciledBySub: params.actorSub,
+        reconciledBySid: params.actorSid,
+        resolutionNote: 'Closed via server-verified recovery_old',
+        resolution: 'closed_old',
+      },
+      steps: [
+        ...envelope.steps,
+        { at: nowIso, state: 'failed' as const, event: 'RECOVERY_CLOSED_OLD', detail: 'Server-verified both API and Dashboard on old version' },
+      ],
+    };
+    const restoredObserved = JSON.stringify({
+      coreReleaseVersion: oldVer,
+      apiVersion: oldVer,
+      apiReleaseDigest: oldApiDig,
+      dashboardVersion: oldVer,
+      dashboardReleaseDigest: oldDashDig,
+      overlayConfigVersion: oldOvVer,
+      overlayDigest: oldOvDig,
+      versionState: 'aligned',
+      source: 'recovery_verified',
+      observedAt: nowIso,
+    });
+    const batchOut = await db.batch([
+      db
+        .prepare(`UPDATE wb_operation_journal SET state = 'failed', steps_json = ?1, updated_at = ?2 WHERE op_id = ?3 AND updated_at = ?4`)
+        .bind(JSON.stringify(closedEnv), nowIso, row.op_id, row.updated_at),
+      db
+        .prepare(
+          `INSERT INTO wb_settings (key, value, group_name, created_at, updated_at)
+           VALUES ('instance.runtime.observed_core', ?1, 'system', ?2, ?2)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+        )
+        .bind(restoredObserved, nowIso),
+    ]);
+    if (Number((batchOut[0] as { meta?: { changes?: number } })?.meta?.changes ?? 0) !== 1) {
+      return { ok: false, status: 409, code: 'CONCURRENT_RECOVERY_MODIFICATION', error: 'Operation was modified concurrently.' };
+    }
+    const afterSnap = await getRecoverySnapshot(db, env, row.op_id);
+    return { ok: true, snapshot: afterSnap };
+  }
+
+  // Case 2: recovery_new -> verify overlay + target migrations, then confirm succeeded atomically
+  if (liveSnapshot.view === 'recovery_new' && params.action === 'confirm_new') {
+    const dash = obsRes.observation.live.dashboard;
+    if (!plan.coreApiVersion || !plan.coreApiReleaseDigest || !plan.coreDashboardVersion || !plan.coreDashboardReleaseDigest) {
+      return { ok: false, status: 409, code: 'TARGET_IDENTITY_INCOMPLETE', error: 'Stored plan missing target Core identities.' };
+    }
+    if (
+      typeof dash.configVersion !== 'number' ||
+      !dash.overlayDigest ||
+      !SHA256_HEX_RE.test(dash.overlayDigest) ||
+      (plan.expectedOverlayConfigVersion !== null && dash.configVersion !== plan.expectedOverlayConfigVersion)
+    ) {
+      return { ok: false, status: 409, code: 'OVERLAY_NOT_CONFIRMED', error: 'Live Dashboard overlay version/digest do not match target plan.' };
+    }
+    // Verify target migrations are present in wb_migration_journal
+    const descVerify = await verifyDescriptorWithEnv(plan.descriptorJwt, env);
+    if (!descVerify.ok) {
+      return { ok: false, status: 409, code: 'DESCRIPTOR_INVALID', error: descVerify.error };
+    }
+    for (const mig of descVerify.payload.migrationsDigests ?? []) {
+      const mRow = (await db
+        .prepare(`SELECT sha256, status FROM wb_migration_journal WHERE owner_slug = 'webbios-core' AND migration_id = ?1 LIMIT 1`)
+        .bind(mig.id)
+        .first()) as { sha256?: string; status?: string } | null;
+      if (!mRow || mRow.status !== 'applied' || mRow.sha256 !== mig.sha256) {
+        return {
+          ok: false,
+          status: 409,
+          code: 'TARGET_MIGRATION_MISSING',
+          error: `Target migration "${mig.id}" is not confirmed in wb_migration_journal.`,
+        };
+      }
+    }
+    const succeededEnv = {
+      ...envelopeWithObs,
+      reconciliation: {
+        reconciledAt: nowIso,
+        reconciledBySub: params.actorSub,
+        reconciledBySid: params.actorSid,
+        resolutionNote: 'Confirmed via server-verified recovery_new',
+        resolution: 'confirmed_new',
+      },
+      steps: [
+        ...envelope.steps,
+        { at: nowIso, state: 'succeeded' as const, event: 'RECOVERY_CONFIRMED_NEW', detail: 'Server-verified both API and Dashboard on target version' },
+      ],
+    };
+    const alignedTarget = JSON.stringify({
+      coreReleaseVersion: plan.targetVersion,
+      apiVersion: plan.coreApiVersion,
+      apiReleaseDigest: plan.coreApiReleaseDigest,
+      dashboardVersion: plan.coreDashboardVersion,
+      dashboardReleaseDigest: plan.coreDashboardReleaseDigest,
+      overlayConfigVersion: dash.configVersion,
+      overlayDigest: dash.overlayDigest,
+      versionState: 'aligned',
+      source: 'recovery_verified',
+      observedAt: nowIso,
+    });
+    const batchOut = await db.batch([
+      db
+        .prepare(`UPDATE wb_operation_journal SET state = 'succeeded', steps_json = ?1, updated_at = ?2 WHERE op_id = ?3 AND updated_at = ?4`)
+        .bind(JSON.stringify(succeededEnv), nowIso, row.op_id, row.updated_at),
+      db
+        .prepare(
+          `INSERT INTO wb_settings (key, value, group_name, created_at, updated_at)
+           VALUES ('instance.runtime.observed_core', ?1, 'system', ?2, ?2)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+        )
+        .bind(alignedTarget, nowIso),
+    ]);
+    if (Number((batchOut[0] as { meta?: { changes?: number } })?.meta?.changes ?? 0) !== 1) {
+      return { ok: false, status: 409, code: 'CONCURRENT_RECOVERY_MODIFICATION', error: 'Operation was modified concurrently.' };
+    }
+    const afterSnap = await getRecoverySnapshot(db, env, row.op_id);
+    return { ok: true, snapshot: afterSnap };
+  }
+
+  // Case 3: recovery_app -> close failed App op, keep App disabled with data intact, revoke active host, release lock
+  if (liveSnapshot.view === 'recovery_app' && params.action === 'close_failed_app') {
+    const closedEnv = {
+      ...envelopeWithObs,
+      reconciliation: {
+        reconciledAt: nowIso,
+        reconciledBySub: params.actorSub,
+        reconciledBySid: params.actorSid,
+        resolutionNote: 'Closed failed App operation via server-verified recovery_app',
+        resolution: 'closed_failed_app',
+      },
+      steps: [
+        ...envelope.steps,
+        { at: nowIso, state: 'failed' as const, event: 'RECOVERY_CLOSED_APP', detail: 'App left disabled with data retained' },
+      ],
+    };
+    const batchOut = await db.batch([
+      db
+        .prepare(`UPDATE wb_operation_journal SET state = 'failed', steps_json = ?1, updated_at = ?2 WHERE op_id = ?3 AND updated_at = ?4`)
+        .bind(JSON.stringify(closedEnv), nowIso, row.op_id, row.updated_at),
+      db
+        .prepare(`UPDATE wb_local_installations SET status = 'disabled', updated_at = ?1 WHERE slug = ?2`)
+        .bind(nowIso, plan.targetSlug),
+      db
+        .prepare(`UPDATE wb_provisioned_hosts SET status = 'revoked', revoked_at = ?1 WHERE slug = ?2 AND status = 'active'`)
+        .bind(nowIso, plan.targetSlug),
+    ]);
+    if (Number((batchOut[0] as { meta?: { changes?: number } })?.meta?.changes ?? 0) !== 1) {
+      return { ok: false, status: 409, code: 'CONCURRENT_RECOVERY_MODIFICATION', error: 'Operation was modified concurrently.' };
+    }
+    const afterSnap = await getRecoverySnapshot(db, env, row.op_id);
+    return { ok: true, snapshot: afterSnap };
+  }
+
+  // Case 4: recovery_mixed -> Section 6 Narrow Signed Repair Path!
+  if (liveSnapshot.view === 'recovery_mixed' && params.action === 'finish_update') {
+    // 1. Source MUST be the latest Core operation
+    const latestCore = (await db
+      .prepare(`SELECT op_id FROM wb_operation_journal WHERE operation_type = 'core_update' ORDER BY created_at DESC LIMIT 1`)
+      .first()) as { op_id?: string } | null;
+    if (!latestCore || latestCore.op_id !== row.op_id) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'SOURCE_NOT_LATEST_CORE_OP',
+        error: 'Repair plan can only be created from the latest Core operation.',
+      };
+    }
+
+    // 2. Re-verify descriptor signature (and revocation if configured)
+    const descVerify = await verifyDescriptorWithEnv(plan.descriptorJwt, env);
+    if (!descVerify.ok) {
+      return { ok: false, status: 409, code: 'DESCRIPTOR_VERIFICATION_FAILED', error: descVerify.error };
+    }
+
+    // 3. Compute strictly higher expectedOverlayConfigVersion than both recorded & live overlay versions (Section 6 Item 7)
+    const liveOvVer = obsRes.observation.live.dashboard.configVersion ?? 0;
+    const storedOvVer = typeof observedCore.overlayConfigVersion === 'number' ? observedCore.overlayConfigVersion : 0;
+    const sourceOvVer = typeof plan.expectedOverlayConfigVersion === 'number' ? plan.expectedOverlayConfigVersion : 0;
+    const nextOverlayConfigVersion = Math.max(liveOvVer, storedOvVer, sourceOvVer) + 1;
+
+    const observedApiDigest = (env.CORE_API_RELEASE_DIGEST ?? '').trim().toLowerCase();
+    const observedDashboardDigest = (obsRes.observation.live.dashboard.dashboardReleaseDigest ?? '').trim().toLowerCase();
+
+    const repairOpId = newRecoveryOpId();
+    const createdAtMs = Date.now();
+    const createdAtIso = new Date(createdAtMs).toISOString();
+    const expiresAtIso = new Date(createdAtMs + 15 * 60 * 1000).toISOString();
+
+    const repairPlanPayload: ImmutableOperationPlanPayload & {
+      repair: {
+        sourceOpId: string;
+        sourcePlanHash: string;
+        observedApiDigest: string;
+        observedDashboardDigest: string;
+      };
+    } = {
+      ...plan,
+      opId: repairOpId,
+      expectedOverlayConfigVersion: nextOverlayConfigVersion,
+      expectedStatus: 'intermediate_mismatch',
+      createdBySub: params.actorSub,
+      createdBySid: params.actorSid,
+      nonce: crypto.randomUUID().replace(/-/g, ''),
+      createdAt: createdAtIso,
+      expiresAt: expiresAtIso,
+      repair: {
+        sourceOpId: row.op_id,
+        sourcePlanHash: row.plan_hash,
+        observedApiDigest,
+        observedDashboardDigest,
+      },
+    };
+    const repairPlanHash = await sha256HexString(canonicalJsonSerialize(repairPlanPayload));
+
+    const repairEnvelope: OperationJournalEnvelope = {
+      envelopeVersion: '1.0.0',
+      plan: repairPlanPayload,
+      approval: null,
+      approvalHash: null,
+      dispatch: null,
+      claim: null,
+      receiptReservation: null,
+      receipt: null,
+      reconciliation: null,
+      steps: [{ at: createdAtIso, state: 'planned', event: 'REPAIR_PLAN_CREATED', detail: `source=${row.op_id}` }],
+    };
+
+    const supersededEnv = {
+      ...envelopeWithObs,
+      reconciliation: {
+        ...(envelope.reconciliation ?? {}),
+        reconciledAt: createdAtIso,
+        reconciledBySub: params.actorSub,
+        reconciledBySid: params.actorSid,
+        resolutionNote: `Superseded by narrow repair plan ${repairOpId}`,
+        resolution: 'superseded_by_repair',
+        supersededByOpId: repairOpId,
+      },
+      steps: [
+        ...envelope.steps,
+        { at: createdAtIso, state: 'failed' as const, event: 'SUPERSEDED_BY_REPAIR', detail: repairOpId },
+      ],
+    };
+
+    // Atomic single D1 batch: supersede source op AND insert repair plan (if either fails, neither remains — Section 6 Item 3!)
+    const batchOut = await db.batch([
+      db
+        .prepare(
+          `UPDATE wb_operation_journal
+           SET state = 'failed', steps_json = ?1, updated_at = ?2
+           WHERE op_id = ?3 AND updated_at = ?4`
+        )
+        .bind(JSON.stringify(supersededEnv), createdAtIso, row.op_id, row.updated_at),
+      db
+        .prepare(
+          `INSERT INTO wb_operation_journal
+            (op_id, instance_lock_key, operation_type, target_slug, plan_hash, state, steps_json, created_at, updated_at)
+           SELECT ?1, ?2, 'core_update', 'webbios-core', ?3, 'planned', ?4, ?5, ?5
+           WHERE EXISTS (
+             SELECT 1 FROM wb_operation_journal
+             WHERE op_id = ?6 AND state = 'failed' AND updated_at = ?5
+               AND json_extract(steps_json, '$.reconciliation.resolution') = 'superseded_by_repair'
+           )`
+        )
+        .bind(
+          repairOpId,
+          plan.instanceLockKey,
+          repairPlanHash,
+          JSON.stringify(repairEnvelope),
+          createdAtIso,
+          row.op_id
+        ),
+    ]);
+
+    const sourceChanges = Number((batchOut[0] as { meta?: { changes?: number } })?.meta?.changes ?? 0);
+    const insertChanges = Number((batchOut[1] as { meta?: { changes?: number } })?.meta?.changes ?? 0);
+    if (sourceChanges !== 1 || insertChanges !== 1) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'REPAIR_PLAN_ATOMIC_CONFLICT',
+        error: 'Could not atomically supersede source operation and create repair plan (concurrent modification).',
+      };
+    }
+
+    const afterSnap = await getRecoverySnapshot(db, env, repairOpId);
+    return {
+      ok: true,
+      snapshot: afterSnap,
+      repairPlan: {
+        opId: repairOpId,
+        planHash: repairPlanHash,
+        targetVersion: plan.targetVersion,
+        expectedOverlayConfigVersion: nextOverlayConfigVersion,
+      },
+    };
+  }
+
+  return {
+    ok: false,
+    status: 400,
+    code: 'UNSUPPORTED_RECOVERY_RESOLUTION',
+    error: `Unsupported recovery resolution (${liveSnapshot.view} / ${params.action}).`,
+  };
+}

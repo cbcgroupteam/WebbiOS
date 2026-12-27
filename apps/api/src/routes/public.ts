@@ -356,12 +356,35 @@ publicApp.get('/instance-metadata', async (c) => {
     )
   }
   if (observed.versionState === 'intermediate_mismatch') {
+    let mismatchVersionState: 'updating' | 'intermediate_mismatch' = 'intermediate_mismatch'
+    try {
+      const activeCore = (await c.env.DB.prepare(
+        `SELECT steps_json FROM wb_operation_journal
+         WHERE operation_type = 'core_update'
+           AND state IN ('locked_executing', 'verifying')
+         ORDER BY created_at DESC LIMIT 1`
+      ).first()) as { steps_json?: string } | null
+      if (activeCore?.steps_json) {
+        const parsedEnv = JSON.parse(activeCore.steps_json) as { claim?: { leaseExpiresAt?: string } }
+        const leaseMs = parsedEnv?.claim?.leaseExpiresAt ? Date.parse(parsedEnv.claim.leaseExpiresAt) : NaN
+        if (Number.isFinite(leaseMs) && leaseMs > Date.now()) {
+          mismatchVersionState = 'updating'
+        }
+      }
+    } catch {
+      // Fail closed as intermediate_mismatch if active lease lookup fails
+    }
     return new Response(
       JSON.stringify({
         configured: false,
         error_code: 'CORE_INTERMEDIATE_MISMATCH',
         recoveryRequired: true,
-        versionState: 'intermediate_mismatch',
+        instanceId,
+        domainMode,
+        adminOrigin,
+        apiOrigin,
+        apiBaseUrl: `${apiOrigin}/v1/admin`,
+        versionState: mismatchVersionState,
         error: 'Core API reports an intermediate version mismatch between API and Dashboard components.',
       }),
       { status: 503, headers: securityHeaders }

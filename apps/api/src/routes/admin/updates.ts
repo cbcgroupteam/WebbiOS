@@ -45,6 +45,12 @@ import {
 } from '../../foundation/registry-repo';
 import { generateToken } from '../../utils/crypto';
 import {
+  checkRecoveryOperation,
+  getRecoverySnapshot,
+  resolveRecoveryOperation,
+} from '../../foundation/recovery-engine';
+import type { LifecycleView } from '../../foundation/recovery-engine';
+import {
   ExecutorPrerequisiteEvaluation,
   deriveMinExecutorVersion,
   dispatchExecutorSelfUpdate,
@@ -88,6 +94,7 @@ const ALLOWED_RECONCILE_FIELDS = new Set([
   'stoppedExecutorEvidence',
   'restoreObservedCore',
 ]);
+const ALLOWED_RECOVERY_RESOLVE_FIELDS = new Set(['expectedPlanHash', 'expectedView', 'action']);
 
 const SAFE_IDENTIFIER_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/;
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
@@ -811,6 +818,125 @@ app.post('/executor/prerequisite-upgrade', authMiddleware, checkPermission('sett
       .catch(() => {});
   }
 });
+
+app.get('/recovery', authMiddleware, checkPermission('settings:view'), async (c) => {
+  const identity = getInstanceIdentity(c.env);
+  if (!identity) {
+    return jsonResponse(503, { success: false, error_code: 'INSTANCE_UNCONFIGURED', error: 'CORE_INSTANCE_ID must be configured.' });
+  }
+  const opId = c.req.query('opId') || null;
+  const snapshot = await getRecoverySnapshot(c.env.DB, c.env, opId);
+  return jsonResponse(200, { success: true, data: snapshot });
+});
+
+app.post(
+  '/recovery/:opId/check',
+  authMiddleware,
+  checkPermission('settings:edit'),
+  async (c) => {
+    const actor = getHumanPrincipal(c);
+    if (!actor) {
+      return jsonResponse(403, {
+        success: false,
+        error_code: 'HUMAN_SESSION_REQUIRED',
+        error: 'Recovery check requires a human session JWT.',
+      });
+    }
+    const originCheck = verifyAdminMutationOrigin(c.req.header('origin'), c.env.CORE_ADMIN_ORIGIN, c.req.url);
+    if (!originCheck.ok) {
+      const err = originCheck as { ok: false; status: 403; code: string; error: string };
+      return jsonResponse(err.status, { success: false, error_code: err.code, error: err.error });
+    }
+    const identity = getInstanceIdentity(c.env);
+    if (!identity) {
+      return jsonResponse(503, { success: false, error_code: 'INSTANCE_UNCONFIGURED', error: 'CORE_INSTANCE_ID must be configured.' });
+    }
+    const res = await checkRecoveryOperation(c.env.DB, c.env, {
+      instanceId: identity.instanceId,
+      opId: c.req.param('opId'),
+    });
+    if (!res.ok) {
+      const err = res as { ok: false; status: 404 | 409 | 502 | 503; code: string; error: string };
+      return jsonResponse(err.status, { success: false, error_code: err.code, error: err.error });
+    }
+    return jsonResponse(200, { success: true, data: res.snapshot });
+  }
+);
+
+app.post(
+  '/recovery/:opId/resolve',
+  authMiddleware,
+  checkPermission('settings:edit'),
+  createBodyLimitMiddleware({ maxBytes: 4096, mode: 'json', maxJsonDepth: 3, requireNonEmptyJson: true }),
+  async (c) => {
+    const actor = getHumanPrincipal(c);
+    if (!actor) {
+      return jsonResponse(403, {
+        success: false,
+        error_code: 'HUMAN_SESSION_REQUIRED',
+        error: 'Recovery resolve requires a human session JWT.',
+      });
+    }
+    const originCheck = verifyAdminMutationOrigin(c.req.header('origin'), c.env.CORE_ADMIN_ORIGIN, c.req.url);
+    if (!originCheck.ok) {
+      const err = originCheck as { ok: false; status: 403; code: string; error: string };
+      return jsonResponse(err.status, { success: false, error_code: err.code, error: err.error });
+    }
+    const identity = getInstanceIdentity(c.env);
+    if (!identity) {
+      return jsonResponse(503, { success: false, error_code: 'INSTANCE_UNCONFIGURED', error: 'CORE_INSTANCE_ID must be configured.' });
+    }
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      return jsonResponse(400, { success: false, error_code: 'INVALID_JSON_BODY', error: 'Malformed JSON body' });
+    }
+    if (!isPlainObject(body)) {
+      return jsonResponse(400, { success: false, error_code: 'INVALID_BODY', error: 'Body must be a JSON object' });
+    }
+    for (const k of Object.keys(body)) {
+      if (!ALLOWED_RECOVERY_RESOLVE_FIELDS.has(k)) {
+        return jsonResponse(400, { success: false, error_code: 'UNKNOWN_FIELDS', error: `Unsupported field: ${k}` });
+      }
+    }
+    const expectedPlanHash = typeof body.expectedPlanHash === 'string' ? body.expectedPlanHash.trim() : '';
+    const expectedView = typeof body.expectedView === 'string' ? (body.expectedView.trim() as LifecycleView) : ('' as LifecycleView);
+    const action = typeof body.action === 'string' ? body.action.trim() : '';
+    if (!SHA256_HEX_RE.test(expectedPlanHash) || !expectedView || !action) {
+      return jsonResponse(400, {
+        success: false,
+        error_code: 'INVALID_RECOVERY_RESOLVE_BODY',
+        error: 'expectedPlanHash (64-hex), expectedView, and action are required.',
+      });
+    }
+    const res = await resolveRecoveryOperation(c.env.DB, c.env, {
+      instanceId: identity.instanceId,
+      opId: c.req.param('opId'),
+      expectedPlanHash,
+      expectedView,
+      action,
+      actorSub: actor.sub,
+      actorSid: actor.sid,
+    });
+    if (!res.ok) {
+      const err = res as { ok: false; status: 400 | 404 | 409 | 502 | 503; code: string; error: string; view?: LifecycleView };
+      return jsonResponse(err.status, {
+        success: false,
+        error_code: err.code,
+        error: err.error,
+        ...(err.view ? { view: err.view } : {}),
+      });
+    }
+    return jsonResponse(200, {
+      success: true,
+      data: {
+        ...res.snapshot,
+        ...(res.repairPlan ? { repairPlan: res.repairPlan } : {}),
+      },
+    });
+  }
+);
 
 app.get('/operations', authMiddleware, checkPermission('settings:view'), async (c) => {
   const rows = await c.env.DB.prepare(

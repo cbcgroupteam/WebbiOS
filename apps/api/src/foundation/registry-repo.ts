@@ -1681,6 +1681,12 @@ export interface ImmutableOperationPlanPayload {
   nonce: string;
   createdAt: string;
   expiresAt: string;
+  repair?: {
+    sourceOpId: string;
+    sourcePlanHash: string;
+    observedApiDigest: string;
+    observedDashboardDigest: string;
+  };
 }
 
 export interface OperationApprovalPayload {
@@ -4379,38 +4385,110 @@ export async function claimOperationPlan(
         error: 'Live instance runtime configuration drifted since the Core update plan was created.',
       };
     }
-    if (liveCore.versionState !== 'aligned' || !liveCoreVersion) {
-      return {
-        ok: false,
-        status: 409,
-        code: 'CORE_STATE_NOT_ALIGNED',
-        error: `Cannot claim Core update while observed Core state is "${liveCore.versionState}".`,
-      };
-    }
-    if (
-      plan.expectedStatus !== 'aligned' ||
-      liveCoreVersion !== plan.expectedObservedVersion ||
-      liveCore.apiReleaseDigest !== plan.expectedObservedDigest ||
-      (plan.expectedPrevCoreApiDigest && liveCore.apiReleaseDigest !== plan.expectedPrevCoreApiDigest) ||
-      (plan.expectedPrevCoreDashboardDigest && liveCore.dashboardReleaseDigest !== plan.expectedPrevCoreDashboardDigest) ||
-      (plan.expectedPrevOverlayConfigVersion !== undefined &&
-        liveCore.overlayConfigVersion !== plan.expectedPrevOverlayConfigVersion) ||
-      (plan.expectedPrevOverlayDigest !== undefined && liveCore.overlayDigest !== plan.expectedPrevOverlayDigest)
-    ) {
-      return {
-        ok: false,
-        status: 409,
-        code: 'STALE_CORE_STATE_DRIFT',
-        error: 'Observed Core API, Dashboard, or overlay snapshot drifted since plan creation.',
-      };
-    }
-    if (compareSemVer(plan.targetVersion, liveCoreVersion) <= 0) {
-      return {
-        ok: false,
-        status: 409,
-        code: 'DOWNGRADE_BLOCKED',
-        error: `Target Core version "${plan.targetVersion}" must be strictly greater than live "${liveCoreVersion}".`,
-      };
+    if (plan.repair) {
+      // Narrow signed repair path: repeats every creation condition at claim time (never loosens normal Core plans).
+      if (liveCore.versionState !== 'intermediate_mismatch') {
+        return {
+          ok: false,
+          status: 409,
+          code: 'REPAIR_REQUIRES_INTERMEDIATE_MISMATCH',
+          error: `Repair plan can only be claimed while Core is in "intermediate_mismatch" (current="${liveCore.versionState}").`,
+        };
+      }
+      const rep = plan.repair;
+      const sourceRow = (await db
+        .prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
+        .bind(rep.sourceOpId)
+        .first()) as OperationJournalRow | null;
+      const sourceEnv = sourceRow ? parseOperationEnvelope(sourceRow.steps_json) : null;
+      const sourceRec = (sourceEnv?.reconciliation ?? null) as { resolution?: string } | null;
+      const sourceObs = (sourceEnv as (OperationJournalEnvelope & { serverObservation?: { execution?: string } }) | null)
+        ?.serverObservation;
+      if (
+        !sourceRow ||
+        !sourceEnv ||
+        sourceRow.plan_hash !== rep.sourcePlanHash ||
+        sourceRow.operation_type !== 'core_update' ||
+        sourceRow.state !== 'failed' ||
+        sourceRec?.resolution !== 'superseded_by_repair' ||
+        sourceObs?.execution !== 'stopped'
+      ) {
+        return {
+          ok: false,
+          status: 409,
+          code: 'REPAIR_SOURCE_INVALID',
+          error: 'Repair plan source operation is missing, not superseded_by_repair, or not verified stopped.',
+        };
+      }
+      const sp = sourceEnv.plan;
+      if (
+        sp.targetReleaseId !== plan.targetReleaseId ||
+        sp.targetVersion !== plan.targetVersion ||
+        sp.targetDigest !== plan.targetDigest ||
+        sp.coreApiReleaseDigest !== plan.coreApiReleaseDigest ||
+        sp.coreDashboardReleaseDigest !== plan.coreDashboardReleaseDigest
+      ) {
+        return {
+          ok: false,
+          status: 409,
+          code: 'REPAIR_TARGET_MISMATCH',
+          error: 'Repair plan target release/version/digests do not match superseded source plan.',
+        };
+      }
+      const currentLiveApiDig = (params.coreEnv?.CORE_API_RELEASE_DIGEST ?? '').trim().toLowerCase();
+      if (!currentLiveApiDig || currentLiveApiDig !== rep.observedApiDigest.toLowerCase()) {
+        return {
+          ok: false,
+          status: 409,
+          code: 'REPAIR_LIVE_API_DRIFT',
+          error: 'Live Core API digest drifted since repair plan creation.',
+        };
+      }
+      if (
+        typeof liveCore.overlayConfigVersion === 'number' &&
+        (plan.expectedOverlayConfigVersion === null || plan.expectedOverlayConfigVersion <= liveCore.overlayConfigVersion)
+      ) {
+        return {
+          ok: false,
+          status: 409,
+          code: 'REPAIR_OVERLAY_VERSION_NOT_HIGHER',
+          error: 'Repair plan expectedOverlayConfigVersion must be strictly greater than stored overlayConfigVersion.',
+        };
+      }
+    } else {
+      if (liveCore.versionState !== 'aligned' || !liveCoreVersion) {
+        return {
+          ok: false,
+          status: 409,
+          code: 'CORE_STATE_NOT_ALIGNED',
+          error: `Cannot claim Core update while observed Core state is "${liveCore.versionState}".`,
+        };
+      }
+      if (
+        plan.expectedStatus !== 'aligned' ||
+        liveCoreVersion !== plan.expectedObservedVersion ||
+        liveCore.apiReleaseDigest !== plan.expectedObservedDigest ||
+        (plan.expectedPrevCoreApiDigest && liveCore.apiReleaseDigest !== plan.expectedPrevCoreApiDigest) ||
+        (plan.expectedPrevCoreDashboardDigest && liveCore.dashboardReleaseDigest !== plan.expectedPrevCoreDashboardDigest) ||
+        (plan.expectedPrevOverlayConfigVersion !== undefined &&
+          liveCore.overlayConfigVersion !== plan.expectedPrevOverlayConfigVersion) ||
+        (plan.expectedPrevOverlayDigest !== undefined && liveCore.overlayDigest !== plan.expectedPrevOverlayDigest)
+      ) {
+        return {
+          ok: false,
+          status: 409,
+          code: 'STALE_CORE_STATE_DRIFT',
+          error: 'Observed Core API, Dashboard, or overlay snapshot drifted since plan creation.',
+        };
+      }
+      if (compareSemVer(plan.targetVersion, liveCoreVersion) <= 0) {
+        return {
+          ok: false,
+          status: 409,
+          code: 'DOWNGRADE_BLOCKED',
+          error: `Target Core version "${plan.targetVersion}" must be strictly greater than live "${liveCoreVersion}".`,
+        };
+      }
     }
     const liveApps = await captureInstalledAppsSnapshot(db);
     if (liveApps.some((a) => a.status === 'recovery_required')) {
@@ -5075,6 +5153,12 @@ export interface ApprovedOperationPlanForSigner {
     apiOrigin: string | null;
     apiBaseUrl: string | null;
   } | null;
+  repair?: {
+    sourceOpId: string;
+    sourcePlanHash: string;
+    observedApiDigest: string;
+    observedDashboardDigest: string;
+  } | null;
   planExpiresAt: string;
   approval: {
     expectedPlanHash: string;
@@ -5193,6 +5277,7 @@ export async function readApprovedOperationPlanForSigner(
             apiBaseUrl: envelope.plan.expectedInstanceBinding.apiBaseUrl ?? null,
           }
         : null,
+      repair: envelope.plan.repair ?? null,
       planExpiresAt: envelope.plan.expiresAt,
       approval: {
         expectedPlanHash: envelope.approval.expectedPlanHash,
@@ -7817,9 +7902,9 @@ export async function fenceInterruptedOperationToRecovery(
       error: 'expectedPlanHash must be a valid 64-char lowercase hex SHA-256.',
     };
   }
-  const expectedClaimId = params.expectedClaimId.trim();
-  if (!expectedClaimId || !SAFE_ID_RE.test(expectedClaimId)) {
-    return { ok: false, status: 400, code: 'MISSING_EXPECTED_CLAIM_ID', error: 'expectedClaimId is required' };
+  const expectedClaimIdRaw = typeof params.expectedClaimId === 'string' ? params.expectedClaimId.trim() : '';
+  if (expectedClaimIdRaw && !SAFE_ID_RE.test(expectedClaimIdRaw)) {
+    return { ok: false, status: 400, code: 'INVALID_EXPECTED_CLAIM_ID', error: 'expectedClaimId format is invalid' };
   }
 
   const row = (await db
@@ -7844,11 +7929,28 @@ export async function fenceInterruptedOperationToRecovery(
   if (row.plan_hash !== expectedHash) {
     return { ok: false, status: 409, code: 'PLAN_HASH_MISMATCH', error: 'expectedPlanHash does not match stored operation plan_hash' };
   }
-  if (!envelope.claim || envelope.claim.claimId !== expectedClaimId) {
+  if (!envelope.claim) {
+    return { ok: false, status: 409, code: 'CLAIM_ID_MISMATCH', error: 'Operation has no active claim' };
+  }
+  // Server fills claimId from journal when omitted; if supplied, it must still match exactly.
+  const effectiveClaimId = expectedClaimIdRaw || envelope.claim.claimId;
+  if (envelope.claim.claimId !== effectiveClaimId) {
     return { ok: false, status: 409, code: 'CLAIM_ID_MISMATCH', error: 'expectedClaimId does not match the active claim' };
   }
   if (envelope.receipt !== null) {
     return { ok: false, status: 409, code: 'OPERATION_ALREADY_FINALIZED', error: 'Operation already has a committed receipt' };
+  }
+
+  // Refuse fencing while the active Executor lease is still valid (and enforce in SQL WHERE so concurrent heartbeat wins).
+  const nowCheckIso = params.nowIso ?? new Date().toISOString();
+  const leaseMs = envelope.claim.leaseExpiresAt ? Date.parse(envelope.claim.leaseExpiresAt) : NaN;
+  if (Number.isFinite(leaseMs) && leaseMs > Date.parse(nowCheckIso)) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'LEASE_STILL_ACTIVE',
+      error: `Cannot fence operation while Executor lease is still valid until ${envelope.claim.leaseExpiresAt}.`,
+    };
   }
 
   const fenceIso = nextMonotonicIso(params.nowIso ?? new Date().toISOString(), row.updated_at);
@@ -7896,9 +7998,10 @@ export async function fenceInterruptedOperationToRecovery(
            AND state IN ('locked_executing', 'verifying')
            AND plan_hash = ?
            AND updated_at = ?
-           AND json_extract(steps_json, '$.receipt') IS NULL`
+           AND json_extract(steps_json, '$.receipt') IS NULL
+           AND (json_extract(steps_json, '$.claim.leaseExpiresAt') IS NULL OR json_extract(steps_json, '$.claim.leaseExpiresAt') <= ?)`
       )
-      .bind(JSON.stringify(nextEnvelope), fenceIso, row.op_id, row.plan_hash, row.updated_at),
+      .bind(JSON.stringify(nextEnvelope), fenceIso, row.op_id, row.plan_hash, row.updated_at, nowCheckIso),
   ];
 
   if (plan.artifactType === 'app') {
@@ -8055,8 +8158,29 @@ export async function reconcileOperationRecovery(
     return { ok: false, status: 409, code: 'INSTANCE_MISMATCH', error: 'Operation does not belong to this instance' };
   }
 
+  // Require server-verified Executor stopped observation (no manual_verified or caller-typed claim bypass).
+  const storedObs = (
+    envelope as OperationJournalEnvelope & {
+      serverObservation?: { execution?: string; claimId?: string | null; planHash?: string };
+    }
+  ).serverObservation;
+  if (
+    !storedObs ||
+    storedObs.execution !== 'stopped' ||
+    storedObs.planHash !== row.plan_hash ||
+    (envelope.claim?.claimId && storedObs.claimId && storedObs.claimId !== envelope.claim.claimId)
+  ) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'SERVER_OBSERVATION_REQUIRED',
+      error:
+        'Reconciliation requires a server-verified stopped Executor observation via POST /v1/admin/updates/recovery/:opId/check.',
+    };
+  }
+
   // 3P-F03: Require explicit stopped-executor confirmation & bound claim evidence for ALL recovery_required ops with an active claim
-  const allowedStoppedStatuses = new Set(['terminated', 'errored', 'complete', 'manual_verified']);
+  const allowedStoppedStatuses = new Set(['terminated', 'errored', 'complete']);
   let validatedStopEvidence: StoppedExecutorEvidence | null = null;
   if (envelope.claim || envelope.interruptionFence) {
     if (params.confirmExternalExecutorStopped !== true) {
