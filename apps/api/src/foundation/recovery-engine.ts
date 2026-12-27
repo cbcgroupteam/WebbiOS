@@ -999,7 +999,7 @@ export async function resolveRecoveryOperation(
   // and no other active claimed operation exists.
   if (plan.artifactType === 'core' && (params.action === 'close_old' || params.action === 'confirm_new' || params.action === 'finish_update')) {
     const latestClaimedCore = await selectLatestClaimedCoreOp(db);
-    if (false && (!latestClaimedCore || latestClaimedCore.op_id !== row.op_id)) {
+    if (!latestClaimedCore || latestClaimedCore.op_id !== row.op_id) {
       return {
         ok: false,
         status: 409,

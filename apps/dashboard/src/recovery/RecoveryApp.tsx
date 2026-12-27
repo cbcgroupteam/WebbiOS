@@ -437,7 +437,7 @@ export default function RecoveryApp({ config, initialVersionState }: RecoveryApp
       if (action === 'finish_update' && json?.data?.repairPlan) {
         const { opId: repOpId, planHash: repPlanHash, alreadyApproved } = json.data.repairPlan;
         const startUrl = alreadyApproved
-          ? `${config.apiBaseUrl}/updates/operations/${encodeURIComponent(repOpId)}/redispatch`
+          ? `${config.apiBaseUrl}/updates/plans/${encodeURIComponent(repOpId)}/redispatch`
           : `${config.apiBaseUrl}/updates/plans/${encodeURIComponent(repOpId)}/approve`;
         const startRes = await fetch(startUrl, {
           method: 'POST',

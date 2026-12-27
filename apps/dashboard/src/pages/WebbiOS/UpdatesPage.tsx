@@ -192,7 +192,7 @@ export const UpdatesPage = () => {
       if (action === 'finish_update' && res?.data?.repairPlan) {
         const rep = res.data.repairPlan;
         const startRes = (rep.alreadyApproved
-          ? await webbios.client.post(`/updates/operations/${encodeURIComponent(rep.opId)}/redispatch`, {})
+          ? await webbios.client.post(`/updates/plans/${encodeURIComponent(rep.opId)}/redispatch`, {})
           : await webbios.client.post(`/updates/plans/${encodeURIComponent(rep.opId)}/approve`, {
               expectedPlanHash: rep.planHash,
             })) as { dispatch?: { accepted?: boolean } };
