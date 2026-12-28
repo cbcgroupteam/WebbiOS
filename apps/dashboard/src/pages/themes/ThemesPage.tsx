@@ -1,264 +1,217 @@
 import { useState, useEffect, useCallback } from 'react';
-import { useSearchParams, useNavigate } from 'react-router-dom';
-import { Button, Badge } from '@webbios/ui';
-import { Palette, CheckCircle2, LayoutTemplate, UploadCloud, RefreshCw, Power } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
+import { Button, Badge, PageHeader, uiIconProps } from '@webbios/ui';
+import { AlertTriangle, CheckCircle2, Info, Palette, Power, RefreshCw } from 'lucide-react';
 import { ApiHttpError, type ThemeInventoryRecord } from '@webbios/sdk';
 import { webbios } from '../../api';
 import { useAuth, hasRouteAccess } from '../../App';
 
 export default function ThemesPage() {
+  const { i18n } = useTranslation();
+  const isVi = (i18n.resolvedLanguage || i18n.language || 'vi').toLowerCase().startsWith('vi');
   const { user, permissions } = useAuth();
   const [themes, setThemes] = useState<ThemeInventoryRecord[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [actionSlug, setActionSlug] = useState<string | null>(null);
-  const [isPublishing, setIsPublishing] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<{ type: 'info' | 'error'; text: string } | null>(null);
-  const [searchParams] = useSearchParams();
-  const navigate = useNavigate();
-  const context = searchParams.get('context');
 
-  // UI visibility check ONLY — Core API `apps:view` / `apps:manage` RBAC remains authoritative.
   const canManageThemes = hasRouteAccess(user, permissions, 'apps:manage');
-  const pageTitle = context === 'wiki' ? 'Giao diện Wiki' : 'Quản lý Giao diện';
 
   const fetchThemes = useCallback(async () => {
     setIsLoading(true);
+    setLoadError(null);
     try {
       const res = await webbios.themes.list({ page: 1, limit: 50 });
       if (res.success && Array.isArray(res.data)) {
         setThemes(res.data);
       } else {
-        setThemes([]);
-        setStatusMessage({
-          type: 'error',
-          text: 'Không thể tải danh sách theme từ Core Registry.',
-        });
+        setLoadError(isVi ? 'Không thể tải danh sách giao diện.' : 'Could not load website themes.');
       }
     } catch (error: unknown) {
-      const msg = error instanceof Error ? error.message : 'Lỗi kết nối tới Core API';
-      setStatusMessage({
-        type: 'error',
-        text: `Tải danh sách theme thất bại: ${msg}`,
-      });
+      setLoadError(
+        error instanceof Error
+          ? error.message
+          : isVi
+            ? 'Không thể kết nối tới máy chủ.'
+            : 'Could not connect to server.'
+      );
     } finally {
       setIsLoading(false);
     }
-  }, []);
+  }, [isVi]);
 
   useEffect(() => {
     void fetchThemes();
   }, [fetchThemes]);
 
-  const handleActivate = async (theme: ThemeInventoryRecord) => {
+  const handleToggle = async (theme: ThemeInventoryRecord) => {
     if (!canManageThemes) return;
     setActionSlug(theme.slug);
     setStatusMessage(null);
     try {
-      const res = await webbios.themes.activate(theme.slug, {
-        expectedVersion: theme.version,
-        expectedUpdatedAt: theme.updatedAt,
-      });
+      const isActive = theme.status === 'active';
+      const res = isActive
+        ? await webbios.themes.deactivate(theme.slug, {
+            expectedVersion: theme.version,
+            expectedUpdatedAt: theme.updatedAt,
+          })
+        : await webbios.themes.activate(theme.slug, {
+            expectedVersion: theme.version,
+            expectedUpdatedAt: theme.updatedAt,
+          });
       await fetchThemes();
       setStatusMessage({
         type: 'info',
-        text: res.changed
-          ? `Đã kích hoạt theme "${theme.slug}" trong Core Registry (liveRoutingChanged: false, deploymentVerification: ${res.deploymentVerification}). Thao tác này không tự động publish hoặc thay đổi định tuyến live.`
-          : `Theme "${theme.slug}" đã ở trạng thái kích hoạt trong Core Registry (liveRoutingChanged: false).`,
+        text: isActive
+          ? isVi
+            ? `Đã tắt giao diện "${theme.name || theme.slug}".`
+            : `Deactivated theme "${theme.name || theme.slug}".`
+          : res.changed
+            ? isVi
+              ? `Đã bật giao diện "${theme.name || theme.slug}". Lưu ý: thao tác này chưa thay đổi trang web công khai.`
+              : `Activated theme "${theme.name || theme.slug}". Note: this does not change the live website yet.`
+            : isVi
+              ? `Giao diện "${theme.name || theme.slug}" đang được bật.`
+              : `Theme "${theme.name || theme.slug}" is already active.`,
       });
     } catch (error: unknown) {
       if (error instanceof ApiHttpError && error.status === 409) {
         setStatusMessage({
           type: 'error',
-          text: `Xung đột trạng thái theme "${theme.slug}" (409 CAS): dữ liệu đã thay đổi đồng thời. Đang tải lại danh sách mới nhất.`,
+          text: isVi
+            ? 'Trạng thái giao diện vừa thay đổi. Đang tải lại danh sách.'
+            : 'Theme state changed concurrently. Reloading list.',
         });
         await fetchThemes();
       } else {
-        const msg = error instanceof Error ? error.message : 'Lỗi kết nối tới Core API';
         setStatusMessage({
           type: 'error',
-          text: `Kích hoạt theme "${theme.slug}" thất bại: ${msg}`,
+          text:
+            error instanceof Error
+              ? error.message
+              : isVi
+                ? 'Không thể cập nhật trạng thái giao diện.'
+                : 'Could not update theme state.',
         });
       }
     } finally {
       setActionSlug(null);
-    }
-  };
-
-  const handleDeactivate = async (theme: ThemeInventoryRecord) => {
-    if (!canManageThemes) return;
-    setActionSlug(theme.slug);
-    setStatusMessage(null);
-    try {
-      const res = await webbios.themes.deactivate(theme.slug, {
-        expectedVersion: theme.version,
-        expectedUpdatedAt: theme.updatedAt,
-      });
-      await fetchThemes();
-      setStatusMessage({
-        type: 'info',
-        text: res.changed
-          ? `Đã tắt kích hoạt theme "${theme.slug}" trong Core Registry (dataRetained: ${String(res.dataRetained)}, liveRoutingChanged: false).`
-          : `Theme "${theme.slug}" đã ở trạng thái không kích hoạt trong Core Registry.`,
-      });
-    } catch (error: unknown) {
-      if (error instanceof ApiHttpError && error.status === 409) {
-        setStatusMessage({
-          type: 'error',
-          text: `Xung đột trạng thái theme "${theme.slug}" (409 CAS): dữ liệu đã thay đổi đồng thời. Đang tải lại danh sách mới nhất.`,
-        });
-        await fetchThemes();
-      } else {
-        const msg = error instanceof Error ? error.message : 'Lỗi kết nối tới Core API';
-        setStatusMessage({
-          type: 'error',
-          text: `Tắt kích hoạt theme "${theme.slug}" thất bại: ${msg}`,
-        });
-      }
-    } finally {
-      setActionSlug(null);
-    }
-  };
-
-  const handlePublish = async (themeSlug: string) => {
-    setIsPublishing(themeSlug);
-    try {
-      // Registry activation != live storefront publish; fail closed clearly until a signed publish pipeline is authorized.
-      setStatusMessage({
-        type: 'error',
-        text: `Không thể publish theme "${themeSlug}": Trạng thái kích hoạt trong Core Registry tách biệt với publish live (liveRoutingManaged: false, deploymentVerification: NOT_VERIFIED).`,
-      });
-    } finally {
-      setIsPublishing(null);
     }
   };
 
   return (
-    <div className="p-6 max-w-7xl mx-auto space-y-6">
+    <div className="space-y-5 max-w-4xl" data-testid="themes-page">
+      <PageHeader
+        title={isVi ? 'Giao diện website' : 'Website themes'}
+        description={
+          isVi
+            ? 'Quản lý danh sách giao diện website đã đăng ký trên hệ thống.'
+            : 'Manage registered website themes on this instance.'
+        }
+        actions={
+          <Button variant="secondary" onClick={() => void fetchThemes()} disabled={isLoading}>
+            <RefreshCw {...uiIconProps('small')} className={isLoading ? 'animate-spin' : ''} />
+            <span>{isVi ? 'Làm mới' : 'Refresh'}</span>
+          </Button>
+        }
+      />
+
+      <div
+        role="note"
+        className="rounded-[10px] border border-[var(--ws-line)] bg-[var(--ws-fill)] px-3.5 py-2.5 text-[13.5px] text-[var(--ws-muted)] flex items-start gap-2.5"
+      >
+        <Info {...uiIconProps('small')} className="mt-0.5 flex-none text-[var(--ws-ink)]" />
+        <span>
+          {isVi
+            ? 'Bật hoặc tắt giao diện tại đây chỉ cập nhật danh sách trong hệ thống và chưa thay đổi trang web công khai.'
+            : 'Activating or deactivating a theme here updates the registry only and does not change the live website yet.'}
+        </span>
+      </div>
+
       {statusMessage && (
         <div
-          role="alert"
-          className={`rounded-lg border px-4 py-3 text-sm ${
+          role={statusMessage.type === 'error' ? 'alert' : 'status'}
+          className={`rounded-[10px] border px-3.5 py-2.5 text-[13.5px] ${
             statusMessage.type === 'error'
-              ? 'border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-300'
-              : 'border-blue-200 bg-blue-50 text-blue-900 dark:border-blue-800 dark:bg-blue-950/30 dark:text-blue-300'
+              ? 'bg-[var(--ws-danger-bg)] border-[var(--ws-danger-border)] text-[var(--ws-danger)]'
+              : 'bg-[var(--ws-ok-bg)] border-[var(--ws-ok-border)] text-[var(--ws-ok)]'
           }`}
         >
           {statusMessage.text}
         </div>
       )}
 
-      <div className="flex justify-between items-center">
-        <div>
-          <h1 className="text-3xl font-bold tracking-tight">{pageTitle}</h1>
-          <p className="text-muted-foreground mt-2">
-            Quản lý danh mục giao diện trong Core Registry (kích hoạt registry không tự động thay đổi định tuyến live).
-          </p>
+      {loadError ? (
+        <div
+          role="alert"
+          className="rounded-[12px] border border-[var(--ws-danger-border)] bg-[var(--ws-danger-bg)] p-4 flex items-start justify-between gap-3"
+        >
+          <div className="flex items-start gap-2.5 text-[14px] text-[var(--ws-danger)]">
+            <AlertTriangle {...uiIconProps('small')} className="mt-0.5 flex-none" />
+            <span>{loadError}</span>
+          </div>
+          <Button variant="secondary" onClick={() => void fetchThemes()}>
+            {isVi ? 'Thử lại' : 'Retry'}
+          </Button>
         </div>
-        <Button variant="outline" onClick={() => void fetchThemes()} disabled={isLoading}>
-          <RefreshCw className={`mr-2 h-4 w-4 ${isLoading ? 'animate-spin' : ''}`} />
-          Tải lại
-        </Button>
-      </div>
-
-      {isLoading ? (
-        <div className="flex justify-center items-center py-16">
-          <div className="w-8 h-8 border-4 border-blue-500 border-t-transparent rounded-full animate-spin"></div>
+      ) : isLoading ? (
+        <div className="rounded-[12px] border border-[var(--ws-line)] bg-[var(--ws-surface)] p-5 space-y-3" aria-busy="true">
+          <div className="h-4 w-48 rounded bg-[var(--ws-fill)] animate-pulse" />
+          <div className="h-4 w-64 rounded bg-[var(--ws-fill)] animate-pulse" />
         </div>
       ) : themes.length === 0 ? (
-        <div className="rounded-xl border bg-card text-card-foreground shadow p-10 text-center space-y-2">
-          <LayoutTemplate className="h-10 w-10 mx-auto text-muted-foreground opacity-60" />
-          <h3 className="font-semibold">Chưa có giao diện nào được đăng ký</h3>
-          <p className="text-sm text-muted-foreground">
-            Danh mục Core Theme Registry hiện đang trống. Không hiển thị dữ liệu giả lập.
-          </p>
+        <div className="rounded-[12px] border border-[var(--ws-line)] bg-[var(--ws-surface)] p-8 text-center text-[14px] text-[var(--ws-muted)]">
+          <Palette {...uiIconProps('tile')} className="mx-auto mb-2 opacity-60" />
+          {isVi ? 'Chưa có giao diện website nào.' : 'No website themes installed yet.'}
         </div>
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+        <div className="rounded-[12px] border border-[var(--ws-line)] bg-[var(--ws-surface)] divide-y divide-[var(--ws-line-soft)]">
           {themes.map((theme) => {
             const isActive = theme.status === 'active';
-            const isBusy = actionSlug === theme.slug;
-
+            const busy = actionSlug === theme.slug;
             return (
-              <div
-                key={theme.slug}
-                className={`overflow-hidden rounded-xl border bg-card text-card-foreground shadow ${
-                  isActive ? 'border-blue-600 ring-1 ring-blue-600' : ''
-                }`}
-              >
-                <div className="aspect-video relative overflow-hidden bg-slate-100 dark:bg-slate-800 flex items-center justify-center">
-                  <div className="text-center px-4">
-                    <LayoutTemplate className="h-10 w-10 mx-auto text-slate-400 mb-2" />
-                    <p className="text-sm font-medium text-slate-600 dark:text-slate-300">{theme.framework}</p>
-                    <p className="text-xs text-slate-500 dark:text-slate-400">
-                      {theme.slot === 'default' ? 'Slot mặc định' : theme.mappedDomain}
-                    </p>
-                  </div>
-                  <div className="absolute top-2 right-2">
-                    <Badge variant={isActive ? 'success' : 'default'} className="flex items-center gap-1">
-                      {isActive && <CheckCircle2 className="h-3 w-3" />}
-                      {isActive ? 'Registry Active' : 'Inactive'}
+              <div key={theme.slug} className="p-4 flex flex-wrap items-center justify-between gap-3">
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2">
+                    <span className="text-[14px] font-medium text-[var(--ws-ink)] truncate">
+                      {theme.name || theme.slug}
+                    </span>
+                    <Badge variant={isActive ? 'success' : 'default'}>
+                      {isActive ? (
+                        <>
+                          <CheckCircle2 {...uiIconProps('small')} className="mr-1 inline" />
+                          {isVi ? 'Đang bật' : 'Active'}
+                        </>
+                      ) : isVi ? (
+                        'Đang tắt'
+                      ) : (
+                        'Inactive'
+                      )}
                     </Badge>
                   </div>
-                </div>
-                <div className="p-6">
-                  <div className="flex justify-between items-start">
-                    <div className="min-w-0">
-                      <h3 className="font-semibold leading-none tracking-tight truncate">{theme.name}</h3>
-                      <p className="text-xs text-muted-foreground mt-1 font-mono">{theme.slug}</p>
-                      <div className="flex items-center mt-2 space-x-2">
-                        <p className="text-sm text-muted-foreground">Phiên bản: {theme.version}</p>
-                      </div>
-                      <p className="text-xs text-muted-foreground mt-1">
-                        Triển khai live: {theme.deploymentVerification}
-                      </p>
-                    </div>
+                  <div className="text-[13px] text-[var(--ws-muted)] mt-0.5">
+                    {isVi ? `Phiên bản ${theme.version}` : `Version ${theme.version}`}
                   </div>
                 </div>
-                <div className="flex items-center p-6 pt-0 justify-between">
-                  {isActive ? (
-                    <div className="w-full flex gap-2">
-                      {canManageThemes && (
-                        <Button
-                          className="flex-1 bg-blue-600 hover:bg-blue-700"
-                          onClick={() => navigate(`/themes/${encodeURIComponent(theme.slug)}/builder`)}
-                        >
-                          <Palette className="mr-2 h-4 w-4" />
-                          Tuỳ chỉnh
-                        </Button>
-                      )}
-                      {canManageThemes && (
-                        <Button
-                          variant="outline"
-                          className="flex-1"
-                          onClick={() => void handleDeactivate(theme)}
-                          disabled={isBusy}
-                        >
-                          <Power className="mr-2 h-4 w-4" />
-                          {isBusy ? 'Đang xử lý...' : 'Tắt kích hoạt'}
-                        </Button>
-                      )}
-                      <Button
-                        variant="outline"
-                        onClick={() => void handlePublish(theme.slug)}
-                        disabled={isPublishing === theme.slug}
-                        title="Live publish chưa được bật (registry activation != live publish)"
-                      >
-                        <UploadCloud className="h-4 w-4" />
-                      </Button>
-                    </div>
-                  ) : canManageThemes ? (
-                    <Button
-                      variant="outline"
-                      className="w-full"
-                      onClick={() => void handleActivate(theme)}
-                      disabled={isBusy}
-                    >
-                      {isBusy ? 'Đang kích hoạt...' : 'Kích hoạt'}
-                    </Button>
-                  ) : (
-                    <p className="text-xs text-muted-foreground">Chỉ xem (cần quyền apps:manage để kích hoạt)</p>
-                  )}
-                </div>
+                {canManageThemes && (
+                  <Button
+                    variant={isActive ? 'secondary' : 'primary'}
+                    disabled={busy}
+                    onClick={() => void handleToggle(theme)}
+                  >
+                    <Power {...uiIconProps('small')} />
+                    <span>
+                      {isActive
+                        ? isVi
+                          ? 'Tắt'
+                          : 'Deactivate'
+                        : isVi
+                          ? 'Bật'
+                          : 'Activate'}
+                    </span>
+                  </Button>
+                )}
               </div>
             );
           })}

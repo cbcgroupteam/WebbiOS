@@ -15,7 +15,7 @@ export function SettingsHeader({
   return (
     <div className="flex items-start justify-between gap-3 flex-wrap mb-2">
       <div className="min-w-0 flex-1">
-        <h2 className="text-[16px] font-semibold tracking-[-0.005em] text-[var(--ws-ink)]">{title}</h2>
+        <h2 className="text-[16px] font-semibold tracking-normal text-[var(--ws-ink)]">{title}</h2>
         {description && (
           <p className="text-[14px] text-[var(--ws-muted)] mt-0.5">{description}</p>
         )}

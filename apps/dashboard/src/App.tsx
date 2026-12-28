@@ -44,7 +44,7 @@ export const SettingsOverlayOpenContext = createContext<boolean>(false);
 const BackgroundPathContext = createContext<string | undefined>(undefined);
 
 import MenusPage from './pages/system/MenusPage';
-import PermissionsPage from './pages/system/PermissionsPage';
+import { CloudflareQuotasPage } from './pages/WebbiOS/CloudflareQuotasPage';
 import RolesPage from './pages/system/RolesPage';
 import RoleFormPage from './pages/system/RoleFormPage';
 import { UpdatesPage } from './pages/WebbiOS/UpdatesPage';
@@ -177,7 +177,7 @@ function AppRoutes() {
         <Route path="/settings" element={<Navigate to="/settings/account" replace />} />
         <Route path="/account" element={<Navigate to="/settings/account" replace />} />
         <Route path="/system/menus" element={<ProtectedRoute requiredPermission="menus:view"><MenusPage /></ProtectedRoute>} />
-        <Route path="/system/permissions" element={<ProtectedRoute requiredPermission="permissions:view"><PermissionsPage /></ProtectedRoute>} />
+        <Route path="/system/permissions" element={<Navigate to="/system/roles" replace />} />
         <Route path="/system/roles" element={<ProtectedRoute requiredPermission="roles:view"><RolesPage /></ProtectedRoute>} />
         <Route path="/system/roles/create" element={<ProtectedRoute requiredPermission="roles:manage"><RoleFormPage /></ProtectedRoute>} />
         <Route path="/system/roles/:id" element={<ProtectedRoute requiredPermission="roles:manage"><RoleFormPage /></ProtectedRoute>} />
@@ -186,7 +186,7 @@ function AppRoutes() {
         <Route path="/platform/versions" element={<Navigate to="/" replace />} />
         <Route path="/webbios/updates" element={<UpdatesPage />} />
         <Route path="/webbios/backup-restore" element={<Navigate to="/" replace />} />
-        <Route path="/webbios/cloudflare-quotas" element={<Navigate to="/" replace />} />
+        <Route path="/webbios/cloudflare-quotas" element={<ProtectedRoute requiredPermission="settings:view"><CloudflareQuotasPage /></ProtectedRoute>} />
         <Route path="/media" element={<ProtectedRoute requiredPermission="media:view"><MediaPage /></ProtectedRoute>} />
         <Route path="/apps" element={<ProtectedRoute requiredPermission="apps:view"><Navigate to="/apps/store?filter=installed" replace /></ProtectedRoute>} />
         <Route path="/apps/installed" element={<ProtectedRoute requiredPermission="apps:view"><Navigate to="/apps/store?filter=installed" replace /></ProtectedRoute>} />

@@ -57,6 +57,11 @@ export interface LifecycleRecoverySnapshot {
     readonly startedAt: string | null;
     readonly lastHeartbeatAt: string | null;
   } | null;
+  readonly budgetExhausted?: {
+    readonly errorCode: 'DAILY_BUDGET_EXHAUSTED';
+    readonly resetAtUtc: string | null;
+    readonly instanceTimezone: string | null;
+  } | null;
   readonly releaseCheck: {
     readonly status: 'up_to_date' | 'available' | 'failed' | 'not_checked';
     readonly checkedAt: string | null;
@@ -250,11 +255,22 @@ export function normalizeLifecycleSnapshot(raw: unknown): LifecycleRecoverySnaps
       ? (obj.observation as LifecycleRecoverySnapshot['observation'])
       : null;
 
+  const rawBudget = obj.budgetExhausted as Record<string, unknown> | null | undefined;
+  const budgetExhausted =
+    rawBudget && typeof rawBudget === 'object' && rawBudget.errorCode === 'DAILY_BUDGET_EXHAUSTED'
+      ? {
+          errorCode: 'DAILY_BUDGET_EXHAUSTED' as const,
+          resetAtUtc: typeof rawBudget.resetAtUtc === 'string' ? rawBudget.resetAtUtc : null,
+          instanceTimezone: typeof rawBudget.instanceTimezone === 'string' ? rawBudget.instanceTimezone : null,
+        }
+      : null;
+
   return {
     schemaVersion: '1.0.0',
     view,
     subject,
     progress,
+    budgetExhausted,
     releaseCheck,
     blockedBy,
     liveDashboard,
@@ -636,7 +652,54 @@ export function getLifecycleViewCopy(
           vi: 'Tất cả thành phần đã đồng bộ và hoạt động bình thường.',
         },
       };
-    case 'failed_unchanged':
+    case 'failed_unchanged': {
+      if (snapshot.budgetExhausted?.errorCode === 'DAILY_BUDGET_EXHAUSTED') {
+        const tz =
+          snapshot.budgetExhausted.instanceTimezone ||
+          (typeof Intl !== 'undefined' ? Intl.DateTimeFormat().resolvedOptions().timeZone : 'UTC');
+        let timeLabel = '00:00';
+        if (snapshot.budgetExhausted.resetAtUtc) {
+          try {
+            const dt = new Date(snapshot.budgetExhausted.resetAtUtc);
+            if (!Number.isNaN(dt.getTime())) {
+              const parts = new Intl.DateTimeFormat('en-GB', {
+                timeZone: tz,
+                hour: '2-digit',
+                minute: '2-digit',
+                hour12: false,
+              }).formatToParts(dt);
+              const hh = parts.find((p) => p.type === 'hour')?.value ?? '00';
+              const mm = parts.find((p) => p.type === 'minute')?.value ?? '00';
+              timeLabel = `${hh === '24' ? '00' : hh}:${mm}`;
+            }
+          } catch {
+            timeLabel = '00:00';
+          }
+        }
+        return {
+          badge: { en: 'Daily limit reached', vi: 'Hết lượt hôm nay' },
+          variant: 'warning',
+          title: {
+            en: `Today's update limit has been reached. Try again after ${timeLabel} tomorrow.`,
+            vi: `Hôm nay đã dùng hết lượt cập nhật. Hãy thử lại sau ${timeLabel} ngày mai.`,
+          },
+          description: {
+            en: 'Nothing changed on your system. Recovery actions remain available if needed.',
+            vi: 'Hệ thống chưa thay đổi gì. Các thao tác khôi phục vẫn sẵn sàng nếu cần.',
+          },
+          threeAnswers: {
+            whatHappened: {
+              en: 'The daily update allowance was used up before starting this operation.',
+              vi: 'Hạn mức lượt cập nhật trong ngày đã được dùng hết trước khi bắt đầu thao tác này.',
+            },
+            stillWorks: unchangedStillWorks,
+            nextStep: {
+              en: `Wait until ${timeLabel} tomorrow, then try again.`,
+              vi: `Hãy thử lại sau ${timeLabel} ngày mai.`,
+            },
+          },
+        };
+      }
       return {
         badge: { en: 'No changes made', vi: 'Chưa thay đổi gì' },
         variant: 'warning',
@@ -660,6 +723,7 @@ export function getLifecycleViewCopy(
           },
         },
       };
+    }
     case 'closed':
       return {
         badge: { en: 'Closed', vi: 'Đã đóng' },

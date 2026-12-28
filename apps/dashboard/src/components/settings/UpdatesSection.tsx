@@ -12,17 +12,17 @@ import { useTranslation } from 'react-i18next';
 import {
   AlertTriangle,
   ArrowLeft,
+  Box,
   CheckCircle2,
-  Cpu,
   Database,
+  Layers,
   Loader2,
-  Package,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
   WifiOff,
 } from 'lucide-react';
-import { Badge, Button } from '@webbios/ui';
+import { Badge, Button, uiIconProps } from '@webbios/ui';
 import { useLifecycle } from '../../contexts/LifecycleContext';
 import { useWorkspace } from '../../contexts/WorkspaceContext';
 import {
@@ -436,7 +436,7 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
 
         <div className="flex items-center gap-3.5">
           <div className="w-[42px] h-[42px] rounded-[11px] bg-[var(--ws-tint)] text-[var(--ws-brand)] flex items-center justify-center flex-none">
-            <Cpu className="w-[21px] h-[21px]" strokeWidth={1.75} />
+            <Layers {...uiIconProps('tile')} />
           </div>
           <div className="min-w-0">
             <h2 className="text-[18px] font-semibold tracking-[-0.01em] text-[var(--ws-ink)]">
@@ -1586,6 +1586,46 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
     }
   }
 
+  // F2: Failed first-installation App rows (not yet in installedApps) must appear in the Updates list with a way to try again.
+  const listedSlugs = new Set(productRows.map((r) => r.slug));
+  for (const [slug, snap] of Object.entries(appRecoveries)) {
+    if (!snap || listedSlugs.has(slug)) continue;
+    const isFailedFirstInstall =
+      snap.subject?.operationType === 'install' &&
+      (snap.view === 'failed_unchanged' ||
+        isProblemLifecycleView(snap.view) ||
+        snap.view === 'waiting' ||
+        snap.view === 'running' ||
+        snap.view === 'finishing');
+    if (!isFailedFirstInstall) continue;
+    const snapOpId = snap.subject?.opId ?? null;
+    const appCopy = getLifecycleViewCopy(snap, { subjectDisplayName: slug });
+    const canRetryInstall = snap.view === 'failed_unchanged';
+    productRows.push({
+      id: slug,
+      slug,
+      name: slug,
+      isCore: false,
+      currentVersion: null,
+      newVersion: snap.subject?.toVersion ?? null,
+      extraHint: appCopy.title[lang],
+      view: snap.view,
+      badgeLabel: appCopy.badge[lang],
+      badgeVariant: appCopy.variant,
+      opId: snapOpId,
+      bucket: 'active',
+      buttonKind: canRetryInstall ? 'review_update' : 'view_problem',
+      buttonDisabled: false,
+      disabledReason: null,
+      onButtonClick: () =>
+        canRetryInstall
+          ? navigate(`/apps/store?app=${encodeURIComponent(slug)}&sub=review&opType=install`)
+          : snapOpId
+            ? openOperation(snapOpId)
+            : navigate(`/apps/store?app=${encodeURIComponent(slug)}`),
+    });
+  }
+
   const activeRows = productRows.filter((r) => r.bucket === 'active');
   const newRows = productRows.filter((r) => r.bucket === 'new');
   const offRows = productRows.filter((r) => r.bucket === 'off');
@@ -1677,9 +1717,9 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
         <div className="flex items-center gap-3 min-w-0 flex-1">
           <div className="w-[36px] h-[36px] rounded-[10px] bg-[var(--ws-fill)] text-[var(--ws-ink)] flex items-center justify-center flex-none">
             {row.isCore ? (
-              <Cpu className="w-[18px] h-[18px]" strokeWidth={1.75} />
+              <Layers {...uiIconProps('tile')} />
             ) : (
-              <Package className="w-[18px] h-[18px]" strokeWidth={1.75} />
+              <Box {...uiIconProps('tile')} />
             )}
           </div>
           <div className="min-w-0 flex-1">

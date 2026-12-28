@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect, useLayoutEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { ChevronDown, Check, Search, Plus } from 'lucide-react';
+import { uiIconProps } from '../lib/icons';
 import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
 
@@ -194,14 +195,14 @@ export function Combobox({
           setIsOpen(!isOpen);
         }}
         className={cn(
-          'w-full flex items-center justify-between px-3 py-2 text-sm bg-white dark:bg-slate-900 border border-cf-border dark:border-slate-700 rounded-md shadow-sm hover:bg-gray-50 dark:hover:bg-slate-800 focus:outline-none focus:ring-1 focus:ring-blue-500 focus:border-blue-500',
-          disabled && 'opacity-50 cursor-not-allowed dark:bg-slate-800 dark:text-slate-500'
+          'w-full h-[28px] min-h-[28px] ws-touch-target flex items-center justify-between px-[10px] py-0 text-[14px] leading-[1.3] bg-[var(--ws-fill)] text-[var(--ws-ink)] border border-transparent rounded-[8px] transition-colors hover:border-[var(--ws-edge)] focus-visible:outline-none focus-visible:border-[var(--ws-brand)] focus-visible:shadow-[0_0_0_3px_var(--ws-focus-ring)]',
+          disabled && 'opacity-50 cursor-not-allowed'
         )}
       >
-        <span className="truncate text-gray-700 dark:text-slate-200">
-          {selectedOption ? selectedOption.label : <span className="text-gray-400 dark:text-slate-500">{placeholder}</span>}
+        <span className="truncate text-left">
+          {selectedOption ? selectedOption.label : <span className="text-[var(--ws-muted)]">{placeholder}</span>}
         </span>
-        <ChevronDown className="w-4 h-4 text-gray-400 dark:text-slate-500 flex-shrink-0 ml-1" />
+        <ChevronDown className="text-[var(--ws-muted)] flex-shrink-0 ml-1" {...uiIconProps('small')} />
       </button>
 
       {isOpen && typeof document !== 'undefined' && createPortal(dropdownMenu, document.body)}

@@ -5,6 +5,7 @@ export const SETTINGS_DIALOG_SECTIONS = [
   'appearance',
   'general',
   'updates',
+  'cloudflare',
   'ai',
   'ai-usage',
 ] as const;

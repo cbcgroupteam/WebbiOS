@@ -15,7 +15,7 @@ import {
   normalizeSafeMediaMime,
 } from '@webbios/sdk';
 import { resolveSafeMediaUrl, sanitizeSafeExternalUrl } from '../../utils/security';
-import { DropdownMenu, DropdownMenuItem, Select, SearchInput, Drawer, FormField, Input, useToast, PageHeader, Modal } from '@webbios/ui';
+import { Button, ConfirmDialog, DropdownMenu, DropdownMenuItem, Select, SearchInput, Drawer, FormField, Input, useToast, PageHeader, Modal } from '@webbios/ui';
 
 const isPublicMedia = (media: any): boolean => media?.visibility === 'public';
 const isSafePreviewImage = (media: any): boolean =>
@@ -61,6 +61,9 @@ const MediaPage = () => {
   const [appliedSearch, setAppliedSearch] = useState('');
   const [isUploading, setIsUploading] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
+  const [confirmBulkDeleteOpen, setConfirmBulkDeleteOpen] = useState(false);
 
   const { showToast } = useToast();
   const [showSettingsDrawer, setShowSettingsDrawer] = useState(false);
@@ -253,6 +256,7 @@ const MediaPage = () => {
 
   const fetchMedia = async (q?: string) => {
     setIsLoading(true);
+    setLoadError(null);
     try {
       const res = await webbios.media.list({
         search: q !== undefined ? q : appliedSearch,
@@ -270,9 +274,12 @@ const MediaPage = () => {
         if (res.pagination) {
           setPagination({ total: res.pagination.total, totalPages: res.pagination.totalPages });
         }
+      } else {
+        setLoadError((res as any)?.error || t('media.loadFailed', 'Could not load media library.'));
       }
-    } catch (error) {
+    } catch (error: any) {
       console.error(error);
+      setLoadError(error?.message || t('media.loadFailed', 'Could not load media library.'));
     } finally {
       setIsLoading(false);
     }
@@ -460,8 +467,12 @@ const MediaPage = () => {
   }, [currentFolderId]);
 
   // ─── Delete ───────────────────────────────────────────────
-  const handleDelete = async (id: string) => {
-    if (!confirm(t('media.confirmDelete'))) return;
+  const handleDelete = (id: string) => {
+    setPendingDeleteId(id);
+  };
+
+  const executeDelete = async (id: string) => {
+    setPendingDeleteId(null);
     try {
       const res = await webbios.media.delete(id);
       if (res.success) {
@@ -477,9 +488,14 @@ const MediaPage = () => {
     }
   };
 
-  const handleBulkDelete = async () => {
+  const handleBulkDelete = () => {
     if (selectedIds.size === 0) return;
-    if (!confirm(t('media.confirmBulkDelete', { count: selectedIds.size }))) return;
+    setConfirmBulkDeleteOpen(true);
+  };
+
+  const executeBulkDelete = async () => {
+    setConfirmBulkDeleteOpen(false);
+    if (selectedIds.size === 0) return;
     try {
       const res = await webbios.media.bulkDelete(Array.from(selectedIds));
       if (res.success) {
@@ -1532,22 +1548,50 @@ const MediaPage = () => {
           </div>
 
           <div className="pt-6 border-t border-cf-border dark:border-slate-800 flex justify-end gap-3">
-            <button
-              onClick={() => setShowSettingsDrawer(false)}
-              className="px-4 py-2 border border-cf-border dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-gray-50 dark:bg-slate-800 text-cf-text dark:text-slate-100 rounded-md text-sm font-medium transition-colors"
-            >
+            <Button variant="secondary" onClick={() => setShowSettingsDrawer(false)}>
               {t('common.actions.cancel', 'Cancel')}
-            </button>
-            <button
-              onClick={handleSaveSettings}
-              disabled={isSavingSettings}
-              className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-md text-sm font-medium transition-colors disabled:opacity-50"
-            >
+            </Button>
+            <Button variant="primary" onClick={handleSaveSettings} disabled={isSavingSettings}>
               {isSavingSettings ? t('settings.saving', 'Saving...') : t('settings.save', 'Save Changes')}
-            </button>
+            </Button>
           </div>
         </div>
       </Drawer>
+
+      {loadError && (
+        <div
+          role="alert"
+          data-testid="media-load-error"
+          className="fixed bottom-4 right-4 z-40 max-w-md rounded-[12px] border border-[var(--ws-danger-border)] bg-[var(--ws-danger-bg)] p-3.5 shadow-lg flex items-center justify-between gap-3"
+        >
+          <span className="text-[13.5px] text-[var(--ws-danger)]">{loadError}</span>
+          <Button variant="secondary" size="sm" onClick={() => void fetchMedia()}>
+            {t('common.retry', 'Retry')}
+          </Button>
+        </div>
+      )}
+
+      <ConfirmDialog
+        isOpen={Boolean(pendingDeleteId)}
+        onClose={() => setPendingDeleteId(null)}
+        onConfirm={() => { if (pendingDeleteId) void executeDelete(pendingDeleteId); }}
+        title={t('media.confirmDeleteTitle', 'Delete file?')}
+        description={t('media.confirmDelete', 'Are you sure you want to delete this item?')}
+        confirmText={t('common.actions.delete', 'Delete')}
+        cancelText={t('common.actions.cancel', 'Cancel')}
+        variant="danger"
+      />
+
+      <ConfirmDialog
+        isOpen={confirmBulkDeleteOpen}
+        onClose={() => setConfirmBulkDeleteOpen(false)}
+        onConfirm={() => { void executeBulkDelete(); }}
+        title={t('media.confirmBulkDeleteTitle', 'Delete selected items?')}
+        description={t('media.confirmBulkDelete', { count: selectedIds.size })}
+        confirmText={t('common.actions.delete', 'Delete')}
+        cancelText={t('common.actions.cancel', 'Cancel')}
+        variant="danger"
+      />
     </div>
   );
 };

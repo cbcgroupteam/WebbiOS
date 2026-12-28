@@ -1,245 +1,359 @@
-import { useState, useEffect } from 'react';
-import {  Plus, Key, Copy, Trash2 , HelpCircle } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { AlertTriangle, Check, Copy, KeyRound, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import {
+  Badge,
+  Button,
+  Checkbox,
+  ConfirmDialog,
+  Drawer,
+  FormField,
+  Input,
+  PageHeader,
+  uiIconProps,
+  useToast,
+} from '@webbios/ui';
 import { webbios } from '../../api';
+import { hasRouteAccess, useAuth } from '../../App';
 
-interface ApiKey {
+interface ApiKeyItem {
   id: string;
   name: string;
   secretPrefix: string;
   scopes: string[];
   status: string;
-  createdBy: string;
   expiresAt: string | null;
   lastUsedAt: string | null;
-  requestCount: number;
   createdAt: string;
 }
 
-const ApiKeysPage = () => {
-  const { t } = useTranslation();
-  const [apiKeys, setApiKeys] = useState<ApiKey[]>([]);
-  const [loading, setLoading] = useState(true);
-  
-  const [isModalOpen, setIsModalOpen] = useState(false);
-  const [newKeyName, setNewKeyName] = useState('');
-  const [rawSecret, setRawSecret] = useState<string | null>(null);
+interface PermissionRecord {
+  id: string;
+  slug: string;
+  name: string;
+  groupName: string;
+}
 
-  const fetchKeys = async () => {
+export default function ApiKeysPage() {
+  const { i18n } = useTranslation();
+  const isVi = (i18n.resolvedLanguage || i18n.language || 'vi').toLowerCase().startsWith('vi');
+  const { user, permissions: callerPerms } = useAuth();
+  const { showToast } = useToast();
+
+  const canManage = hasRouteAccess(user, callerPerms, 'api_keys:manage');
+
+  const [keys, setKeys] = useState<ApiKeyItem[]>([]);
+  const [availablePerms, setAvailablePerms] = useState<PermissionRecord[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [name, setName] = useState('');
+  const [selectedScopes, setSelectedScopes] = useState<string[]>([]);
+  const [expiresAt, setExpiresAt] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+
+  const [createdSecret, setCreatedSecret] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+  const [revokeTarget, setRevokeTarget] = useState<ApiKeyItem | null>(null);
+
+  const loadData = useCallback(async () => {
+    setLoading(true);
+    setError(null);
     try {
-      setLoading(true);
-      const res = await webbios.apiKeys.list();
-      setApiKeys(res.data);
-    } catch (err) {
-      console.error(err);
+      const res = (await webbios.client.get('/api-keys?limit=100')) as {
+        data?: ApiKeyItem[];
+        error?: string;
+      };
+      if (Array.isArray(res?.data)) {
+        setKeys(res.data);
+      } else {
+        setError(res?.error || (isVi ? 'Không thể tải danh sách khóa API.' : 'Could not load API keys.'));
+      }
+      if (canManage) {
+        const pRes = (await webbios.client.get('/permissions').catch(() => null)) as {
+          data?: PermissionRecord[];
+        } | null;
+        if (Array.isArray(pRes?.data)) {
+          const isOwner = user?.role === 'owner';
+          setAvailablePerms(
+            pRes.data.filter((p) => p.slug !== '*' && (isOwner || callerPerms.includes(p.slug)))
+          );
+        }
+      }
+    } catch (err: any) {
+      setError(err?.message || (isVi ? 'Không thể tải danh sách khóa API.' : 'Could not load API keys.'));
     } finally {
       setLoading(false);
     }
-  };
+  }, [canManage, callerPerms, isVi, user?.role]);
 
   useEffect(() => {
-    fetchKeys();
-  }, []);
+    void loadData();
+  }, [loadData]);
 
-  const handleCreate = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newKeyName.trim()) return;
+  const toggleScope = (slug: string) => {
+    setSelectedScopes((prev) =>
+      prev.includes(slug) ? prev.filter((s) => s !== slug) : [...prev, slug]
+    );
+  };
+
+  const handleCreate = async () => {
+    if (!name.trim()) {
+      setFormError(isVi ? 'Vui lòng nhập tên khóa API.' : 'Please enter an API key name.');
+      return;
+    }
+    if (selectedScopes.length === 0) {
+      setFormError(isVi ? 'Vui lòng chọn ít nhất một quyền.' : 'Please select at least one permission scope.');
+      return;
+    }
+    setSaving(true);
+    setFormError(null);
     try {
-      const res = await webbios.apiKeys.create({ name: newKeyName, scopes: [] });
-      if (res.data) {
-        setRawSecret(res.data.rawSecret);
-        fetchKeys();
+      const payload: Record<string, unknown> = {
+        name: name.trim(),
+        scopes: selectedScopes,
+      };
+      if (expiresAt.trim()) {
+        payload.expiresAt = new Date(expiresAt).toISOString();
+      }
+      const res = (await webbios.client.post('/api-keys', payload)) as {
+        success?: boolean;
+        data?: { rawSecret?: string };
+        error?: string;
+      };
+      if (res?.success && res.data?.rawSecret) {
+        setCreatedSecret(res.data.rawSecret);
+        setDrawerOpen(false);
+        setName('');
+        setSelectedScopes([]);
+        setExpiresAt('');
+        await loadData();
+      } else {
+        setFormError(res?.error || (isVi ? 'Không thể tạo khóa API.' : 'Could not create API key.'));
       }
     } catch (err: any) {
-      alert(err.message || "Failed to create API key");
+      setFormError(err?.message || (isVi ? 'Không thể tạo khóa API.' : 'Could not create API key.'));
+    } finally {
+      setSaving(false);
     }
   };
 
-  const handleRevoke = async (id: string) => {
-    if (!confirm("Are you sure you want to revoke this API key?")) return;
+  const handleRevoke = async () => {
+    if (!revokeTarget) return;
+    const target = revokeTarget;
+    setRevokeTarget(null);
     try {
-      await webbios.apiKeys.delete(id);
-      fetchKeys();
+      await webbios.client.post(`/api-keys/${encodeURIComponent(target.id)}/revoke`, {});
+      showToast(
+        'success',
+        isVi ? `Đã thu hồi khóa "${target.name}".` : `Revoked key "${target.name}".`
+      );
+      await loadData();
     } catch (err: any) {
-      alert(err.message || "Failed to revoke API key");
+      showToast('error', err?.message || (isVi ? 'Thu hồi khóa thất bại.' : 'Failed to revoke key.'));
     }
   };
 
-  const handleCopy = (text: string) => {
-    navigator.clipboard.writeText(text);
-    alert('Copied to clipboard');
-  };
-
-  const closeAndResetModal = () => {
-    setIsModalOpen(false);
-    setNewKeyName('');
-    setRawSecret(null);
+  const handleCopySecret = async () => {
+    if (!createdSecret) return;
+    try {
+      await navigator.clipboard.writeText(createdSecret);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      // ignore
+    }
   };
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
+    <div className="space-y-5 max-w-5xl" data-testid="api-keys-page">
+      <PageHeader
+        title={isVi ? 'Khóa API' : 'API Keys'}
+        description={
+          isVi
+            ? 'Tạo và thu hồi khóa API với phạm vi quyền cụ thể cho các tích hợp bên ngoài.'
+            : 'Create and revoke scoped API keys for external integrations.'
+        }
+        actions={
           <div className="flex items-center gap-2">
-            <h1 className="text-2xl font-semibold text-cf-text">{t('apiKeys.title')}</h1>
-            <button
-              onClick={() => window.dispatchEvent(new CustomEvent('webbios:open-support', { detail: { docId: t('apiKeys.guideDocId') } }))}
-              className="text-cf-gray-text hover:text-blue-600 dark:hover:text-blue-400 transition-colors focus:outline-none mt-1"
-              title={t('common.viewGuide', 'View user guide')}
-            >
-              <HelpCircle size={18} strokeWidth={1.5} />
-            </button>
-          </div>
-          <p className="text-sm text-cf-gray-text mt-1">{t('apiKeys.description')}</p>
-        </div>
-        <button 
-          onClick={() => setIsModalOpen(true)}
-          className="flex items-center space-x-2 bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-md transition-colors shadow-sm"
-        >
-          <Plus size={16} />
-          <span>{t('apiKeys.create')}</span>
-        </button>
-      </div>
-
-      <div className="bg-surface border border-cf-border rounded-lg shadow-sm overflow-hidden">
-        <div className="p-6 border-b border-cf-border bg-gradient-to-r from-blue-50/50 to-transparent">
-          <div className="flex items-start space-x-4">
-            <div className="p-3 bg-blue-100 text-blue-600 rounded-lg">
-              <Key size={24} />
-            </div>
-            <div>
-              <h3 className="text-lg font-medium text-gray-900">{t('apiKeys.securityTitle', 'Secure your API Keys')}</h3>
-              <p className="text-sm text-gray-600 mt-1 max-w-2xl">
-                {t('apiKeys.securityDescription', 'API keys provide full access to your system data. Never share them publicly or store them in client-side code.')}
-              </p>
-            </div>
-          </div>
-        </div>
-
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm text-left">
-            <thead className="text-xs text-gray-500 uppercase bg-gray-50/80 border-b border-cf-border">
-              <tr>
-                <th scope="col" className="px-6 py-3 font-medium">{t('apiKeys.columns.name')}</th>
-                <th scope="col" className="px-6 py-3 font-medium">{t('apiKeys.columns.key')}</th>
-                <th scope="col" className="px-6 py-3 font-medium">{t('apiKeys.columns.created')}</th>
-                <th scope="col" className="px-6 py-3 font-medium">{t('apiKeys.columns.lastUsed')}</th>
-                <th scope="col" className="px-6 py-3 text-right font-medium">{t('apiKeys.columns.actions')}</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-cf-border">
-              {loading ? (
-                 <tr>
-                 <td colSpan={5} className="px-6 py-8 text-center text-gray-500">
-                   {t('common.loading')}
-                 </td>
-               </tr>
-              ) : apiKeys.map(apiKey => (
-                <tr key={apiKey.id} className="bg-surface hover:bg-gray-50/50 transition-colors">
-                  <td className="px-6 py-4 font-medium text-cf-text">
-                    {apiKey.name}
-                  </td>
-                  <td className="px-6 py-4">
-                    <div className="flex items-center space-x-2">
-                      <code className="px-2 py-1 bg-gray-100 text-gray-800 rounded font-mono text-xs border border-gray-200">
-                        {apiKey.secretPrefix}...
-                      </code>
-                    </div>
-                  </td>
-                  <td className="px-6 py-4 text-gray-500">
-                    {new Date(apiKey.createdAt).toLocaleDateString()}
-                  </td>
-                  <td className="px-6 py-4 text-gray-500">
-                    {apiKey.lastUsedAt ? new Date(apiKey.lastUsedAt).toLocaleDateString() : 'Never used'}
-                  </td>
-                  <td className="px-6 py-4 whitespace-nowrap text-right text-sm font-medium">
-                    <button onClick={() => handleRevoke(apiKey.id)} className="text-red-400 hover:text-red-600 transition-colors p-2 rounded-md hover:bg-red-50" title={t('apiKeys.revoke')}>
-                      <Trash2 size={16} />
-                    </button>
-                  </td>
-                </tr>
-              ))}
-              {!loading && apiKeys.length === 0 && (
-                <tr>
-                  <td colSpan={5} className="px-6 py-8 text-center text-gray-500">
-                    {t('apiKeys.empty', 'No API keys created yet.')}
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      {isModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-50">
-          <div className="bg-white rounded-lg p-6 w-full max-w-md">
-            <h2 className="text-xl font-bold mb-4">{t('apiKeys.modal.add')}</h2>
-            
-            {rawSecret ? (
-              <div className="space-y-4">
-                <div className="p-4 bg-yellow-50 border border-yellow-200 rounded-md text-sm text-yellow-800">
-                  {t('apiKeys.modal.secretWarning')}
-                </div>
-                <div className="flex space-x-2">
-                  <input 
-                    type="text" 
-                    readOnly 
-                    value={rawSecret} 
-                    className="w-full px-3 py-2 border rounded bg-gray-50 text-gray-700 font-mono text-sm" 
-                  />
-                  <button 
-                    onClick={() => handleCopy(rawSecret)} 
-                    className="p-2 border rounded bg-gray-100 hover:bg-gray-200"
-                  >
-                    <Copy size={18} />
-                  </button>
-                </div>
-                <div className="flex justify-end pt-4">
-                  <button 
-                    onClick={closeAndResetModal}
-                    className="px-4 py-2 bg-blue-600 text-white rounded hover:bg-blue-700"
-                  >
-                    Done
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <form onSubmit={handleCreate} className="space-y-4">
-                <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1">{t('apiKeys.modal.name')}</label>
-                  <input 
-                    type="text" 
-                    value={newKeyName}
-                    onChange={(e) => setNewKeyName(e.target.value)}
-                    required
-                    className="w-full px-3 py-2 border border-gray-300 rounded focus:ring-blue-500 focus:border-blue-500 outline-none"
-                    placeholder="e.g. Mobile App"
-                  />
-                </div>
-                <div className="flex justify-end space-x-3 pt-4 border-t">
-                  <button 
-                    type="button" 
-                    onClick={closeAndResetModal}
-                    className="px-4 py-2 border rounded text-gray-700 hover:bg-gray-50"
-                  >
-                    {t('common.actions.cancel')}
-                  </button>
-                  <button 
-                    type="submit" 
-                    className="px-4 py-2 bg-blue-600 text-white rounded hover:bg-blue-700"
-                    disabled={!newKeyName.trim()}
-                  >
-                    {t('common.actions.create')}
-                  </button>
-                </div>
-              </form>
+            <Button variant="secondary" onClick={() => void loadData()} disabled={loading}>
+              <RefreshCw {...uiIconProps('small')} className={loading ? 'animate-spin' : ''} />
+              <span>{isVi ? 'Làm mới' : 'Refresh'}</span>
+            </Button>
+            {canManage && (
+              <Button
+                variant="primary"
+                onClick={() => {
+                  setFormError(null);
+                  setDrawerOpen(true);
+                }}
+                data-testid="api-keys-create-btn"
+              >
+                <Plus {...uiIconProps('small')} />
+                <span>{isVi ? 'Tạo khóa API' : 'New API key'}</span>
+              </Button>
             )}
+          </div>
+        }
+      />
+
+      {createdSecret && (
+        <div
+          role="status"
+          className="rounded-[12px] border border-[var(--ws-ok-border)] bg-[var(--ws-ok-bg)] p-4 space-y-2"
+          data-testid="api-key-secret-once"
+        >
+          <div className="text-[14px] font-medium text-[var(--ws-ok)]">
+            {isVi
+              ? 'Sao chép khóa bí mật ngay bây giờ. Khóa này chỉ hiển thị một lần duy nhất.'
+              : 'Copy this secret key now. It is shown only once.'}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <code className="flex-1 min-w-0 break-all rounded-[8px] bg-[var(--ws-surface)] border border-[var(--ws-line)] px-3 py-1.5 text-[13px] text-[var(--ws-ink)]">
+              {createdSecret}
+            </code>
+            <Button variant="secondary" onClick={() => void handleCopySecret()}>
+              {copied ? <Check {...uiIconProps('small')} /> : <Copy {...uiIconProps('small')} />}
+              <span>{copied ? (isVi ? 'Đã chép' : 'Copied') : isVi ? 'Sao chép' : 'Copy'}</span>
+            </Button>
+            <Button variant="ghost" onClick={() => setCreatedSecret(null)}>
+              {isVi ? 'Đóng' : 'Dismiss'}
+            </Button>
           </div>
         </div>
       )}
+
+      {error ? (
+        <div
+          role="alert"
+          className="rounded-[12px] border border-[var(--ws-danger-border)] bg-[var(--ws-danger-bg)] p-4 flex items-start justify-between gap-3"
+        >
+          <div className="flex items-start gap-2.5 text-[14px] text-[var(--ws-danger)]">
+            <AlertTriangle {...uiIconProps('small')} className="mt-0.5 flex-none" />
+            <span>{error}</span>
+          </div>
+          <Button variant="secondary" onClick={() => void loadData()}>
+            {isVi ? 'Thử lại' : 'Retry'}
+          </Button>
+        </div>
+      ) : loading ? (
+        <div className="rounded-[12px] border border-[var(--ws-line)] bg-[var(--ws-surface)] p-5 space-y-3" aria-busy="true">
+          <div className="h-4 w-44 rounded bg-[var(--ws-fill)] animate-pulse" />
+          <div className="h-4 w-64 rounded bg-[var(--ws-fill)] animate-pulse" />
+        </div>
+      ) : keys.length === 0 ? (
+        <div className="rounded-[12px] border border-[var(--ws-line)] bg-[var(--ws-surface)] p-8 text-center text-[14px] text-[var(--ws-muted)]">
+          <KeyRound {...uiIconProps('tile')} className="mx-auto mb-2 opacity-60" />
+          {isVi ? 'Chưa có khóa API nào.' : 'No API keys yet.'}
+        </div>
+      ) : (
+        <div className="rounded-[12px] border border-[var(--ws-line)] bg-[var(--ws-surface)] divide-y divide-[var(--ws-line-soft)]">
+          {keys.map((k) => {
+            const scopes = Array.isArray(k.scopes) ? k.scopes : [];
+            const isRevoked = k.status !== 'active';
+            return (
+              <div key={k.id} className="p-4 flex flex-wrap items-center justify-between gap-3">
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[14px] font-medium text-[var(--ws-ink)]">{k.name}</span>
+                    <code className="text-[12px] text-[var(--ws-muted)]">{k.secretPrefix}…</code>
+                    <Badge variant={isRevoked ? 'default' : 'success'}>
+                      {isRevoked ? (isVi ? 'Đã thu hồi' : 'Revoked') : isVi ? 'Đang hoạt động' : 'Active'}
+                    </Badge>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {scopes.map((s) => (
+                      <Badge key={s} variant="outline">
+                        {s}
+                      </Badge>
+                    ))}
+                  </div>
+                  <div className="text-[12.5px] text-[var(--ws-muted)]">
+                    {k.expiresAt
+                      ? `${isVi ? 'Hết hạn' : 'Expires'}: ${new Date(k.expiresAt).toLocaleDateString()}`
+                      : isVi
+                        ? 'Không có ngày hết hạn'
+                        : 'No expiration date'}
+                  </div>
+                </div>
+                {canManage && !isRevoked && (
+                  <Button variant="secondary" onClick={() => setRevokeTarget(k)}>
+                    <Trash2 {...uiIconProps('small')} />
+                    <span>{isVi ? 'Thu hồi' : 'Revoke'}</span>
+                  </Button>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      <Drawer
+        isOpen={drawerOpen}
+        onClose={() => setDrawerOpen(false)}
+        title={isVi ? 'Tạo khóa API mới' : 'Create API key'}
+      >
+        <div className="space-y-4">
+          {formError && (
+            <div role="alert" className="rounded-[8px] border border-[var(--ws-danger-border)] bg-[var(--ws-danger-bg)] p-3 text-[13px] text-[var(--ws-danger)]">
+              {formError}
+            </div>
+          )}
+          <FormField label={isVi ? 'Tên khóa' : 'Key name'} required>
+            <Input
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder={isVi ? 'Ví dụ: Đồng bộ kho hàng' : 'e.g. Inventory sync'}
+            />
+          </FormField>
+          <FormField label={isVi ? 'Ngày hết hạn (tùy chọn)' : 'Expiration date (optional)'}>
+            <Input
+              type="date"
+              value={expiresAt}
+              onChange={(e) => setExpiresAt(e.target.value)}
+            />
+          </FormField>
+          <FormField label={isVi ? 'Phạm vi quyền' : 'Permission scopes'} required>
+            <div className="max-h-[280px] overflow-y-auto rounded-[8px] border border-[var(--ws-line)] p-2.5 space-y-2">
+              {availablePerms.map((p) => (
+                <label key={p.id} className="flex items-center gap-2.5 text-[13.5px] text-[var(--ws-ink)] cursor-pointer">
+                  <Checkbox
+                    checked={selectedScopes.includes(p.slug)}
+                    onChange={() => toggleScope(p.slug)}
+                  />
+                  <span>{p.name}</span>
+                  <code className="text-[12px] text-[var(--ws-muted)] ml-auto">{p.slug}</code>
+                </label>
+              ))}
+            </div>
+          </FormField>
+          <div className="flex justify-end gap-2 pt-2">
+            <Button variant="secondary" onClick={() => setDrawerOpen(false)} disabled={saving}>
+              {isVi ? 'Hủy' : 'Cancel'}
+            </Button>
+            <Button variant="primary" onClick={() => void handleCreate()} disabled={saving}>
+              {saving ? (isVi ? 'Đang tạo…' : 'Creating…') : isVi ? 'Tạo khóa' : 'Create key'}
+            </Button>
+          </div>
+        </div>
+      </Drawer>
+
+      <ConfirmDialog
+        isOpen={Boolean(revokeTarget)}
+        onClose={() => setRevokeTarget(null)}
+        onConfirm={() => { void handleRevoke(); }}
+        title={isVi ? 'Thu hồi khóa API?' : 'Revoke API key?'}
+        description={
+          isVi
+            ? `Khóa "${revokeTarget?.name ?? ''}" sẽ ngừng hoạt động ngay lập tức.`
+            : `The key "${revokeTarget?.name ?? ''}" will stop working immediately.`
+        }
+        confirmText={isVi ? 'Thu hồi' : 'Revoke'}
+        cancelText={isVi ? 'Hủy' : 'Cancel'}
+        variant="danger"
+      />
     </div>
   );
-};
-
-export default ApiKeysPage;
+}

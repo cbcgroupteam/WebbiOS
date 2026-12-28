@@ -4,18 +4,19 @@ import { useBlocker, useLocation, useNavigate } from 'react-router-dom';
 import type { Location } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import {
-  Activity,
   ArrowLeft,
   ArrowUpRight,
+  CircleArrowUp,
+  Cloud,
+  Gauge,
   Globe,
-  Key,
+  KeyRound,
   Palette,
-  RefreshCw,
   ScrollText,
+  Settings2,
   Shield,
-  SlidersHorizontal,
   Sparkles,
-  User,
+  UserRound,
   Users,
   X,
 } from 'lucide-react';
@@ -23,6 +24,7 @@ import {
   ConfirmDialog,
   SearchInput,
   normalizeTypeahead,
+  uiIconProps,
   useDialogBehavior,
 } from '@webbios/ui';
 import { useAuth } from '../../App';
@@ -36,6 +38,7 @@ import { AccountSection } from './AccountSection';
 import { AppearanceSection } from './AppearanceSection';
 import { GeneralSection } from './GeneralSection';
 import { UpdatesSection } from './UpdatesSection';
+import { CloudflareSection } from './CloudflareSection';
 import { AiSettingsSection } from './AiSettingsSection';
 import { AiUsageSection } from './AiUsageSection';
 import { SettingsNoPermissionState } from './SettingsRow';
@@ -164,7 +167,7 @@ export function SettingsDialog({ backgroundLocation }: SettingsDialogProps) {
         id: 'account',
         group: 'personal',
         label: t('settingsModal.sections.account', 'Account'),
-        icon: <User className="w-[18px] h-[18px] flex-none" strokeWidth={1.75} />,
+        icon: <UserRound className="flex-none" {...uiIconProps('menu')} />,
         visible: true,
         keywords: [
           { rowId: 'firstName', title: t('account.profile.firstName', 'First name'), subtitle: t('settingsModal.sections.account', 'Account') },
@@ -177,7 +180,7 @@ export function SettingsDialog({ backgroundLocation }: SettingsDialogProps) {
         id: 'appearance',
         group: 'personal',
         label: t('settingsModal.sections.appearance', 'Appearance'),
-        icon: <Palette className="w-[18px] h-[18px] flex-none" strokeWidth={1.75} />,
+        icon: <Palette className="flex-none" {...uiIconProps('menu')} />,
         visible: true,
         keywords: [
           { rowId: 'theme', title: t('settingsModal.appearance.theme', 'Color mode'), subtitle: t('settingsModal.sections.appearance', 'Appearance') },
@@ -188,7 +191,7 @@ export function SettingsDialog({ backgroundLocation }: SettingsDialogProps) {
         id: 'general',
         group: 'system',
         label: t('settingsModal.sections.general', 'General'),
-        icon: <SlidersHorizontal className="w-[18px] h-[18px] flex-none" strokeWidth={1.75} />,
+        icon: <Settings2 className="flex-none" {...uiIconProps('menu')} />,
         visible: canViewGeneral,
         keywords: [
           { rowId: 'siteName', title: t('settings.general.siteName', 'Business name'), subtitle: t('settingsModal.sections.general', 'General') },
@@ -202,7 +205,7 @@ export function SettingsDialog({ backgroundLocation }: SettingsDialogProps) {
         id: 'updates',
         group: 'system',
         label: t('settingsModal.sections.updates', 'Updates'),
-        icon: <RefreshCw className="w-[18px] h-[18px] flex-none" strokeWidth={1.75} />,
+        icon: <CircleArrowUp className="flex-none" {...uiIconProps('menu')} />,
         visible: canViewUpdates,
         keywords: [
           { rowId: 'updates', title: t('settingsModal.sections.updates', 'Updates'), subtitle: t('settingsModal.sections.updates', 'Updates') },
@@ -210,10 +213,21 @@ export function SettingsDialog({ backgroundLocation }: SettingsDialogProps) {
         ],
       },
       {
+        id: 'cloudflare',
+        group: 'system',
+        label: t('cloudflareSection.title', 'Cloudflare connection'),
+        icon: <Cloud className="flex-none" {...uiIconProps('menu')} />,
+        visible: canViewGeneral,
+        keywords: [
+          { rowId: 'cloudflareStatus', title: t('cloudflareSection.statusTitle', 'Connection status'), subtitle: t('cloudflareSection.title', 'Cloudflare connection') },
+          { rowId: 'cloudflareAccount', title: t('cloudflareSection.accountTitle', 'Connected account'), subtitle: t('cloudflareSection.title', 'Cloudflare connection') },
+        ],
+      },
+      {
         id: 'ai',
         group: 'ai',
         label: t('settingsModal.sections.ai', 'AI settings'),
-        icon: <Sparkles className="w-[18px] h-[18px] flex-none" strokeWidth={1.75} />,
+        icon: <Sparkles className="flex-none" {...uiIconProps('menu')} />,
         visible: canViewAi,
         keywords: [
           { rowId: 'defaultModel', title: t('workspace.settings.defaultModel', 'Default model'), subtitle: t('settingsModal.sections.ai', 'AI settings') },
@@ -225,7 +239,7 @@ export function SettingsDialog({ backgroundLocation }: SettingsDialogProps) {
         id: 'ai-usage',
         group: 'ai',
         label: t('settingsModal.sections.aiUsage', 'AI usage'),
-        icon: <Activity className="w-[18px] h-[18px] flex-none" strokeWidth={1.75} />,
+        icon: <Gauge className="flex-none" {...uiIconProps('menu')} />,
         visible: canViewAi,
         keywords: [
           { rowId: 'neurons', title: t('workspace.usage.neuronsUsed', 'Estimated Neurons used'), subtitle: t('settingsModal.sections.aiUsage', 'AI usage') },
@@ -243,35 +257,35 @@ export function SettingsDialog({ backgroundLocation }: SettingsDialogProps) {
         id: 'users',
         label: t('settingsModal.links.users', 'Users'),
         path: '/users',
-        icon: <Users className="w-[16px] h-[16px] flex-none" strokeWidth={1.75} />,
+        icon: <Users className="flex-none" {...uiIconProps('small')} />,
         visible: canViewUsers,
       },
       {
         id: 'roles',
         label: t('settingsModal.links.roles', 'Roles & permissions'),
         path: '/system/roles',
-        icon: <Shield className="w-[16px] h-[16px] flex-none" strokeWidth={1.75} />,
+        icon: <Shield className="flex-none" {...uiIconProps('small')} />,
         visible: canViewRoles,
       },
       {
         id: 'api-keys',
         label: t('settingsModal.links.apiKeys', 'API Keys'),
         path: '/api-keys',
-        icon: <Key className="w-[16px] h-[16px] flex-none" strokeWidth={1.75} />,
+        icon: <KeyRound className="flex-none" {...uiIconProps('small')} />,
         visible: canViewApiKeys,
       },
       {
         id: 'domains',
         label: t('settingsModal.links.domains', 'Domains'),
         path: '/settings/domains',
-        icon: <Globe className="w-[16px] h-[16px] flex-none" strokeWidth={1.75} />,
+        icon: <Globe className="flex-none" {...uiIconProps('small')} />,
         visible: canViewDomains,
       },
       {
         id: 'audit',
         label: t('settingsModal.auditLog', 'Audit log'),
         path: '/audit',
-        icon: <ScrollText className="w-[16px] h-[16px] flex-none" strokeWidth={1.75} />,
+        icon: <ScrollText className="flex-none" {...uiIconProps('small')} />,
         visible: canViewAudit,
       },
     ],
@@ -380,6 +394,13 @@ export function SettingsDialog({ backgroundLocation }: SettingsDialogProps) {
         <SettingsNoPermissionState />
       );
     }
+    if (activeSection === 'cloudflare') {
+      return canViewGeneral ? (
+        <CloudflareSection highlightedRow={highlightedRow} />
+      ) : (
+        <SettingsNoPermissionState />
+      );
+    }
     if (activeSection === 'ai') {
       return <AiSettingsSection key={`ai-${discardEpoch}`} onDirtyChange={setIsDirty} highlightedRow={highlightedRow} />;
     }
@@ -437,21 +458,21 @@ export function SettingsDialog({ backgroundLocation }: SettingsDialogProps) {
                 }
               }}
               aria-label={t('settingsModal.backToList', 'Back to settings list')}
-              className="w-[30px] h-[30px] ws-touch-icon rounded-[8px] flex items-center justify-center text-[var(--ws-ink)] hover:bg-[var(--ws-selected)]"
+              className="w-[28px] h-[28px] ws-touch-icon rounded-[8px] flex items-center justify-center text-[var(--ws-ink)] hover:bg-[var(--ws-selected)]"
             >
-              <ArrowLeft className="w-[18px] h-[18px]" strokeWidth={1.75} />
+              <ArrowLeft {...uiIconProps('menu')} />
             </button>
           )}
-          <h2 id="settings-modal-title" className="flex-1 text-[16px] font-semibold tracking-[-0.005em] truncate">
+          <h2 id="settings-modal-title" className="flex-1 text-[15px] font-semibold tracking-normal truncate">
             {inMobileDetail && activeDef ? activeDef.label : t('settingsModal.title', 'Settings')}
           </h2>
           <button
             type="button"
             onClick={handleClose}
             aria-label={t('settingsModal.close', 'Close settings')}
-            className="w-[30px] h-[30px] ws-touch-icon rounded-[8px] flex items-center justify-center text-[var(--ws-ink)] hover:bg-[var(--ws-selected)]"
+            className="w-[28px] h-[28px] ws-touch-icon rounded-[8px] flex items-center justify-center text-[var(--ws-ink)] hover:bg-[var(--ws-selected)]"
           >
-            <X className="w-[18px] h-[18px]" strokeWidth={1.75} />
+            <X {...uiIconProps('menu')} />
           </button>
         </div>
 
@@ -519,7 +540,7 @@ export function SettingsDialog({ backgroundLocation }: SettingsDialogProps) {
                           type="button"
                           aria-current={active ? 'true' : undefined}
                           onClick={() => selectSection(sec.id)}
-                          className={`w-full min-h-[32px] ws-touch-target px-2 py-[5px] mb-[2px] rounded-[8px] flex items-center gap-3 text-left text-[14px] text-[var(--ws-ink)] hover:bg-[var(--ws-hover)] transition-colors ${
+                          className={`w-full min-h-[32px] ws-touch-target px-2 py-[5px] mb-[1px] rounded-[8px] flex items-center gap-3 text-left text-[14px] text-[var(--ws-ink)] hover:bg-[var(--ws-hover)] transition-colors ${
                             active ? 'bg-[var(--ws-selected)]' : ''
                           }`}
                         >
@@ -551,7 +572,7 @@ export function SettingsDialog({ backgroundLocation }: SettingsDialogProps) {
                     className="w-full min-h-[32px] ws-touch-target px-2 py-1 rounded-[8px] flex items-center justify-between gap-2 text-left text-[14px] text-[var(--ws-muted)] hover:text-[var(--ws-ink)] hover:bg-[var(--ws-hover)] transition-colors"
                   >
                     <span className="truncate">{ext.label}</span>
-                    <ArrowUpRight className="w-[16px] h-[16px] flex-none" strokeWidth={1.75} />
+                    <ArrowUpRight className="flex-none" {...uiIconProps('small')} />
                   </button>
                 ))}
               </div>

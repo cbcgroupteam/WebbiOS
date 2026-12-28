@@ -5,22 +5,22 @@ import { useLocation, useNavigate } from 'react-router-dom';
 import {
   Check,
   ChevronDown,
+  CircleArrowUp,
   HelpCircle,
-  Image as ImageIcon,
+  Images,
   Link2,
   LogOut,
   Menu as MenuIcon,
+  MessageCirclePlus,
   MoreHorizontal,
   Palette,
   PanelLeft,
   Pencil,
   Pin,
   PinOff,
-  RefreshCw,
   Search,
   Settings,
-  SquarePen,
-  Store,
+  ShoppingBag,
   Trash2,
 } from 'lucide-react';
 import {
@@ -31,6 +31,7 @@ import {
   MenuSeparator,
   SearchInput,
   normalizeTypeahead,
+  uiIconProps,
   useToast,
 } from '@webbios/ui';
 import { PublicSettingsContext, useAuth } from '../App';
@@ -663,7 +664,7 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
               className="w-[24px] h-[24px] object-contain flex-none"
             />
             {!isCollapsedDesktop && (
-              <span className="flex-1 text-[16px] font-semibold tracking-[-0.015em] truncate text-[var(--ws-ink)]">
+              <span className="flex-1 text-[15px] font-semibold tracking-normal truncate text-[var(--ws-ink)]">
                 {siteName}
               </span>
             )}
@@ -681,7 +682,7 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
               aria-label={t('workspace.nav.search', 'Search')}
               className="w-[30px] h-[30px] ws-touch-icon rounded-[8px] flex items-center justify-center text-[var(--ws-muted)] hover:bg-[var(--ws-selected)] hover:text-[var(--ws-ink)] transition-colors flex-none"
             >
-              <Search className="w-[18px] h-[18px]" strokeWidth={1.75} />
+              <Search {...uiIconProps('menu')} />
             </button>
           )}
 
@@ -701,7 +702,7 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
               }
               className="w-[30px] h-[30px] ws-touch-icon rounded-[8px] flex items-center justify-center text-[var(--ws-muted)] hover:bg-[var(--ws-selected)] hover:text-[var(--ws-ink)] transition-colors flex-none"
             >
-              <PanelLeft className="w-[18px] h-[18px]" strokeWidth={1.75} />
+              <PanelLeft {...uiIconProps('menu')} />
             </button>
           )}
         </header>
@@ -734,7 +735,7 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
               isCollapsedDesktop ? 'justify-center px-0' : ''
             } ${location.pathname === '/' && !activeConversation ? 'bg-[var(--ws-selected)]' : ''}`}
           >
-            <SquarePen className="w-[18px] h-[18px] flex-none text-[var(--ws-ink)]" strokeWidth={1.75} />
+            <MessageCirclePlus className="flex-none text-[var(--ws-ink)]" {...uiIconProps('menu')} />
             {!isCollapsedDesktop && <span className="truncate">{t('workspace.nav.newChat', 'New Chat')}</span>}
           </button>
 
@@ -750,7 +751,7 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
                 isCollapsedDesktop ? 'justify-center px-0' : ''
               } ${location.pathname.startsWith('/apps/') ? 'bg-[var(--ws-selected)]' : ''}`}
             >
-              <Store className="w-[18px] h-[18px] flex-none text-[var(--ws-ink)]" strokeWidth={1.75} />
+              <ShoppingBag className="flex-none text-[var(--ws-ink)]" {...uiIconProps('menu')} />
               {!isCollapsedDesktop && (
                 <span className="truncate">{t('workspace.nav.appStore', 'App Store')}</span>
               )}
@@ -779,7 +780,7 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
                       : ''
                   }`}
                 >
-                  <MoreHorizontal className="w-[18px] h-[18px] flex-none text-[var(--ws-ink)]" strokeWidth={1.75} />
+                  <MoreHorizontal className="flex-none text-[var(--ws-ink)]" {...uiIconProps('menu')} />
                   {!isCollapsedDesktop && (
                     <span className="truncate">{t('workspace.nav.more', 'More')}</span>
                   )}
@@ -788,7 +789,7 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
             >
               {canShowMedia && (
                 <MenuItem
-                  icon={<ImageIcon strokeWidth={1.75} />}
+                  icon={<Images {...uiIconProps('small')} />}
                   onClick={() => go('/media')}
                 >
                   {t('workspace.admin.media', 'Media Library')}
@@ -796,7 +797,7 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
               )}
               {canShowThemes && (
                 <MenuItem
-                  icon={<Palette strokeWidth={1.75} />}
+                  icon={<Palette {...uiIconProps('small')} />}
                   onClick={() => go('/themes')}
                 >
                   {t('workspace.admin.themes', 'Website Themes')}
@@ -907,14 +908,14 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
             }
           >
             <MenuItem
-              icon={<Settings strokeWidth={1.75} />}
+              icon={<Settings {...uiIconProps('small')} />}
               onClick={() => openSettings('/settings/account')}
             >
               {t('settingsModal.title', 'Settings')}
             </MenuItem>
             {hasPerm('settings:view') && (
               <MenuItem
-                icon={<RefreshCw strokeWidth={1.75} />}
+                icon={<CircleArrowUp {...uiIconProps('small')} />}
                 onClick={() => openSettings('/settings/updates')}
               >
                 <span className="flex items-center justify-between gap-2 w-full">
@@ -931,14 +932,14 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
               </MenuItem>
             )}
             <MenuItem
-              icon={<HelpCircle strokeWidth={1.75} />}
+              icon={<HelpCircle {...uiIconProps('small')} />}
               onClick={() => setIsSupportOpen(true)}
             >
               {t('workspace.account.help', 'Help')}
             </MenuItem>
             <MenuSeparator />
             <MenuItem
-              icon={<LogOut strokeWidth={1.75} />}
+              icon={<LogOut {...uiIconProps('small')} />}
               onClick={() => {
                 guardNavigationAction(
                   t(
@@ -974,7 +975,7 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
               aria-label={t('workspace.nav.openMenu', 'Open menu')}
               className="w-[36px] h-[36px] ws-touch-icon rounded-[8px] flex items-center justify-center text-[var(--ws-ink)] hover:bg-[var(--ws-hover)]"
             >
-              <MenuIcon className="w-[18px] h-[18px]" strokeWidth={1.75} />
+              <MenuIcon {...uiIconProps('menu')} />
             </button>
             <span className="font-semibold text-[15px] truncate">{siteName}</span>
           </div>

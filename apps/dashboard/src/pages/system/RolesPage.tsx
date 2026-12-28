@@ -1,120 +1,449 @@
-import { useState, useEffect } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useNavigate } from 'react-router-dom';
-import { Plus, Pencil, Trash2 } from 'lucide-react';
-import { Button, PageHeader, Table, TableBody, TableCell, TableHead, TableHeader, TableRow, Badge } from '@webbios/ui';
+import {
+  AlertTriangle,
+  ChevronDown,
+  ChevronRight,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Shield,
+  Trash2,
+} from 'lucide-react';
+import {
+  Badge,
+  Button,
+  Checkbox,
+  ConfirmDialog,
+  Drawer,
+  FormField,
+  Input,
+  PageHeader,
+  uiIconProps,
+  useToast,
+} from '@webbios/ui';
 import { webbios } from '../../api';
+import { hasRouteAccess, useAuth } from '../../App';
 
-interface Role {
+interface RoleRecord {
   id: string;
   name: string;
   slug: string;
   description: string | null;
   isSystem: boolean;
-  createdAt: string;
+  userCount?: number;
 }
 
+interface PermissionRecord {
+  id: string;
+  slug: string;
+  name: string;
+  groupName: string;
+  description?: string | null;
+}
+
+function getLocalizedPermLabel(perm: PermissionRecord, isVi: boolean): string {
+  const desc = (perm.description || '').trim();
+  if (desc.includes('|')) {
+    const [viPart, enPart] = desc.split('|').map((s) => s.trim());
+    return isVi ? viPart || perm.name : enPart || perm.name;
+  }
+  return perm.name || perm.slug;
+}
+
+const GROUP_LABELS: Record<string, { vi: string; en: string }> = {
+  dashboard: { vi: 'Bảng điều khiển', en: 'Dashboard' },
+  users: { vi: 'Tài khoản', en: 'Users' },
+  roles: { vi: 'Vai trò', en: 'Roles' },
+  permissions: { vi: 'Danh sách quyền', en: 'Permissions' },
+  api_keys: { vi: 'Khóa API', en: 'API Keys' },
+  audit: { vi: 'Nhật ký hoạt động', en: 'Audit log' },
+  apps: { vi: 'Ứng dụng', en: 'Applications' },
+  media: { vi: 'Thư viện tệp', en: 'Media library' },
+  menus: { vi: 'Thanh điều hướng', en: 'Navigation' },
+  settings: { vi: 'Cài đặt hệ thống', en: 'System settings' },
+};
+
 export default function RolesPage() {
-  const { t } = useTranslation();
-  const navigate = useNavigate();
-  const [roles, setRoles] = useState<Role[]>([]);
+  const { i18n } = useTranslation();
+  const isVi = (i18n.resolvedLanguage || i18n.language || 'vi').toLowerCase().startsWith('vi');
+  const { user, permissions: callerPerms } = useAuth();
+  const { showToast } = useToast();
+
+  const canManageRoles = hasRouteAccess(user, callerPerms, 'roles:manage');
+  const isOwner = user?.role === 'owner';
+
+  const [roles, setRoles] = useState<RoleRecord[]>([]);
+  const [perms, setPerms] = useState<PermissionRecord[]>([]);
   const [loading, setLoading] = useState(true);
-  
-  const fetchData = async () => {
+  const [error, setError] = useState<string | null>(null);
+  const [showSlugs, setShowSlugs] = useState(false);
+
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [editingRole, setEditingRole] = useState<RoleRecord | null>(null);
+  const [name, setName] = useState('');
+  const [slug, setSlug] = useState('');
+  const [description, setDescription] = useState('');
+  const [selectedPermIds, setSelectedPermIds] = useState<string[]>([]);
+  const [saving, setSaving] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<RoleRecord | null>(null);
+
+  const loadData = useCallback(async () => {
+    setLoading(true);
+    setError(null);
     try {
-      setLoading(true);
-      const rolesRes = await webbios.roles.getRoles();
-      setRoles(rolesRes.data);
-    } catch (err) {
-      console.error(err);
+      const [rRes, pRes] = await Promise.all([
+        webbios.client.get('/roles') as Promise<{ data?: RoleRecord[]; error?: string }>,
+        webbios.client.get('/permissions').catch(() => ({ data: [] })) as Promise<{ data?: PermissionRecord[] }>,
+      ]);
+      if (Array.isArray(rRes?.data)) {
+        setRoles(rRes.data);
+      } else {
+        setError(rRes?.error || (isVi ? 'Không thể tải danh sách vai trò.' : 'Could not load roles.'));
+      }
+      if (Array.isArray(pRes?.data)) {
+        setPerms(pRes.data);
+      }
+    } catch (err: any) {
+      setError(err?.message || (isVi ? 'Không thể tải danh sách vai trò.' : 'Could not load roles.'));
     } finally {
       setLoading(false);
     }
-  };
+  }, [isVi]);
 
   useEffect(() => {
-    fetchData();
-  }, []);
+    void loadData();
+  }, [loadData]);
 
-  const handleDelete = async (role: Role) => {
-    if (role.isSystem) {
-      alert("Cannot delete system roles.");
+  const groupedPerms = useMemo(() => {
+    const map = new Map<string, PermissionRecord[]>();
+    for (const p of perms) {
+      const g = p.groupName || 'other';
+      const arr = map.get(g) ?? [];
+      arr.push(p);
+      map.set(g, arr);
+    }
+    return Array.from(map.entries());
+  }, [perms]);
+
+  const openCreate = () => {
+    setEditingRole(null);
+    setName('');
+    setSlug('');
+    setDescription('');
+    setSelectedPermIds([]);
+    setFormError(null);
+    setDrawerOpen(true);
+  };
+
+  const openEdit = async (role: RoleRecord) => {
+    setEditingRole(role);
+    setName(role.name);
+    setSlug(role.slug);
+    setDescription(role.description || '');
+    setFormError(null);
+    setDrawerOpen(true);
+    try {
+      const res = (await webbios.client.get(`/roles/${encodeURIComponent(role.id)}/permissions`)) as {
+        data?: string[];
+      };
+      setSelectedPermIds(Array.isArray(res?.data) ? res.data : []);
+    } catch {
+      setSelectedPermIds([]);
+    }
+  };
+
+  const handleSave = async () => {
+    if (!name.trim() || (!editingRole && !slug.trim())) {
+      setFormError(isVi ? 'Vui lòng nhập tên và mã vai trò.' : 'Name and slug are required.');
       return;
     }
-    if (!confirm(t('system.roles.confirmDelete', 'Are you sure you want to delete this role?'))) return;
+    setSaving(true);
+    setFormError(null);
     try {
-      await webbios.roles.deleteRole(role.id);
-      fetchData();
+      const isEditingOwner = editingRole?.slug === 'owner';
+      const payload: Record<string, unknown> = {
+        name: name.trim(),
+        slug: editingRole?.isSystem ? editingRole.slug : slug.trim().toLowerCase(),
+        description: description.trim() || null,
+        ...(!isEditingOwner ? { permissionIds: selectedPermIds } : {}),
+      };
+      const res = editingRole
+        ? ((await webbios.client.put(`/roles/${encodeURIComponent(editingRole.id)}`, payload)) as {
+            success?: boolean;
+            error?: string;
+          })
+        : ((await webbios.client.post('/roles', payload)) as { success?: boolean; error?: string });
+      if (res?.success) {
+        setDrawerOpen(false);
+        showToast(
+          'success',
+          editingRole
+            ? isVi
+              ? 'Đã cập nhật vai trò.'
+              : 'Role updated.'
+            : isVi
+              ? 'Đã tạo vai trò mới.'
+              : 'Role created.'
+        );
+        await loadData();
+      } else {
+        setFormError(res?.error || (isVi ? 'Lưu vai trò thất bại.' : 'Could not save role.'));
+      }
     } catch (err: any) {
-      alert(err.message || t('system.roles.errorDeleting'));
+      setFormError(err?.message || (isVi ? 'Lưu vai trò thất bại.' : 'Could not save role.'));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDelete = async () => {
+    if (!deleteTarget) return;
+    const target = deleteTarget;
+    setDeleteTarget(null);
+    try {
+      const res = (await webbios.client.delete(`/roles/${encodeURIComponent(target.id)}`)) as {
+        success?: boolean;
+        error?: string;
+        userCount?: number;
+      };
+      if (res?.success) {
+        showToast('success', isVi ? `Đã xóa vai trò "${target.name}".` : `Deleted role "${target.name}".`);
+        await loadData();
+      } else {
+        showToast('error', res?.error || (isVi ? 'Không thể xóa vai trò.' : 'Could not delete role.'));
+      }
+    } catch (err: any) {
+      showToast('error', err?.message || (isVi ? 'Không thể xóa vai trò.' : 'Could not delete role.'));
     }
   };
 
   return (
-    <div className="space-y-6 font-sans">
+    <div className="space-y-5 max-w-5xl" data-testid="roles-page">
       <PageHeader
-        title={t('system.roles.title')}
-          guideDocId={t('system.rolesGuideDocId')}
-        description={t('system.roles.description')}
+        title={isVi ? 'Vai trò và quyền hạn' : 'Roles & permissions'}
+        description={
+          isVi
+            ? 'Phân nhóm quyền theo chức năng cho từng vai trò trong hệ thống.'
+            : 'Organize function-based permissions for each role.'
+        }
         actions={
-          <Button onClick={() => navigate('/system/roles/create')} className="flex items-center gap-2">
-            <Plus size={16} /> {t('system.roles.addRole')}
-          </Button>
+          <div className="flex items-center gap-2">
+            <Button variant="secondary" onClick={() => void loadData()} disabled={loading}>
+              <RefreshCw {...uiIconProps('small')} className={loading ? 'animate-spin' : ''} />
+              <span>{isVi ? 'Làm mới' : 'Refresh'}</span>
+            </Button>
+            {canManageRoles && (
+              <Button variant="primary" onClick={openCreate} data-testid="roles-add-btn">
+                <Plus {...uiIconProps('small')} />
+                <span>{isVi ? 'Tạo vai trò' : 'New role'}</span>
+              </Button>
+            )}
+          </div>
         }
       />
 
-      <div className="bg-surface dark:bg-slate-900 shadow-sm rounded-lg overflow-hidden border border-cf-border dark:border-slate-800">
-        <div className="overflow-x-auto min-h-[300px]">
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>{t('system.roles.columns.name')}</TableHead>
-                <TableHead>{t('system.roles.columns.slug')}</TableHead>
-                <TableHead>{t('system.roles.columns.system')}</TableHead>
-                <TableHead className="text-right">{t('system.roles.columns.actions')}</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {loading ? (
-                <TableRow>
-                  <TableCell colSpan={4} className="text-center text-sm text-gray-500 dark:text-slate-400 py-8">
-                    {t('system.menus.loading', 'Loading...')}
-                  </TableCell>
-                </TableRow>
-              ) : roles.map((r) => (
-                <TableRow key={r.id}>
-                  <TableCell>
-                    <div className="font-semibold text-gray-900 dark:text-slate-100">{r.name}</div>
-                    <div className="text-xs text-gray-500 dark:text-slate-400">{r.description}</div>
-                  </TableCell>
-                  <TableCell>
-                    <Badge variant="outline" className="text-blue-700 bg-blue-50 border-blue-200 dark:text-blue-400 dark:bg-blue-900/30 dark:border-blue-800/50">
-                      {r.slug}
-                    </Badge>
-                  </TableCell>
-                  <TableCell>
-                    {r.isSystem && (
-                      <Badge variant="default" className="bg-red-50 text-red-700 border border-red-200 dark:bg-red-900/30 dark:text-red-400 dark:border-red-800/50">
-                        System
-                      </Badge>
-                    )}
-                  </TableCell>
-                  <TableCell className="text-right space-x-2">
-                    <button onClick={() => navigate(`/system/roles/${r.id}`)} className="text-blue-600 hover:text-blue-900 dark:text-blue-400 dark:hover:text-blue-300 p-2 rounded hover:bg-gray-100 dark:hover:bg-slate-800 transition-colors">
-                      <Pencil size={16} />
-                    </button>
-                    {!r.isSystem && (
-                      <button onClick={() => handleDelete(r)} className="text-red-600 hover:text-red-900 dark:text-red-400 dark:hover:text-red-300 p-2 rounded hover:bg-gray-100 dark:hover:bg-slate-800 transition-colors">
-                        <Trash2 size={16} />
-                      </button>
-                    )}
-                  </TableCell>
-                </TableRow>
-              ))}
-            </TableBody>
-          </Table>
+      {error ? (
+        <div
+          role="alert"
+          className="rounded-[12px] border border-[var(--ws-danger-border)] bg-[var(--ws-danger-bg)] p-4 flex items-start justify-between gap-3"
+        >
+          <div className="flex items-start gap-2.5 text-[14px] text-[var(--ws-danger)]">
+            <AlertTriangle {...uiIconProps('small')} className="mt-0.5 flex-none" />
+            <span>{error}</span>
+          </div>
+          <Button variant="secondary" onClick={() => void loadData()}>
+            {isVi ? 'Thử lại' : 'Retry'}
+          </Button>
         </div>
-      </div>
+      ) : loading ? (
+        <div className="rounded-[12px] border border-[var(--ws-line)] bg-[var(--ws-surface)] p-5 space-y-3" aria-busy="true">
+          <div className="h-4 w-44 rounded bg-[var(--ws-fill)] animate-pulse" />
+          <div className="h-4 w-64 rounded bg-[var(--ws-fill)] animate-pulse" />
+        </div>
+      ) : roles.length === 0 ? (
+        <div className="rounded-[12px] border border-[var(--ws-line)] bg-[var(--ws-surface)] p-8 text-center text-[14px] text-[var(--ws-muted)]">
+          <Shield {...uiIconProps('tile')} className="mx-auto mb-2 opacity-60" />
+          {isVi ? 'Chưa có vai trò nào.' : 'No roles found.'}
+        </div>
+      ) : (
+        <div className="rounded-[12px] border border-[var(--ws-line)] bg-[var(--ws-surface)] divide-y divide-[var(--ws-line-soft)]">
+          {roles.map((r) => {
+            const count = Number(r.userCount ?? 0);
+            const isOwnerRole = r.slug === 'owner';
+            return (
+              <div key={r.id} className="p-4 flex flex-wrap items-center justify-between gap-3">
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[14px] font-medium text-[var(--ws-ink)]">{r.name}</span>
+                    {r.isSystem && (
+                      <Badge variant="outline">{isVi ? 'Hệ thống' : 'System'}</Badge>
+                    )}
+                    <Badge variant="default">
+                      {isVi ? `${count} tài khoản` : `${count} ${count === 1 ? 'user' : 'users'}`}
+                    </Badge>
+                  </div>
+                  {r.description && (
+                    <div className="text-[13px] text-[var(--ws-muted)] mt-0.5">{r.description}</div>
+                  )}
+                </div>
+                {canManageRoles && (!isOwnerRole || isOwner) && (
+                  <div className="flex items-center gap-1.5">
+                    <Button variant="secondary" size="sm" onClick={() => void openEdit(r)}>
+                      <Pencil {...uiIconProps('small')} />
+                      <span>{isVi ? 'Sửa' : 'Edit'}</span>
+                    </Button>
+                    {!r.isSystem && !isOwnerRole && (
+                      <Button variant="secondary" size="sm" onClick={() => setDeleteTarget(r)}>
+                        <Trash2 {...uiIconProps('small')} />
+                        <span>{isVi ? 'Xóa' : 'Delete'}</span>
+                      </Button>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Merged Permissions Overview (plain names grouped by function; technical slugs collapsed) */}
+      {perms.length > 0 && (
+        <div className="rounded-[12px] border border-[var(--ws-line)] bg-[var(--ws-surface)] p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-[15px] font-semibold text-[var(--ws-ink)]">
+                {isVi ? 'Danh sách quyền hệ thống' : 'System permissions'}
+              </h3>
+              <p className="text-[13px] text-[var(--ws-muted)]">
+                {isVi
+                  ? 'Các quyền được nhóm theo chức năng.'
+                  : 'Permissions grouped by function.'}
+              </p>
+            </div>
+            <Button variant="ghost" size="sm" onClick={() => setShowSlugs((v) => !v)}>
+              {showSlugs ? <ChevronDown {...uiIconProps('small')} /> : <ChevronRight {...uiIconProps('small')} />}
+              <span>{isVi ? 'Mã kỹ thuật' : 'Technical details'}</span>
+            </Button>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {groupedPerms.map(([group, list]) => (
+              <div key={group} className="rounded-[10px] border border-[var(--ws-line-soft)] bg-[var(--ws-fill)] p-3 space-y-1.5">
+                <div className="text-[13px] font-medium text-[var(--ws-ink)]">
+                  {GROUP_LABELS[group]?.[isVi ? 'vi' : 'en'] || group}
+                </div>
+                <ul className="space-y-1 text-[13px] text-[var(--ws-muted)]">
+                  {list.map((p) => (
+                    <li key={p.id} className="flex items-center justify-between gap-2">
+                      <span>{getLocalizedPermLabel(p, isVi)}</span>
+                      {showSlugs && <code className="text-[11.5px] opacity-80">{p.slug}</code>}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <Drawer
+        isOpen={drawerOpen}
+        onClose={() => setDrawerOpen(false)}
+        title={
+          editingRole
+            ? isVi
+              ? `Chỉnh sửa vai trò: ${editingRole.name}`
+              : `Edit role: ${editingRole.name}`
+            : isVi
+              ? 'Tạo vai trò mới'
+              : 'Create role'
+        }
+      >
+        <div className="space-y-4">
+          {formError && (
+            <div role="alert" className="rounded-[8px] border border-[var(--ws-danger-border)] bg-[var(--ws-danger-bg)] p-3 text-[13px] text-[var(--ws-danger)]">
+              {formError}
+            </div>
+          )}
+          <FormField label={isVi ? 'Tên vai trò' : 'Role name'} required>
+            <Input value={name} onChange={(e) => setName(e.target.value)} />
+          </FormField>
+          {!editingRole?.isSystem && (
+            <FormField label={isVi ? 'Mã vai trò (slug)' : 'Role slug'} required>
+              <Input
+                value={slug}
+                onChange={(e) => setSlug(e.target.value)}
+                placeholder="content_manager"
+              />
+            </FormField>
+          )}
+          <FormField label={isVi ? 'Mô tả' : 'Description'}>
+            <Input value={description} onChange={(e) => setDescription(e.target.value)} />
+          </FormField>
+
+          {editingRole?.slug !== 'owner' && (
+            <div className="space-y-2.5">
+              <div className="text-[13.5px] font-medium text-[var(--ws-ink)]">
+                {isVi ? 'Quyền theo chức năng' : 'Permissions by function'}
+              </div>
+              <div className="max-h-[300px] overflow-y-auto space-y-3 rounded-[8px] border border-[var(--ws-line)] p-3">
+                {groupedPerms.map(([group, list]) => (
+                  <div key={group} className="space-y-1.5">
+                    <div className="text-[12.5px] font-medium text-[var(--ws-muted)]">
+                      {GROUP_LABELS[group]?.[isVi ? 'vi' : 'en'] || group}
+                    </div>
+                    {list.map((p) => {
+                      const canGrant = isOwner || callerPerms.includes(p.slug);
+                      return (
+                        <label
+                          key={p.id}
+                          className={`flex items-center gap-2 text-[13.5px] ${canGrant ? 'text-[var(--ws-ink)] cursor-pointer' : 'text-[var(--ws-muted)] opacity-50 cursor-not-allowed'}`}
+                        >
+                          <Checkbox
+                            disabled={!canGrant}
+                            checked={selectedPermIds.includes(p.id)}
+                            onChange={() =>
+                              setSelectedPermIds((prev) =>
+                                prev.includes(p.id) ? prev.filter((id) => id !== p.id) : [...prev, p.id]
+                              )
+                            }
+                          />
+                          <span>{getLocalizedPermLabel(p, isVi)}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="flex justify-end gap-2 pt-2">
+            <Button variant="secondary" onClick={() => setDrawerOpen(false)} disabled={saving}>
+              {isVi ? 'Hủy' : 'Cancel'}
+            </Button>
+            <Button variant="primary" onClick={() => void handleSave()} disabled={saving}>
+              {saving ? (isVi ? 'Đang lưu…' : 'Saving…') : isVi ? 'Lưu' : 'Save'}
+            </Button>
+          </div>
+        </div>
+      </Drawer>
+
+      <ConfirmDialog
+        isOpen={Boolean(deleteTarget)}
+        onClose={() => setDeleteTarget(null)}
+        onConfirm={() => { void handleDelete(); }}
+        title={isVi ? 'Xóa vai trò?' : 'Delete role?'}
+        description={
+          isVi
+            ? `Bạn có chắc muốn xóa vai trò "${deleteTarget?.name ?? ''}"?`
+            : `Are you sure you want to delete the role "${deleteTarget?.name ?? ''}"?`
+        }
+        confirmText={isVi ? 'Xóa' : 'Delete'}
+        cancelText={isVi ? 'Hủy' : 'Cancel'}
+        variant="danger"
+      />
     </div>
   );
 }

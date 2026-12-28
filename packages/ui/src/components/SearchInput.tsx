@@ -1,5 +1,6 @@
 import * as React from "react"
 import { Search, X } from "lucide-react"
+import { uiIconProps } from "../lib/icons"
 import { Input } from "./Input"
 import type { InputProps } from "./Input"
 
@@ -28,7 +29,7 @@ const SearchInput = React.forwardRef<HTMLInputElement, SearchInputProps>(
       <Input
         type="search"
         autoComplete="off"
-        icon={<Search className="h-[17px] w-[17px]" strokeWidth={1.75} />}
+        icon={<Search {...uiIconProps('small')} />}
         className={className}
         value={value}
         onChange={onChange}
