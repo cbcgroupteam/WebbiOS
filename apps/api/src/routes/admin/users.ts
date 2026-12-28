@@ -3,7 +3,7 @@ import { getDb } from '../../db'
 import { wbUsers, wbRoles, wbRolePermissions, wbUserPermissions } from '@webbios/db/src/schema'
 import { authMiddleware } from '../../middlewares/auth'
 import { checkPermission } from '../../middlewares/rbac'
-import { eq, desc, and, or, like, count } from 'drizzle-orm'
+import { eq, desc, and, count, inArray } from 'drizzle-orm'
 import { ulid } from 'ulid'
 import { hashPassword } from '../../utils/crypto'
 import { logAuditAction } from '../../utils/auditLogger'
@@ -11,8 +11,21 @@ import {
   ensureDefaultRolesAndPermissionsSeeded,
   generateCryptoRandomToken,
   resolveCallerPermissionContext,
+  verifyCallerDominatesTargetUser,
   verifyCallerHoldsPermissionIds,
 } from '../../foundation/account-permissions'
+
+function normalizeSearchText(input: string | null | undefined): string {
+  if (!input) return ''
+  return input
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'd')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim()
+}
 
 type Bindings = {
   DB: D1Database
@@ -58,32 +71,58 @@ async function getRolePermissionIds(db: ReturnType<typeof getDb>, roleId: string
   return rows.map((r) => r.permissionId)
 }
 
-// Get all users with pagination, name+email search, and optional status filter
+// Get all users with pagination, Vietnamese accent-insensitive full-name+email search, and optional status filter
 usersApp.get('/', checkPermission('users:view'), async (c) => {
-  await ensureDefaultRolesAndPermissionsSeeded(c.env.DB).catch(() => {})
+  await ensureDefaultRolesAndPermissionsSeeded(c.env.DB).catch((err) => {
+    console.error('Failed to seed default roles and permissions:', err)
+  })
   const db = getDb(c.env.DB)
   const url = new URL(c.req.url)
   const page = Math.max(1, parseInt(url.searchParams.get('page') || '1', 10) || 1)
-  const limit = Math.min(100, Math.max(1, parseInt(url.searchParams.get('limit') || '20', 10) || 20))
+  const limit = Math.min(200, Math.max(1, parseInt(url.searchParams.get('limit') || '20', 10) || 20))
   const search = (url.searchParams.get('search') || '').trim()
   const statusFilter = (url.searchParams.get('status') || '').trim().toLowerCase()
   const offset = (page - 1) * limit
 
   const clauses: any[] = []
-  if (search) {
-    const pattern = `%${search}%`
-    clauses.push(
-      or(
-        like(wbUsers.email, pattern),
-        like(wbUsers.firstName, pattern),
-        like(wbUsers.lastName, pattern)
-      )
-    )
-  }
-  if (statusFilter && statusFilter !== 'all' && VALID_USER_STATUSES.has(statusFilter)) {
-    clauses.push(eq(wbUsers.status, statusFilter))
+  if (statusFilter && statusFilter !== 'all') {
+    if (statusFilter === 'locked' || statusFilter === 'disabled') {
+      clauses.push(inArray(wbUsers.status, ['locked', 'disabled']))
+    } else if (VALID_USER_STATUSES.has(statusFilter)) {
+      clauses.push(eq(wbUsers.status, statusFilter))
+    }
   }
   const conditions = clauses.length > 0 ? and(...clauses) : undefined
+
+  if (search) {
+    const normQuery = normalizeSearchText(search)
+    const rows = await db
+      .select({
+        id: wbUsers.id,
+        email: wbUsers.email,
+        firstName: wbUsers.firstName,
+        lastName: wbUsers.lastName,
+        roleId: wbUsers.roleId,
+        status: wbUsers.status,
+        lastLoginAt: wbUsers.lastLoginAt,
+        createdAt: wbUsers.createdAt,
+        roleName: wbRoles.name,
+        roleSlug: wbRoles.slug,
+      })
+      .from(wbUsers)
+      .leftJoin(wbRoles, eq(wbUsers.roleId, wbRoles.id))
+      .where(conditions)
+      .orderBy(desc(wbUsers.createdAt))
+
+    const filtered = rows.filter((u) => {
+      const full1 = normalizeSearchText(`${u.firstName ?? ''} ${u.lastName ?? ''}`)
+      const full2 = normalizeSearchText(`${u.lastName ?? ''} ${u.firstName ?? ''}`)
+      const email = normalizeSearchText(u.email)
+      return full1.includes(normQuery) || full2.includes(normQuery) || email.includes(normQuery)
+    })
+    const paged = filtered.slice(offset, offset + limit)
+    return c.json({ data: paged, meta: { total: filtered.length, page, limit } })
+  }
 
   const allUsers = await db
     .select({
@@ -244,7 +283,8 @@ usersApp.post('/', checkPermission('users:manage'), async (c) => {
     if (err.message?.includes('UNIQUE constraint failed')) {
       return c.json({ success: false, error: 'Email must be unique' }, 400)
     }
-    return c.json({ success: false, error: err.message }, 500)
+    console.error('Failed to create user:', err)
+    return c.json({ success: false, error: 'Failed to create user' }, 500)
   }
 })
 
@@ -260,21 +300,29 @@ usersApp.put('/:id', checkPermission('users:manage'), async (c) => {
     return c.json({ success: false, error: 'User not found' }, 404)
   }
 
-  // Only an Owner may edit an Owner account
-  if (targetUser.roleSlug === 'owner' && !caller.isOwner) {
+  // Only an Owner may edit an Owner account, and a non-Owner cannot edit an account holding permissions they lack
+  const targetScopeCheck = await verifyCallerDominatesTargetUser(c.env.DB, caller, userId)
+  if (!targetScopeCheck.ok) {
     return c.json(
-      { success: false, error_code: 'OWNER_ONLY', error: 'Only an Owner may edit an Owner account' },
+      {
+        success: false,
+        error_code: targetScopeCheck.isTargetOwner ? 'OWNER_ONLY' : 'FORBIDDEN_TARGET_SCOPE',
+        error: targetScopeCheck.isTargetOwner
+          ? 'Only an Owner may edit an Owner account'
+          : 'You cannot edit an account that holds permissions you do not have',
+      },
       403
     )
   }
 
   const nextRoleId = typeof body.roleId === 'string' && body.roleId.trim() ? body.roleId.trim() : targetUser.roleId
+  const roleChanged = nextRoleId !== targetUser.roleId
   const nextRole = nextRoleId ? await loadRoleById(db, nextRoleId) : null
   if (!nextRole) {
     return c.json({ success: false, error_code: 'ROLE_NOT_FOUND', error: 'Target role not found' }, 400)
   }
 
-  if (nextRole.slug === 'owner' && !caller.isOwner) {
+  if (roleChanged && nextRole.slug === 'owner' && !caller.isOwner) {
     return c.json(
       { success: false, error_code: 'OWNER_ONLY', error: 'Only an Owner may assign the Owner role' },
       403
@@ -284,18 +332,34 @@ usersApp.put('/:id', checkPermission('users:manage'), async (c) => {
   const hasPermUpdate = Array.isArray(body.permissionIds)
   const extraPermIds: string[] = hasPermUpdate ? body.permissionIds : []
   if (!caller.isOwner) {
-    const rolePermIds = await getRolePermissionIds(db, nextRole.id)
-    const check = await verifyCallerHoldsPermissionIds(c.env.DB, caller, [...rolePermIds, ...extraPermIds])
-    if (!check.ok) {
-      return c.json(
-        {
-          success: false,
-          error_code: 'FORBIDDEN_PERMISSION_GRANT',
-          error: 'Cannot grant a role or permission that you do not hold',
-          missingPermissions: check.missingSlugs,
-        },
-        403
-      )
+    const permIdsToVerify: string[] = []
+    if (roleChanged) {
+      const rolePermIds = await getRolePermissionIds(db, nextRole.id)
+      permIdsToVerify.push(...rolePermIds)
+    }
+    if (hasPermUpdate) {
+      const existingPerms = await db
+        .select({ permissionId: wbUserPermissions.permissionId })
+        .from(wbUserPermissions)
+        .where(eq(wbUserPermissions.userId, userId))
+      const existingSet = new Set(existingPerms.map((p) => p.permissionId))
+      for (const pid of extraPermIds) {
+        if (!existingSet.has(pid)) permIdsToVerify.push(pid)
+      }
+    }
+    if (permIdsToVerify.length > 0) {
+      const check = await verifyCallerHoldsPermissionIds(c.env.DB, caller, permIdsToVerify)
+      if (!check.ok) {
+        return c.json(
+          {
+            success: false,
+            error_code: 'FORBIDDEN_PERMISSION_GRANT',
+            error: 'Cannot grant a role or permission that you do not hold',
+            missingPermissions: check.missingSlugs,
+          },
+          403
+        )
+      }
     }
   }
 
@@ -363,7 +427,8 @@ usersApp.put('/:id', checkPermission('users:manage'), async (c) => {
 
     return c.json({ success: true })
   } catch (err: any) {
-    return c.json({ success: false, error: err.message }, 500)
+    console.error('Failed to create user:', err)
+    return c.json({ success: false, error: 'Failed to create user' }, 500)
   }
 })
 
@@ -391,9 +456,16 @@ usersApp.put('/:id/status', checkPermission('users:manage'), async (c) => {
     return c.json({ success: false, error: 'User not found' }, 404)
   }
 
-  if (targetUser.roleSlug === 'owner' && !caller.isOwner) {
+  const targetScopeCheck = await verifyCallerDominatesTargetUser(c.env.DB, caller, userId)
+  if (!targetScopeCheck.ok) {
     return c.json(
-      { success: false, error_code: 'OWNER_ONLY', error: 'Only an Owner may change an Owner account status' },
+      {
+        success: false,
+        error_code: targetScopeCheck.isTargetOwner ? 'OWNER_ONLY' : 'FORBIDDEN_TARGET_SCOPE',
+        error: targetScopeCheck.isTargetOwner
+          ? 'Only an Owner may change an Owner account status'
+          : 'You cannot change the status of an account that holds permissions you do not have',
+      },
       403
     )
   }
@@ -442,7 +514,8 @@ usersApp.put('/:id/status', checkPermission('users:manage'), async (c) => {
 
     return c.json({ success: true })
   } catch (err: any) {
-    return c.json({ success: false, error: err.message }, 500)
+    console.error('Failed to create user:', err)
+    return c.json({ success: false, error: 'Failed to create user' }, 500)
   }
 })
 
@@ -458,9 +531,16 @@ usersApp.post('/:id/reset-password', checkPermission('users:manage'), async (c) 
     return c.json({ success: false, error: 'User not found' }, 404)
   }
 
-  if (targetUser.roleSlug === 'owner' && !caller.isOwner) {
+  const targetScopeCheck = await verifyCallerDominatesTargetUser(c.env.DB, caller, userId)
+  if (!targetScopeCheck.ok) {
     return c.json(
-      { success: false, error_code: 'OWNER_ONLY', error: 'Only an Owner may reset an Owner password' },
+      {
+        success: false,
+        error_code: targetScopeCheck.isTargetOwner ? 'OWNER_ONLY' : 'FORBIDDEN_TARGET_SCOPE',
+        error: targetScopeCheck.isTargetOwner
+          ? 'Only an Owner may reset an Owner password'
+          : 'You cannot reset the password of an account that holds permissions you do not have',
+      },
       403
     )
   }
@@ -505,7 +585,8 @@ usersApp.post('/:id/reset-password', checkPermission('users:manage'), async (c) 
       },
     })
   } catch (err: any) {
-    return c.json({ success: false, error: err.message }, 500)
+    console.error('Failed to create user:', err)
+    return c.json({ success: false, error: 'Failed to create user' }, 500)
   }
 })
 

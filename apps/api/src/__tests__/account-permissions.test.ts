@@ -438,3 +438,197 @@ test('[D1-6] Default roles & permissions seeding on new setup and existing rc.13
     assert.equal(raw.prepare(`SELECT id FROM wb_roles WHERE slug = 'staff'`).get(), undefined);
   }
 });
+
+test('[D1-7] Account actions enforce target permission subset for both user sessions and API keys', async () => {
+  const { raw, db, env } = createCoreSqliteEnv();
+  const { ownerJwt: ownerToken, adminJwt: adminToken } = await seedStandardInstance(raw, db);
+  const adminId = 'usr_admin_1';
+  const roleStaff = raw.prepare(`SELECT id FROM wb_roles WHERE slug = 'staff'`).get() as { id: string };
+  const staffId = 'usr_staff_d1_7';
+  raw
+    .prepare(
+      `INSERT INTO wb_users (id, email, password_hash, first_name, last_name, role_id, status, created_at, updated_at)
+       VALUES (?1, 'staff7@example.com', 'h', 'Basic', 'Staff', ?2, 'active', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`
+    )
+    .run(staffId, roleStaff.id);
+  const roleIds = { staff: roleStaff.id };
+
+  // Create a limited user manager who holds ONLY users:view + users:manage + dashboard:view + media:view
+  const umRoleId = 'role_um_limited';
+  raw
+    .prepare(`INSERT INTO wb_roles (id, name, slug, description, is_system, created_at) VALUES (?1, 'User Manager', 'user_mgr', 'Manages basic users', 0, '2026-01-01T00:00:00.000Z')`)
+    .run(umRoleId);
+  for (const slug of ['users:view', 'users:manage', 'dashboard:view', 'media:view']) {
+    const p = raw.prepare(`SELECT id FROM wb_permissions WHERE slug = ?1`).get(slug) as { id: string };
+    raw.prepare(`INSERT INTO wb_role_permissions (role_id, permission_id) VALUES (?1, ?2)`).run(umRoleId, p.id);
+  }
+  const umId = 'usr_um_limited';
+  raw
+    .prepare(
+      `INSERT INTO wb_users (id, email, password_hash, first_name, last_name, role_id, status, created_at, updated_at)
+       VALUES (?1, 'um@example.com', 'h', 'User', 'Mgr', ?2, 'active', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`
+    )
+    .run(umId, umRoleId);
+  const umToken = await createSessionJwt(raw, umId, 'sid_um_limited');
+
+  // Create an API key with ONLY users:manage + users:view + dashboard:view + media:view scopes
+  const keyRes = await app.fetch(
+    new Request('https://api.example.invalid/v1/admin/api-keys', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'User Ops Key', scopes: ['users:view', 'users:manage', 'dashboard:view', 'media:view'] }),
+    }),
+    env
+  );
+  assert.equal(keyRes.status, 200);
+  const apiKeySecret = ((await keyRes.json()) as any).data.rawSecret as string;
+
+  const adminBefore = raw.prepare(`SELECT first_name, status, password_hash, role_id FROM wb_users WHERE id = ?1`).get(adminId) as any;
+
+  // Both the limited user manager AND the limited API key MUST be refused (403) when targeting Administrator
+  for (const [label, authHeader] of [
+    ['user_mgr', `Bearer ${umToken}`],
+    ['api_key', `Bearer ${apiKeySecret}`],
+  ] as const) {
+    const rReset = await app.fetch(
+      new Request(`https://api.example.invalid/v1/admin/users/${adminId}/reset-password`, {
+        method: 'POST',
+        headers: { Authorization: authHeader, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: 'NewPassword123!' }),
+      }),
+      env
+    );
+    assert.equal(rReset.status, 403, `[${label}] reset-password on Administrator must be 403`);
+
+    const rLock = await app.fetch(
+      new Request(`https://api.example.invalid/v1/admin/users/${adminId}/status`, {
+        method: 'PUT',
+        headers: { Authorization: authHeader, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: 'locked' }),
+      }),
+      env
+    );
+    assert.equal(rLock.status, 403, `[${label}] lock on Administrator must be 403`);
+
+    const rEdit = await app.fetch(
+      new Request(`https://api.example.invalid/v1/admin/users/${adminId}`, {
+        method: 'PUT',
+        headers: { Authorization: authHeader, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ firstName: 'Changed', roleId: roleIds.staff }),
+      }),
+      env
+    );
+    assert.equal(rEdit.status, 403, `[${label}] edit on Administrator must be 403`);
+  }
+
+  // Verify Administrator data did NOT change at all
+  const adminAfter = raw.prepare(`SELECT first_name, status, password_hash, role_id FROM wb_users WHERE id = ?1`).get(adminId) as any;
+  assert.deepEqual(adminAfter, adminBefore);
+
+  // Editing ONLY the name of a Staff user (whose permissions are a subset of caller's) succeeds
+  const nameOnlyRes = await app.fetch(
+    new Request(`https://api.example.invalid/v1/admin/users/${staffId}`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${umToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ firstName: 'Nguyễn Minh', lastName: 'Đức' }),
+    }),
+    env
+  );
+  assert.equal(nameOnlyRes.status, 200);
+
+  // API key resetting Staff password succeeds AND writes an audit log row with user_id = NULL and apiKey metadata (no FK error)
+  const keyResetStaff = await app.fetch(
+    new Request(`https://api.example.invalid/v1/admin/users/${staffId}/reset-password`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${apiKeySecret}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: 'StaffReset123!' }),
+    }),
+    env
+  );
+  assert.equal(keyResetStaff.status, 200);
+  const apiKeyAuditRow = raw
+    .prepare(`SELECT user_id, action, resource_type, changes FROM wb_audit_logs WHERE action = 'reset_password' AND resource_id = ?1 ORDER BY rowid DESC LIMIT 1`)
+    .get(staffId) as { user_id: string | null; action: string; resource_type: string; changes: string } | undefined;
+  assert.ok(apiKeyAuditRow, 'API key action must be recorded in wb_audit_logs');
+  assert.equal(apiKeyAuditRow.user_id, null, 'API key audit row must leave user_id NULL');
+  const auditApiRes = await app.fetch(
+    new Request('https://api.example.invalid/v1/admin/audit-logs?limit=10', {
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    }),
+    env
+  );
+  assert.equal(auditApiRes.status, 200);
+  const auditApiJson = (await auditApiRes.json()) as any;
+  const resetEntry = auditApiJson.data.find((e: any) => e.action === 'reset_password' && e.resourceId === staffId);
+  assert.ok(resetEntry, 'GET /audit-logs must include API key reset_password entry');
+  assert.equal(resetEntry.actorType, 'api_key');
+  assert.equal(resetEntry.apiKeyName, 'User Ops Key');
+
+  // Vietnamese full-name and lowercase "đức" search finds the updated user
+  for (const q of ['Nguyễn Minh Đức', 'đức', 'nguyen minh duc']) {
+    const searchRes = await app.fetch(
+      new Request(`https://api.example.invalid/v1/admin/users?search=${encodeURIComponent(q)}`, {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      }),
+      env
+    );
+    assert.equal(searchRes.status, 200);
+    const searchJson = (await searchRes.json()) as any;
+    assert.ok(
+      searchJson.data.some((u: any) => u.id === staffId),
+      `Search for "${q}" must find staff user`
+    );
+  }
+});
+
+test('[D1-8] Empty permission update returns 400, settings changes are audited, and expired API keys report expired status', async () => {
+  const { raw, db, env } = createCoreSqliteEnv();
+  const { ownerJwt: ownerToken } = await seedStandardInstance(raw, db);
+
+  // PUT /permissions/:id with empty body returns 400 (not 500)
+  const perm = raw.prepare(`SELECT id FROM wb_permissions LIMIT 1`).get() as { id: string };
+  const emptyPut = await app.fetch(
+    new Request(`https://api.example.invalid/v1/admin/permissions/${perm.id}`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    }),
+    env
+  );
+  assert.equal(emptyPut.status, 400);
+
+  // PUT /settings writes an audit log entry
+  const setRes = await app.fetch(
+    new Request('https://api.example.invalid/v1/admin/settings', {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ 'site.timezone': 'Asia/Ho_Chi_Minh' }),
+    }),
+    env
+  );
+  assert.equal(setRes.status, 200);
+  const settingAudit = raw
+    .prepare(`SELECT action, resource_type, resource_title FROM wb_audit_logs WHERE resource_type = 'setting' ORDER BY rowid DESC LIMIT 1`)
+    .get() as { action: string; resource_type: string; resource_title: string } | undefined;
+  assert.ok(settingAudit, 'Settings update must be audited');
+  assert.equal(settingAudit.action, 'update');
+  assert.ok(settingAudit.resource_title.includes('site.timezone'));
+
+  // Expired API key reports status = 'expired'
+  raw
+    .prepare(
+      `INSERT INTO wb_api_keys (id, name, secret_hash, secret_prefix, scopes, status, expires_at, created_by, created_at)
+       VALUES ('key_exp_1', 'Expired Key', 'hash_exp', 'wb_sk_exp123', '["media:view"]', 'active', '2020-01-01T00:00:00.000Z', 'usr_owner_1', '2020-01-01T00:00:00.000Z')`
+    )
+    .run();
+  const listKeys = await app.fetch(
+    new Request('https://api.example.invalid/v1/admin/api-keys', {
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    }),
+    env
+  );
+  assert.equal(listKeys.status, 200);
+  const keysJson = (await listKeys.json()) as any;
+  const expRow = keysJson.data.find((k: any) => k.id === 'key_exp_1');
+  assert.equal(expRow?.status, 'expired');
+});

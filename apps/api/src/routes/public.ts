@@ -274,7 +274,9 @@ publicApp.post(
       )
     }
 
-    await ensureDefaultRolesAndPermissionsSeeded(c.env.DB).catch(() => {})
+    await ensureDefaultRolesAndPermissionsSeeded(c.env.DB).catch((err) => {
+      console.error('Failed to seed default roles and permissions:', err)
+    })
 
     return c.json(
       {

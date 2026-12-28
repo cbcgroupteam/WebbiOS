@@ -21,7 +21,9 @@ permissionsApp.use('*', authMiddleware)
 
 // Get all permissions
 permissionsApp.get('/', checkPermission('permissions:view'), async (c) => {
-  await ensureDefaultRolesAndPermissionsSeeded(c.env.DB).catch(() => {})
+  await ensureDefaultRolesAndPermissionsSeeded(c.env.DB).catch((err) => {
+    console.error('Failed to seed default roles and permissions:', err)
+  })
   const db = getDb(c.env.DB)
   const allPermissions = await db.select().from(wbPermissions)
   return c.json({ data: allPermissions })
@@ -62,7 +64,7 @@ permissionsApp.post('/', checkPermission('permissions:manage'), async (c) => {
     if (err.message?.includes('UNIQUE constraint failed')) {
       return c.json({ success: false, error: 'Permission slug must be unique' }, 400)
     }
-    return c.json({ success: false, error: err.message }, 500)
+    return c.json({ success: false, error: 'Failed to create permission' }, 500)
   }
 })
 
@@ -82,6 +84,10 @@ permissionsApp.put('/:id', checkPermission('permissions:manage'), async (c) => {
   if (typeof body.name === 'string' && body.name.trim()) updates.name = body.name.trim()
   if (typeof body.description === 'string' || body.description === null) updates.description = body.description
   if (typeof body.groupName === 'string' && body.groupName.trim()) updates.groupName = body.groupName.trim()
+
+  if (Object.keys(updates).length === 0) {
+    return c.json({ success: false, error_code: 'NO_CHANGES', error: 'At least one field to update is required' }, 400)
+  }
 
   await db.update(wbPermissions).set(updates).where(eq(wbPermissions.id, id))
   await logAuditAction(c, {

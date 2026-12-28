@@ -279,6 +279,60 @@ export async function resolveCallerPermissionContext(c: Context): Promise<Caller
   };
 }
 
+export async function verifyCallerDominatesTargetUser(
+  d1: D1Database,
+  caller: CallerPermissionContext,
+  targetUserId: string
+): Promise<{ ok: boolean; isTargetOwner: boolean; missingSlugs: string[] }> {
+  const db = getDb(d1);
+  const targetRows = await db
+    .select({
+      id: wbUsers.id,
+      roleId: wbUsers.roleId,
+      roleSlug: wbRoles.slug,
+    })
+    .from(wbUsers)
+    .leftJoin(wbRoles, eq(wbUsers.roleId, wbRoles.id))
+    .where(eq(wbUsers.id, targetUserId))
+    .limit(1);
+
+  const target = targetRows[0];
+  if (!target) {
+    return { ok: true, isTargetOwner: false, missingSlugs: [] };
+  }
+  const isTargetOwner = target.roleSlug === 'owner';
+  if (caller.isOwner) {
+    return { ok: true, isTargetOwner, missingSlugs: [] };
+  }
+  if (isTargetOwner) {
+    return { ok: false, isTargetOwner: true, missingSlugs: ['*'] };
+  }
+
+  const targetSlugs = new Set<string>();
+  if (target.roleId) {
+    const rolePerms = await db
+      .select({ slug: wbPermissions.slug })
+      .from(wbRolePermissions)
+      .innerJoin(wbPermissions, eq(wbRolePermissions.permissionId, wbPermissions.id))
+      .where(eq(wbRolePermissions.roleId, target.roleId));
+    for (const rp of rolePerms) targetSlugs.add(rp.slug);
+  }
+  const userPerms = await db
+    .select({ slug: wbPermissions.slug })
+    .from(wbUserPermissions)
+    .innerJoin(wbPermissions, eq(wbUserPermissions.permissionId, wbPermissions.id))
+    .where(eq(wbUserPermissions.userId, targetUserId));
+  for (const up of userPerms) targetSlugs.add(up.slug);
+
+  const missing: string[] = [];
+  for (const slug of targetSlugs) {
+    if (!caller.effectivePermissionSlugs.has(slug)) {
+      missing.push(slug);
+    }
+  }
+  return { ok: missing.length === 0, isTargetOwner: false, missingSlugs: missing };
+}
+
 export async function verifyCallerHoldsPermissionIds(
   d1: D1Database,
   caller: CallerPermissionContext,

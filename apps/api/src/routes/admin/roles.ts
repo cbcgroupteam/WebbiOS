@@ -23,7 +23,9 @@ rolesApp.use('*', authMiddleware)
 
 // Get all roles with user counts
 rolesApp.get('/', checkPermission('roles:view'), async (c) => {
-  await ensureDefaultRolesAndPermissionsSeeded(c.env.DB).catch(() => {})
+  await ensureDefaultRolesAndPermissionsSeeded(c.env.DB).catch((err) => {
+    console.error('Failed to seed default roles and permissions:', err)
+  })
   const db = getDb(c.env.DB)
   const allRoles = await db
     .select({
@@ -127,7 +129,8 @@ rolesApp.post('/', checkPermission('roles:manage'), async (c) => {
     if (err.message?.includes('UNIQUE constraint failed')) {
       return c.json({ success: false, error: 'Slug must be unique' }, 400)
     }
-    return c.json({ success: false, error: err.message }, 500)
+    console.error('Failed to save role:', err)
+    return c.json({ success: false, error: 'Failed to save role' }, 500)
   }
 })
 
@@ -283,7 +286,8 @@ rolesApp.put('/:id', checkPermission('roles:manage'), async (c) => {
     if (err.message?.includes('UNIQUE constraint failed')) {
       return c.json({ success: false, error: 'Slug must be unique' }, 400)
     }
-    return c.json({ success: false, error: err.message }, 500)
+    console.error('Failed to save role:', err)
+    return c.json({ success: false, error: 'Failed to save role' }, 500)
   }
 })
 
@@ -338,7 +342,8 @@ rolesApp.delete('/:id', checkPermission('roles:manage'), async (c) => {
 
     return c.json({ success: true })
   } catch (err: any) {
-    return c.json({ success: false, error: err.message }, 500)
+    console.error('Failed to save role:', err)
+    return c.json({ success: false, error: 'Failed to save role' }, 500)
   }
 })
 

@@ -55,8 +55,15 @@ apiKeysApp.get('/', checkPermission('api_keys:view'), async (c) => {
 
   const totalRes = await db.select({ value: count() }).from(wbApiKeys)
   const total = Number(totalRes[0]?.value ?? 0)
+  const nowMs = Date.now()
+  const enriched = keys.map((k) => {
+    const expMs = k.expiresAt ? Date.parse(k.expiresAt) : NaN
+    const effectiveStatus =
+      k.status === 'active' && Number.isFinite(expMs) && expMs <= nowMs ? 'expired' : k.status
+    return { ...k, status: effectiveStatus }
+  })
 
-  return c.json({ data: keys, meta: { total, page, limit } })
+  return c.json({ data: enriched, meta: { total, page, limit } })
 })
 
 apiKeysApp.post('/', checkPermission('api_keys:manage'), async (c) => {
@@ -141,7 +148,8 @@ apiKeysApp.post('/', checkPermission('api_keys:manage'), async (c) => {
     const { secretHash: _, ...keyData } = newKey
     return c.json({ success: true, data: { ...keyData, rawSecret } })
   } catch (err: any) {
-    return c.json({ success: false, error: err.message }, 500)
+    console.error('Failed to update API key:', err)
+    return c.json({ success: false, error: 'Failed to process API key request' }, 500)
   }
 })
 
@@ -189,7 +197,8 @@ apiKeysApp.delete('/:id', checkPermission('api_keys:manage'), async (c) => {
 
     return c.json({ success: true })
   } catch (err: any) {
-    return c.json({ success: false, error: err.message }, 500)
+    console.error('Failed to update API key:', err)
+    return c.json({ success: false, error: 'Failed to process API key request' }, 500)
   }
 })
 
