@@ -46,6 +46,8 @@ import {
   parseAppProvisioningPolicyJson,
   parseOperationEnvelope,
   parseTrustedJwksJson,
+  readInstanceTimezoneSetting,
+  reconcileStuckExecutorUpgradeLocks,
   recordOperationDispatch,
   resolveAppProvisioningPolicyEntry,
   resolveNormalizedHttpsBaseUrl,
@@ -1491,6 +1493,11 @@ app.post(
     if (!identity) {
       return c.json({ success: false, error_code: 'INSTANCE_UNCONFIGURED', error: 'CORE_INSTANCE_ID must be configured.' }, 503, SECURITY_HEADERS);
     }
+    await reconcileStuckExecutorUpgradeLocks(c.env.DB, {
+      lockKey: identity.lockKey,
+      executorDispatchUrl: c.env.EXECUTOR_DISPATCH_URL,
+      nowIso: new Date().toISOString(),
+    }).catch(() => {});
     const publisherKeys = parseTrustedJwksJson(c.env.RELEASE_PUBLISHER_JWKS_JSON);
     if (!publisherKeys) {
       return c.json(
@@ -1718,6 +1725,11 @@ app.post(
     if (!identity) {
       return c.json({ success: false, error_code: 'INSTANCE_UNCONFIGURED', error: 'CORE_INSTANCE_ID must be configured.' }, 503, SECURITY_HEADERS);
     }
+    await reconcileStuckExecutorUpgradeLocks(c.env.DB, {
+      lockKey: identity.lockKey,
+      executorDispatchUrl: c.env.EXECUTOR_DISPATCH_URL,
+      nowIso: new Date().toISOString(),
+    }).catch(() => {});
 
     let expectedPlanHash = '';
     let approvalTtlSeconds: number | undefined;
@@ -1810,12 +1822,22 @@ app.post(
     const refreshed = (await c.env.DB.prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
       .bind(appRes.row.op_id)
       .first()) as OperationJournalRow;
+    const isBudgetExhausted =
+      dispatch.accepted === false && dispatch.httpStatus === 429 && dispatch.errorCode === 'DAILY_BUDGET_EXHAUSTED';
+    const instanceTimezone = isBudgetExhausted ? await readInstanceTimezoneSetting(c.env.DB) : null;
 
     return c.json(
       {
         success: true,
         data: sanitizeOperationForAdmin(refreshed),
         dispatch,
+        ...(isBudgetExhausted
+          ? {
+              dailyBudgetExhausted: true,
+              resetAtUtc: dispatch.resetAtUtc ?? null,
+              instanceTimezone,
+            }
+          : {}),
       },
       200,
       SECURITY_HEADERS
@@ -1888,7 +1910,25 @@ app.post('/plans/:opId/redispatch', checkPermission('apps:manage'), async (c) =>
   const refreshed = (await c.env.DB.prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
     .bind(row.op_id)
     .first()) as OperationJournalRow;
-  return c.json({ success: true, data: sanitizeOperationForAdmin(refreshed), dispatch }, 200, SECURITY_HEADERS);
+  const isBudgetExhausted =
+    dispatch.accepted === false && dispatch.httpStatus === 429 && dispatch.errorCode === 'DAILY_BUDGET_EXHAUSTED';
+  const instanceTimezone = isBudgetExhausted ? await readInstanceTimezoneSetting(c.env.DB) : null;
+  return c.json(
+    {
+      success: true,
+      data: sanitizeOperationForAdmin(refreshed),
+      dispatch,
+      ...(isBudgetExhausted
+        ? {
+            dailyBudgetExhausted: true,
+            resetAtUtc: dispatch.resetAtUtc ?? null,
+            instanceTimezone,
+          }
+        : {}),
+    },
+    200,
+    SECURITY_HEADERS
+  );
 });
 
 async function handleDisable(c: any, slug: string) {

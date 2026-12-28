@@ -14,8 +14,11 @@ import {
   getObservedCoreState,
   parseOperationEnvelope,
   parseTrustedJwksJson,
+  readInstanceTimezoneSetting,
+  reconcileStuckExecutorUpgradeLocks,
 } from './registry-repo';
 import type {
+  ActiveExecutorUpgradeLock,
   ImmutableOperationPlanPayload,
   ObservedCoreRuntimeRecord,
   OperationJournalEnvelope,
@@ -123,11 +126,19 @@ export interface ReleaseCheckSummary {
   readonly checkedAt: string | null;
 }
 
+export interface BudgetExhaustedDetail {
+  readonly errorCode: 'DAILY_BUDGET_EXHAUSTED';
+  readonly resetAtUtc: string | null;
+  readonly instanceTimezone: string | null;
+}
+
 export interface LifecycleRecoverySnapshot {
   readonly schemaVersion: '1.0.0';
   readonly view: LifecycleView;
   readonly subject: LifecycleSubject | null;
   readonly progress: LifecycleProgress | null;
+  readonly budgetExhausted?: BudgetExhaustedDetail | null;
+  readonly executorCheckInProgress?: ActiveExecutorUpgradeLock | null;
   readonly releaseCheck: ReleaseCheckSummary;
   readonly blockedBy: { readonly subject: LifecycleSubject; readonly view: LifecycleView } | null;
   readonly liveDashboard: { readonly version: string | null; readonly digest: string | null } | null;
@@ -174,6 +185,7 @@ export interface ComputeViewInput {
   readonly observation: ServerExecutorObservation | null;
   readonly nowMs: number;
   readonly releaseCheck?: ReleaseCheckSummary;
+  readonly instanceTimezone?: string | null;
 }
 
 /**
@@ -444,6 +456,18 @@ export function computeLifecycleView(input: ComputeViewInput): LifecycleRecovery
     // Already-closed Core op while Core is STILL mismatched -> recovery using this latest claimed Core op as source!
     if (plan.artifactType === 'core' && input.observedCore.versionState !== 'aligned') {
       return build(classifyCoreRecovery(), true);
+    }
+    // P3 (C1 daily budget): Executor refused dispatch with 429 DAILY_BUDGET_EXHAUSTED before any change ->
+    // close as failed_unchanged with explicit budgetExhausted + resetAtUtc (never 'cancelled' and never 'waiting').
+    if (!env.claim && !env.receipt && !env.reconciliation && env.dispatch?.errorCode === 'DAILY_BUDGET_EXHAUSTED') {
+      return {
+        ...build('failed_unchanged', false),
+        budgetExhausted: {
+          errorCode: 'DAILY_BUDGET_EXHAUSTED',
+          resetAtUtc: env.dispatch.resetAtUtc ?? null,
+          instanceTimezone: input.instanceTimezone ?? null,
+        },
+      };
     }
     // Finding 10: cancelled before claim is stored as failed without claim, receipt, or reconciliation
     if (!env.claim && !env.receipt && !env.reconciliation) {
@@ -718,6 +742,16 @@ export async function getRecoverySnapshot(
   opId?: string | null
 ): Promise<LifecycleRecoverySnapshot> {
   const nowMs = Date.now();
+  const instanceId = (env.CORE_INSTANCE_ID ?? '').trim();
+  let activeExecutorLock: ActiveExecutorUpgradeLock | null = null;
+  if (instanceId) {
+    const reconciled = await reconcileStuckExecutorUpgradeLocks(db, {
+      lockKey: `instance:${instanceId}`,
+      executorDispatchUrl: env.EXECUTOR_DISPATCH_URL,
+      nowIso: new Date(nowMs).toISOString(),
+    }).catch(() => null);
+    activeExecutorLock = reconciled?.activeLock ?? null;
+  }
   const observedCore = await getObservedCoreState(db, env);
   const releaseCheck = await readStoredReleaseCheck(db, observedCore);
   const row = opId
@@ -726,8 +760,10 @@ export async function getRecoverySnapshot(
   const envelope = row ? parseOperationEnvelope(row.steps_json) : null;
   const storedObs = (envelope as (OperationJournalEnvelope & { serverObservation?: ServerExecutorObservation | null }) | null)
     ?.serverObservation ?? null;
+  const instanceTimezone =
+    envelope?.dispatch?.errorCode === 'DAILY_BUDGET_EXHAUSTED' ? await readInstanceTimezoneSetting(db) : null;
 
-  return computeLifecycleView({
+  const snapshot = computeLifecycleView({
     row,
     envelope,
     observedCore,
@@ -735,7 +771,9 @@ export async function getRecoverySnapshot(
     observation: storedObs,
     nowMs,
     releaseCheck,
+    instanceTimezone,
   });
+  return activeExecutorLock ? { ...snapshot, executorCheckInProgress: activeExecutorLock } : snapshot;
 }
 
 export async function checkRecoveryOperation(
