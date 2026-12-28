@@ -283,10 +283,10 @@ export async function verifyCallerHoldsPermissionIds(
   d1: D1Database,
   caller: CallerPermissionContext,
   permissionIds: readonly string[]
-): Promise<{ ok: true } | { ok: false; missingSlugs: string[] }> {
-  if (permissionIds.length === 0) return { ok: true };
+): Promise<{ ok: boolean; missingSlugs: string[] }> {
+  if (permissionIds.length === 0) return { ok: true, missingSlugs: [] };
   const uniqueIds = Array.from(new Set(permissionIds.filter((x) => typeof x === 'string' && x.trim().length > 0)));
-  if (uniqueIds.length === 0) return { ok: true };
+  if (uniqueIds.length === 0) return { ok: true, missingSlugs: [] };
 
   const db = getDb(d1);
   const allPerms = await db.select({ id: wbPermissions.id, slug: wbPermissions.slug }).from(wbPermissions);
@@ -303,15 +303,15 @@ export async function verifyCallerHoldsPermissionIds(
       missing.push(slug);
     }
   }
-  return missing.length === 0 ? { ok: true } : { ok: false, missingSlugs: missing };
+  return missing.length === 0 ? { ok: true, missingSlugs: [] } : { ok: false, missingSlugs: missing };
 }
 
 export async function verifyCallerHoldsPermissionSlugs(
   d1: D1Database,
   caller: CallerPermissionContext,
   permissionSlugs: readonly string[]
-): Promise<{ ok: true } | { ok: false; missingSlugs: string[] }> {
-  if (permissionSlugs.length === 0) return { ok: true };
+): Promise<{ ok: boolean; missingSlugs: string[] }> {
+  if (permissionSlugs.length === 0) return { ok: true, missingSlugs: [] };
   const db = getDb(d1);
   const allPerms = await db.select({ slug: wbPermissions.slug }).from(wbPermissions);
   const validSlugs = new Set(allPerms.map((p) => p.slug));
@@ -327,7 +327,7 @@ export async function verifyCallerHoldsPermissionSlugs(
       missing.push(slug);
     }
   }
-  return missing.length === 0 ? { ok: true } : { ok: false, missingSlugs: missing };
+  return missing.length === 0 ? { ok: true, missingSlugs: [] } : { ok: false, missingSlugs: missing };
 }
 
 export function generateCryptoRandomToken(length: number): string {
