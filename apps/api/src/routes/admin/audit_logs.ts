@@ -17,8 +17,8 @@ auditLogsApp.use('*', authMiddleware, checkPermission('audit:view'))
 auditLogsApp.get('/', async (c) => {
   const db = getDb(c.env.DB)
   const url = new URL(c.req.url)
-  const page = parseInt(url.searchParams.get('page') || '1')
-  const limit = parseInt(url.searchParams.get('limit') || '20')
+  const page = Math.max(1, parseInt(url.searchParams.get('page') || '1', 10) || 1)
+  const limit = Math.min(500, Math.max(1, parseInt(url.searchParams.get('limit') || '20', 10) || 20))
   const timeFilter = url.searchParams.get('timeFilter') || 'all'
   const startDate = url.searchParams.get('startDate')
   const endDate = url.searchParams.get('endDate')
@@ -68,6 +68,7 @@ auditLogsApp.get('/', async (c) => {
 
   const logs = await db.select({
     id: wbAuditLogs.id,
+    userId: wbAuditLogs.userId,
     action: wbAuditLogs.action,
     resourceType: wbAuditLogs.resourceType,
     resourceId: wbAuditLogs.resourceId,
@@ -79,6 +80,8 @@ auditLogsApp.get('/', async (c) => {
     userAgent: wbAuditLogs.userAgent,
     createdAt: wbAuditLogs.createdAt,
     userEmail: wbUsers.email,
+    userFirstName: wbUsers.firstName,
+    userLastName: wbUsers.lastName,
   })
   .from(wbAuditLogs)
   .leftJoin(wbUsers, eq(wbAuditLogs.userId, wbUsers.id))
@@ -87,27 +90,45 @@ auditLogsApp.get('/', async (c) => {
   .limit(limit)
   .offset(offset)
 
-  let total = 0;
-  if (timeFilter === 'all' && !searchQuery) {
-    const statRes = await db.select({ value: wbStats.value }).from(wbStats).where(
-      and(
-        eq(wbStats.appSlug, 'system'),
-        eq(wbStats.entity, 'audit_log'),
-        eq(wbStats.metric, 'total')
-      )
-    ).limit(1);
-    total = statRes[0]?.value || 0;
-  } else {
-    // We must apply the same joins if searchQuery involves wbUsers
-    const countQuery = db.select({ value: count() }).from(wbAuditLogs);
-    if (searchQuery) {
-       countQuery.leftJoin(wbUsers, eq(wbAuditLogs.userId, wbUsers.id));
-    }
-    const totalRes = await countQuery.where(conditions);
-    total = totalRes[0].value;
+  const countQuery = db.select({ value: count() }).from(wbAuditLogs)
+  if (searchQuery) {
+    countQuery.leftJoin(wbUsers, eq(wbAuditLogs.userId, wbUsers.id))
   }
+  const totalRes = await countQuery.where(conditions)
+  const total = Number(totalRes[0]?.value ?? 0)
 
-  return c.json({ data: logs, meta: { total, page, limit } })
+  const enrichedLogs = logs.map((row) => {
+    let actorType: 'user' | 'api_key' | 'system' = row.userId ? 'user' : 'system'
+    let apiKeyId: string | null = null
+    let apiKeyName: string | null = null
+    let apiKeyPrefix: string | null = null
+    if (row.changes) {
+      try {
+        let parsed: any = typeof row.changes === 'string' ? JSON.parse(row.changes) : row.changes
+        if (typeof parsed === 'string') parsed = JSON.parse(parsed)
+        if (parsed && typeof parsed === 'object' && parsed._actor && parsed._actor.type === 'api_key') {
+          actorType = 'api_key'
+          apiKeyId = typeof parsed._actor.apiKeyId === 'string' ? parsed._actor.apiKeyId : null
+          apiKeyName = typeof parsed._actor.apiKeyName === 'string' ? parsed._actor.apiKeyName : null
+          apiKeyPrefix = typeof parsed._actor.apiKeyPrefix === 'string' ? parsed._actor.apiKeyPrefix : null
+        } else if (parsed && typeof parsed === 'object' && parsed.actorType === 'api_key') {
+          actorType = 'api_key'
+          apiKeyId = typeof parsed.actorSub === 'string' ? parsed.actorSub : null
+        }
+      } catch {
+        // ignore malformed changes JSON
+      }
+    }
+    return {
+      ...row,
+      actorType,
+      apiKeyId,
+      apiKeyName,
+      apiKeyPrefix,
+    }
+  })
+
+  return c.json({ data: enrichedLogs, meta: { total, page, limit } })
 })
 
 export default auditLogsApp

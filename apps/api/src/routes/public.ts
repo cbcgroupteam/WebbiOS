@@ -7,6 +7,7 @@ import { Env } from '../bindings'
 import { getObservedCoreState, verifyAdminMutationOrigin } from '../foundation/registry-repo'
 import { createBodyLimitMiddleware } from '../middlewares/body-limit'
 import { hashPassword, sha256Hex, timingSafeEqualStrings } from '../utils/crypto'
+import { ensureDefaultRolesAndPermissionsSeeded } from '../foundation/account-permissions'
 
 declare const __WEBBIOS_CORE_BUILD_LABEL__: string | undefined
 const CORE_API_BUILD_LABEL =
@@ -235,13 +236,13 @@ publicApp.post(
       c.env.DB.prepare(
         `INSERT OR IGNORE INTO wb_roles (id, name, slug, description, is_system, created_at)
          SELECT ?1, 'Owner', 'owner', 'Instance owner role', 1, ?2
-         WHERE NOT EXISTS (SELECT 1 FROM wb_roles WHERE slug IN ('owner', 'super_admin', 'admin'))
+         WHERE NOT EXISTS (SELECT 1 FROM wb_roles WHERE slug = 'owner')
            AND EXISTS (SELECT 1 FROM wb_settings WHERE key = 'security.owner_bootstrap.consumed_at' AND value = ?3)`
       ).bind(fallbackRoleId, nowIso, burnValue),
       c.env.DB.prepare(
         `INSERT INTO wb_users (id, email, password_hash, first_name, last_name, role_id, status, created_at, updated_at)
          SELECT ?1, ?2, ?3, ?4, ?5,
-                (SELECT id FROM wb_roles WHERE slug IN ('owner', 'super_admin', 'admin') ORDER BY CASE slug WHEN 'owner' THEN 0 WHEN 'super_admin' THEN 1 ELSE 2 END LIMIT 1),
+                (SELECT id FROM wb_roles WHERE slug = 'owner' LIMIT 1),
                 'active', ?6, ?6
          WHERE NOT EXISTS (SELECT 1 FROM wb_users)
            AND EXISTS (SELECT 1 FROM wb_settings WHERE key = 'security.owner_bootstrap.consumed_at' AND value = ?7)`
@@ -272,6 +273,10 @@ publicApp.post(
         BOOTSTRAP_NO_STORE_HEADERS
       )
     }
+
+    await ensureDefaultRolesAndPermissionsSeeded(c.env.DB).catch((err) => {
+      console.error('Failed to seed default roles and permissions:', err)
+    })
 
     return c.json(
       {

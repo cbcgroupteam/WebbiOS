@@ -6,6 +6,7 @@ import { eq } from 'drizzle-orm'
 import { authMiddleware } from '../../middlewares/auth'
 import { checkPermission } from '../../middlewares/rbac'
 import { createBodyLimitMiddleware } from '../../middlewares/body-limit'
+import { logAuditAction } from '../../utils/auditLogger'
 import { sha256HexString } from '../../foundation/delegation-jwt'
 import {
   DOMAIN_GUIDANCE_SEEN_PREFIX,
@@ -408,6 +409,12 @@ settingsApp.put(
         ).bind(item.key, item.serializedValue, item.groupName, nowIso)
       )
       await c.env.DB.batch(stmts)
+      await logAuditAction(c, {
+        action: 'update',
+        resourceType: 'setting',
+        resourceTitle: validated.map((item) => item.key).join(', '),
+        changes: { keys: validated.map((item) => item.key), updatedCount: validated.length },
+      })
       return c.json({ success: true, message: 'Settings updated successfully', updatedCount: validated.length }, 200, NO_STORE_HEADERS)
     } catch {
       return c.json({ success: false, error: 'Failed to persist settings' }, 500, NO_STORE_HEADERS)
