@@ -20,9 +20,14 @@ export async function logAuditAction(c: any, params: {
     const ipAddress = c.req.header('cf-connecting-ip') || c.req.header('x-forwarded-for') || 'unknown';
     const userAgent = c.req.header('user-agent') || 'unknown';
 
+    const principal = typeof c.get === 'function' ? c.get('user') : undefined;
+    const resolvedUserId =
+      params.userId ??
+      (principal && typeof principal.sub === 'string' && principal.sub.trim() ? principal.sub.trim() : undefined);
+
     await db.insert(wbAuditLogs).values({
       id: ulid(),
-      userId: params.userId,
+      userId: resolvedUserId,
       action: params.action,
       resourceType: params.resourceType,
       resourceId: params.resourceId,

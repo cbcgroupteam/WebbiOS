@@ -68,6 +68,7 @@ auditLogsApp.get('/', async (c) => {
 
   const logs = await db.select({
     id: wbAuditLogs.id,
+    userId: wbAuditLogs.userId,
     action: wbAuditLogs.action,
     resourceType: wbAuditLogs.resourceType,
     resourceId: wbAuditLogs.resourceId,
@@ -79,6 +80,8 @@ auditLogsApp.get('/', async (c) => {
     userAgent: wbAuditLogs.userAgent,
     createdAt: wbAuditLogs.createdAt,
     userEmail: wbUsers.email,
+    userFirstName: wbUsers.firstName,
+    userLastName: wbUsers.lastName,
   })
   .from(wbAuditLogs)
   .leftJoin(wbUsers, eq(wbAuditLogs.userId, wbUsers.id))
@@ -87,25 +90,12 @@ auditLogsApp.get('/', async (c) => {
   .limit(limit)
   .offset(offset)
 
-  let total = 0;
-  if (timeFilter === 'all' && !searchQuery) {
-    const statRes = await db.select({ value: wbStats.value }).from(wbStats).where(
-      and(
-        eq(wbStats.appSlug, 'system'),
-        eq(wbStats.entity, 'audit_log'),
-        eq(wbStats.metric, 'total')
-      )
-    ).limit(1);
-    total = statRes[0]?.value || 0;
-  } else {
-    // We must apply the same joins if searchQuery involves wbUsers
-    const countQuery = db.select({ value: count() }).from(wbAuditLogs);
-    if (searchQuery) {
-       countQuery.leftJoin(wbUsers, eq(wbAuditLogs.userId, wbUsers.id));
-    }
-    const totalRes = await countQuery.where(conditions);
-    total = totalRes[0].value;
+  const countQuery = db.select({ value: count() }).from(wbAuditLogs)
+  if (searchQuery) {
+    countQuery.leftJoin(wbUsers, eq(wbAuditLogs.userId, wbUsers.id))
   }
+  const totalRes = await countQuery.where(conditions)
+  const total = Number(totalRes[0]?.value ?? 0)
 
   return c.json({ data: logs, meta: { total, page, limit } })
 })
