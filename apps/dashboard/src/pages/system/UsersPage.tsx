@@ -239,7 +239,7 @@ export default function UsersPage() {
     setFirstName('');
     setLastName('');
     setPassword('');
-    setRoleId(roles[0]?.id || '');
+    setRoleId('');
     setExtraPermIds([]);
     setInitialExtraPermIds([]);
     setExtraPermsStatus('loaded');
@@ -633,7 +633,12 @@ export default function UsersPage() {
                   : 'Your account does not have permission to view roles. You can still edit names, or ask an Owner to change roles.'}
               </div>
             ) : (
-              <Select value={roleId} onValueChange={setRoleId} options={roleOptions} />
+              <Select
+                value={roleId}
+                onValueChange={setRoleId}
+                options={roleOptions}
+                placeholder={isVi ? 'Chọn vai trò…' : 'Select a role…'}
+              />
             )}
           </FormField>
 

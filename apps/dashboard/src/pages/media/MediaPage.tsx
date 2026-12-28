@@ -1595,19 +1595,6 @@ const MediaPage = () => {
         </div>
       </Drawer>
 
-      {loadError && (
-        <div
-          role="alert"
-          data-testid="media-load-error"
-          className="fixed bottom-4 right-4 z-40 max-w-md rounded-[12px] border border-[var(--ws-danger-border)] bg-[var(--ws-danger-bg)] p-3.5 shadow-lg flex items-center justify-between gap-3"
-        >
-          <span className="text-[13.5px] text-[var(--ws-danger)]">{loadError}</span>
-          <Button variant="secondary" size="sm" onClick={() => void fetchMedia()}>
-            {t('common.retry', 'Retry')}
-          </Button>
-        </div>
-      )}
-
       <ConfirmDialog
         isOpen={Boolean(pendingDeleteId)}
         onClose={() => setPendingDeleteId(null)}
