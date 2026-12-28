@@ -638,6 +638,7 @@ export default function UsersPage() {
                 onValueChange={setRoleId}
                 options={roleOptions}
                 placeholder={isVi ? 'Chọn vai trò…' : 'Select a role…'}
+                data-testid="user-role-select"
               />
             )}
           </FormField>
