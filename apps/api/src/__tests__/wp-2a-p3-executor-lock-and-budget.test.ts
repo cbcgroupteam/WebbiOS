@@ -10,6 +10,7 @@ import { DatabaseSync } from 'node:sqlite';
 
 import {
   dispatchApprovedOperation,
+  readInstanceTimezoneSetting,
   reconcileStuckExecutorUpgradeLocks,
   recordOperationDispatch,
   type OperationJournalRow,
@@ -256,4 +257,79 @@ test('[2A-P3-BUDGET] Executor 429 DAILY_BUDGET_EXHAUSTED closes approved op to f
   assert.equal(fullSnap.budgetExhausted?.errorCode, 'DAILY_BUDGET_EXHAUSTED');
   assert.equal(fullSnap.budgetExhausted?.resetAtUtc, resetAtUtc);
   assert.equal(fullSnap.budgetExhausted?.instanceTimezone, 'Asia/Ho_Chi_Minh');
+});
+
+test('[P3-Q1] readInstanceTimezoneSetting parses JSON-encoded setting values and raw seeded values', async () => {
+  const { db, raw } = createCoreSqliteD1();
+  // 1. Value written through PUT /settings is JSON-stringified (e.g. "\"Asia/Ho_Chi_Minh\"")
+  raw
+    .prepare(`INSERT OR REPLACE INTO wb_settings (key, value, group_name) VALUES ('site.timezone', ?1, 'general')`)
+    .run(JSON.stringify('Asia/Ho_Chi_Minh'));
+  const parsedFromJson = await readInstanceTimezoneSetting(db);
+  assert.equal(parsedFromJson, 'Asia/Ho_Chi_Minh');
+
+  // 2. Raw seeded value without JSON quotes
+  raw
+    .prepare(`UPDATE wb_settings SET value = ?1 WHERE key = 'site.timezone'`)
+    .run('America/New_York');
+  const parsedFromRaw = await readInstanceTimezoneSetting(db);
+  assert.equal(parsedFromRaw, 'America/New_York');
+
+  // 3. Invalid timezone returns null cleanly
+  raw
+    .prepare(`UPDATE wb_settings SET value = ?1 WHERE key = 'site.timezone'`)
+    .run(JSON.stringify('Not/A_Real_Zone'));
+  const invalidTz = await readInstanceTimezoneSetting(db);
+  assert.equal(invalidTz, null);
+});
+
+test('[P3-Q3] getRecoverySnapshot reports executorCheckInProgress during grace window and clears it once reconciled', async () => {
+  const { db, raw } = createCoreSqliteD1();
+  const recentIso = new Date(Date.now() - 10_000).toISOString();
+  raw
+    .prepare(
+      `INSERT INTO wb_operation_journal
+       (op_id, instance_lock_key, operation_type, target_slug, plan_hash, state, steps_json, created_at, updated_at)
+       VALUES (?1, 'instance:inst-p3-q3', 'core_update', 'webbios-executor', ?2, 'locked_executing', ?3, ?4, ?4)`
+    )
+    .run(
+      'op_exec_grace_q3',
+      'd'.repeat(64),
+      JSON.stringify([{ at: recentIso, state: 'locked_executing', event: 'executor_prerequisite_upgrade_started', detail: 'targetVersion=0.2.0-rc.4' }]),
+      recentIso
+    );
+
+  // Within grace window (10s old, executor unreachable / still upgrading): reconcile returns activeLock
+  const resWithinGrace = await reconcileStuckExecutorUpgradeLocks(db, {
+    lockKey: 'instance:inst-p3-q3',
+    executorDispatchUrl: 'https://exec.example.invalid/v1/dispatch/approved',
+    nowIso: new Date().toISOString(),
+    fetchImpl: (async () => {
+      throw new Error('executor restarting');
+    }) as any,
+  });
+  assert.equal(resWithinGrace.releasedCount, 0);
+  assert.ok(resWithinGrace.activeLock, 'activeLock must be returned during grace window');
+  assert.equal(resWithinGrace.activeLock?.opId, 'op_exec_grace_q3');
+  assert.equal(resWithinGrace.activeLock?.targetVersion, '0.2.0-rc.4');
+  assert.ok((resWithinGrace.activeLock?.retryAfterSeconds ?? 0) > 0);
+  assert.ok(Number.isFinite(Date.parse(resWithinGrace.activeLock?.retryAtUtc ?? '')));
+
+  // getRecoverySnapshot surfaces executorCheckInProgress
+  const env = {
+    DB: db,
+    CORE_INSTANCE_ID: 'inst-p3-q3',
+    CORE_RELEASE_VERSION: '1.1.0-rc.13',
+    CORE_API_VERSION: '1.1.0-rc.13',
+    CORE_DASHBOARD_VERSION: '1.1.0-rc.13',
+    CORE_API_RELEASE_DIGEST: 'a'.repeat(64),
+    CORE_DASHBOARD_RELEASE_DIGEST: 'b'.repeat(64),
+    CORE_SDK_COMPAT_VERSION: '1.1.0-rc.13',
+    CORE_OVERLAY_CONFIG_VERSION: '1',
+    CORE_OVERLAY_DIGEST: 'c'.repeat(64),
+  } as any;
+  const snap = await getRecoverySnapshot(db, env);
+  assert.equal(snap.view, 'idle');
+  assert.equal(snap.executorCheckInProgress?.opId, 'op_exec_grace_q3');
+  assert.ok((snap.executorCheckInProgress?.retryAfterSeconds ?? 0) > 0);
 });

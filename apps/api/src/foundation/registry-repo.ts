@@ -3909,10 +3909,19 @@ export async function readInstanceTimezoneSetting(db: D1Database): Promise<strin
   try {
     const row = (await db
       .prepare(
-        `SELECT value FROM wb_settings WHERE key IN ('site_timezone', 'site.timezone', 'general.timezone', 'timezone') LIMIT 1`
+        `SELECT value FROM wb_settings WHERE key IN ('site.timezone', 'site_timezone', 'general.timezone', 'timezone') LIMIT 1`
       )
       .first()) as { value?: string | null } | null;
-    const tz = typeof row?.value === 'string' ? row.value.trim() : '';
+    let tz = typeof row?.value === 'string' ? row.value.trim() : '';
+    if (!tz) return null;
+    try {
+      const parsed = JSON.parse(tz);
+      if (typeof parsed === 'string') {
+        tz = parsed.trim();
+      }
+    } catch {
+      // Allow plain unquoted seeded values
+    }
     if (!tz) return null;
     try {
       new Intl.DateTimeFormat('en-US', { timeZone: tz }).format(new Date());
@@ -3923,6 +3932,14 @@ export async function readInstanceTimezoneSetting(db: D1Database): Promise<strin
   } catch {
     return null;
   }
+}
+
+export interface ActiveExecutorUpgradeLock {
+  readonly opId: string;
+  readonly targetVersion: string | null;
+  readonly startedAt: string;
+  readonly retryAfterSeconds: number;
+  readonly retryAtUtc: string;
 }
 
 /**
@@ -3939,7 +3956,11 @@ export async function reconcileStuckExecutorUpgradeLocks(
     readonly maxAgeSeconds?: number;
     readonly fetchImpl?: typeof fetch;
   }
-): Promise<{ readonly releasedCount: number; readonly outcomes: Array<{ opId: string; newState: 'succeeded' | 'failed'; reason: string }> }> {
+): Promise<{
+  readonly releasedCount: number;
+  readonly outcomes: Array<{ opId: string; newState: 'succeeded' | 'failed'; reason: string }>;
+  readonly activeLock: ActiveExecutorUpgradeLock | null;
+}> {
   const maxAgeMs = Math.max(30, Math.floor(params.maxAgeSeconds ?? 180)) * 1000;
   const nowMs = Date.parse(params.nowIso);
   const res = await db
@@ -3951,7 +3972,7 @@ export async function reconcileStuckExecutorUpgradeLocks(
     .bind(params.lockKey)
     .all();
   const rows = (res.results ?? []) as unknown as OperationJournalRow[];
-  if (rows.length === 0) return { releasedCount: 0, outcomes: [] };
+  if (rows.length === 0) return { releasedCount: 0, outcomes: [], activeLock: null };
 
   let health: Awaited<ReturnType<typeof probeExecutorHealth>> | undefined;
   const getHealth = async () => {
@@ -3965,6 +3986,7 @@ export async function reconcileStuckExecutorUpgradeLocks(
   };
 
   const outcomes: Array<{ opId: string; newState: 'succeeded' | 'failed'; reason: string }> = [];
+  let activeLock: ActiveExecutorUpgradeLock | null = null;
   for (const row of rows) {
     const createdMs = Date.parse(row.created_at);
     const ageMs = Number.isFinite(nowMs) && Number.isFinite(createdMs) ? Math.max(0, nowMs - createdMs) : maxAgeMs;
@@ -4003,7 +4025,21 @@ export async function reconcileStuckExecutorUpgradeLocks(
       newState = 'failed';
       reason = `executor_lock_reconciled_expired_age_s=${Math.floor(ageMs / 1000)}`;
     }
-    if (!newState) continue;
+    if (!newState) {
+      if (!activeLock) {
+        const waitWindowMs = h && h.ok && h.version && !targetVersion ? 30_000 : maxAgeMs;
+        const remainingMs = Math.max(1_000, waitWindowMs - ageMs);
+        const safeNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+        activeLock = {
+          opId: row.op_id,
+          targetVersion,
+          startedAt: row.created_at,
+          retryAfterSeconds: Math.max(1, Math.ceil(remainingMs / 1000)),
+          retryAtUtc: new Date(safeNowMs + remainingMs).toISOString(),
+        };
+      }
+      continue;
+    }
 
     const doneIso = nextMonotonicIso(params.nowIso, row.updated_at);
     const nextSteps = [
@@ -4027,7 +4063,7 @@ export async function reconcileStuckExecutorUpgradeLocks(
       outcomes.push({ opId: row.op_id, newState, reason });
     }
   }
-  return { releasedCount: outcomes.length, outcomes };
+  return { releasedCount: outcomes.length, outcomes, activeLock };
 }
 
 /**

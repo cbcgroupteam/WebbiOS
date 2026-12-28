@@ -18,6 +18,7 @@ import {
   reconcileStuckExecutorUpgradeLocks,
 } from './registry-repo';
 import type {
+  ActiveExecutorUpgradeLock,
   ImmutableOperationPlanPayload,
   ObservedCoreRuntimeRecord,
   OperationJournalEnvelope,
@@ -137,6 +138,7 @@ export interface LifecycleRecoverySnapshot {
   readonly subject: LifecycleSubject | null;
   readonly progress: LifecycleProgress | null;
   readonly budgetExhausted?: BudgetExhaustedDetail | null;
+  readonly executorCheckInProgress?: ActiveExecutorUpgradeLock | null;
   readonly releaseCheck: ReleaseCheckSummary;
   readonly blockedBy: { readonly subject: LifecycleSubject; readonly view: LifecycleView } | null;
   readonly liveDashboard: { readonly version: string | null; readonly digest: string | null } | null;
@@ -741,12 +743,14 @@ export async function getRecoverySnapshot(
 ): Promise<LifecycleRecoverySnapshot> {
   const nowMs = Date.now();
   const instanceId = (env.CORE_INSTANCE_ID ?? '').trim();
+  let activeExecutorLock: ActiveExecutorUpgradeLock | null = null;
   if (instanceId) {
-    await reconcileStuckExecutorUpgradeLocks(db, {
+    const reconciled = await reconcileStuckExecutorUpgradeLocks(db, {
       lockKey: `instance:${instanceId}`,
       executorDispatchUrl: env.EXECUTOR_DISPATCH_URL,
       nowIso: new Date(nowMs).toISOString(),
-    }).catch(() => {});
+    }).catch(() => null);
+    activeExecutorLock = reconciled?.activeLock ?? null;
   }
   const observedCore = await getObservedCoreState(db, env);
   const releaseCheck = await readStoredReleaseCheck(db, observedCore);
@@ -759,7 +763,7 @@ export async function getRecoverySnapshot(
   const instanceTimezone =
     envelope?.dispatch?.errorCode === 'DAILY_BUDGET_EXHAUSTED' ? await readInstanceTimezoneSetting(db) : null;
 
-  return computeLifecycleView({
+  const snapshot = computeLifecycleView({
     row,
     envelope,
     observedCore,
@@ -769,6 +773,7 @@ export async function getRecoverySnapshot(
     releaseCheck,
     instanceTimezone,
   });
+  return activeExecutorLock ? { ...snapshot, executorCheckInProgress: activeExecutorLock } : snapshot;
 }
 
 export async function checkRecoveryOperation(
