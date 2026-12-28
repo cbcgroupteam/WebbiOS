@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AlertTriangle, ChevronDown, ChevronRight, Download, RefreshCw, ScrollText } from 'lucide-react';
-import { Button, PageHeader, SearchInput, Select, uiIconProps } from '@webbios/ui';
+import { Button, PageHeader, SearchInput, Select, uiIconProps, useToast } from '@webbios/ui';
 import { webbios } from '../../api';
+import { localizeResourceType, sanitizeAdminError } from '../../utils/admin-i18n';
 
 interface AuditLogEntry {
   id: string;
@@ -10,6 +11,10 @@ interface AuditLogEntry {
   userEmail?: string | null;
   userFirstName?: string | null;
   userLastName?: string | null;
+  actorType?: 'user' | 'api_key' | 'system';
+  apiKeyId?: string | null;
+  apiKeyName?: string | null;
+  apiKeyPrefix?: string | null;
   action: string;
   resourceType: string;
   resourceId?: string | null;
@@ -22,10 +27,55 @@ interface AuditLogEntry {
   createdAt: string;
 }
 
-function buildPlainSentence(entry: AuditLogEntry, isVi: boolean): string {
+/**
+ * Treat stored SQLite timestamps without timezone offset (e.g. "2026-12-28 02:39:00") as UTC
+ * and format them in the browser's local timezone using the active UI language.
+ */
+export function formatAuditTimestamp(raw: string | null | undefined, isVi: boolean): string {
+  if (!raw) return '';
+  const trimmed = raw.trim();
+  const hasZone = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmed);
+  const iso = hasZone ? trimmed : `${trimmed.replace(' ', 'T')}Z`;
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return trimmed;
+  return new Intl.DateTimeFormat(isVi ? 'vi-VN' : 'en-US', {
+    dateStyle: 'medium',
+    timeStyle: 'medium',
+  }).format(dt);
+}
+
+/**
+ * Neutralize CSV formula injection prefixes (`=`, `+`, `-`, `@`, tab, CR) and quote safely.
+ */
+export function escapeCsvCell(value: unknown): string {
+  let s = String(value ?? '');
+  if (/^[=+\-@\t\r]/.test(s)) {
+    s = `'${s}`;
+  }
+  return `"${s.replace(/"/g, '""')}"`;
+}
+
+function resolveActorLabel(entry: AuditLogEntry, isVi: boolean): string {
+  if (entry.actorType === 'api_key') {
+    const keyLabel = entry.apiKeyName || entry.apiKeyPrefix || entry.apiKeyId || '';
+    return isVi
+      ? keyLabel
+        ? `Khóa API (${keyLabel})`
+        : 'Khóa API'
+      : keyLabel
+        ? `API Key (${keyLabel})`
+        : 'API Key';
+  }
   const actorName = [entry.userFirstName, entry.userLastName].filter(Boolean).join(' ').trim();
-  const actor = actorName || entry.userEmail || (isVi ? 'Hệ thống' : 'System');
-  const target = entry.resourceTitle || entry.resourceId || entry.resourceType;
+  return actorName || entry.userEmail || (isVi ? 'Hệ thống' : 'System');
+}
+
+function buildPlainSentence(entry: AuditLogEntry, isVi: boolean): string {
+  const actor = resolveActorLabel(entry, isVi);
+  const kind = localizeResourceType(entry.resourceType, isVi);
+  const targetTitle = (entry.resourceTitle || entry.resourceId || '').trim();
+  const target = targetTitle ? `${kind} "${targetTitle}"` : kind;
+
   const actionMapVi: Record<string, string> = {
     create: 'đã tạo',
     update: 'đã cập nhật',
@@ -51,6 +101,7 @@ function buildPlainSentence(entry: AuditLogEntry, isVi: boolean): string {
 export default function AuditLogsPage() {
   const { i18n } = useTranslation();
   const isVi = (i18n.resolvedLanguage || i18n.language || 'vi').toLowerCase().startsWith('vi');
+  const { showToast } = useToast();
 
   const [logs, setLogs] = useState<AuditLogEntry[]>([]);
   const [total, setTotal] = useState(0);
@@ -58,6 +109,7 @@ export default function AuditLogsPage() {
   const [timeFilter, setTimeFilter] = useState('all');
   const [search, setSearch] = useState('');
   const [loading, setLoading] = useState(true);
+  const [exporting, setExporting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const limit = 20;
@@ -81,10 +133,10 @@ export default function AuditLogsPage() {
         setLogs(res.data);
         setTotal(Number(res.meta?.total ?? res.data.length));
       } else {
-        setError(res?.error || (isVi ? 'Không thể tải nhật ký hoạt động.' : 'Could not load audit log.'));
+        setError(sanitizeAdminError(res, 'Không thể tải nhật ký hoạt động.', 'Could not load audit log.', isVi));
       }
     } catch (err: any) {
-      setError(err?.message || (isVi ? 'Không thể tải nhật ký hoạt động.' : 'Could not load audit log.'));
+      setError(sanitizeAdminError(err, 'Không thể tải nhật ký hoạt động.', 'Could not load audit log.', isVi));
     } finally {
       setLoading(false);
     }
@@ -94,28 +146,69 @@ export default function AuditLogsPage() {
     void loadLogs();
   }, [loadLogs]);
 
-  const handleExportCsv = () => {
-    const header = ['Time', 'Actor', 'Action', 'ResourceType', 'Resource', 'Method', 'Route', 'IP'];
-    const rows = logs.map((l) => [
-      l.createdAt,
-      l.userEmail || l.userId || 'system',
-      l.action,
-      l.resourceType,
-      l.resourceTitle || l.resourceId || '',
-      l.method || '',
-      l.route || '',
-      l.ipAddress || '',
-    ]);
-    const csv = [header, ...rows]
-      .map((r) => r.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(','))
-      .join('\n');
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `webbios-audit-log-${new Date().toISOString().slice(0, 10)}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+  const handleExportCsv = async () => {
+    setExporting(true);
+    try {
+      const allRows: AuditLogEntry[] = [];
+      const batchSize = 500;
+      let fetchPage = 1;
+      let expectedTotal = total;
+      const maxPages = 20; // Safety cap at 10,000 rows
+
+      while (fetchPage <= maxPages) {
+        const qs = new URLSearchParams({
+          page: String(fetchPage),
+          limit: String(batchSize),
+          timeFilter,
+        });
+        if (search.trim()) qs.set('search', search.trim());
+        const res = (await webbios.client.get(`/audit-logs?${qs.toString()}`)) as {
+          data?: AuditLogEntry[];
+          meta?: { total?: number };
+        };
+        const chunk = Array.isArray(res?.data) ? res.data : [];
+        if (typeof res?.meta?.total === 'number') expectedTotal = res.meta.total;
+        allRows.push(...chunk);
+        if (chunk.length < batchSize || allRows.length >= expectedTotal) break;
+        fetchPage += 1;
+      }
+
+      const header = ['Time (UTC)', 'Local Time', 'Actor', 'Action', 'ResourceType', 'Resource', 'Method', 'Route', 'IP'];
+      const rows = allRows.map((l) => [
+        l.createdAt,
+        formatAuditTimestamp(l.createdAt, isVi),
+        resolveActorLabel(l, isVi),
+        l.action,
+        l.resourceType,
+        l.resourceTitle || l.resourceId || '',
+        l.method || '',
+        l.route || '',
+        l.ipAddress || '',
+      ]);
+      // Prepend UTF-8 BOM so Excel opens Vietnamese characters cleanly
+      const csv =
+        '\uFEFF' +
+        [header, ...rows]
+          .map((r) => r.map((cell) => escapeCsvCell(cell)).join(','))
+          .join('\n');
+      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `webbios-audit-log-${new Date().toISOString().slice(0, 10)}.csv`;
+      a.click();
+      URL.revokeObjectURL(url);
+      showToast(
+        'success',
+        isVi
+          ? `Đã xuất ${allRows.length} bản ghi nhật ký.`
+          : `Exported ${allRows.length} audit log entries.`
+      );
+    } catch (err: any) {
+      showToast('error', sanitizeAdminError(err, 'Không thể xuất tệp CSV.', 'Could not export CSV.', isVi));
+    } finally {
+      setExporting(false);
+    }
   };
 
   const totalPages = Math.max(1, Math.ceil(total / limit));
@@ -135,16 +228,16 @@ export default function AuditLogsPage() {
               <RefreshCw {...uiIconProps('small')} className={loading ? 'animate-spin' : ''} />
               <span>{isVi ? 'Làm mới' : 'Refresh'}</span>
             </Button>
-            <Button variant="secondary" onClick={handleExportCsv} disabled={logs.length === 0}>
+            <Button variant="secondary" onClick={() => void handleExportCsv()} disabled={logs.length === 0 || exporting}>
               <Download {...uiIconProps('small')} />
-              <span>{isVi ? 'Xuất CSV' : 'Export CSV'}</span>
+              <span>{exporting ? (isVi ? 'Đang xuất…' : 'Exporting…') : isVi ? 'Xuất CSV' : 'Export CSV'}</span>
             </Button>
           </div>
         }
       />
 
-      <div className="flex flex-wrap items-center gap-2.5">
-        <div className="flex-1 min-w-[200px]">
+      <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
+        <div className="flex-1 min-w-0">
           <SearchInput
             value={search}
             onChange={(e) => {
@@ -154,7 +247,7 @@ export default function AuditLogsPage() {
             placeholder={isVi ? 'Tìm theo hành động, đối tượng hoặc email…' : 'Search action, target, or email…'}
           />
         </div>
-        <div className="w-[180px]">
+        <div className="w-full sm:w-[180px]">
           <Select
             value={timeFilter}
             onValueChange={(v) => {
@@ -201,11 +294,13 @@ export default function AuditLogsPage() {
             const expanded = Boolean(expandedIds[entry.id]);
             return (
               <div key={entry.id} className="p-3.5 space-y-2">
-                <div className="flex items-start justify-between gap-3">
+                <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2.5">
                   <div className="min-w-0 flex-1">
-                    <div className="text-[14px] text-[var(--ws-ink)]">{buildPlainSentence(entry, isVi)}</div>
+                    <div className="text-[14px] text-[var(--ws-ink)] break-words">
+                      {buildPlainSentence(entry, isVi)}
+                    </div>
                     <div className="text-[12.5px] text-[var(--ws-muted)] mt-0.5">
-                      {new Date(entry.createdAt).toLocaleString()}
+                      {formatAuditTimestamp(entry.createdAt, isVi)}
                     </div>
                   </div>
                   <Button
@@ -224,6 +319,8 @@ export default function AuditLogsPage() {
                         action: entry.action,
                         resourceType: entry.resourceType,
                         resourceId: entry.resourceId,
+                        actorType: entry.actorType ?? (entry.userId ? 'user' : 'system'),
+                        ...(entry.apiKeyName ? { apiKeyName: entry.apiKeyName } : {}),
                         method: entry.method,
                         route: entry.route,
                         ipAddress: entry.ipAddress,

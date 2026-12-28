@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 
 import {
-  Upload, Folder, MoreVertical, Grid, List, Trash2, X,
+  AlertTriangle, Upload, Folder, MoreVertical, Trash2, X,
   ChevronDown, FolderPlus, File, FileText, FileSpreadsheet,
   Presentation, Film, Music, Archive, Image as ImageIcon,
   Copy, Check, ExternalLink, Download, FolderUp, Settings as SettingsIcon
@@ -15,7 +15,8 @@ import {
   normalizeSafeMediaMime,
 } from '@webbios/sdk';
 import { resolveSafeMediaUrl, sanitizeSafeExternalUrl } from '../../utils/security';
-import { Button, ConfirmDialog, DropdownMenu, DropdownMenuItem, Select, SearchInput, Drawer, FormField, Input, useToast, PageHeader, Modal } from '@webbios/ui';
+import { sanitizeAdminError } from '../../utils/admin-i18n';
+import { Button, ConfirmDialog, DropdownMenu, DropdownMenuItem, Select, SearchInput, SegmentedControl, Drawer, FormField, Input, uiIconProps, useToast, PageHeader, Modal } from '@webbios/ui';
 
 const isPublicMedia = (media: any): boolean => media?.visibility === 'public';
 const isSafePreviewImage = (media: any): boolean =>
@@ -54,7 +55,8 @@ const formatDate = (dateStr: string) => {
 
 // ─── Component ─────────────────────────────────────────────
 const MediaPage = () => {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const isVi = (i18n.resolvedLanguage || i18n.language || 'vi').toLowerCase().startsWith('vi');
   const [mediaList, setMediaList] = useState<any[]>([]);
   const [cdnUrl, setCdnUrl] = useState('https://cdn.webbios.dev');
   const [search, setSearch] = useState('');
@@ -314,7 +316,16 @@ const MediaPage = () => {
   const uploadFile = async (file: File, parentId: string | null = currentFolderId) => {
     const res = await webbios.media.upload(file, 'Uploads', parentId || undefined);
     if (!res?.success) {
-      throw new Error(res?.error || t('media.uploadFailed', 'Upload failed'));
+      const errCode = (res as any)?.error_code;
+      const errMsg = sanitizeAdminError(
+        res,
+        'Tải tệp lên thất bại.',
+        'Upload failed.',
+        isVi
+      );
+      const err: any = new Error(errMsg);
+      if (errCode) err.error_code = errCode;
+      throw err;
     }
     return res;
   };
@@ -334,7 +345,13 @@ const MediaPage = () => {
       } catch (err: unknown) {
         failedCount++;
         if (!firstError) {
-          firstError = err instanceof Error ? err.message : t('media.uploadFailed', 'Upload failed');
+          if (err instanceof ApiHttpError && (err.status === 503 || err.errorCode === 'MEDIA_STORAGE_NOT_CONFIGURED')) {
+            firstError = isVi
+              ? 'Kho lưu trữ hình ảnh chưa được cấu hình trên hệ thống này.'
+              : 'Image storage is not configured on this instance.';
+          } else {
+            firstError = sanitizeAdminError(err, 'Tải tệp lên thất bại.', 'Upload failed.', isVi);
+          }
         }
       }
     }
@@ -346,7 +363,7 @@ const MediaPage = () => {
       }
     }
     if (failedCount > 0) {
-      showToast('error', `${t('media.uploadFailed', 'Upload failed')} (${failedCount}/${files.length}): ${firstError}`);
+      showToast('error', firstError || t('media.uploadFailed', 'Upload failed'));
     }
     if (fileInputRef.current) fileInputRef.current.value = '';
   };
@@ -718,18 +735,19 @@ const MediaPage = () => {
   // ─── Render ──────────────────────────────────────────────
   return (
     <div
-      className="space-y-6"
+      className="space-y-5 max-w-6xl"
+      data-testid="media-page"
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
     >
       {/* Drag overlay */}
       {isDragOver && (
-        <div className="fixed inset-0 bg-blue-500/10 z-40 flex items-center justify-center pointer-events-none">
-          <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl p-12 text-center border-2 border-dashed border-blue-400">
-            <FolderUp size={64} className="mx-auto text-blue-500 mb-4" />
-            <p className="text-xl font-semibold text-gray-800 dark:text-slate-200">{t('media.dragDropTitle')}</p>
-            <p className="text-sm text-gray-500 dark:text-slate-400 mt-1">{t('media.dragDropSubtitle')}</p>
+        <div className="fixed inset-0 bg-[var(--ws-tint)] z-40 flex items-center justify-center pointer-events-none">
+          <div className="bg-[var(--ws-surface)] rounded-[14px] shadow-xl p-10 text-center border-2 border-dashed border-[var(--ws-brand)]">
+            <FolderUp size={48} className="mx-auto text-[var(--ws-brand)] mb-3" />
+            <p className="text-[16px] font-semibold text-[var(--ws-ink)]">{t('media.dragDropTitle')}</p>
+            <p className="text-[13px] text-[var(--ws-muted)] mt-1">{t('media.dragDropSubtitle')}</p>
           </div>
         </div>
       )}
@@ -739,71 +757,76 @@ const MediaPage = () => {
         title={t('media.title')}
         guideDocId={t('media.guideDocId')}
         description={
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
             {breadcrumbs.map((crumb, idx) => (
               <React.Fragment key={crumb.id || 'root'}>
-                {idx > 0 && <span className="text-gray-400 dark:text-slate-500">/</span>}
+                {idx > 0 && <span className="text-[var(--ws-muted)]">/</span>}
                 <button
+                  type="button"
                   onClick={() => {
                     setCurrentFolderId(crumb.id);
                     setBreadcrumbs(prev => prev.slice(0, idx + 1));
                     setPage(1);
                   }}
-                  className={`hover:text-blue-600 dark:text-blue-400 transition-colors ${idx === breadcrumbs.length - 1 ? 'text-gray-900 dark:text-slate-300 font-medium' : 'text-gray-500 dark:text-slate-400'}`}
+                  className={`ws-touch-target inline-flex items-center hover:text-[var(--ws-brand)] transition-colors ${idx === breadcrumbs.length - 1 ? 'text-[var(--ws-ink)] font-medium' : 'text-[var(--ws-muted)]'}`}
                 >
-                  {crumb.id === null ? <span className="flex items-center gap-1"><Folder size={14} />{t('media.all')}</span> : crumb.name}
+                  {crumb.id === null ? (
+                    <span className="flex items-center gap-1">
+                      <Folder {...uiIconProps('small')} />
+                      {t('media.all')}
+                    </span>
+                  ) : (
+                    crumb.name
+                  )}
                 </button>
               </React.Fragment>
             ))}
           </div>
         }
         actions={
-          <>
-            {/* Create folder button */}
-            <button
-              onClick={() => setShowFolderModal(true)}
-              className="flex items-center space-x-2 bg-white dark:bg-slate-800 border border-cf-border dark:border-slate-700 hover:bg-gray-50 dark:hover:bg-slate-700 text-cf-text dark:text-slate-300 px-4 py-2 rounded-md transition-colors shadow-sm"
-            >
-              <FolderPlus size={16} />
+          <div className="flex flex-wrap items-center gap-2">
+            <Button variant="secondary" onClick={() => setShowFolderModal(true)}>
+              <FolderPlus {...uiIconProps('small')} />
               <span>{t('media.newFolder')}</span>
-            </button>
+            </Button>
 
-            {/* Upload dropdown */}
             <DropdownMenu
               align="right"
               trigger={
-                <button
-                  disabled={isUploading}
-                  className="flex items-center space-x-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white dark:bg-blue-700 dark:hover:bg-blue-800 dark:text-slate-200 px-4 py-2 rounded-md transition-colors shadow-sm"
-                >
-                  {isUploading ? <div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin"></div> : <Upload size={16} />}
+                <Button variant="primary" disabled={isUploading}>
+                  {isUploading ? (
+                    <div className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" />
+                  ) : (
+                    <Upload {...uiIconProps('small')} />
+                  )}
                   <span>{isUploading ? t('media.uploading') : t('media.upload')}</span>
-                  <ChevronDown size={14} />
-                </button>
+                  <ChevronDown {...uiIconProps('small')} />
+                </Button>
               }
             >
               <DropdownMenuItem
                 onClick={() => fileInputRef.current?.click()}
-                icon={<File className="w-4 h-4" />}
+                icon={<File {...uiIconProps('small')} />}
               >
                 {t('media.uploadFile')}
               </DropdownMenuItem>
               <DropdownMenuItem
                 onClick={() => folderInputRef.current?.click()}
-                icon={<FolderUp className="w-4 h-4" />}
+                icon={<FolderUp {...uiIconProps('small')} />}
               >
                 {t('media.uploadFolder')}
               </DropdownMenuItem>
             </DropdownMenu>
 
-            {/* Settings button */}
-            <button
+            <Button
+              variant="secondary"
+              size="icon"
               onClick={() => setShowSettingsDrawer(true)}
-              className="flex items-center justify-center bg-white dark:bg-slate-800 border border-cf-border dark:border-slate-700 hover:bg-gray-50 dark:hover:bg-slate-700 text-cf-gray-text dark:text-slate-400 hover:text-cf-text dark:hover:text-slate-300 w-[42px] h-[42px] rounded-md transition-colors shadow-sm"
               title={t('media.settings', 'Media Settings')}
+              aria-label={t('media.settings', 'Media Settings')}
             >
-              <SettingsIcon size={18} />
-            </button>
+              <SettingsIcon {...uiIconProps('small')} />
+            </Button>
 
             <input type="file" ref={fileInputRef} onChange={handleFileChange} className="hidden" multiple />
             <input
@@ -814,182 +837,183 @@ const MediaPage = () => {
               {...({ webkitdirectory: '', directory: '', mozdirectory: '' } as any)}
               multiple
             />
-          </>
+          </div>
         }
       />
 
       {/* Bulk actions bar */}
       {selectedIds.size > 0 && (
-        <div className="bg-blue-50 border border-blue-200 rounded-lg px-4 py-3 flex items-center justify-between animate-in fade-in slide-in-from-top-2 duration-200">
+        <div className="bg-[var(--ws-tint)] border border-[var(--ws-brand-border)] rounded-[12px] px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-3">
-            <span className="text-sm font-medium text-blue-800">
+            <span className="text-[13.5px] font-medium text-[var(--ws-ink)]">
               {t('media.selected', { count: selectedIds.size })}
             </span>
-            <button onClick={toggleSelectAll} className="text-sm text-blue-600 dark:text-blue-400 hover:text-blue-800 underline">
+            <Button variant="ghost" size="sm" onClick={toggleSelectAll}>
               {selectedIds.size === mediaList.length ? t('media.deselectAll') : t('media.selectAll')}
-            </button>
+            </Button>
           </div>
-          <button
-            onClick={handleBulkDelete}
-            className="flex items-center gap-1.5 text-sm text-red-600 hover:text-red-700 font-medium px-3 py-1.5 rounded-md hover:bg-red-50 transition-colors"
-          >
-            <Trash2 size={14} />
-            {t('media.bulkDelete')}
-          </button>
+          <Button variant="danger" size="sm" onClick={handleBulkDelete}>
+            <Trash2 {...uiIconProps('small')} />
+            <span>{t('media.bulkDelete')}</span>
+          </Button>
         </div>
       )}
 
-      {/* Content card */}
-      <div className="bg-surface dark:bg-slate-900 border border-cf-border dark:border-slate-800 rounded-lg shadow-sm">
-        {/* Toolbar */}
-        <div className="p-4 border-b border-cf-border dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
-          {/* Left: search + filter tabs */}
-          <div className="flex items-center gap-2 flex-1 min-w-[200px] flex-wrap">
-            <div className="relative flex-1 min-w-[180px] max-w-md">
-              <SearchInput
-                ref={searchInputRef}
-                value={search}
-                onChange={handleSearch}
-                onKeyDown={handleSearchKeyDown}
-                placeholder={t('media.search')}
-                onClear={() => {
-                  setSearch('');
-                  searchInputRef.current?.focus();
-                  if (appliedSearch !== '') {
-                    setAppliedSearch('');
-                    setPage(1);
-                    fetchMedia('');
-                  }
-                }}
-                className="w-full"
-              />
-            </div>
-          </div>
-
-          {/* Right: sort + view toggle */}
-          <div className="flex items-center gap-2">
-            <Select
-              value={typeFilter}
-              onChange={e => { setTypeFilter(e.target.value as any); setPage(1); }}
-            >
-              <option value="all">{t('media.filterAll')}</option>
-              <option value="folder">{t('media.filterFolders')}</option>
-              <option value="file">{t('media.filterFiles')}</option>
-            </Select>
-
-            <Select
-              value={timeFilter}
-              onChange={e => {
-                const val = e.target.value as any;
-                if (val === 'custom') {
-                  setShowCustomDateModal(true);
-                } else {
-                  setTimeFilter(val);
+      {/* Content card — neutral B3 surface in both light & dark */}
+      <div className="bg-[var(--ws-surface)] border border-[var(--ws-line)] rounded-[12px] overflow-hidden">
+        {/* Toolbar — wraps cleanly on 390px without overflowing */}
+        <div className="p-3.5 border-b border-[var(--ws-line)] flex flex-col gap-2.5">
+          <div className="w-full">
+            <SearchInput
+              ref={searchInputRef}
+              value={search}
+              onChange={handleSearch}
+              onKeyDown={handleSearchKeyDown}
+              placeholder={t('media.search')}
+              onClear={() => {
+                setSearch('');
+                searchInputRef.current?.focus();
+                if (appliedSearch !== '') {
+                  setAppliedSearch('');
                   setPage(1);
+                  fetchMedia('');
                 }
               }}
-            >
-              <option value="all">{t('media.timeFilter.all')}</option>
-              <option value="today">{t('media.timeFilter.today')}</option>
-              <option value="7days">{t('media.timeFilter.last7days')}</option>
-              <option value="30days">{t('media.timeFilter.last30days')}</option>
-              <option value="this_year">{t('media.timeFilter.thisYear')}</option>
-              <option value="custom">{t('media.timeFilter.custom')}</option>
-            </Select>
+              className="w-full"
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="min-w-[120px] flex-1 sm:flex-none">
+              <Select
+                value={typeFilter}
+                onChange={e => { setTypeFilter(e.target.value as any); setPage(1); }}
+              >
+                <option value="all">{t('media.filterAll')}</option>
+                <option value="folder">{t('media.filterFolders')}</option>
+                <option value="file">{t('media.filterFiles')}</option>
+              </Select>
+            </div>
+
+            <div className="min-w-[130px] flex-1 sm:flex-none">
+              <Select
+                value={timeFilter}
+                onChange={e => {
+                  const val = e.target.value as any;
+                  if (val === 'custom') {
+                    setShowCustomDateModal(true);
+                  } else {
+                    setTimeFilter(val);
+                    setPage(1);
+                  }
+                }}
+              >
+                <option value="all">{t('media.timeFilter.all')}</option>
+                <option value="today">{t('media.timeFilter.today')}</option>
+                <option value="7days">{t('media.timeFilter.last7days')}</option>
+                <option value="30days">{t('media.timeFilter.last30days')}</option>
+                <option value="this_year">{t('media.timeFilter.thisYear')}</option>
+                <option value="custom">{t('media.timeFilter.custom')}</option>
+              </Select>
+            </div>
 
             {timeFilter === 'custom' && appliedCustomDate.start && appliedCustomDate.end && (
               <div className="flex items-center gap-1">
-                <button
-                  onClick={() => setShowCustomDateModal(true)}
-                  className="px-3 py-1.5 bg-blue-50 text-blue-700 text-sm font-medium rounded-md border border-blue-200 hover:bg-blue-100 transition-colors"
-                  title={t('media.timeFilter.edit')}
-                >
+                <Button variant="secondary" size="sm" onClick={() => setShowCustomDateModal(true)} title={t('media.timeFilter.edit')}>
                   {formatDate(appliedCustomDate.start).split(' ')[0]} - {formatDate(appliedCustomDate.end).split(' ')[0]}
-                </button>
-                <button
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="icon"
                   onClick={() => {
                     setTimeFilter('all');
                     setPage(1);
                   }}
-                  className="p-1.5 text-gray-400 dark:text-slate-500 hover:text-red-500 hover:bg-red-50 rounded-md transition-colors"
                   title={t('media.timeFilter.clear')}
+                  aria-label={t('media.timeFilter.clear')}
                 >
-                  <X size={16} />
-                </button>
+                  <X {...uiIconProps('small')} />
+                </Button>
               </div>
             )}
 
-            <Select
-              value={sortBy}
-              onChange={e => { setSortBy(e.target.value); setPage(1); }}
-            >
-              <option value="newest">{t('media.sort.newest')}</option>
-              <option value="oldest">{t('media.sort.oldest')}</option>
-              <option value="name_asc">{t('media.sort.nameAsc')}</option>
-              <option value="name_desc">{t('media.sort.nameDesc')}</option>
-              <option value="size_asc">{t('media.sort.sizeAsc')}</option>
-              <option value="size_desc">{t('media.sort.sizeDesc')}</option>
-            </Select>
-            <div className="flex items-center bg-white dark:bg-slate-900 border border-cf-border dark:border-slate-800 rounded-md p-1 shadow-sm">
-              <button
-                onClick={() => setViewMode('grid')}
-                className={`p-1.5 rounded transition-colors ${viewMode === 'grid' ? 'bg-gray-200 dark:bg-slate-700 shadow-sm text-gray-900 dark:text-slate-300' : 'text-gray-400 dark:text-slate-500 hover:text-gray-700 dark:hover:text-slate-300 hover:bg-gray-50 dark:hover:bg-slate-800'}`}
-                title={t('media.grid')}
+            <div className="min-w-[130px] flex-1 sm:flex-none">
+              <Select
+                value={sortBy}
+                onChange={e => { setSortBy(e.target.value); setPage(1); }}
               >
-                <Grid size={16} />
-              </button>
-              <button
-                onClick={() => setViewMode('list')}
-                className={`p-1.5 rounded transition-colors ${viewMode === 'list' ? 'bg-gray-200 dark:bg-slate-700 shadow-sm text-gray-900 dark:text-slate-300' : 'text-gray-400 dark:text-slate-500 hover:text-gray-700 dark:hover:text-slate-300 hover:bg-gray-50 dark:hover:bg-slate-800'}`}
-                title={t('media.list')}
-              >
-                <List size={16} />
-              </button>
+                <option value="newest">{t('media.sort.newest')}</option>
+                <option value="oldest">{t('media.sort.oldest')}</option>
+                <option value="name_asc">{t('media.sort.nameAsc')}</option>
+                <option value="name_desc">{t('media.sort.nameDesc')}</option>
+                <option value="size_asc">{t('media.sort.sizeAsc')}</option>
+                <option value="size_desc">{t('media.sort.sizeDesc')}</option>
+              </Select>
+            </div>
+
+            <div className="ml-auto flex-none">
+              <SegmentedControl
+                value={viewMode}
+                onChange={(v: 'grid' | 'list') => setViewMode(v)}
+                options={[
+                  { value: 'grid', label: t('media.grid') },
+                  { value: 'list', label: t('media.list') },
+                ]}
+              />
             </div>
           </div>
         </div>
 
         {/* Content area */}
-        <div className="p-6">
-          {isLoading ? (
-            <div className="flex justify-center items-center py-20">
-              <div className="w-8 h-8 border-4 border-blue-500 border-t-transparent rounded-full animate-spin"></div>
+        <div className="p-4 sm:p-5">
+          {loadError ? (
+            <div
+              role="alert"
+              data-testid="media-load-error"
+              className="rounded-[12px] border border-[var(--ws-danger-border)] bg-[var(--ws-danger-bg)] p-4 flex flex-wrap items-center justify-between gap-3"
+            >
+              <div className="flex items-start gap-2.5 text-[14px] text-[var(--ws-danger)]">
+                <AlertTriangle {...uiIconProps('small')} className="mt-0.5 flex-none" />
+                <span>{sanitizeAdminError(loadError, 'Không thể tải thư viện tệp.', 'Could not load media library.', isVi)}</span>
+              </div>
+              <Button variant="secondary" onClick={() => void fetchMedia()}>
+                {isVi ? 'Thử lại' : 'Retry'}
+              </Button>
+            </div>
+          ) : isLoading ? (
+            <div className="space-y-3 py-8" aria-busy="true">
+              <div className="h-4 w-48 rounded bg-[var(--ws-fill)] animate-pulse" />
+              <div className="h-4 w-64 rounded bg-[var(--ws-fill)] animate-pulse" />
             </div>
           ) : mediaList.length === 0 ? (
-            <div className="text-center py-20 text-gray-500 dark:text-slate-400">
-              <Folder size={48} className="mx-auto text-gray-300 mb-4" />
-              <p className="mb-6">{t('media.emptyUploadFirst')}</p>
+            <div className="text-center py-16 text-[var(--ws-muted)]">
+              <Folder size={40} className="mx-auto opacity-50 mb-3" />
+              <p className="text-[14px] mb-5">{t('media.emptyUploadFirst')}</p>
               {currentFolderId && (
-                <div className="flex items-center justify-center gap-3">
-                  <button
-                    onClick={() => setShowFolderModal(true)}
-                    className="flex items-center space-x-2 bg-white dark:bg-slate-900 border border-cf-border dark:border-slate-800 hover:bg-gray-50 dark:bg-slate-800 text-cf-text dark:text-slate-300 px-4 py-2 rounded-md transition-colors shadow-sm text-sm font-medium"
-                  >
-                    <FolderPlus size={16} />
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  <Button variant="secondary" onClick={() => setShowFolderModal(true)}>
+                    <FolderPlus {...uiIconProps('small')} />
                     <span>{t('media.newFolder')}</span>
-                  </button>
+                  </Button>
                   <DropdownMenu
                     align="left"
                     trigger={
-                      <button
-                        disabled={isUploading}
-                        className="flex items-center space-x-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white dark:bg-blue-700 dark:hover:bg-blue-800 dark:text-slate-200 px-4 py-2 rounded-md transition-colors shadow-sm text-sm font-medium"
-                      >
-                        {isUploading ? <div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin"></div> : <Upload size={16} />}
+                      <Button variant="primary" disabled={isUploading}>
+                        <Upload {...uiIconProps('small')} />
                         <span>{isUploading ? t('media.uploading') : t('media.upload')}</span>
-                        <ChevronDown size={14} />
-                      </button>
+                        <ChevronDown {...uiIconProps('small')} />
+                      </Button>
                     }
                   >
-                    <DropdownMenuItem onClick={() => fileInputRef.current?.click()} icon={<File className="w-4 h-4" />}>{t('media.uploadFile')}</DropdownMenuItem>
-                    <DropdownMenuItem onClick={() => folderInputRef.current?.click()} icon={<FolderUp className="w-4 h-4" />}>{t('media.uploadFolder')}</DropdownMenuItem>
+                    <DropdownMenuItem onClick={() => fileInputRef.current?.click()} icon={<File {...uiIconProps('small')} />}>{t('media.uploadFile')}</DropdownMenuItem>
+                    <DropdownMenuItem onClick={() => folderInputRef.current?.click()} icon={<FolderUp {...uiIconProps('small')} />}>{t('media.uploadFolder')}</DropdownMenuItem>
                   </DropdownMenu>
                 </div>
               )}
             </div>
           ) : viewMode === 'grid' ? (
             /* ─── Grid View ──────────────────────────────────── */
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-4">
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3.5">
               {mediaList.map(media => {
                 const isFolder = media.mimeType === 'folder';
                 const previewSrc = getPreviewSrc(media);
@@ -999,38 +1023,46 @@ const MediaPage = () => {
                 return (
                   <div
                     key={media.id}
-                    className={`group relative bg-background dark:bg-slate-900 border rounded-lg overflow-hidden hover:shadow-md transition-all flex flex-col aspect-square ${isSelected ? 'border-blue-500 ring-2 ring-blue-200' : 'border-cf-border dark:border-slate-800 hover:border-blue-500'
+                    className={`group relative bg-[var(--ws-surface)] border rounded-[10px] overflow-hidden transition-all flex flex-col aspect-square ${isSelected ? 'border-[var(--ws-brand)] ring-2 ring-[var(--ws-brand-border)]' : 'border-[var(--ws-line)] hover:border-[var(--ws-brand)]'
                       }`}
                   >
                     {/* Checkbox */}
-                    <div className={`absolute top-2 left-2 z-10 ${isSelected ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'} transition-opacity`}>
+                    <div className={`absolute top-1.5 left-1.5 z-10 ${isSelected ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'} transition-opacity`}>
                       <button
+                        type="button"
                         onClick={(e) => toggleSelect(media.id, e)}
-                        className={`w-5 h-5 rounded border-2 flex items-center justify-center transition-colors ${isSelected
-                          ? 'bg-blue-600 border-blue-600 text-white'
-                          : 'bg-white/90 border-gray-300 dark:border-slate-700 hover:border-blue-500'
-                          }`}
+                        className="ws-touch-icon inline-flex items-center justify-center"
+                        aria-label={isVi ? 'Chọn tệp' : 'Select file'}
                       >
-                        {isSelected && <Check size={12} />}
+                        <span
+                          className={`w-5 h-5 rounded border-2 flex items-center justify-center transition-colors ${isSelected
+                            ? 'bg-[var(--ws-brand)] border-[var(--ws-brand)] text-white'
+                            : 'bg-[var(--ws-surface)]/90 border-[var(--ws-line)] hover:border-[var(--ws-brand)]'
+                            }`}
+                        >
+                          {isSelected && <Check size={12} />}
+                        </span>
                       </button>
                     </div>
 
                     {/* Copy URL button (public files only) */}
                     {!isFolder && isPublic && (
-                      <div className="absolute top-2 right-2 z-10 opacity-0 group-hover:opacity-100 transition-opacity">
-                        <button
+                      <div className="absolute top-1.5 right-1.5 z-10 opacity-0 group-hover:opacity-100 transition-opacity">
+                        <Button
+                          variant="secondary"
+                          size="icon"
                           onClick={(e) => handleCopyUrl(media, e)}
-                          className="p-1.5 bg-white/90 backdrop-blur-sm border border-gray-200 rounded-md shadow-sm hover:bg-white dark:bg-slate-900 transition-colors"
                           title={t('media.copyUrl')}
+                          aria-label={t('media.copyUrl')}
                         >
-                          {copiedId === media.id ? <Check size={12} className="text-green-600" /> : <Copy size={12} className="text-gray-500 dark:text-slate-400" />}
-                        </button>
+                          {copiedId === media.id ? <Check size={14} className="text-[var(--ws-ok)]" /> : <Copy size={14} />}
+                        </Button>
                       </div>
                     )}
 
                     {/* Preview area */}
                     <div
-                      className="flex-1 bg-gray-100 dark:bg-slate-800 flex items-center justify-center relative overflow-hidden cursor-pointer"
+                      className="flex-1 bg-[var(--ws-fill)] flex items-center justify-center relative overflow-hidden cursor-pointer"
                       onClick={() => {
                         if (isFolder) {
                           setCurrentFolderId(media.id);
@@ -1049,7 +1081,7 @@ const MediaPage = () => {
                     </div>
 
                     {/* Info bar */}
-                    <div className="p-2 border-t border-cf-border dark:border-slate-800 bg-surface dark:bg-slate-900 flex items-center justify-between">
+                    <div className="p-2 border-t border-[var(--ws-line)] bg-[var(--ws-surface)] flex items-center justify-between gap-1">
                       <div className="truncate flex-1 min-w-0">
                         {editingId === media.id ? (
                           <input
@@ -1058,21 +1090,26 @@ const MediaPage = () => {
                             onChange={e => setEditingName(e.target.value)}
                             onBlur={() => handleInlineRename(media.id)}
                             onKeyDown={e => { if (e.key === 'Enter') handleInlineRename(media.id); if (e.key === 'Escape') setEditingId(null); }}
-                            className="text-xs w-full px-1 py-0.5 border border-blue-400 rounded focus:outline-none focus:ring-1 focus:ring-blue-500"
+                            className="text-xs w-full px-1 py-0.5 border border-[var(--ws-brand)] rounded bg-[var(--ws-surface)] text-[var(--ws-ink)] focus:outline-none"
                             autoFocus
                           />
                         ) : (
                           <p
-                            className="text-xs font-medium text-cf-text dark:text-slate-100 truncate cursor-pointer"
+                            className="text-xs font-medium text-[var(--ws-ink)] truncate cursor-pointer"
                             title={media.filename}
                             onDoubleClick={() => { setEditingId(media.id); setEditingName(media.filename); }}
                           >
                             {media.filename}
                           </p>
                         )}
-                        {!isFolder && <p className="text-[10px] text-cf-gray-text dark:text-slate-400">{formatFileSize(media.size)}</p>}
+                        {!isFolder && <p className="text-[11px] text-[var(--ws-muted)]">{formatFileSize(media.size)}</p>}
                       </div>
-                      <button onClick={() => setSelectedMedia(media)} className="text-gray-400 dark:text-slate-500 hover:text-cf-text dark:text-slate-100 shrink-0 ml-1">
+                      <button
+                        type="button"
+                        onClick={() => setSelectedMedia(media)}
+                        className="ws-touch-icon inline-flex items-center justify-center text-[var(--ws-muted)] hover:text-[var(--ws-ink)] shrink-0"
+                        aria-label={isVi ? 'Chi tiết tệp' : 'File details'}
+                      >
                         <MoreVertical size={14} />
                       </button>
                     </div>

@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import {  Plus, Pencil, Trash2, GripVertical, ChevronDown , HelpCircle } from 'lucide-react';
-import { Button, Input, Combobox, IconPicker, Modal } from '@webbios/ui';
+import { Button, Input, Combobox, IconPicker, Modal, UI_ICON_STROKE } from '@webbios/ui';
 import { webbios } from '../../api';
 import * as LucideIcons from 'lucide-react';
 
@@ -483,12 +483,12 @@ export default function MenusPage() {
               )}
               {hasChildren ? (
                 <div className="w-4 h-4 flex justify-center items-center text-gray-500 dark:text-slate-400">
-                  <ChevronDown size={14} strokeWidth={1.5} />
+                  <ChevronDown size={14} strokeWidth={UI_ICON_STROKE} />
                 </div>
               ) : (
                 <div className="w-4 h-4" />
               )}
-              {IconComp ? <IconComp size={16} strokeWidth={1.5} className="text-gray-500 dark:text-slate-400" /> : <div className="w-4 h-4" />}
+              {IconComp ? <IconComp size={16} strokeWidth={UI_ICON_STROKE} className="text-gray-500 dark:text-slate-400" /> : <div className="w-4 h-4" />}
               <span className="text-[13px] font-medium text-gray-800 dark:text-slate-200">
                 {item.label || (item as any).title}
                 {item.isSystem && <span className="ml-2 text-[10px] bg-gray-100 dark:bg-slate-800 text-gray-500 dark:text-slate-400 px-1.5 py-0.5 rounded border border-gray-200 dark:border-slate-700">{t('common.systemDefault')}</span>}
@@ -522,7 +522,7 @@ export default function MenusPage() {
               className="text-cf-gray-text hover:text-blue-600 dark:hover:text-blue-400 transition-colors focus:outline-none mt-1"
               title={t('common.viewGuide', 'View user guide')}
             >
-              <HelpCircle size={18} strokeWidth={1.5} />
+              <HelpCircle size={18} strokeWidth={UI_ICON_STROKE} />
             </button>
           </div>
           <p className="text-sm text-cf-gray-text dark:text-slate-400 mt-1">{t('system.menus.description')}</p>

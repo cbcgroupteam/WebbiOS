@@ -22,7 +22,7 @@ import {
   ShieldCheck,
   WifiOff,
 } from 'lucide-react';
-import { Badge, Button, uiIconProps } from '@webbios/ui';
+import { Badge, Button, uiIconProps, UI_ICON_STROKE } from '@webbios/ui';
 import { useLifecycle } from '../../contexts/LifecycleContext';
 import { useWorkspace } from '../../contexts/WorkspaceContext';
 import {
@@ -417,7 +417,7 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
             data-testid="updates-breadcrumb-back"
             className="inline-flex items-center gap-1.5 px-1.5 py-1 -ml-1.5 rounded-[7px] text-[var(--ws-ink)] hover:bg-[var(--ws-hover)] transition-colors"
           >
-            <ArrowLeft className="w-[15px] h-[15px]" strokeWidth={1.75} />
+            <ArrowLeft className="w-[15px] h-[15px]" strokeWidth={UI_ICON_STROKE} />
             <span>{t('settingsModal.sections.updates', 'Updates')}</span>
           </button>
           <span>/</span>
@@ -779,7 +779,7 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
               data-testid="updates-breadcrumb-back"
               className="inline-flex items-center gap-1.5 px-1.5 py-1 -ml-1.5 rounded-[7px] text-[var(--ws-ink)] hover:bg-[var(--ws-hover)]"
             >
-              <ArrowLeft className="w-[15px] h-[15px]" strokeWidth={1.75} />
+              <ArrowLeft className="w-[15px] h-[15px]" strokeWidth={UI_ICON_STROKE} />
               <span>{t('settingsModal.sections.updates', 'Updates')}</span>
             </button>
             <span>/</span>
@@ -871,7 +871,7 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
             data-testid="updates-breadcrumb-back"
             className="inline-flex items-center gap-1.5 px-1.5 py-1 -ml-1.5 rounded-[7px] text-[var(--ws-ink)] hover:bg-[var(--ws-hover)]"
           >
-            <ArrowLeft className="w-[15px] h-[15px]" strokeWidth={1.75} />
+            <ArrowLeft className="w-[15px] h-[15px]" strokeWidth={UI_ICON_STROKE} />
             <span>{t('settingsModal.sections.updates', 'Updates')}</span>
           </button>
           <span>/</span>
@@ -1843,6 +1843,37 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
           <span>
             {lang === 'vi' ? 'Đang chuẩn bị hệ thống cập nhật' : 'Preparing the update system'}
           </span>
+        </div>
+      )}
+
+      {/* Q3: Active updater lock still within grace window — explain clearly and offer retry */}
+      {!executorUpgradeActive && coreRecovery?.executorCheckInProgress && (
+        <div
+          role="status"
+          data-testid="executor-check-in-progress-banner"
+          className="rounded-[10px] border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-[13.5px] text-[var(--ws-ink)] flex flex-wrap items-center justify-between gap-3"
+        >
+          <div className="space-y-0.5 min-w-0 flex-1">
+            <div className="font-medium">
+              {lang === 'vi'
+                ? 'Hệ thống cập nhật vẫn đang được kiểm tra'
+                : 'The update system is still being checked'}
+            </div>
+            <div className="text-[13px] text-[var(--ws-muted)]">
+              {lang === 'vi'
+                ? `Một lần chuẩn bị hệ thống cập nhật trước đó đang hoàn tất. Hãy thử lại sau khoảng ${coreRecovery.executorCheckInProgress.retryAfterSeconds} giây.`
+                : `A previous update system check is still finishing. Try again in about ${coreRecovery.executorCheckInProgress.retryAfterSeconds} seconds.`}
+            </div>
+          </div>
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            onClick={() => void refreshNow()}
+            data-testid="executor-check-retry-btn"
+          >
+            {lang === 'vi' ? 'Kiểm tra lại' : 'Check again'}
+          </Button>
         </div>
       )}
 

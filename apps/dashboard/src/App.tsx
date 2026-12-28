@@ -46,12 +46,10 @@ const BackgroundPathContext = createContext<string | undefined>(undefined);
 import MenusPage from './pages/system/MenusPage';
 import { CloudflareQuotasPage } from './pages/WebbiOS/CloudflareQuotasPage';
 import RolesPage from './pages/system/RolesPage';
-import RoleFormPage from './pages/system/RoleFormPage';
 import { UpdatesPage } from './pages/WebbiOS/UpdatesPage';
 import MediaPage from './pages/media/MediaPage';
 import AppsStorePage from './pages/apps/AppsStorePage';
 import UsersPage from './pages/system/UsersPage';
-import UserFormPage from './pages/system/UserFormPage';
 import AuditLogsPage from './pages/system/AuditLogsPage';
 import DomainsPage from './pages/system/DomainsPage';
 import ApiKeysPage from './pages/system/ApiKeysPage';
@@ -179,8 +177,8 @@ function AppRoutes() {
         <Route path="/system/menus" element={<ProtectedRoute requiredPermission="menus:view"><MenusPage /></ProtectedRoute>} />
         <Route path="/system/permissions" element={<Navigate to="/system/roles" replace />} />
         <Route path="/system/roles" element={<ProtectedRoute requiredPermission="roles:view"><RolesPage /></ProtectedRoute>} />
-        <Route path="/system/roles/create" element={<ProtectedRoute requiredPermission="roles:manage"><RoleFormPage /></ProtectedRoute>} />
-        <Route path="/system/roles/:id" element={<ProtectedRoute requiredPermission="roles:manage"><RoleFormPage /></ProtectedRoute>} />
+        <Route path="/system/roles/create" element={<ProtectedRoute requiredPermission="roles:manage"><Navigate to="/system/roles" replace /></ProtectedRoute>} />
+        <Route path="/system/roles/:id" element={<ProtectedRoute requiredPermission="roles:manage"><Navigate to="/system/roles" replace /></ProtectedRoute>} />
         <Route path="/platform/licenses" element={<Navigate to="/" replace />} />
         <Route path="/platform/shops" element={<Navigate to="/" replace />} />
         <Route path="/platform/versions" element={<Navigate to="/" replace />} />
@@ -195,8 +193,8 @@ function AppRoutes() {
         <Route path="/workspace" element={<ProtectedRoute><WorkspacePage /></ProtectedRoute>} />
         <Route path="/apps/:appSlug/*" element={<ProtectedRoute><AppContainer /></ProtectedRoute>} />
         <Route path="/users" element={<ProtectedRoute requiredPermission="users:view"><UsersPage /></ProtectedRoute>} />
-        <Route path="/users/create" element={<ProtectedRoute requiredPermission="users:manage"><UserFormPage /></ProtectedRoute>} />
-        <Route path="/users/:id/edit" element={<ProtectedRoute requiredPermission="users:manage"><UserFormPage /></ProtectedRoute>} />
+        <Route path="/users/create" element={<ProtectedRoute requiredPermission="users:manage"><Navigate to="/users" replace /></ProtectedRoute>} />
+        <Route path="/users/:id/edit" element={<ProtectedRoute requiredPermission="users:manage"><Navigate to="/users" replace /></ProtectedRoute>} />
         <Route path="/audit" element={<ProtectedRoute requiredPermission="audit:view"><AuditLogsPage /></ProtectedRoute>} />
         <Route path="/system/cron-jobs" element={<Navigate to="/" replace />} />
         <Route path="/api-keys" element={<ProtectedRoute requiredPermission="api_keys:view"><ApiKeysPage /></ProtectedRoute>} />

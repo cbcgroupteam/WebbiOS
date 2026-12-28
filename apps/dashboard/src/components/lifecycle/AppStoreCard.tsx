@@ -1,5 +1,5 @@
 import { Loader2, MoreHorizontal } from 'lucide-react';
-import { Badge, Button, Menu, MenuItem, MenuSeparator } from '@webbios/ui';
+import { Badge, Button, Menu, MenuItem, MenuSeparator, UI_ICON_STROKE } from '@webbios/ui';
 import { useTranslation } from 'react-i18next';
 import type { SecondaryActionKind, UnifiedAppItem } from '../../utils/app-store-view-model';
 import {
@@ -316,7 +316,7 @@ export function AppStoreCard({
                 })}
                 className="min-w-[42px] min-h-[42px] min-[761px]:min-w-[28px] min-[761px]:min-h-[28px] min-[761px]:w-[28px] min-[761px]:h-[28px] ws-touch-icon rounded-[8px] flex items-center justify-center text-[var(--ws-muted)] hover:bg-[var(--ws-hover)] hover:text-[var(--ws-ink)] transition-colors"
               >
-                <MoreHorizontal className="w-[16px] h-[16px]" strokeWidth={1.75} />
+                <MoreHorizontal className="w-[16px] h-[16px]" strokeWidth={UI_ICON_STROKE} />
               </button>
             }
           >

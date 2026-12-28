@@ -32,8 +32,7 @@ import {
   SearchInput,
   normalizeTypeahead,
   uiIconProps,
-  useToast,
-} from '@webbios/ui';
+  useToast, UI_ICON_STROKE } from '@webbios/ui';
 import { PublicSettingsContext, useAuth } from '../App';
 import { useLifecycle } from '../contexts/LifecycleContext';
 import { useWorkspace } from '../contexts/WorkspaceContext';
@@ -552,12 +551,12 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
                     aria-label={`${t('workspace.chat.moreActions', 'More actions')}: ${conv.title}`}
                     className="w-[26px] h-[26px] ws-touch-icon rounded-[7px] flex items-center justify-center text-[var(--ws-muted)] hover:text-[var(--ws-ink)] hover:bg-[var(--ws-selected)] transition-colors"
                   >
-                    <MoreHorizontal className="w-[16px] h-[16px]" strokeWidth={1.75} />
+                    <MoreHorizontal className="w-[16px] h-[16px]" strokeWidth={UI_ICON_STROKE} />
                   </button>
                 }
               >
                 <MenuItem
-                  icon={isPinned ? <PinOff strokeWidth={1.75} /> : <Pin strokeWidth={1.75} />}
+                  icon={isPinned ? <PinOff strokeWidth={UI_ICON_STROKE} /> : <Pin strokeWidth={UI_ICON_STROKE} />}
                   onClick={() => togglePinConversation(conv.id)}
                 >
                   {isPinned ? t('workspace.chat.unpin', 'Unpin') : t('workspace.chat.pin', 'Pin')}
@@ -565,9 +564,9 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
                 <MenuItem
                   icon={
                     copiedConvId === conv.id ? (
-                      <Check className="text-[var(--ws-ok)]" strokeWidth={1.9} />
+                      <Check className="text-[var(--ws-ok)]" strokeWidth={UI_ICON_STROKE} />
                     ) : (
-                      <Link2 strokeWidth={1.75} />
+                      <Link2 strokeWidth={UI_ICON_STROKE} />
                     )
                   }
                   onClick={() => void handleCopyConversationLink(conv.id)}
@@ -577,7 +576,7 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
                     : t('workspace.chat.copyLink', 'Copy link')}
                 </MenuItem>
                 <MenuItem
-                  icon={<Pencil strokeWidth={1.75} />}
+                  icon={<Pencil strokeWidth={UI_ICON_STROKE} />}
                   onClick={() => {
                     setRenamingId(conv.id);
                     setRenameValue(conv.title);
@@ -588,7 +587,7 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
                 <MenuSeparator />
                 <MenuItem
                   variant="danger"
-                  icon={<Trash2 strokeWidth={1.75} />}
+                  icon={<Trash2 strokeWidth={UI_ICON_STROKE} />}
                   onClick={() => setPendingDeleteConv(conv)}
                 >
                   {t('workspace.chat.delete', 'Delete')}
@@ -824,7 +823,7 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
                       className={`w-[14px] h-[14px] transition-transform duration-150 ${
                         collapsedGroups.pinned ? '-rotate-90' : ''
                       }`}
-                      strokeWidth={1.75}
+                      strokeWidth={UI_ICON_STROKE}
                     />
                   </button>
                   {!collapsedGroups.pinned &&
@@ -847,7 +846,7 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
                       className={`w-[14px] h-[14px] transition-transform duration-150 ${
                         collapsedGroups.recent ? '-rotate-90' : ''
                       }`}
-                      strokeWidth={1.75}
+                      strokeWidth={UI_ICON_STROKE}
                     />
                   </button>
                   {!collapsedGroups.recent &&

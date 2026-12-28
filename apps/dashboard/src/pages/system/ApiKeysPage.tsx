@@ -15,6 +15,7 @@ import {
 } from '@webbios/ui';
 import { webbios } from '../../api';
 import { hasRouteAccess, useAuth } from '../../App';
+import { localizePermissionLabel, sanitizeAdminError } from '../../utils/admin-i18n';
 
 interface ApiKeyItem {
   id: string;
@@ -32,6 +33,7 @@ interface PermissionRecord {
   slug: string;
   name: string;
   groupName: string;
+  description?: string | null;
 }
 
 export default function ApiKeysPage() {
@@ -69,7 +71,7 @@ export default function ApiKeysPage() {
       if (Array.isArray(res?.data)) {
         setKeys(res.data);
       } else {
-        setError(res?.error || (isVi ? 'Không thể tải danh sách khóa API.' : 'Could not load API keys.'));
+        setError(sanitizeAdminError(res, 'Không thể tải danh sách khóa API.', 'Could not load API keys.', isVi));
       }
       if (canManage) {
         const pRes = (await webbios.client.get('/permissions').catch(() => null)) as {
@@ -83,7 +85,7 @@ export default function ApiKeysPage() {
         }
       }
     } catch (err: any) {
-      setError(err?.message || (isVi ? 'Không thể tải danh sách khóa API.' : 'Could not load API keys.'));
+      setError(sanitizeAdminError(err, 'Không thể tải danh sách khóa API.', 'Could not load API keys.', isVi));
     } finally {
       setLoading(false);
     }
@@ -131,10 +133,10 @@ export default function ApiKeysPage() {
         setExpiresAt('');
         await loadData();
       } else {
-        setFormError(res?.error || (isVi ? 'Không thể tạo khóa API.' : 'Could not create API key.'));
+        setFormError(sanitizeAdminError(res, 'Không thể tạo khóa API.', 'Could not create API key.', isVi));
       }
     } catch (err: any) {
-      setFormError(err?.message || (isVi ? 'Không thể tạo khóa API.' : 'Could not create API key.'));
+      setFormError(sanitizeAdminError(err, 'Không thể tạo khóa API.', 'Could not create API key.', isVi));
     } finally {
       setSaving(false);
     }
@@ -152,7 +154,7 @@ export default function ApiKeysPage() {
       );
       await loadData();
     } catch (err: any) {
-      showToast('error', err?.message || (isVi ? 'Thu hồi khóa thất bại.' : 'Failed to revoke key.'));
+      showToast('error', sanitizeAdminError(err, 'Thu hồi khóa thất bại.', 'Failed to revoke key.', isVi));
     }
   };
 
@@ -252,33 +254,47 @@ export default function ApiKeysPage() {
         <div className="rounded-[12px] border border-[var(--ws-line)] bg-[var(--ws-surface)] divide-y divide-[var(--ws-line-soft)]">
           {keys.map((k) => {
             const scopes = Array.isArray(k.scopes) ? k.scopes : [];
-            const isRevoked = k.status !== 'active';
+            const expMs = k.expiresAt ? Date.parse(k.expiresAt) : NaN;
+            const isExpired =
+              k.status === 'expired' || (k.status === 'active' && Number.isFinite(expMs) && expMs <= Date.now());
+            const isRevoked = !isExpired && k.status !== 'active';
+            const canRevoke = !isRevoked && !isExpired;
             return (
-              <div key={k.id} className="p-4 flex flex-wrap items-center justify-between gap-3">
+              <div key={k.id} className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div className="min-w-0 flex-1 space-y-1">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-[14px] font-medium text-[var(--ws-ink)]">{k.name}</span>
                     <code className="text-[12px] text-[var(--ws-muted)]">{k.secretPrefix}…</code>
-                    <Badge variant={isRevoked ? 'default' : 'success'}>
-                      {isRevoked ? (isVi ? 'Đã thu hồi' : 'Revoked') : isVi ? 'Đang hoạt động' : 'Active'}
+                    <Badge variant={isExpired ? 'warning' : isRevoked ? 'default' : 'success'}>
+                      {isExpired
+                        ? isVi
+                          ? 'Hết hạn'
+                          : 'Expired'
+                        : isRevoked
+                          ? isVi
+                            ? 'Đã thu hồi'
+                            : 'Revoked'
+                          : isVi
+                            ? 'Đang hoạt động'
+                            : 'Active'}
                     </Badge>
                   </div>
                   <div className="flex flex-wrap gap-1.5">
                     {scopes.map((s) => (
                       <Badge key={s} variant="outline">
-                        {s}
+                        {localizePermissionLabel(s, s, null, isVi)}
                       </Badge>
                     ))}
                   </div>
                   <div className="text-[12.5px] text-[var(--ws-muted)]">
                     {k.expiresAt
-                      ? `${isVi ? 'Hết hạn' : 'Expires'}: ${new Date(k.expiresAt).toLocaleDateString()}`
+                      ? `${isVi ? 'Hết hạn' : 'Expires'}: ${new Intl.DateTimeFormat(isVi ? 'vi-VN' : 'en-US', { dateStyle: 'medium' }).format(new Date(k.expiresAt))}`
                       : isVi
                         ? 'Không có ngày hết hạn'
                         : 'No expiration date'}
                   </div>
                 </div>
-                {canManage && !isRevoked && (
+                {canManage && canRevoke && (
                   <Button variant="secondary" onClick={() => setRevokeTarget(k)}>
                     <Trash2 {...uiIconProps('small')} />
                     <span>{isVi ? 'Thu hồi' : 'Revoke'}</span>
@@ -323,8 +339,7 @@ export default function ApiKeysPage() {
                     checked={selectedScopes.includes(p.slug)}
                     onChange={() => toggleScope(p.slug)}
                   />
-                  <span>{p.name}</span>
-                  <code className="text-[12px] text-[var(--ws-muted)] ml-auto">{p.slug}</code>
+                  <span>{localizePermissionLabel(p.slug, p.name, p.description, isVi)}</span>
                 </label>
               ))}
             </div>

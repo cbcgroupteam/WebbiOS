@@ -10,6 +10,7 @@ import {
   resolveEffectiveLanguage,
   toBooleanSetting,
 } from '../src/utils/settings-codec.ts';
+import { formatDailyBudgetExhaustedCopy } from '../src/utils/recovery-actions.ts';
 
 const root = path.resolve(import.meta.dirname, '..');
 
@@ -69,22 +70,20 @@ test('[UI Foundation] resolveEffectiveLanguage strictly follows user > instance 
   assert.equal(resolveEffectiveLanguage(undefined, ''), 'en');
 });
 
-test('[UI Foundation] Self-hosted Inter fonts (400, 500, 600 + Vietnamese) and OFL license are served from Dashboard origin with contrast-corrected tokens', () => {
-  const fontDir = path.join(root, 'public/fonts/inter');
+test('[UI Foundation] Self-hosted Hanken Grotesk Variable fonts (latin, latin-ext, vietnamese) and OFL license are served from Dashboard origin with contrast-corrected tokens', () => {
+  const fontDir = path.join(root, 'public/fonts/hanken-grotesk');
   for (const subset of ['vietnamese', 'latin-ext', 'latin']) {
-    for (const weight of ['400', '500', '600']) {
-      const file = path.join(fontDir, `inter-${subset}-${weight}-normal.woff2`);
-      assert.equal(fs.existsSync(file), true, `Missing font file: ${file}`);
-      assert.ok(fs.statSync(file).size > 1000, `Font file unexpectedly small: ${file}`);
-    }
+    const file = path.join(fontDir, `hanken-grotesk-${subset}-wght-normal.woff2`);
+    assert.equal(fs.existsSync(file), true, `Missing font file: ${file}`);
+    assert.ok(fs.statSync(file).size > 1000, `Font file unexpectedly small: ${file}`);
   }
-  assert.equal(fs.existsSync(path.join(fontDir, 'OFL.txt')), true, 'Missing Inter OFL.txt license');
+  assert.equal(fs.existsSync(path.join(fontDir, 'LICENSE')), true, 'Missing Hanken Grotesk OFL LICENSE');
 
   const indexCss = fs.readFileSync(path.join(root, 'src/index.css'), 'utf8');
-  assert.ok(indexCss.includes("url('/fonts/inter/inter-vietnamese-400-normal.woff2')"));
-  assert.ok(indexCss.includes("url('/fonts/inter/inter-vietnamese-500-normal.woff2')"));
-  assert.ok(indexCss.includes("url('/fonts/inter/inter-vietnamese-600-normal.woff2')"));
+  assert.ok(indexCss.includes("url('/fonts/hanken-grotesk/hanken-grotesk-vietnamese-wght-normal.woff2')"));
+  assert.ok(indexCss.includes("url('/fonts/hanken-grotesk/hanken-grotesk-latin-wght-normal.woff2')"));
   assert.ok(!indexCss.includes('fonts.googleapis.com'), 'Must not load fonts from external CDN');
+  assert.ok(!indexCss.includes('/fonts/inter/'), 'Must not reference legacy Inter fonts');
   assert.ok(indexCss.includes('--ws-brand: #176ac4'));
   assert.ok(indexCss.includes('--ws-muted: #656565'));
   assert.ok(indexCss.includes('--ws-switch-off: #8c8c8c'));
@@ -205,4 +204,35 @@ test('[UI Foundation] Every t() key used in packages/ui, components/settings, an
 
   assert.deepEqual(missingEn, [], `Missing keys in en.json:\n${missingEn.join('\n')}`);
   assert.deepEqual(missingVi, [], `Missing keys in vi.json:\n${missingVi.join('\n')}`);
+});
+
+test('[UI Foundation] Q2 daily budget reset copy distinguishes tomorrow (before midnight), today (00:00-07:00 VN), and ready again (after reset)', () => {
+  const resetAtUtc = '2026-12-29T00:00:00.000Z'; // 07:00 on 2026-12-29 in Asia/Ho_Chi_Minh
+
+  const beforeMidnight = formatDailyBudgetExhaustedCopy(
+    resetAtUtc,
+    'Asia/Ho_Chi_Minh',
+    undefined,
+    Date.parse('2026-12-28T16:00:00.000Z')
+  );
+  assert.ok(beforeMidnight.title.en.includes('07:00 tomorrow'), beforeMidnight.title.en);
+  assert.ok(beforeMidnight.title.vi.includes('07:00 ngày mai'), beforeMidnight.title.vi);
+
+  const afterMidnight = formatDailyBudgetExhaustedCopy(
+    resetAtUtc,
+    'Asia/Ho_Chi_Minh',
+    undefined,
+    Date.parse('2026-12-28T18:30:00.000Z')
+  );
+  assert.ok(afterMidnight.title.en.includes('07:00 today'), afterMidnight.title.en);
+  assert.ok(afterMidnight.title.vi.includes('07:00 hôm nay'), afterMidnight.title.vi);
+
+  const afterReset = formatDailyBudgetExhaustedCopy(
+    resetAtUtc,
+    'Asia/Ho_Chi_Minh',
+    undefined,
+    Date.parse('2026-12-29T00:05:00.000Z')
+  );
+  assert.ok(/available again|has reset/i.test(afterReset.title.en), afterReset.title.en);
+  assert.ok(/cập nhật lại|làm mới/i.test(afterReset.title.vi), afterReset.title.vi);
 });

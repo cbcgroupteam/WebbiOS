@@ -1,3 +1,4 @@
+import { UI_ICON_STROKE } from "../lib/icons";
 import * as React from "react"
 import { createPortal } from "react-dom"
 import { Check, ChevronDown } from "lucide-react"
@@ -324,7 +325,7 @@ const Select = React.forwardRef<HTMLButtonElement, SelectProps>(
                       )}
                     </span>
                     {isSelected && (
-                      <Check className="h-[17px] w-[17px] flex-none text-[var(--ws-brand)]" strokeWidth={1.9} />
+                      <Check className="h-[17px] w-[17px] flex-none text-[var(--ws-brand)]" strokeWidth={UI_ICON_STROKE} />
                     )}
                   </button>
                 );

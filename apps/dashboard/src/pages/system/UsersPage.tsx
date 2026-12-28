@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   AlertTriangle,
@@ -30,6 +30,11 @@ import {
 } from '@webbios/ui';
 import { webbios } from '../../api';
 import { hasRouteAccess, useAuth } from '../../App';
+import {
+  localizePermissionLabel,
+  localizeRoleName,
+  sanitizeAdminError,
+} from '../../utils/admin-i18n';
 
 interface UserItem {
   id: string;
@@ -54,6 +59,22 @@ interface PermissionItem {
   slug: string;
   name: string;
   groupName: string;
+  description?: string | null;
+}
+
+function sameIdSet(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  const setA = new Set(a);
+  if (setA.size !== new Set(b).size) return false;
+  for (const id of b) {
+    if (!setA.has(id)) return false;
+  }
+  return true;
+}
+
+function isLockedStatus(status: string): boolean {
+  const s = (status || '').toLowerCase();
+  return s === 'locked' || s === 'disabled';
 }
 
 export default function UsersPage() {
@@ -66,12 +87,21 @@ export default function UsersPage() {
   const isOwner = currentUser?.role === 'owner';
 
   const [users, setUsers] = useState<UserItem[]>([]);
+  const [total, setTotal] = useState(0);
+  const [page, setPage] = useState(1);
+  const pageSize = 20;
+
   const [roles, setRoles] = useState<RoleItem[]>([]);
+  const [rolesUnavailable, setRolesUnavailable] = useState(false);
   const [allPerms, setAllPerms] = useState<PermissionItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [search, setSearch] = useState('');
+  const [searchInput, setSearchInput] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
+
+  const listReqSeqRef = useRef(0);
+  const permReqSeqRef = useRef(0);
 
   // Drawer state (Add / Edit)
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -82,6 +112,9 @@ export default function UsersPage() {
   const [password, setPassword] = useState('');
   const [roleId, setRoleId] = useState('');
   const [extraPermIds, setExtraPermIds] = useState<string[]>([]);
+  const [initialExtraPermIds, setInitialExtraPermIds] = useState<string[]>([]);
+  const [extraPermsStatus, setExtraPermsStatus] = useState<'idle' | 'loading' | 'loaded' | 'error'>('idle');
+  const [extraPermsError, setExtraPermsError] = useState<string | null>(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -92,48 +125,115 @@ export default function UsersPage() {
   const [tempPassword, setTempPassword] = useState<{ email: string; value: string } | null>(null);
   const [copiedPw, setCopiedPw] = useState(false);
 
-  const loadData = useCallback(async () => {
+  // Debounce search so each key press does not fire immediately
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedSearch(searchInput.trim());
+      setPage(1);
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [searchInput]);
+
+  // Load roles & permissions once when management capability is present (never on each keystroke)
+  useEffect(() => {
+    if (!canManage) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const rRes = (await webbios.client.get('/roles')) as { data?: RoleItem[] };
+        if (!cancelled && Array.isArray(rRes?.data)) {
+          setRoles(isOwner ? rRes.data : rRes.data.filter((r) => r.slug !== 'owner'));
+          setRolesUnavailable(false);
+        } else if (!cancelled) {
+          setRolesUnavailable(true);
+        }
+      } catch {
+        if (!cancelled) setRolesUnavailable(true);
+      }
+
+      try {
+        const pRes = (await webbios.client.get('/permissions')) as { data?: PermissionItem[] };
+        if (!cancelled && Array.isArray(pRes?.data)) {
+          setAllPerms(isOwner ? pRes.data : pRes.data.filter((p) => callerPerms.includes(p.slug)));
+        }
+      } catch {
+        // Permissions list is optional when user lacks permissions:view
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [callerPerms, canManage, isOwner]);
+
+  const loadUsers = useCallback(async () => {
+    const reqId = ++listReqSeqRef.current;
     setLoading(true);
     setError(null);
     try {
-      const qs = new URLSearchParams({ limit: '100' });
-      if (search.trim()) qs.set('search', search.trim());
+      const qs = new URLSearchParams({ page: String(page), limit: String(pageSize) });
+      if (debouncedSearch) qs.set('search', debouncedSearch);
       if (statusFilter !== 'all') qs.set('status', statusFilter);
 
       const uRes = (await webbios.client.get(`/users?${qs.toString()}`)) as {
         data?: UserItem[];
+        meta?: { total?: number };
         error?: string;
       };
+      if (listReqSeqRef.current !== reqId) return; // Ignore stale out-of-order response
       if (Array.isArray(uRes?.data)) {
         setUsers(uRes.data);
+        setTotal(Number(uRes.meta?.total ?? uRes.data.length));
       } else {
-        setError(uRes?.error || (isVi ? 'Không thể tải danh sách tài khoản.' : 'Could not load users.'));
-      }
-
-      if (canManage) {
-        const [rRes, pRes] = await Promise.all([
-          webbios.client.get('/roles').catch(() => null) as Promise<{ data?: RoleItem[] } | null>,
-          webbios.client.get('/permissions').catch(() => null) as Promise<{ data?: PermissionItem[] } | null>,
-        ]);
-        if (Array.isArray(rRes?.data)) {
-          setRoles(isOwner ? rRes.data : rRes.data.filter((r) => r.slug !== 'owner'));
-        }
-        if (Array.isArray(pRes?.data)) {
-          setAllPerms(isOwner ? pRes.data : pRes.data.filter((p) => callerPerms.includes(p.slug)));
-        }
+        setError(sanitizeAdminError(uRes, 'Không thể tải danh sách tài khoản.', 'Could not load users.', isVi));
       }
     } catch (err: any) {
-      setError(err?.message || (isVi ? 'Không thể tải danh sách tài khoản.' : 'Could not load users.'));
+      if (listReqSeqRef.current !== reqId) return;
+      setError(sanitizeAdminError(err, 'Không thể tải danh sách tài khoản.', 'Could not load users.', isVi));
     } finally {
-      setLoading(false);
+      if (listReqSeqRef.current === reqId) {
+        setLoading(false);
+      }
     }
-  }, [callerPerms, canManage, isOwner, isVi, search, statusFilter]);
+  }, [debouncedSearch, isVi, page, statusFilter]);
 
   useEffect(() => {
-    void loadData();
-  }, [loadData]);
+    void loadUsers();
+  }, [loadUsers]);
+
+  const loadUserExtraPermissions = useCallback(
+    async (u: UserItem) => {
+      const reqId = ++permReqSeqRef.current;
+      setExtraPermsStatus('loading');
+      setExtraPermsError(null);
+      try {
+        const pRes = (await webbios.client.get(`/users/${encodeURIComponent(u.id)}/permissions`)) as {
+          data?: string[];
+          error?: string;
+        };
+        if (permReqSeqRef.current !== reqId) return;
+        if (!Array.isArray(pRes?.data)) {
+          setExtraPermsStatus('error');
+          setExtraPermsError(
+            sanitizeAdminError(pRes, 'Không thể tải quyền bổ sung hiện tại của tài khoản.', 'Could not load current extra permissions for this account.', isVi)
+          );
+          return;
+        }
+        setExtraPermIds(pRes.data);
+        setInitialExtraPermIds(pRes.data);
+        setExtraPermsStatus('loaded');
+      } catch (err: any) {
+        if (permReqSeqRef.current !== reqId) return;
+        setExtraPermsStatus('error');
+        setExtraPermsError(
+          sanitizeAdminError(err, 'Không thể tải quyền bổ sung hiện tại của tài khoản.', 'Could not load current extra permissions for this account.', isVi)
+        );
+      }
+    },
+    [isVi]
+  );
 
   const openAddDrawer = () => {
+    permReqSeqRef.current += 1;
     setEditingUser(null);
     setEmail('');
     setFirstName('');
@@ -141,32 +241,33 @@ export default function UsersPage() {
     setPassword('');
     setRoleId(roles[0]?.id || '');
     setExtraPermIds([]);
+    setInitialExtraPermIds([]);
+    setExtraPermsStatus('loaded');
+    setExtraPermsError(null);
     setAdvancedOpen(false);
     setFormError(null);
     setDrawerOpen(true);
   };
 
-  const openEditDrawer = async (u: UserItem) => {
+  const openEditDrawer = (u: UserItem) => {
     setEditingUser(u);
     setEmail(u.email);
     setFirstName(u.firstName || '');
     setLastName(u.lastName || '');
     setPassword('');
     setRoleId(u.roleId || '');
+    setExtraPermIds([]);
+    setInitialExtraPermIds([]);
     setAdvancedOpen(false);
     setFormError(null);
     setDrawerOpen(true);
-    try {
-      const pRes = (await webbios.client.get(`/users/${encodeURIComponent(u.id)}/permissions`)) as {
-        data?: string[];
-      };
-      setExtraPermIds(Array.isArray(pRes?.data) ? pRes.data : []);
-    } catch {
-      setExtraPermIds([]);
-    }
+    void loadUserExtraPermissions(u);
   };
 
+  const canSaveUser = !saving && (!editingUser || extraPermsStatus === 'loaded');
+
   const handleSave = async () => {
+    if (!canSaveUser) return;
     setFormError(null);
     if (!editingUser) {
       if (!email.trim()) {
@@ -177,29 +278,37 @@ export default function UsersPage() {
         setFormError(isVi ? 'Mật khẩu tối thiểu 8 ký tự.' : 'Password must be at least 8 characters.');
         return;
       }
-    }
-    if (!roleId) {
-      setFormError(isVi ? 'Vui lòng chọn vai trò.' : 'Please select a role.');
-      return;
+      if (!roleId) {
+        setFormError(isVi ? 'Vui lòng chọn vai trò.' : 'Please select a role.');
+        return;
+      }
     }
 
     setSaving(true);
     try {
-      const res = editingUser
-        ? ((await webbios.client.put(`/users/${encodeURIComponent(editingUser.id)}`, {
-            firstName: firstName.trim(),
-            lastName: lastName.trim(),
-            roleId,
-            permissionIds: extraPermIds,
-          })) as { success?: boolean; error?: string })
-        : ((await webbios.client.post('/users', {
-            email: email.trim(),
-            firstName: firstName.trim(),
-            lastName: lastName.trim(),
-            password,
-            roleId,
-            permissionIds: extraPermIds,
-          })) as { success?: boolean; error?: string });
+      let res: { success?: boolean; error?: string; error_code?: string };
+      if (editingUser) {
+        const payload: Record<string, unknown> = {
+          firstName: firstName.trim(),
+          lastName: lastName.trim(),
+        };
+        if (roleId && roleId !== editingUser.roleId) {
+          payload.roleId = roleId;
+        }
+        if (!sameIdSet(extraPermIds, initialExtraPermIds)) {
+          payload.permissionIds = extraPermIds;
+        }
+        res = (await webbios.client.put(`/users/${encodeURIComponent(editingUser.id)}`, payload)) as any;
+      } else {
+        res = (await webbios.client.post('/users', {
+          email: email.trim(),
+          firstName: firstName.trim(),
+          lastName: lastName.trim(),
+          password,
+          roleId,
+          ...(extraPermIds.length > 0 ? { permissionIds: extraPermIds } : {}),
+        })) as any;
+      }
 
       if (res?.success) {
         setDrawerOpen(false);
@@ -213,12 +322,12 @@ export default function UsersPage() {
               ? 'Đã tạo tài khoản mới.'
               : 'User created.'
         );
-        await loadData();
+        await loadUsers();
       } else {
-        setFormError(res?.error || (isVi ? 'Lưu tài khoản thất bại.' : 'Could not save user.'));
+        setFormError(sanitizeAdminError(res, 'Lưu tài khoản thất bại.', 'Could not save user.', isVi));
       }
     } catch (err: any) {
-      setFormError(err?.message || (isVi ? 'Lưu tài khoản thất bại.' : 'Could not save user.'));
+      setFormError(sanitizeAdminError(err, 'Lưu tài khoản thất bại.', 'Could not save user.', isVi));
     } finally {
       setSaving(false);
     }
@@ -231,15 +340,15 @@ export default function UsersPage() {
     try {
       const res = (await webbios.client.put(`/users/${encodeURIComponent(u.id)}/status`, {
         status: nextStatus,
-      })) as { success?: boolean; error?: string };
+      })) as { success?: boolean; error?: string; error_code?: string };
       if (res?.success) {
         showToast('success', isVi ? 'Đã cập nhật trạng thái tài khoản.' : 'Account status updated.');
-        await loadData();
+        await loadUsers();
       } else {
-        showToast('error', res?.error || (isVi ? 'Không thể cập nhật trạng thái.' : 'Could not update status.'));
+        showToast('error', sanitizeAdminError(res, 'Không thể cập nhật trạng thái.', 'Could not update status.', isVi));
       }
     } catch (err: any) {
-      showToast('error', err?.message || (isVi ? 'Không thể cập nhật trạng thái.' : 'Could not update status.'));
+      showToast('error', sanitizeAdminError(err, 'Không thể cập nhật trạng thái.', 'Could not update status.', isVi));
     }
   };
 
@@ -252,18 +361,28 @@ export default function UsersPage() {
         success?: boolean;
         data?: { temporaryPassword?: string };
         error?: string;
+        error_code?: string;
       };
       if (res?.success && res.data?.temporaryPassword) {
         setTempPassword({ email: u.email, value: res.data.temporaryPassword });
       } else {
-        showToast('error', res?.error || (isVi ? 'Đặt lại mật khẩu thất bại.' : 'Could not reset password.'));
+        showToast('error', sanitizeAdminError(res, 'Đặt lại mật khẩu thất bại.', 'Could not reset password.', isVi));
       }
     } catch (err: any) {
-      showToast('error', err?.message || (isVi ? 'Đặt lại mật khẩu thất bại.' : 'Could not reset password.'));
+      showToast('error', sanitizeAdminError(err, 'Đặt lại mật khẩu thất bại.', 'Could not reset password.', isVi));
     }
   };
 
-  const roleOptions = useMemo(() => roles.map((r) => ({ value: r.id, label: r.name })), [roles]);
+  const roleOptions = useMemo(
+    () =>
+      roles.map((r) => ({
+        value: r.id,
+        label: localizeRoleName(r.slug, r.name, isVi),
+      })),
+    [roles, isVi]
+  );
+
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
 
   return (
     <div className="space-y-5 max-w-5xl" data-testid="users-page">
@@ -276,7 +395,7 @@ export default function UsersPage() {
         }
         actions={
           <div className="flex items-center gap-2">
-            <Button variant="secondary" onClick={() => void loadData()} disabled={loading}>
+            <Button variant="secondary" onClick={() => void loadUsers()} disabled={loading}>
               <RefreshCw {...uiIconProps('small')} className={loading ? 'animate-spin' : ''} />
               <span>{isVi ? 'Làm mới' : 'Refresh'}</span>
             </Button>
@@ -326,18 +445,21 @@ export default function UsersPage() {
         </div>
       )}
 
-      <div className="flex flex-wrap items-center gap-2.5">
-        <div className="flex-1 min-w-[200px]">
+      <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
+        <div className="flex-1 min-w-0">
           <SearchInput
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
+            value={searchInput}
+            onChange={(e) => setSearchInput(e.target.value)}
             placeholder={isVi ? 'Tìm theo tên hoặc email…' : 'Search by name or email…'}
           />
         </div>
-        <div className="w-[170px]">
+        <div className="w-full sm:w-[180px]">
           <Select
             value={statusFilter}
-            onValueChange={setStatusFilter}
+            onValueChange={(v) => {
+              setStatusFilter(v);
+              setPage(1);
+            }}
             options={[
               { value: 'all', label: isVi ? 'Mọi trạng thái' : 'All statuses' },
               { value: 'active', label: isVi ? 'Đang hoạt động' : 'Active' },
@@ -357,7 +479,7 @@ export default function UsersPage() {
             <AlertTriangle {...uiIconProps('small')} className="mt-0.5 flex-none" />
             <span>{error}</span>
           </div>
-          <Button variant="secondary" onClick={() => void loadData()}>
+          <Button variant="secondary" onClick={() => void loadUsers()}>
             {isVi ? 'Thử lại' : 'Retry'}
           </Button>
         </div>
@@ -372,66 +494,94 @@ export default function UsersPage() {
           {isVi ? 'Không tìm thấy tài khoản nào.' : 'No users found.'}
         </div>
       ) : (
-        <div className="rounded-[12px] border border-[var(--ws-line)] bg-[var(--ws-surface)] divide-y divide-[var(--ws-line-soft)]">
-          {users.map((u) => {
-            const fullName = [u.firstName, u.lastName].filter(Boolean).join(' ').trim() || u.email;
-            const isTargetOwner = u.roleSlug === 'owner';
-            const canEditThisUser = canManage && (!isTargetOwner || isOwner);
-            const isSelf = currentUser?.id === u.id;
-            return (
-              <div key={u.id} className="p-3.5 flex flex-wrap items-center justify-between gap-3">
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-[14px] font-medium text-[var(--ws-ink)] truncate">{fullName}</span>
-                    <Badge variant={u.status === 'active' ? 'success' : u.status === 'locked' ? 'error' : 'default'}>
-                      {u.status === 'active'
-                        ? isVi
-                          ? 'Hoạt động'
-                          : 'Active'
-                        : u.status === 'locked'
+        <div className="space-y-3">
+          <div className="rounded-[12px] border border-[var(--ws-line)] bg-[var(--ws-surface)] divide-y divide-[var(--ws-line-soft)]">
+            {users.map((u) => {
+              const fullName = [u.firstName, u.lastName].filter(Boolean).join(' ').trim() || u.email;
+              const isTargetOwner = u.roleSlug === 'owner';
+              const canEditThisUser = canManage && (!isTargetOwner || isOwner);
+              const isSelf = currentUser?.id === u.id;
+              const locked = isLockedStatus(u.status);
+              const displayRole = localizeRoleName(u.roleSlug, u.roleName, isVi);
+              return (
+                <div
+                  key={u.id}
+                  data-testid={`user-row-${u.id}`}
+                  className="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                >
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[14px] font-medium text-[var(--ws-ink)] break-words">
+                        {fullName}
+                      </span>
+                      <Badge variant={u.status === 'active' ? 'success' : locked ? 'error' : 'default'}>
+                        {u.status === 'active'
                           ? isVi
-                            ? 'Đã khóa'
-                            : 'Locked'
-                          : isVi
-                            ? 'Lưu trữ'
-                            : 'Archived'}
-                    </Badge>
-                    {u.roleName && <Badge variant="outline">{u.roleName}</Badge>}
+                            ? 'Hoạt động'
+                            : 'Active'
+                          : locked
+                            ? isVi
+                              ? 'Đã khóa'
+                              : 'Locked'
+                            : isVi
+                              ? 'Lưu trữ'
+                              : 'Archived'}
+                      </Badge>
+                      {displayRole && <Badge variant="outline">{displayRole}</Badge>}
+                    </div>
+                    <div className="text-[13px] text-[var(--ws-muted)] break-all">{u.email}</div>
                   </div>
-                  <div className="text-[13px] text-[var(--ws-muted)] truncate">{u.email}</div>
-                </div>
-                {canEditThisUser && (
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <Button variant="secondary" size="sm" onClick={() => void openEditDrawer(u)}>
-                      <Pencil {...uiIconProps('small')} />
-                      <span>{isVi ? 'Sửa' : 'Edit'}</span>
-                    </Button>
-                    <Button variant="secondary" size="sm" onClick={() => setResetTarget(u)}>
-                      <KeyRound {...uiIconProps('small')} />
-                      <span>{isVi ? 'Đặt lại mật khẩu' : 'Reset password'}</span>
-                    </Button>
-                    {!isSelf && (
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        onClick={() =>
-                          setStatusTarget({
-                            user: u,
-                            nextStatus: u.status === 'active' ? 'locked' : 'active',
-                          })
-                        }
-                      >
-                        {u.status === 'active' ? <Lock {...uiIconProps('small')} /> : <Unlock {...uiIconProps('small')} />}
-                        <span>
-                          {u.status === 'active' ? (isVi ? 'Khóa' : 'Lock') : isVi ? 'Mở khóa' : 'Unlock'}
-                        </span>
+                  {canEditThisUser && (
+                    <div className="flex flex-wrap items-center gap-1.5 flex-none">
+                      <Button variant="secondary" size="sm" onClick={() => openEditDrawer(u)}>
+                        <Pencil {...uiIconProps('small')} />
+                        <span>{isVi ? 'Sửa' : 'Edit'}</span>
                       </Button>
-                    )}
-                  </div>
-                )}
+                      <Button variant="secondary" size="sm" onClick={() => setResetTarget(u)}>
+                        <KeyRound {...uiIconProps('small')} />
+                        <span>{isVi ? 'Đặt lại mật khẩu' : 'Reset password'}</span>
+                      </Button>
+                      {!isSelf && (
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() =>
+                            setStatusTarget({
+                              user: u,
+                              nextStatus: u.status === 'active' ? 'locked' : 'active',
+                            })
+                          }
+                        >
+                          {u.status === 'active' ? <Lock {...uiIconProps('small')} /> : <Unlock {...uiIconProps('small')} />}
+                          <span>
+                            {u.status === 'active' ? (isVi ? 'Khóa' : 'Lock') : isVi ? 'Mở khóa' : 'Unlock'}
+                          </span>
+                        </Button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+
+          {totalPages > 1 && (
+            <div className="flex items-center justify-between text-[13px] text-[var(--ws-muted)]">
+              <span>
+                {isVi
+                  ? `Trang ${page} / ${totalPages} (${total} tài khoản)`
+                  : `Page ${page} of ${totalPages} (${total} users)`}
+              </span>
+              <div className="flex items-center gap-2">
+                <Button variant="secondary" size="sm" disabled={page <= 1} onClick={() => setPage((p) => p - 1)}>
+                  {isVi ? 'Trước' : 'Previous'}
+                </Button>
+                <Button variant="secondary" size="sm" disabled={page >= totalPages} onClick={() => setPage((p) => p + 1)}>
+                  {isVi ? 'Sau' : 'Next'}
+                </Button>
               </div>
-            );
-          })}
+            </div>
+          )}
         </div>
       )}
 
@@ -472,8 +622,19 @@ export default function UsersPage() {
               <Input type="password" value={password} onChange={(e) => setPassword(e.target.value)} />
             </FormField>
           )}
-          <FormField label={isVi ? 'Vai trò' : 'Role'} required>
-            <Select value={roleId} onValueChange={setRoleId} options={roleOptions} />
+          <FormField label={isVi ? 'Vai trò' : 'Role'} required={!editingUser}>
+            {rolesUnavailable && roleOptions.length === 0 ? (
+              <div
+                data-testid="roles-unavailable-notice"
+                className="rounded-[8px] border border-[var(--ws-line)] bg-[var(--ws-fill)] p-2.5 text-[13px] text-[var(--ws-muted)]"
+              >
+                {isVi
+                  ? 'Tài khoản của bạn không có quyền xem danh sách vai trò. Bạn vẫn có thể sửa họ tên hoặc liên hệ Chủ sở hữu để đổi vai trò.'
+                  : 'Your account does not have permission to view roles. You can still edit names, or ask an Owner to change roles.'}
+              </div>
+            ) : (
+              <Select value={roleId} onValueChange={setRoleId} options={roleOptions} />
+            )}
           </FormField>
 
           <div className="border-t border-[var(--ws-line)] pt-3">
@@ -485,22 +646,40 @@ export default function UsersPage() {
               {advancedOpen ? <ChevronDown {...uiIconProps('small')} /> : <ChevronRight {...uiIconProps('small')} />}
               <span>{isVi ? 'Nâng cao: Quyền bổ sung' : 'Advanced: Extra permissions'}</span>
             </button>
-            {advancedOpen && (
-              <div className="mt-2.5 max-h-[220px] overflow-y-auto rounded-[8px] border border-[var(--ws-line)] p-2.5 space-y-2">
-                {allPerms.map((p) => (
-                  <label key={p.id} className="flex items-center gap-2 text-[13.5px] text-[var(--ws-ink)] cursor-pointer">
-                    <Checkbox
-                      checked={extraPermIds.includes(p.id)}
-                      onChange={() =>
-                        setExtraPermIds((prev) =>
-                          prev.includes(p.id) ? prev.filter((id) => id !== p.id) : [...prev, p.id]
-                        )
-                      }
-                    />
-                    <span>{p.name}</span>
-                  </label>
-                ))}
+            {editingUser && extraPermsStatus === 'error' && (
+              <div
+                role="alert"
+                data-testid="user-perms-load-error"
+                className="mt-2 rounded-[8px] border border-[var(--ws-danger-border)] bg-[var(--ws-danger-bg)] p-3 flex items-center justify-between gap-2 text-[13px] text-[var(--ws-danger)]"
+              >
+                <span>{extraPermsError || (isVi ? 'Không thể tải quyền bổ sung.' : 'Could not load extra permissions.')}</span>
+                <Button variant="secondary" size="sm" onClick={() => void loadUserExtraPermissions(editingUser)}>
+                  {isVi ? 'Thử lại' : 'Retry'}
+                </Button>
               </div>
+            )}
+            {advancedOpen && (
+              extraPermsStatus === 'loading' ? (
+                <div className="mt-2.5 rounded-[8px] border border-[var(--ws-line)] p-3 text-[13px] text-[var(--ws-muted)]" aria-busy="true">
+                  {isVi ? 'Đang tải quyền bổ sung…' : 'Loading extra permissions…'}
+                </div>
+              ) : extraPermsStatus === 'error' ? null : (
+                <div className="mt-2.5 max-h-[220px] overflow-y-auto rounded-[8px] border border-[var(--ws-line)] p-2.5 space-y-2">
+                  {allPerms.map((p) => (
+                    <label key={p.id} className="flex items-center gap-2 text-[13.5px] text-[var(--ws-ink)] cursor-pointer">
+                      <Checkbox
+                        checked={extraPermIds.includes(p.id)}
+                        onChange={() =>
+                          setExtraPermIds((prev) =>
+                            prev.includes(p.id) ? prev.filter((id) => id !== p.id) : [...prev, p.id]
+                          )
+                        }
+                      />
+                      <span>{localizePermissionLabel(p.slug, p.name, p.description, isVi)}</span>
+                    </label>
+                  ))}
+                </div>
+              )
             )}
           </div>
 
@@ -508,7 +687,12 @@ export default function UsersPage() {
             <Button variant="secondary" onClick={() => setDrawerOpen(false)} disabled={saving}>
               {isVi ? 'Hủy' : 'Cancel'}
             </Button>
-            <Button variant="primary" onClick={() => void handleSave()} disabled={saving}>
+            <Button
+              variant="primary"
+              onClick={() => void handleSave()}
+              disabled={!canSaveUser}
+              data-testid="user-drawer-save-btn"
+            >
               {saving ? (isVi ? 'Đang lưu…' : 'Saving…') : isVi ? 'Lưu' : 'Save'}
             </Button>
           </div>

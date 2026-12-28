@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   AlertTriangle,
@@ -24,6 +24,12 @@ import {
 } from '@webbios/ui';
 import { webbios } from '../../api';
 import { hasRouteAccess, useAuth } from '../../App';
+import {
+  localizeBilingualText,
+  localizePermissionLabel,
+  localizeRoleName,
+  sanitizeAdminError,
+} from '../../utils/admin-i18n';
 
 interface RoleRecord {
   id: string;
@@ -42,15 +48,6 @@ interface PermissionRecord {
   description?: string | null;
 }
 
-function getLocalizedPermLabel(perm: PermissionRecord, isVi: boolean): string {
-  const desc = (perm.description || '').trim();
-  if (desc.includes('|')) {
-    const [viPart, enPart] = desc.split('|').map((s) => s.trim());
-    return isVi ? viPart || perm.name : enPart || perm.name;
-  }
-  return perm.name || perm.slug;
-}
-
 const GROUP_LABELS: Record<string, { vi: string; en: string }> = {
   dashboard: { vi: 'Bảng điều khiển', en: 'Dashboard' },
   users: { vi: 'Tài khoản', en: 'Users' },
@@ -63,6 +60,16 @@ const GROUP_LABELS: Record<string, { vi: string; en: string }> = {
   menus: { vi: 'Thanh điều hướng', en: 'Navigation' },
   settings: { vi: 'Cài đặt hệ thống', en: 'System settings' },
 };
+
+function sameIdSet(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  const setA = new Set(a);
+  if (setA.size !== new Set(b).size) return false;
+  for (const id of b) {
+    if (!setA.has(id)) return false;
+  }
+  return true;
+}
 
 export default function RolesPage() {
   const { i18n } = useTranslation();
@@ -85,6 +92,11 @@ export default function RolesPage() {
   const [slug, setSlug] = useState('');
   const [description, setDescription] = useState('');
   const [selectedPermIds, setSelectedPermIds] = useState<string[]>([]);
+  const [initialPermIds, setInitialPermIds] = useState<string[]>([]);
+  const [permsLoadStatus, setPermsLoadStatus] = useState<'idle' | 'loading' | 'loaded' | 'error'>('idle');
+  const [permsLoadError, setPermsLoadError] = useState<string | null>(null);
+  const permReqSeqRef = useRef(0);
+
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<RoleRecord | null>(null);
@@ -100,13 +112,13 @@ export default function RolesPage() {
       if (Array.isArray(rRes?.data)) {
         setRoles(rRes.data);
       } else {
-        setError(rRes?.error || (isVi ? 'Không thể tải danh sách vai trò.' : 'Could not load roles.'));
+        setError(sanitizeAdminError(rRes, 'Không thể tải danh sách vai trò.', 'Could not load roles.', isVi));
       }
       if (Array.isArray(pRes?.data)) {
         setPerms(pRes.data);
       }
     } catch (err: any) {
-      setError(err?.message || (isVi ? 'Không thể tải danh sách vai trò.' : 'Could not load roles.'));
+      setError(sanitizeAdminError(err, 'Không thể tải danh sách vai trò.', 'Could not load roles.', isVi));
     } finally {
       setLoading(false);
     }
@@ -127,34 +139,74 @@ export default function RolesPage() {
     return Array.from(map.entries());
   }, [perms]);
 
+  const loadRolePermissions = useCallback(
+    async (role: RoleRecord) => {
+      const reqId = ++permReqSeqRef.current;
+      setPermsLoadStatus('loading');
+      setPermsLoadError(null);
+      try {
+        const res = (await webbios.client.get(`/roles/${encodeURIComponent(role.id)}/permissions`)) as {
+          data?: string[];
+          error?: string;
+        };
+        if (permReqSeqRef.current !== reqId) return; // Ignore stale response
+        if (!Array.isArray(res?.data)) {
+          setPermsLoadStatus('error');
+          setPermsLoadError(
+            sanitizeAdminError(res, 'Không thể tải quyền hiện tại của vai trò này.', 'Could not load current permissions for this role.', isVi)
+          );
+          return;
+        }
+        setSelectedPermIds(res.data);
+        setInitialPermIds(res.data);
+        setPermsLoadStatus('loaded');
+      } catch (err: any) {
+        if (permReqSeqRef.current !== reqId) return;
+        setPermsLoadStatus('error');
+        setPermsLoadError(
+          sanitizeAdminError(err, 'Không thể tải quyền hiện tại của vai trò này.', 'Could not load current permissions for this role.', isVi)
+        );
+      }
+    },
+    [isVi]
+  );
+
   const openCreate = () => {
+    permReqSeqRef.current += 1;
     setEditingRole(null);
     setName('');
     setSlug('');
     setDescription('');
     setSelectedPermIds([]);
+    setInitialPermIds([]);
+    setPermsLoadStatus('loaded');
+    setPermsLoadError(null);
     setFormError(null);
     setDrawerOpen(true);
   };
 
-  const openEdit = async (role: RoleRecord) => {
+  const openEdit = (role: RoleRecord) => {
     setEditingRole(role);
     setName(role.name);
     setSlug(role.slug);
     setDescription(role.description || '');
+    setSelectedPermIds([]);
+    setInitialPermIds([]);
     setFormError(null);
     setDrawerOpen(true);
-    try {
-      const res = (await webbios.client.get(`/roles/${encodeURIComponent(role.id)}/permissions`)) as {
-        data?: string[];
-      };
-      setSelectedPermIds(Array.isArray(res?.data) ? res.data : []);
-    } catch {
-      setSelectedPermIds([]);
+    if (role.slug === 'owner') {
+      permReqSeqRef.current += 1;
+      setPermsLoadStatus('loaded');
+      setPermsLoadError(null);
+    } else {
+      void loadRolePermissions(role);
     }
   };
 
+  const canSaveRole = !saving && (editingRole?.slug === 'owner' || permsLoadStatus === 'loaded');
+
   const handleSave = async () => {
+    if (!canSaveRole) return;
     if (!name.trim() || (!editingRole && !slug.trim())) {
       setFormError(isVi ? 'Vui lòng nhập tên và mã vai trò.' : 'Name and slug are required.');
       return;
@@ -163,18 +215,24 @@ export default function RolesPage() {
     setFormError(null);
     try {
       const isEditingOwner = editingRole?.slug === 'owner';
+      const permsChanged = !editingRole || !sameIdSet(selectedPermIds, initialPermIds);
       const payload: Record<string, unknown> = {
         name: name.trim(),
         slug: editingRole?.isSystem ? editingRole.slug : slug.trim().toLowerCase(),
         description: description.trim() || null,
-        ...(!isEditingOwner ? { permissionIds: selectedPermIds } : {}),
+        ...(!isEditingOwner && permsChanged ? { permissionIds: selectedPermIds } : {}),
       };
       const res = editingRole
         ? ((await webbios.client.put(`/roles/${encodeURIComponent(editingRole.id)}`, payload)) as {
             success?: boolean;
             error?: string;
+            error_code?: string;
           })
-        : ((await webbios.client.post('/roles', payload)) as { success?: boolean; error?: string });
+        : ((await webbios.client.post('/roles', payload)) as {
+            success?: boolean;
+            error?: string;
+            error_code?: string;
+          });
       if (res?.success) {
         setDrawerOpen(false);
         showToast(
@@ -189,10 +247,10 @@ export default function RolesPage() {
         );
         await loadData();
       } else {
-        setFormError(res?.error || (isVi ? 'Lưu vai trò thất bại.' : 'Could not save role.'));
+        setFormError(sanitizeAdminError(res, 'Lưu vai trò thất bại.', 'Could not save role.', isVi));
       }
     } catch (err: any) {
-      setFormError(err?.message || (isVi ? 'Lưu vai trò thất bại.' : 'Could not save role.'));
+      setFormError(sanitizeAdminError(err, 'Lưu vai trò thất bại.', 'Could not save role.', isVi));
     } finally {
       setSaving(false);
     }
@@ -206,16 +264,17 @@ export default function RolesPage() {
       const res = (await webbios.client.delete(`/roles/${encodeURIComponent(target.id)}`)) as {
         success?: boolean;
         error?: string;
-        userCount?: number;
+        error_code?: string;
       };
       if (res?.success) {
-        showToast('success', isVi ? `Đã xóa vai trò "${target.name}".` : `Deleted role "${target.name}".`);
+        const displayName = localizeRoleName(target.slug, target.name, isVi);
+        showToast('success', isVi ? `Đã xóa vai trò "${displayName}".` : `Deleted role "${displayName}".`);
         await loadData();
       } else {
-        showToast('error', res?.error || (isVi ? 'Không thể xóa vai trò.' : 'Could not delete role.'));
+        showToast('error', sanitizeAdminError(res, 'Không thể xóa vai trò.', 'Could not delete role.', isVi));
       }
     } catch (err: any) {
-      showToast('error', err?.message || (isVi ? 'Không thể xóa vai trò.' : 'Could not delete role.'));
+      showToast('error', sanitizeAdminError(err, 'Không thể xóa vai trò.', 'Could not delete role.', isVi));
     }
   };
 
@@ -272,11 +331,13 @@ export default function RolesPage() {
           {roles.map((r) => {
             const count = Number(r.userCount ?? 0);
             const isOwnerRole = r.slug === 'owner';
+            const displayRoleName = localizeRoleName(r.slug, r.name, isVi);
+            const displayDesc = localizeBilingualText(r.description, isVi);
             return (
-              <div key={r.id} className="p-4 flex flex-wrap items-center justify-between gap-3">
+              <div key={r.id} className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-[14px] font-medium text-[var(--ws-ink)]">{r.name}</span>
+                    <span className="text-[14px] font-medium text-[var(--ws-ink)]">{displayRoleName}</span>
                     {r.isSystem && (
                       <Badge variant="outline">{isVi ? 'Hệ thống' : 'System'}</Badge>
                     )}
@@ -284,13 +345,13 @@ export default function RolesPage() {
                       {isVi ? `${count} tài khoản` : `${count} ${count === 1 ? 'user' : 'users'}`}
                     </Badge>
                   </div>
-                  {r.description && (
-                    <div className="text-[13px] text-[var(--ws-muted)] mt-0.5">{r.description}</div>
+                  {displayDesc && (
+                    <div className="text-[13px] text-[var(--ws-muted)] mt-0.5">{displayDesc}</div>
                   )}
                 </div>
                 {canManageRoles && (!isOwnerRole || isOwner) && (
                   <div className="flex items-center gap-1.5">
-                    <Button variant="secondary" size="sm" onClick={() => void openEdit(r)}>
+                    <Button variant="secondary" size="sm" onClick={() => openEdit(r)} data-testid={`role-edit-${r.slug}`}>
                       <Pencil {...uiIconProps('small')} />
                       <span>{isVi ? 'Sửa' : 'Edit'}</span>
                     </Button>
@@ -308,7 +369,6 @@ export default function RolesPage() {
         </div>
       )}
 
-      {/* Merged Permissions Overview (plain names grouped by function; technical slugs collapsed) */}
       {perms.length > 0 && (
         <div className="rounded-[12px] border border-[var(--ws-line)] bg-[var(--ws-surface)] p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -336,7 +396,7 @@ export default function RolesPage() {
                 <ul className="space-y-1 text-[13px] text-[var(--ws-muted)]">
                   {list.map((p) => (
                     <li key={p.id} className="flex items-center justify-between gap-2">
-                      <span>{getLocalizedPermLabel(p, isVi)}</span>
+                      <span>{localizePermissionLabel(p.slug, p.name, p.description, isVi)}</span>
                       {showSlugs && <code className="text-[11.5px] opacity-80">{p.slug}</code>}
                     </li>
                   ))}
@@ -353,8 +413,8 @@ export default function RolesPage() {
         title={
           editingRole
             ? isVi
-              ? `Chỉnh sửa vai trò: ${editingRole.name}`
-              : `Edit role: ${editingRole.name}`
+              ? `Chỉnh sửa vai trò: ${localizeRoleName(editingRole.slug, editingRole.name, isVi)}`
+              : `Edit role: ${localizeRoleName(editingRole.slug, editingRole.name, isVi)}`
             : isVi
               ? 'Tạo vai trò mới'
               : 'Create role'
@@ -387,35 +447,54 @@ export default function RolesPage() {
               <div className="text-[13.5px] font-medium text-[var(--ws-ink)]">
                 {isVi ? 'Quyền theo chức năng' : 'Permissions by function'}
               </div>
-              <div className="max-h-[300px] overflow-y-auto space-y-3 rounded-[8px] border border-[var(--ws-line)] p-3">
-                {groupedPerms.map(([group, list]) => (
-                  <div key={group} className="space-y-1.5">
-                    <div className="text-[12.5px] font-medium text-[var(--ws-muted)]">
-                      {GROUP_LABELS[group]?.[isVi ? 'vi' : 'en'] || group}
+              {permsLoadStatus === 'loading' ? (
+                <div className="rounded-[8px] border border-[var(--ws-line)] p-4 text-[13px] text-[var(--ws-muted)]" aria-busy="true">
+                  {isVi ? 'Đang tải danh sách quyền hiện tại…' : 'Loading current permissions…'}
+                </div>
+              ) : permsLoadStatus === 'error' ? (
+                <div
+                  role="alert"
+                  data-testid="role-perms-load-error"
+                  className="rounded-[8px] border border-[var(--ws-danger-border)] bg-[var(--ws-danger-bg)] p-3 flex items-center justify-between gap-2 text-[13px] text-[var(--ws-danger)]"
+                >
+                  <span>{permsLoadError || (isVi ? 'Không thể tải quyền hiện tại.' : 'Could not load current permissions.')}</span>
+                  {editingRole && (
+                    <Button variant="secondary" size="sm" onClick={() => void loadRolePermissions(editingRole)}>
+                      {isVi ? 'Thử lại' : 'Retry'}
+                    </Button>
+                  )}
+                </div>
+              ) : (
+                <div className="max-h-[300px] overflow-y-auto space-y-3 rounded-[8px] border border-[var(--ws-line)] p-3">
+                  {groupedPerms.map(([group, list]) => (
+                    <div key={group} className="space-y-1.5">
+                      <div className="text-[12.5px] font-medium text-[var(--ws-muted)]">
+                        {GROUP_LABELS[group]?.[isVi ? 'vi' : 'en'] || group}
+                      </div>
+                      {list.map((p) => {
+                        const canGrant = isOwner || callerPerms.includes(p.slug);
+                        return (
+                          <label
+                            key={p.id}
+                            className={`flex items-center gap-2 text-[13.5px] ${canGrant ? 'text-[var(--ws-ink)] cursor-pointer' : 'text-[var(--ws-muted)] opacity-50 cursor-not-allowed'}`}
+                          >
+                            <Checkbox
+                              disabled={!canGrant}
+                              checked={selectedPermIds.includes(p.id)}
+                              onChange={() =>
+                                setSelectedPermIds((prev) =>
+                                  prev.includes(p.id) ? prev.filter((id) => id !== p.id) : [...prev, p.id]
+                                )
+                              }
+                            />
+                            <span>{localizePermissionLabel(p.slug, p.name, p.description, isVi)}</span>
+                          </label>
+                        );
+                      })}
                     </div>
-                    {list.map((p) => {
-                      const canGrant = isOwner || callerPerms.includes(p.slug);
-                      return (
-                        <label
-                          key={p.id}
-                          className={`flex items-center gap-2 text-[13.5px] ${canGrant ? 'text-[var(--ws-ink)] cursor-pointer' : 'text-[var(--ws-muted)] opacity-50 cursor-not-allowed'}`}
-                        >
-                          <Checkbox
-                            disabled={!canGrant}
-                            checked={selectedPermIds.includes(p.id)}
-                            onChange={() =>
-                              setSelectedPermIds((prev) =>
-                                prev.includes(p.id) ? prev.filter((id) => id !== p.id) : [...prev, p.id]
-                              )
-                            }
-                          />
-                          <span>{getLocalizedPermLabel(p, isVi)}</span>
-                        </label>
-                      );
-                    })}
-                  </div>
-                ))}
-              </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 
@@ -423,7 +502,12 @@ export default function RolesPage() {
             <Button variant="secondary" onClick={() => setDrawerOpen(false)} disabled={saving}>
               {isVi ? 'Hủy' : 'Cancel'}
             </Button>
-            <Button variant="primary" onClick={() => void handleSave()} disabled={saving}>
+            <Button
+              variant="primary"
+              onClick={() => void handleSave()}
+              disabled={!canSaveRole}
+              data-testid="role-drawer-save-btn"
+            >
               {saving ? (isVi ? 'Đang lưu…' : 'Saving…') : isVi ? 'Lưu' : 'Save'}
             </Button>
           </div>
@@ -437,8 +521,8 @@ export default function RolesPage() {
         title={isVi ? 'Xóa vai trò?' : 'Delete role?'}
         description={
           isVi
-            ? `Bạn có chắc muốn xóa vai trò "${deleteTarget?.name ?? ''}"?`
-            : `Are you sure you want to delete the role "${deleteTarget?.name ?? ''}"?`
+            ? `Bạn có chắc muốn xóa vai trò "${localizeRoleName(deleteTarget?.slug, deleteTarget?.name, isVi)}"?`
+            : `Are you sure you want to delete the role "${localizeRoleName(deleteTarget?.slug, deleteTarget?.name, isVi)}"?`
         }
         confirmText={isVi ? 'Xóa' : 'Delete'}
         cancelText={isVi ? 'Hủy' : 'Cancel'}

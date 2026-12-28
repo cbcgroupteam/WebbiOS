@@ -3,7 +3,7 @@ import {  Clock, Play, Pause, Calendar, Trash2 , HelpCircle } from 'lucide-react
 import { useTranslation } from 'react-i18next';
 import { webbios } from '../../api';
 import type { CronJob } from '@webbios/sdk';
-import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell, SearchInput, Button, Modal, Select } from '@webbios/ui';
+import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell, SearchInput, Button, Modal, Select, UI_ICON_STROKE } from '@webbios/ui';
 
 const CronJobsPage = () => {
   const { t } = useTranslation();
@@ -151,7 +151,7 @@ const CronJobsPage = () => {
               className="text-cf-gray-text hover:text-blue-600 dark:hover:text-blue-400 transition-colors focus:outline-none mt-1"
               title={t('common.viewGuide', 'View user guide')}
             >
-              <HelpCircle size={18} strokeWidth={1.5} />
+              <HelpCircle size={18} strokeWidth={UI_ICON_STROKE} />
             </button>
           </div>
           <p className="text-sm text-cf-gray-text dark:text-slate-400 mt-1">{t('cronJobs.description')}</p>

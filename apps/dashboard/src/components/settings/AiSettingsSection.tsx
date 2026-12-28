@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
 import { RefreshCw } from 'lucide-react';
-import { Button, Input, Select, useToast } from '@webbios/ui';
+import { Button, Input, Select, useToast, UI_ICON_STROKE } from '@webbios/ui';
 import { useWorkspace } from '../../contexts/WorkspaceContext';
 import {
   SettingsEmptyState,
@@ -210,7 +210,7 @@ export function AiSettingsSection({ onDirtyChange, highlightedRow }: AiSettingsS
         )}
         action={
           <Button variant="secondary" onClick={() => void refreshWorkspace()}>
-            <RefreshCw className="w-3.5 h-3.5" strokeWidth={1.75} />
+            <RefreshCw className="w-3.5 h-3.5" strokeWidth={UI_ICON_STROKE} />
             <span>{t('workspace.refresh', 'Refresh')}</span>
           </Button>
         }
