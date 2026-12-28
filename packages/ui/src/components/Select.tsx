@@ -1,6 +1,8 @@
+import { UI_ICON_STROKE } from "../lib/icons";
 import * as React from "react"
 import { createPortal } from "react-dom"
 import { Check, ChevronDown } from "lucide-react"
+import { uiIconProps } from "../lib/icons"
 import { cn } from "../lib/utils"
 import { normalizeTypeahead, registerOpenPopover } from "../lib/popover-state"
 
@@ -263,8 +265,8 @@ const Select = React.forwardRef<HTMLButtonElement, SelectProps>(
           onClick={() => !disabled && setIsOpen((prev) => !prev)}
           onKeyDown={handleTriggerKeyDown}
           className={cn(
-            "inline-flex items-center justify-between gap-2 rounded-[8px] bg-[var(--ws-fill)] px-[11px] pr-[9px] py-1 text-[14px] text-[var(--ws-ink)] transition-colors hover:bg-[var(--ws-selected)] focus-visible:outline-2 focus-visible:outline-[var(--ws-brand)] focus-visible:outline-offset-2 disabled:opacity-45 disabled:cursor-not-allowed ws-touch-target",
-            selectSize === 'lg' ? "min-h-[40px] rounded-[10px] px-[13px]" : "min-h-[30px]",
+            "inline-flex items-center justify-between gap-2 rounded-[8px] bg-[var(--ws-fill)] px-[10px] pr-[8px] py-0 text-[14px] leading-[1.3] text-[var(--ws-ink)] transition-colors hover:bg-[var(--ws-selected)] focus-visible:outline-2 focus-visible:outline-[var(--ws-brand)] focus-visible:outline-offset-2 disabled:opacity-45 disabled:cursor-not-allowed ws-touch-target",
+            selectSize === 'lg' ? "min-h-[40px] rounded-[10px] px-[13px] py-2" : "h-[28px] min-h-[28px]",
             fullWidth && "w-full",
             isOpen && "bg-[var(--ws-selected)]",
             className
@@ -272,7 +274,7 @@ const Select = React.forwardRef<HTMLButtonElement, SelectProps>(
           {...props}
         >
           <span className="truncate text-left">{selectedOption?.label ?? placeholder}</span>
-          <ChevronDown className="h-[15px] w-[15px] flex-none text-[var(--ws-muted)]" strokeWidth={1.75} />
+          <ChevronDown className="flex-none text-[var(--ws-muted)]" {...uiIconProps('small')} />
         </button>
 
         {isOpen &&
@@ -323,7 +325,7 @@ const Select = React.forwardRef<HTMLButtonElement, SelectProps>(
                       )}
                     </span>
                     {isSelected && (
-                      <Check className="h-[17px] w-[17px] flex-none text-[var(--ws-brand)]" strokeWidth={1.9} />
+                      <Check className="h-[17px] w-[17px] flex-none text-[var(--ws-brand)]" strokeWidth={UI_ICON_STROKE} />
                     )}
                   </button>
                 );

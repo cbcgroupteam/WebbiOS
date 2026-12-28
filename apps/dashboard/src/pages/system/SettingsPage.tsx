@@ -4,7 +4,7 @@ import { useTranslation } from 'react-i18next';
 import { webbios, resolveApiUrl } from '../../api';
 import { ALLOWED_IMAGE_UPLOAD_MIME_TYPES } from '@webbios/sdk';
 import { resolveSafeMediaUrl } from '../../utils/security';
-import { FormField, Input, Select, useToast } from '@webbios/ui';
+import { FormField, Input, Select, useToast, UI_ICON_STROKE } from '@webbios/ui';
 
 const TIMEZONES = typeof Intl !== 'undefined' && (Intl as any).supportedValuesOf 
   ? (Intl as any).supportedValuesOf('timeZone') as string[]
@@ -222,7 +222,7 @@ const SettingsPage = () => {
               className="text-cf-gray-text hover:text-blue-600 dark:hover:text-blue-400 transition-colors focus:outline-none mt-1"
               title={t('common.viewGuide', 'View user guide')}
             >
-              <HelpCircle size={18} strokeWidth={1.5} />
+              <HelpCircle size={18} strokeWidth={UI_ICON_STROKE} />
             </button>
           </div>
           <p className="text-sm text-cf-gray-text dark:text-slate-400 mt-1">{t('settings.description', 'Configure system parameters and business standards')}</p>

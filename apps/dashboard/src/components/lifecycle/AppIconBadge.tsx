@@ -19,6 +19,7 @@ import {
   Users,
   Wrench,
 } from 'lucide-react';
+import { uiIconProps } from '@webbios/ui';
 import { normalizeSafeHexColor } from '../../utils/app-store-view-model';
 
 const ICON_REGISTRY: Record<string, ComponentType<{ size?: number; strokeWidth?: number; className?: string }>> = {
@@ -54,7 +55,7 @@ export function AppIconBadge({ icon, iconBgColor, size = 'md' }: AppIconBadgePro
   const safeHex = normalizeSafeHexColor(iconBgColor);
 
   const boxClass = size === 'lg' ? 'w-12 h-12 rounded-xl' : 'w-11 h-11 rounded-xl';
-  const iconSize = size === 'lg' ? 24 : 22;
+  const tileIcon = uiIconProps('tile');
 
   if (safeHex) {
     return (
@@ -63,7 +64,7 @@ export function AppIconBadge({ icon, iconBgColor, size = 'md' }: AppIconBadgePro
         style={{ backgroundColor: safeHex }}
         aria-hidden="true"
       >
-        <IconComponent size={iconSize} strokeWidth={1.85} />
+        <IconComponent {...tileIcon} />
       </div>
     );
   }
@@ -73,7 +74,7 @@ export function AppIconBadge({ icon, iconBgColor, size = 'md' }: AppIconBadgePro
       className={`${boxClass} bg-blue-50 dark:bg-blue-950/50 border border-blue-100/80 dark:border-blue-900/60 flex items-center justify-center text-blue-600 dark:text-blue-400 flex-shrink-0`}
       aria-hidden="true"
     >
-      <IconComponent size={iconSize} strokeWidth={1.75} />
+      <IconComponent {...tileIcon} />
     </div>
   );
 }

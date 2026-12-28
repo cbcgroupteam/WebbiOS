@@ -1,4 +1,28 @@
 {
+  "cloudflareSection": {
+    "title": "Cloudflare Connection",
+    "description": "Manage the Cloudflare account connection used for automated updates and deployments.",
+    "statusTitle": "Connection status",
+    "statusHint": "WebbiOS uses this Cloudflare connection to deploy Core and App updates.",
+    "connected": "Connected",
+    "notConnected": "Not connected",
+    "lastVerified": "Last verified: {{time}}",
+    "accountTitle": "Connected account",
+    "accountHint": "The Cloudflare account linked to this WebbiOS instance.",
+    "noAccount": "No Cloudflare account connected",
+    "actionsTitle": "Manage connection",
+    "actionsHint": "Connect, reconnect, or disconnect your Cloudflare account.",
+    "connect": "Connect Cloudflare",
+    "reconnect": "Reconnect Cloudflare",
+    "disconnect": "Disconnect",
+    "disconnectConfirmTitle": "Disconnect Cloudflare?",
+    "disconnectConfirmDesc": "Automatic Core and App updates will pause until you reconnect Cloudflare.",
+    "disconnectedNotice": "Cloudflare account disconnected.",
+    "loadFailed": "Unable to load Cloudflare connection status.",
+    "notConfigured": "Cloudflare OAuth is not configured on this instance.",
+    "startFailed": "Could not start Cloudflare connection flow.",
+    "disconnectFailed": "Could not disconnect Cloudflare account."
+  },
   "common": {
     "placeholders": {
       "selectIcon": "Select icon...",

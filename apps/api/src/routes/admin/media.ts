@@ -739,6 +739,17 @@ mediaApp.post('/upload', checkPermission('media:upload'), uploadBodyLimit, async
     const mediaId = ulid()
     const uploadToken = ulid()
 
+    if (!c.env.STORAGE || typeof c.env.STORAGE.put !== 'function') {
+      return c.json(
+        {
+          success: false,
+          error_code: 'MEDIA_STORAGE_NOT_CONFIGURED',
+          error: 'Image storage is not configured on this instance.',
+        },
+        503
+      )
+    }
+
     // Single Private Bucket (STORAGE) — atomic conditional create (no HEAD-then-unconditional PUT)
     let createdObject: R2Object | null
     try {

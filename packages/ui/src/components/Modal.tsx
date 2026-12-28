@@ -1,3 +1,4 @@
+import { UI_ICON_STROKE } from '../lib/icons';
 import * as React from 'react';
 import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
@@ -100,7 +101,7 @@ export function Modal({
                 aria-label={closeLabel}
                 className="w-[30px] h-[30px] ws-touch-icon rounded-[8px] flex items-center justify-center text-[var(--ws-ink)] hover:bg-[var(--ws-selected)] transition-colors flex-none"
               >
-                <X className="h-[18px] w-[18px]" strokeWidth={1.75} />
+                <X className="h-[18px] w-[18px]" strokeWidth={UI_ICON_STROKE} />
               </button>
             )}
           </div>

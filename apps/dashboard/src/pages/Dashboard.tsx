@@ -1,3 +1,4 @@
+import { UI_ICON_STROKE } from '@webbios/ui';
 import { useTranslation } from 'react-i18next';
 import { useEffect, useState } from 'react';
 import { useAuth } from '../App';
@@ -47,7 +48,7 @@ export default function Dashboard() {
               className="text-cf-gray-text hover:text-blue-600 dark:hover:text-blue-400 transition-colors focus:outline-none mt-1"
               title={t('common.viewGuide', 'View user guide')}
             >
-              <HelpCircle size={18} strokeWidth={1.5} />
+              <HelpCircle size={18} strokeWidth={UI_ICON_STROKE} />
             </button>
           </div>
         }

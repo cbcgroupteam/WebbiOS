@@ -31,8 +31,7 @@ import {
   ConfirmDialog,
   Dialog,
   SearchInput,
-  normalizeTypeahead,
-} from '@webbios/ui';
+  normalizeTypeahead, UI_ICON_STROKE } from '@webbios/ui';
 import { webbios } from '../../api';
 import { useAuth } from '../../App';
 import { useLifecycle } from '../../contexts/LifecycleContext';
@@ -999,7 +998,7 @@ export default function AppsStorePage() {
             data-testid="app-store-breadcrumb-back"
             className="inline-flex items-center gap-1.5 px-1.5 py-1 -ml-1.5 rounded-[7px] text-[var(--ws-ink)] hover:bg-[var(--ws-hover)]"
           >
-            <ArrowLeft className="w-[15px] h-[15px]" strokeWidth={1.75} />
+            <ArrowLeft className="w-[15px] h-[15px]" strokeWidth={UI_ICON_STROKE} />
             <span>{t('lifecycle.apps.storeTitle', 'App Store')}</span>
           </button>
           <span>/</span>
@@ -1340,7 +1339,7 @@ export default function AppsStorePage() {
               onClick={openGrid}
               className="inline-flex items-center gap-1.5 px-1.5 py-1 -ml-1.5 rounded-[7px] text-[var(--ws-ink)] hover:bg-[var(--ws-hover)]"
             >
-              <ArrowLeft className="w-[15px] h-[15px]" strokeWidth={1.75} />
+              <ArrowLeft className="w-[15px] h-[15px]" strokeWidth={UI_ICON_STROKE} />
               <span>{t('lifecycle.apps.storeTitle', 'App Store')}</span>
             </button>
             <span>/</span>
@@ -1443,7 +1442,7 @@ export default function AppsStorePage() {
             data-testid="app-store-breadcrumb-back"
             className="inline-flex items-center gap-1.5 px-1.5 py-1 -ml-1.5 rounded-[7px] text-[var(--ws-ink)] hover:bg-[var(--ws-hover)]"
           >
-            <ArrowLeft className="w-[15px] h-[15px]" strokeWidth={1.75} />
+            <ArrowLeft className="w-[15px] h-[15px]" strokeWidth={UI_ICON_STROKE} />
             <span>{t('lifecycle.apps.storeTitle', 'App Store')}</span>
           </button>
           <span>/</span>
@@ -1788,18 +1787,18 @@ export default function AppsStorePage() {
             type="button"
             variant="secondary"
             size="sm"
-            className="min-h-[42px] sm:min-h-0"
+            className="min-h-[42px] min-[761px]:min-h-0"
             data-testid="app-store-history-btn"
             onClick={() => setHistoryOpen(true)}
           >
-            <Clock className="w-[14px] h-[14px]" strokeWidth={1.75} />
+            <Clock className="w-[14px] h-[14px]" strokeWidth={UI_ICON_STROKE} />
             <span>{t('lifecycle.apps.actions.history', 'History')}</span>
           </Button>
           <Button
             type="button"
             variant="secondary"
             size="sm"
-            className="min-h-[42px] min-w-[42px] sm:min-h-0 sm:min-w-0"
+            className="min-h-[42px] min-w-[42px] min-[761px]:min-h-0 min-[761px]:min-w-0"
             disabled={catalogLoading}
             data-testid="app-store-refresh-btn"
             aria-label={t('common.refresh', 'Refresh')}
@@ -1809,7 +1808,7 @@ export default function AppsStorePage() {
               void checkForUpdates();
             }}
           >
-            <RefreshCw className={`w-[14px] h-[14px] ${catalogLoading ? 'animate-spin' : ''}`} strokeWidth={1.75} />
+            <RefreshCw className={`w-[14px] h-[14px] ${catalogLoading ? 'animate-spin' : ''}`} strokeWidth={UI_ICON_STROKE} />
           </Button>
         </div>
       </div>

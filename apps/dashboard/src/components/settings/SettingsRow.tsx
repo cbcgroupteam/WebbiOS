@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react';
 import { AlertTriangle, Inbox, Lock, RefreshCw } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import { Button } from '@webbios/ui';
+import { Button, UI_ICON_STROKE } from '@webbios/ui';
 
 export function SettingsHeader({
   title,
@@ -15,7 +15,7 @@ export function SettingsHeader({
   return (
     <div className="flex items-start justify-between gap-3 flex-wrap mb-2">
       <div className="min-w-0 flex-1">
-        <h2 className="text-[16px] font-semibold tracking-[-0.005em] text-[var(--ws-ink)]">{title}</h2>
+        <h2 className="text-[16px] font-semibold tracking-normal text-[var(--ws-ink)]">{title}</h2>
         {description && (
           <p className="text-[14px] text-[var(--ws-muted)] mt-0.5">{description}</p>
         )}
@@ -125,14 +125,14 @@ export function SettingsErrorState({
   return (
     <div className="rounded-[12px] bg-[var(--ws-danger-bg)] p-4 my-2 space-y-2" role="alert">
       <div className="flex items-center gap-2 text-[var(--ws-danger)] font-medium text-[14px]">
-        <AlertTriangle className="w-[18px] h-[18px] flex-none" strokeWidth={1.75} />
+        <AlertTriangle className="w-[18px] h-[18px] flex-none" strokeWidth={UI_ICON_STROKE} />
         <span>{title || t('settingsModal.states.errorTitle', 'Could not load settings')}</span>
       </div>
       <p className="text-[13.5px] text-[var(--ws-ink)]">{message}</p>
       {onRetry && (
         <div className="pt-1">
           <Button variant="secondary" onClick={onRetry}>
-            <RefreshCw className="w-3.5 h-3.5" strokeWidth={1.75} />
+            <RefreshCw className="w-3.5 h-3.5" strokeWidth={UI_ICON_STROKE} />
             <span>{t('common.retry', 'Retry')}</span>
           </Button>
         </div>
@@ -151,7 +151,7 @@ export function SettingsNoPermissionState({
   const { t } = useTranslation();
   return (
     <div className="text-center py-12 px-4 text-[var(--ws-muted)]">
-      <Lock className="w-[26px] h-[26px] mx-auto mb-2" strokeWidth={1.6} />
+      <Lock className="w-[26px] h-[26px] mx-auto mb-2" strokeWidth={UI_ICON_STROKE} />
       <h3 className="text-[15px] font-medium text-[var(--ws-ink)] mb-1">
         {title || t('settingsModal.states.noPermissionTitle', 'No permission')}
       </h3>
@@ -177,7 +177,7 @@ export function SettingsEmptyState({
 }) {
   return (
     <div className="text-center py-12 px-4 text-[var(--ws-muted)]">
-      <Inbox className="w-[26px] h-[26px] mx-auto mb-2" strokeWidth={1.6} />
+      <Inbox className="w-[26px] h-[26px] mx-auto mb-2" strokeWidth={UI_ICON_STROKE} />
       <h3 className="text-[15px] font-medium text-[var(--ws-ink)] mb-1">{title}</h3>
       <p className="text-[14px] max-w-[46ch] mx-auto">{message}</p>
       {action && <div className="mt-4">{action}</div>}

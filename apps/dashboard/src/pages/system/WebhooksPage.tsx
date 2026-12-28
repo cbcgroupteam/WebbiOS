@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import {  Webhook, Plus, Trash2, Edit2 , HelpCircle } from 'lucide-react';
 import { webbios } from '../../api';
-import { Button, SearchInput, Modal, FormField, Input, Select, Checkbox } from '@webbios/ui';
+import { Button, SearchInput, Modal, FormField, Input, Select, Checkbox, UI_ICON_STROKE } from '@webbios/ui';
 
 const AVAILABLE_EVENTS = [
   { id: 'order.created', label: 'New order created' },
@@ -120,7 +120,7 @@ const WebhooksPage = () => {
               className="text-cf-gray-text hover:text-blue-600 dark:hover:text-blue-400 transition-colors focus:outline-none mt-1"
               title={t('common.viewGuide', 'View user guide')}
             >
-              <HelpCircle size={18} strokeWidth={1.5} />
+              <HelpCircle size={18} strokeWidth={UI_ICON_STROKE} />
             </button>
           </div>
           <p className="text-sm text-cf-gray-text dark:text-slate-400 mt-1">{t('webhooks.description', 'Synchronize real-time data with external applications and systems.')}</p>

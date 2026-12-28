@@ -1,7 +1,7 @@
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
 import { RefreshCw } from 'lucide-react';
-import { Button } from '@webbios/ui';
+import { Button, UI_ICON_STROKE } from '@webbios/ui';
 import { useWorkspace } from '../../contexts/WorkspaceContext';
 import {
   SettingsEmptyState,
@@ -88,7 +88,7 @@ export function AiUsageSection({ highlightedRow }: AiUsageSectionProps) {
         description={`${t('workspace.usage.dailySummary', 'Daily local usage (UTC)')} · ${usage.utcDate}`}
         action={
           <Button variant="secondary" onClick={() => void refreshWorkspace()}>
-            <RefreshCw className="w-3.5 h-3.5" strokeWidth={1.75} />
+            <RefreshCw className="w-3.5 h-3.5" strokeWidth={UI_ICON_STROKE} />
             <span>{t('workspace.refresh', 'Refresh')}</span>
           </Button>
         }

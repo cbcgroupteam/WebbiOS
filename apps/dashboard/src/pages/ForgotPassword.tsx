@@ -1,3 +1,4 @@
+import { UI_ICON_STROKE } from '@webbios/ui';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
 import { ArrowLeft, KeyRound } from 'lucide-react';
@@ -15,7 +16,7 @@ export default function ForgotPassword() {
 
         <div className="space-y-2">
           <div className="inline-flex items-center justify-center w-10 h-10 rounded-[10px] bg-[var(--ws-fill)] text-[var(--ws-ink)]">
-            <KeyRound className="w-5 h-5" strokeWidth={1.75} />
+            <KeyRound className="w-5 h-5" strokeWidth={UI_ICON_STROKE} />
           </div>
           <h1 className="text-[20px] font-semibold tracking-[-0.015em]">
             {t('auth.forgotPassword.title', 'Password reset')}
@@ -32,7 +33,7 @@ export default function ForgotPassword() {
           to="/login"
           className="inline-flex items-center justify-center gap-2 w-full min-h-[38px] ws-touch-target px-4 py-2 rounded-[8px] bg-[var(--ws-brand)] text-[var(--ws-on-primary)] text-[14px] font-medium hover:brightness-95 transition-all"
         >
-          <ArrowLeft className="w-4 h-4" strokeWidth={1.75} />
+          <ArrowLeft className="w-4 h-4" strokeWidth={UI_ICON_STROKE} />
           <span>{t('auth.forgotPassword.backToLogin', 'Back to sign in')}</span>
         </Link>
       </div>

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { AlertTriangle, CheckCircle2, Globe, Lock, RefreshCw } from 'lucide-react';
-import { Badge, Button, PageHeader } from '@webbios/ui';
+import { AlertTriangle, CheckCircle2, Globe, RefreshCw } from 'lucide-react';
+import { Badge, Button, PageHeader, uiIconProps } from '@webbios/ui';
 import { getRuntimeConfig, webbios } from '../../api';
 import type { DomainStatusSnapshot } from '../../utils/security';
 
@@ -41,7 +41,6 @@ const DomainsPage = () => {
 
   const mode = status?.domainMode ?? runtime.domainMode;
   const readiness = status?.readinessStatus ?? 'pending';
-  const transport = status?.transportProfile ?? 'basic_t2';
 
   const statusBadgeVariant =
     mode === 'custom_domain'
@@ -52,146 +51,115 @@ const DomainsPage = () => {
           : 'warning'
       : 'default';
 
+  const modeLabel =
+    mode === 'custom_domain'
+      ? isVi
+        ? 'Tên miền riêng'
+        : 'Custom domain'
+      : isVi
+        ? 'Địa chỉ mặc định (workers.dev)'
+        : 'Default address (workers.dev)';
+
+  const readinessLabel =
+    mode !== 'custom_domain'
+      ? isVi
+        ? 'Đang hoạt động'
+        : 'Active'
+      : readiness === 'verified'
+        ? isVi
+          ? 'Đã xác minh và hoạt động'
+          : 'Verified and active'
+        : readiness === 'failed'
+          ? isVi
+            ? 'Cần kiểm tra cấu hình DNS'
+            : 'DNS check needed'
+          : isVi
+            ? 'Đang chờ xác minh'
+            : 'Pending verification';
+
+  const adminAddress = status?.adminOrigin || runtime.adminOrigin || window.location.origin;
+  const apiAddress = status?.apiOrigin || runtime.apiOrigin || '—';
+
   return (
-    <div className="space-y-6">
+    <div className="space-y-5 max-w-4xl" data-testid="domains-page">
       <PageHeader
         title={t('sidebar.domains', isVi ? 'Tên miền' : 'Domains')}
-        guideDocId={t('domains.guideDocId')}
-        description={t(
-          'domains.description',
+        description={
           isVi
-            ? 'Trạng thái chế độ tên miền, cấu hình runtime và năng lực transport hiện tại của instance.'
-            : 'Read-only status of this instance domain mode, runtime configuration endpoints, and transport capabilities.'
-        )}
+            ? 'Các địa chỉ đang được sử dụng và trạng thái hoạt động hiện tại của hệ thống.'
+            : 'Addresses currently in use and their live status.'
+        }
         actions={
-          <div className="flex items-center gap-2">
-            <Button type="button" variant="outline" onClick={() => void loadStatus()} disabled={loading}>
-              <RefreshCw size={15} className={`mr-2 ${loading ? 'animate-spin' : ''}`} />
-              {isVi ? 'Làm mới' : 'Refresh'}
-            </Button>
-            <Button
-              type="button"
-              disabled
-              title={
-                isVi
-                  ? 'Luồng kết nối tên miền riêng tự động chưa mở trong bản hiện hành.'
-                  : 'Automated custom domain connection is unavailable in the current release.'
-              }
-            >
-              <Lock size={15} className="mr-2" />
-              {isVi ? 'Kết nối tên miền riêng (chưa mở)' : 'Connect Custom Domain (Unavailable)'}
-            </Button>
-          </div>
+          <Button type="button" variant="secondary" onClick={() => void loadStatus()} disabled={loading}>
+            <RefreshCw {...uiIconProps('small')} className={loading ? 'animate-spin' : ''} />
+            <span>{isVi ? 'Làm mới' : 'Refresh'}</span>
+          </Button>
         }
       />
 
-      <div
-        role="status"
-        className="rounded-lg border border-amber-200 bg-amber-50 dark:border-amber-800/50 dark:bg-amber-950/20 px-4 py-3 text-sm text-amber-900 dark:text-amber-200 flex items-start gap-2.5"
-      >
-        <AlertTriangle size={16} className="mt-0.5 flex-shrink-0 text-amber-600 dark:text-amber-400" />
-        <div className="space-y-1 text-xs leading-relaxed">
-          <p className="font-medium text-sm">
-            {isVi
-              ? 'Chế độ chỉ đọc — Kết nối / mua tên miền chưa được kích hoạt trong bản hiện hành'
-              : 'Read-Only View — Live Custom Domain Connect & Registration Unavailable'}
-          </p>
-          <p>
-            {isVi
-              ? 'Trang này hiển thị cấu hình runtime và trạng thái sẵn sàng thực tế từ Core API (không mô phỏng kết nối hay mua tên miền). Lưu ý: gói Cloudflare Free ($0) độc lập với chế độ tên miền miễn phí (*.pages.dev / *.workers.dev).'
-              : 'This view reports verified runtime bindings and readiness from Core API without simulating domain connections or purchases. Note: the Cloudflare Free plan ($0) is distinct from default free hostnames.'}
-          </p>
-          {status && !status.canManageDomains && (
-            <p className="font-medium">
-              {isVi
-                ? 'Tài khoản hiện tại không có quyền settings:edit (phiên human JWT) để thay đổi cấu hình tên miền.'
-                : 'Your current account lacks settings:edit (human JWT session) required to change domain configuration.'}
-            </p>
-          )}
-        </div>
-      </div>
-
-      {error && (
+      {error ? (
         <div
           role="alert"
-          className="rounded-lg border border-red-200 bg-red-50 dark:border-red-900/50 dark:bg-red-950/30 px-4 py-3 text-sm text-red-700 dark:text-red-300"
+          className="rounded-[12px] border border-[var(--ws-danger-border)] bg-[var(--ws-danger-bg)] p-4 flex items-start justify-between gap-3"
         >
-          {error}
+          <div className="flex items-start gap-2.5 text-[14px] text-[var(--ws-danger)]">
+            <AlertTriangle {...uiIconProps('small')} className="mt-0.5 flex-none" />
+            <span>{error}</span>
+          </div>
+          <Button variant="secondary" onClick={() => void loadStatus()}>
+            {isVi ? 'Thử lại' : 'Retry'}
+          </Button>
+        </div>
+      ) : loading ? (
+        <div className="rounded-[12px] border border-[var(--ws-line)] bg-[var(--ws-surface)] p-5 space-y-3" aria-busy="true">
+          <div className="h-4 w-44 rounded bg-[var(--ws-fill)] animate-pulse" />
+          <div className="h-4 w-72 rounded bg-[var(--ws-fill)] animate-pulse" />
+        </div>
+      ) : (
+        <div className="rounded-[12px] border border-[var(--ws-line)] bg-[var(--ws-surface)] divide-y divide-[var(--ws-line-soft)]">
+          <div className="p-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <Globe {...uiIconProps('menu')} className="text-[var(--ws-muted)] flex-none" />
+              <div>
+                <div className="text-[14px] font-medium text-[var(--ws-ink)]">
+                  {isVi ? 'Chế độ địa chỉ' : 'Address mode'}
+                </div>
+                <div className="text-[13px] text-[var(--ws-muted)]">{modeLabel}</div>
+              </div>
+            </div>
+            <Badge variant={statusBadgeVariant}>
+              {readiness === 'verified' || mode !== 'custom_domain' ? (
+                <CheckCircle2 {...uiIconProps('small')} className="mr-1 inline" />
+              ) : null}
+              {readinessLabel}
+            </Badge>
+          </div>
+
+          <div className="p-4 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="text-[14px] font-medium text-[var(--ws-ink)]">
+                {isVi ? 'Trang quản trị' : 'Admin dashboard'}
+              </div>
+              <div className="text-[13px] text-[var(--ws-muted)]">
+                {isVi ? 'Địa chỉ đăng nhập và quản lý hệ thống' : 'Address used to sign in and manage this instance'}
+              </div>
+            </div>
+            <span className="text-[14px] text-[var(--ws-ink)] break-all">{adminAddress}</span>
+          </div>
+
+          <div className="p-4 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="text-[14px] font-medium text-[var(--ws-ink)]">
+                {isVi ? 'Máy chủ API' : 'API address'}
+              </div>
+              <div className="text-[13px] text-[var(--ws-muted)]">
+                {isVi ? 'Địa chỉ kết nối dữ liệu của WebbiOS Core' : 'Endpoint serving WebbiOS Core data'}
+              </div>
+            </div>
+            <span className="text-[14px] text-[var(--ws-ink)] break-all">{apiAddress}</span>
+          </div>
         </div>
       )}
-
-      <div className="bg-surface border border-cf-border dark:bg-slate-900 dark:border-slate-800 rounded-xl shadow-sm p-6 space-y-5">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-cf-border dark:border-slate-800 pb-4">
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 bg-blue-50 dark:bg-blue-900/30 rounded-lg flex items-center justify-center">
-              <Globe className="w-5 h-5 text-primary dark:text-blue-400" />
-            </div>
-            <div>
-              <h2 className="text-base font-semibold text-cf-text dark:text-slate-100">
-                {isVi ? 'Định danh & Điểm cuối Runtime' : 'Instance Identity & Runtime Endpoints'}
-              </h2>
-              <p className="text-xs text-cf-gray-text dark:text-slate-400 font-mono">
-                instanceId: {status?.instanceId ?? runtime.instanceId} • configVersion: v{runtime.configVersion}
-              </p>
-            </div>
-          </div>
-          <div className="flex items-center gap-2">
-            <Badge variant={statusBadgeVariant}>
-              {mode === 'free_domain' ? 'Free Domain Mode' : `Custom Domain (${readiness})`}
-            </Badge>
-            <Badge variant="default">
-              {transport === 'custom_domain' ? 'Transport: Custom Domain' : 'Transport: T2 Basic Mode'}
-            </Badge>
-          </div>
-        </div>
-
-        <dl className="grid grid-cols-1 md:grid-cols-2 gap-4 text-sm">
-          <div className="rounded-lg border border-cf-border dark:border-slate-800 p-3.5">
-            <dt className="text-xs text-cf-gray-text dark:text-slate-400">Admin Origin</dt>
-            <dd className="mt-1 font-mono text-xs text-cf-text dark:text-slate-200 break-all">
-              {status?.adminOrigin ?? runtime.adminOrigin}
-            </dd>
-          </div>
-          <div className="rounded-lg border border-cf-border dark:border-slate-800 p-3.5">
-            <dt className="text-xs text-cf-gray-text dark:text-slate-400">Core API Origin</dt>
-            <dd className="mt-1 font-mono text-xs text-cf-text dark:text-slate-200 break-all">
-              {status?.apiOrigin ?? runtime.apiOrigin}
-            </dd>
-          </div>
-        </dl>
-
-        <div>
-          <h3 className="text-sm font-medium text-cf-text dark:text-slate-100 mb-3">
-            {isVi ? 'Năng lực đã xác minh theo chế độ hiện tại' : 'Verified Capabilities for Current Mode'}
-          </h3>
-          {loading ? (
-            <p className="text-xs text-cf-gray-text dark:text-slate-400">
-              {t('common.loading', isVi ? 'Đang tải...' : 'Loading...')}
-            </p>
-          ) : (
-            <div className="divide-y divide-cf-border dark:divide-slate-800 rounded-lg border border-cf-border dark:border-slate-800">
-              {(status?.capabilities ?? []).map((cap) => (
-                <div key={cap.id} className="px-4 py-3 flex items-center justify-between gap-4 text-sm">
-                  <span className="text-cf-text dark:text-slate-200">{cap.label}</span>
-                  <Badge
-                    variant={
-                      cap.status === 'available'
-                        ? 'success'
-                        : cap.status === 'requires_custom_domain'
-                          ? 'warning'
-                          : 'default'
-                    }
-                    className="inline-flex items-center gap-1 whitespace-nowrap"
-                  >
-                    {cap.status === 'available' ? <CheckCircle2 size={12} /> : <Lock size={12} />}
-                    {cap.status}
-                  </Badge>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      </div>
     </div>
   );
 };

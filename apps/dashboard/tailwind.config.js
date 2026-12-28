@@ -22,7 +22,12 @@ export default {
         'cf-hover': '#f9fafb'
       },
       fontFamily: {
-        sans: ['Inter', 'system-ui', 'sans-serif'],
+        sans: ['Hanken Grotesk Variable', 'Hanken Grotesk', 'Segoe UI', 'system-ui', '-apple-system', 'sans-serif'],
+      },
+      fontWeight: {
+        medium: '450',
+        semibold: '500',
+        bold: '600',
       },
       keyframes: {
         'slide-in-right': {

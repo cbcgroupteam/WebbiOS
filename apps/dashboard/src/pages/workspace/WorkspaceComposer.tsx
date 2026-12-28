@@ -1,3 +1,4 @@
+import { UI_ICON_STROKE } from '@webbios/ui';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ArrowUp, Check, ChevronDown, Cloud, Image as ImageIcon, Link2, Paperclip, Plus, Square } from 'lucide-react';
@@ -134,23 +135,23 @@ export function WorkspaceComposer({
     {
       key: 'attach',
       label: t('workspace.composer.attachFiles', 'Attach images and files'),
-      icon: <Paperclip className="w-[16px] h-[16px] text-[var(--ws-icon)]" strokeWidth={1.5} />,
+      icon: <Paperclip className="w-[16px] h-[16px] text-[var(--ws-icon)]" strokeWidth={UI_ICON_STROKE} />,
     },
     {
       key: 'media',
       label: t('workspace.composer.mediaLibrary', 'Media Library'),
-      icon: <ImageIcon className="w-[16px] h-[16px] text-[var(--ws-icon)]" strokeWidth={1.5} />,
+      icon: <ImageIcon className="w-[16px] h-[16px] text-[var(--ws-icon)]" strokeWidth={UI_ICON_STROKE} />,
     },
     {
       key: 'gdrive',
       label: t('workspace.composer.googleDrive', 'Connect Google Drive'),
-      icon: <Cloud className="w-[16px] h-[16px] text-[var(--ws-icon)]" strokeWidth={1.5} />,
+      icon: <Cloud className="w-[16px] h-[16px] text-[var(--ws-icon)]" strokeWidth={UI_ICON_STROKE} />,
       dividerBefore: true,
     },
     {
       key: 'other',
       label: t('workspace.composer.otherServices', 'Other services'),
-      icon: <Link2 className="w-[16px] h-[16px] text-[var(--ws-icon)]" strokeWidth={1.5} />,
+      icon: <Link2 className="w-[16px] h-[16px] text-[var(--ws-icon)]" strokeWidth={UI_ICON_STROKE} />,
     },
   ];
 
@@ -180,7 +181,7 @@ export function WorkspaceComposer({
             isSourcesOpen ? 'bg-[var(--ws-hover)] text-[var(--ws-ink)]' : ''
           }`}
         >
-          <Plus className="w-[19px] h-[19px]" strokeWidth={1.75} />
+          <Plus className="w-[19px] h-[19px]" strokeWidth={UI_ICON_STROKE} />
         </button>
 
         <textarea
@@ -219,7 +220,7 @@ export function WorkspaceComposer({
               }`}
             >
               <span className="truncate max-w-[165px] max-[480px]:max-w-[110px]">{activeModelLabel}</span>
-              <ChevronDown className="w-3.5 h-3.5 text-[var(--ws-muted)] shrink-0" strokeWidth={1.5} />
+              <ChevronDown className="w-3.5 h-3.5 text-[var(--ws-muted)] shrink-0" strokeWidth={UI_ICON_STROKE} />
             </button>
 
             {isModelOpen && (
@@ -249,7 +250,7 @@ export function WorkspaceComposer({
                         <div className="text-[13.5px] truncate">{m.displayName}</div>
                         <div className="text-[11px] font-mono text-[var(--ws-muted)] truncate">{m.id}</div>
                       </div>
-                      {active && <Check className="w-4 h-4 text-[var(--ws-brand)] shrink-0" strokeWidth={1.75} />}
+                      {active && <Check className="w-4 h-4 text-[var(--ws-brand)] shrink-0" strokeWidth={UI_ICON_STROKE} />}
                     </button>
                   );
                 })}
@@ -278,7 +279,7 @@ export function WorkspaceComposer({
               aria-label={t('workspace.composer.send', 'Send')}
               className="w-[34px] h-[34px] rounded-full flex items-center justify-center flex-none bg-[#126cc4] hover:bg-[#0f5ca8] disabled:opacity-35 disabled:cursor-not-allowed text-white transition-colors"
             >
-              <ArrowUp className="w-[17px] h-[17px]" strokeWidth={2} />
+              <ArrowUp className="w-[17px] h-[17px]" strokeWidth={UI_ICON_STROKE} />
             </button>
           )}
         </div>

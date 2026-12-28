@@ -1,4 +1,5 @@
 // @ts-nocheck
+import { UI_ICON_STROKE } from '../lib/icons';
 import { Editor } from '@tiptap/core';
 import { StarterKit } from '@tiptap/starter-kit';
 import { Image as BaseImage } from '@tiptap/extension-image';
@@ -22,7 +23,7 @@ const ToolbarBtn = ({ onClick, isActive, icon: Icon, title, disabled }: any) => 
     className={`p-1.5 rounded-md hover:bg-cf-hover dark:hover:bg-slate-800 transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${isActive ? 'bg-blue-100 text-blue-600 dark:bg-blue-900/30 dark:text-blue-400' : 'text-cf-gray-text dark:text-slate-400 hover:text-cf-text dark:hover:text-white'}`}
     title={title}
   >
-    <Icon size={16} strokeWidth={1.5} />
+    <Icon size={16} strokeWidth={UI_ICON_STROKE} />
   </button>
 );
 

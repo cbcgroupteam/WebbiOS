@@ -1,3 +1,4 @@
+import { UI_ICON_STROKE } from '@webbios/ui';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AlertTriangle, ExternalLink, RefreshCw, X } from 'lucide-react';
@@ -136,7 +137,7 @@ export function WorkspaceAppPane({
             onClick={() => onRequestOpenFullPage(session.entryRoute)}
             className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-cf-border bg-white text-cf-text hover:bg-cf-hover dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700 text-xs font-medium transition-colors"
           >
-            <ExternalLink className="w-3.5 h-3.5" strokeWidth={1.5} />
+            <ExternalLink className="w-3.5 h-3.5" strokeWidth={UI_ICON_STROKE} />
             <span>{t('workspace.handoff.openFullPage', 'Open full page')}</span>
           </button>
           <button
@@ -146,7 +147,7 @@ export function WorkspaceAppPane({
             aria-label={t('common.close', 'Close')}
             className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-cf-border bg-white text-cf-text hover:bg-cf-hover dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700 text-xs font-medium transition-colors"
           >
-            <X className="w-3.5 h-3.5" strokeWidth={1.5} />
+            <X className="w-3.5 h-3.5" strokeWidth={UI_ICON_STROKE} />
             <span>{t('common.close', 'Close')}</span>
           </button>
         </div>
@@ -159,7 +160,7 @@ export function WorkspaceAppPane({
           className="flex-none flex items-start justify-between gap-2 px-4 py-2 text-xs border-b border-amber-200 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200"
         >
           <div className="flex items-start gap-2">
-            <AlertTriangle className="w-4 h-4 flex-none mt-0.5 text-amber-600 dark:text-amber-400" strokeWidth={1.5} />
+            <AlertTriangle className="w-4 h-4 flex-none mt-0.5 text-amber-600 dark:text-amber-400" strokeWidth={UI_ICON_STROKE} />
             <span>
               {t(
                 'workspace.handoff.reloadedNotice',
@@ -173,7 +174,7 @@ export function WorkspaceAppPane({
             className="px-1.5 py-0.5 rounded hover:bg-amber-200/50 dark:hover:bg-amber-900/50 text-amber-800 dark:text-amber-200"
             aria-label={t('common.close', 'Close')}
           >
-            <X className="w-3.5 h-3.5" strokeWidth={1.5} />
+            <X className="w-3.5 h-3.5" strokeWidth={UI_ICON_STROKE} />
           </button>
         </div>
       )}
@@ -181,7 +182,7 @@ export function WorkspaceAppPane({
       <div className="flex-1 min-h-0 overflow-y-auto bg-white dark:bg-slate-950">
         {loading ? (
           <div className="p-6 flex items-center justify-center gap-2 text-xs text-cf-gray-text dark:text-slate-400">
-            <RefreshCw className="w-4 h-4 animate-spin" strokeWidth={1.5} />
+            <RefreshCw className="w-4 h-4 animate-spin" strokeWidth={UI_ICON_STROKE} />
             <span>{t('workspace.handoff.loadingApp', 'Loading application…')}</span>
           </div>
         ) : loadError || !descriptor ? (

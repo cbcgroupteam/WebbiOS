@@ -1,414 +1,357 @@
-import { useState, useEffect } from 'react';
-import {  Download, Activity, X , HelpCircle } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { exportData } from '@webbios/sdk';
-import type { ExportFormat } from '@webbios/sdk';
+import { AlertTriangle, ChevronDown, ChevronRight, Download, RefreshCw, ScrollText } from 'lucide-react';
+import { Button, PageHeader, SearchInput, Select, uiIconProps, useToast } from '@webbios/ui';
 import { webbios } from '../../api';
-import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell, SearchInput, Select, Button, Modal } from '@webbios/ui';
+import { localizeResourceType, sanitizeAdminError } from '../../utils/admin-i18n';
 
-interface AuditLog {
+interface AuditLogEntry {
   id: string;
+  userId?: string | null;
+  userEmail?: string | null;
+  userFirstName?: string | null;
+  userLastName?: string | null;
+  actorType?: 'user' | 'api_key' | 'system';
+  apiKeyId?: string | null;
+  apiKeyName?: string | null;
+  apiKeyPrefix?: string | null;
   action: string;
-  userEmail?: string;
   resourceType: string;
-  resourceTitle?: string;
+  resourceId?: string | null;
+  resourceTitle?: string | null;
+  changes?: string | null;
+  route?: string | null;
+  method?: string | null;
+  ipAddress?: string | null;
+  userAgent?: string | null;
   createdAt: string;
-  changes?: any;
 }
 
-const AuditLogsPage = () => {
-  const { t } = useTranslation();
-  const [logs, setLogs] = useState<AuditLog[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [timeFilter, setTimeFilter] = useState('all');
-  const [searchQuery, setSearchQuery] = useState('');
-  const [debouncedSearch, setDebouncedSearch] = useState('');
-  const [page, setPage] = useState(1);
+/**
+ * Treat stored SQLite timestamps without timezone offset (e.g. "2026-12-28 02:39:00") as UTC
+ * and format them in the browser's local timezone using the active UI language.
+ */
+export function formatAuditTimestamp(raw: string | null | undefined, isVi: boolean): string {
+  if (!raw) return '';
+  const trimmed = raw.trim();
+  const hasZone = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmed);
+  const iso = hasZone ? trimmed : `${trimmed.replace(' ', 'T')}Z`;
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return trimmed;
+  return new Intl.DateTimeFormat(isVi ? 'vi-VN' : 'en-US', {
+    dateStyle: 'medium',
+    timeStyle: 'medium',
+  }).format(dt);
+}
+
+/**
+ * Neutralize CSV formula injection prefixes (`=`, `+`, `-`, `@`, tab, CR) and quote safely.
+ */
+export function escapeCsvCell(value: unknown): string {
+  let s = String(value ?? '');
+  if (/^[=+\-@\t\r]/.test(s)) {
+    s = `'${s}`;
+  }
+  return `"${s.replace(/"/g, '""')}"`;
+}
+
+function resolveActorLabel(entry: AuditLogEntry, isVi: boolean): string {
+  if (entry.actorType === 'api_key') {
+    const keyLabel = entry.apiKeyName || entry.apiKeyPrefix || entry.apiKeyId || '';
+    return isVi
+      ? keyLabel
+        ? `Khóa API (${keyLabel})`
+        : 'Khóa API'
+      : keyLabel
+        ? `API Key (${keyLabel})`
+        : 'API Key';
+  }
+  const actorName = [entry.userFirstName, entry.userLastName].filter(Boolean).join(' ').trim();
+  return actorName || entry.userEmail || (isVi ? 'Hệ thống' : 'System');
+}
+
+function buildPlainSentence(entry: AuditLogEntry, isVi: boolean): string {
+  const actor = resolveActorLabel(entry, isVi);
+  const kind = localizeResourceType(entry.resourceType, isVi);
+  const targetTitle = (entry.resourceTitle || entry.resourceId || '').trim();
+  const target = targetTitle ? `${kind} "${targetTitle}"` : kind;
+
+  const actionMapVi: Record<string, string> = {
+    create: 'đã tạo',
+    update: 'đã cập nhật',
+    delete: 'đã xóa',
+    revoke: 'đã thu hồi',
+    update_status: 'đã đổi trạng thái của',
+    reset_password: 'đã đặt lại mật khẩu cho',
+  };
+  const actionMapEn: Record<string, string> = {
+    create: 'created',
+    update: 'updated',
+    delete: 'deleted',
+    revoke: 'revoked',
+    update_status: 'changed status of',
+    reset_password: 'reset password for',
+  };
+  const verb = isVi
+    ? actionMapVi[entry.action] || `đã thực hiện "${entry.action}" trên`
+    : actionMapEn[entry.action] || `performed "${entry.action}" on`;
+  return `${actor} ${verb} ${target}`;
+}
+
+export default function AuditLogsPage() {
+  const { i18n } = useTranslation();
+  const isVi = (i18n.resolvedLanguage || i18n.language || 'vi').toLowerCase().startsWith('vi');
+  const { showToast } = useToast();
+
+  const [logs, setLogs] = useState<AuditLogEntry[]>([]);
   const [total, setTotal] = useState(0);
+  const [page, setPage] = useState(1);
+  const [timeFilter, setTimeFilter] = useState('all');
+  const [search, setSearch] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [exporting, setExporting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+  const limit = 20;
 
-  const [isExportModalOpen, setIsExportModalOpen] = useState(false);
-  const [exportTimeRange, setExportTimeRange] = useState('last30Days');
-  const [exportFormat, setExportFormat] = useState('csv');
-
-  const [customDateRange, setCustomDateRange] = useState({ start: '', end: '' });
-  const [appliedCustomDate, setAppliedCustomDate] = useState({ start: '', end: '' });
-  const [showCustomDateModal, setShowCustomDateModal] = useState(false);
-
-  // We use a ref or state to track which context (main or export) opened the custom date modal
-  const [customDateContext, setCustomDateContext] = useState<'main' | 'export'>('main');
-
-  const timeFilters = [
-    { value: 'all', label: t('audit.timeFilters.all') },
-    { value: 'today', label: t('audit.timeFilters.today') },
-    { value: 'last7Days', label: t('audit.timeFilters.last7Days') },
-    { value: 'last30Days', label: t('audit.timeFilters.last30Days') },
-    { value: 'thisYear', label: t('audit.timeFilters.thisYear') },
-    { value: 'custom', label: t('audit.timeFilters.custom') }
-  ];
-
-  useEffect(() => {
-    const handler = setTimeout(() => {
-      if (searchQuery !== debouncedSearch) {
-        setDebouncedSearch(searchQuery);
-        setPage(1);
+  const loadLogs = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const qs = new URLSearchParams({
+        page: String(page),
+        limit: String(limit),
+        timeFilter,
+      });
+      if (search.trim()) qs.set('search', search.trim());
+      const res = (await webbios.client.get(`/audit-logs?${qs.toString()}`)) as {
+        data?: AuditLogEntry[];
+        meta?: { total?: number };
+        error?: string;
+      };
+      if (Array.isArray(res?.data)) {
+        setLogs(res.data);
+        setTotal(Number(res.meta?.total ?? res.data.length));
+      } else {
+        setError(sanitizeAdminError(res, 'Không thể tải nhật ký hoạt động.', 'Could not load audit log.', isVi));
       }
-    }, 500);
-    return () => clearTimeout(handler);
-  }, [searchQuery, debouncedSearch]);
+    } catch (err: any) {
+      setError(sanitizeAdminError(err, 'Không thể tải nhật ký hoạt động.', 'Could not load audit log.', isVi));
+    } finally {
+      setLoading(false);
+    }
+  }, [isVi, page, search, timeFilter]);
 
   useEffect(() => {
-    if (timeFilter === 'custom' && (!appliedCustomDate.start || !appliedCustomDate.end)) return;
-    fetchLogs();
-  }, [timeFilter, debouncedSearch, page, appliedCustomDate.start, appliedCustomDate.end]);
+    void loadLogs();
+  }, [loadLogs]);
 
-  const fetchLogs = async () => {
+  const handleExportCsv = async () => {
+    setExporting(true);
     try {
-      setLoading(true);
-      const res = await webbios.auditLogs.list({ 
-        page, 
-        limit: 20, 
-        timeFilter, 
-        startDate: timeFilter === 'custom' ? appliedCustomDate.start : undefined,
-        endDate: timeFilter === 'custom' ? appliedCustomDate.end : undefined,
-        search: debouncedSearch 
-      });
-      setLogs(res.data);
-      setTotal(res.meta.total);
-    } catch (err) {
-      console.error(err);
-    } finally {
-      setLoading(false);
-    }
-  };
+      const allRows: AuditLogEntry[] = [];
+      const batchSize = 500;
+      let fetchPage = 1;
+      let expectedTotal = total;
+      const maxPages = 20; // Safety cap at 10,000 rows
 
-  const handleExport = async () => {
-    try {
-      setLoading(true);
-      const res = await webbios.auditLogs.list({ 
-        page: 1, 
-        limit: 1000, 
-        timeFilter: exportTimeRange, 
-        startDate: exportTimeRange === 'custom' ? appliedCustomDate.start : undefined,
-        endDate: exportTimeRange === 'custom' ? appliedCustomDate.end : undefined,
-        search: debouncedSearch 
-      });
-      await exportData({
-        data: res.data,
-        columns: [
-          { label: 'Action', width: 20, getValue: (log) => log.action },
-          { label: 'User', width: 30, getValue: (log) => log.userEmail || 'System' },
-          { label: 'Resource', width: 35, getValue: (log) => `${log.resourceType} (${log.resourceTitle || ''})` },
-          { label: 'Date', width: 25, getValue: (log) => new Date(log.createdAt).toLocaleString() },
-          { label: 'Changes', width: 50, getValue: (log) => log.changes ? JSON.stringify(log.changes) : '' }
-        ],
-        format: exportFormat as ExportFormat,
-        filename: `AuditLogs_${exportTimeRange}`,
-        txtHeaderTitle: 'AUDIT LOGS EXPORT'
-      });
-      setIsExportModalOpen(false);
+      while (fetchPage <= maxPages) {
+        const qs = new URLSearchParams({
+          page: String(fetchPage),
+          limit: String(batchSize),
+          timeFilter,
+        });
+        if (search.trim()) qs.set('search', search.trim());
+        const res = (await webbios.client.get(`/audit-logs?${qs.toString()}`)) as {
+          data?: AuditLogEntry[];
+          meta?: { total?: number };
+        };
+        const chunk = Array.isArray(res?.data) ? res.data : [];
+        if (typeof res?.meta?.total === 'number') expectedTotal = res.meta.total;
+        allRows.push(...chunk);
+        if (chunk.length < batchSize || allRows.length >= expectedTotal) break;
+        fetchPage += 1;
+      }
+
+      const header = ['Time (UTC)', 'Local Time', 'Actor', 'Action', 'ResourceType', 'Resource', 'Method', 'Route', 'IP'];
+      const rows = allRows.map((l) => [
+        l.createdAt,
+        formatAuditTimestamp(l.createdAt, isVi),
+        resolveActorLabel(l, isVi),
+        l.action,
+        l.resourceType,
+        l.resourceTitle || l.resourceId || '',
+        l.method || '',
+        l.route || '',
+        l.ipAddress || '',
+      ]);
+      // Prepend UTF-8 BOM so Excel opens Vietnamese characters cleanly
+      const csv =
+        '\uFEFF' +
+        [header, ...rows]
+          .map((r) => r.map((cell) => escapeCsvCell(cell)).join(','))
+          .join('\n');
+      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `webbios-audit-log-${new Date().toISOString().slice(0, 10)}.csv`;
+      a.click();
+      URL.revokeObjectURL(url);
+      showToast(
+        'success',
+        isVi
+          ? `Đã xuất ${allRows.length} bản ghi nhật ký.`
+          : `Exported ${allRows.length} audit log entries.`
+      );
     } catch (err: any) {
-      alert('Error exporting logs: ' + err.message);
+      showToast('error', sanitizeAdminError(err, 'Không thể xuất tệp CSV.', 'Could not export CSV.', isVi));
     } finally {
-      setLoading(false);
+      setExporting(false);
     }
   };
+
+  const totalPages = Math.max(1, Math.ceil(total / limit));
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
+    <div className="space-y-5 max-w-5xl" data-testid="audit-logs-page">
+      <PageHeader
+        title={isVi ? 'Nhật ký hoạt động' : 'Audit log'}
+        description={
+          isVi
+            ? `Theo dõi các thay đổi quan trọng trong hệ thống (${total} bản ghi).`
+            : `Track important administrative actions (${total} entries).`
+        }
+        actions={
           <div className="flex items-center gap-2">
-            <h1 className="text-2xl font-semibold text-cf-text dark:text-slate-100">{t('audit.title')}</h1>
-            <button
-              onClick={() => window.dispatchEvent(new CustomEvent('webbios:open-support', { detail: { docId: t('audit.guideDocId') } }))}
-              className="text-cf-gray-text hover:text-blue-600 dark:hover:text-blue-400 transition-colors focus:outline-none mt-1"
-              title={t('common.viewGuide', 'View user guide')}
-            >
-              <HelpCircle size={18} strokeWidth={1.5} />
-            </button>
+            <Button variant="secondary" onClick={() => void loadLogs()} disabled={loading}>
+              <RefreshCw {...uiIconProps('small')} className={loading ? 'animate-spin' : ''} />
+              <span>{isVi ? 'Làm mới' : 'Refresh'}</span>
+            </Button>
+            <Button variant="secondary" onClick={() => void handleExportCsv()} disabled={logs.length === 0 || exporting}>
+              <Download {...uiIconProps('small')} />
+              <span>{exporting ? (isVi ? 'Đang xuất…' : 'Exporting…') : isVi ? 'Xuất CSV' : 'Export CSV'}</span>
+            </Button>
           </div>
-          <p className="text-sm text-cf-gray-text dark:text-slate-400 mt-1">{t('audit.description')}</p>
+        }
+      />
+
+      <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
+        <div className="flex-1 min-w-0">
+          <SearchInput
+            value={search}
+            onChange={(e) => {
+              setPage(1);
+              setSearch(e.target.value);
+            }}
+            placeholder={isVi ? 'Tìm theo hành động, đối tượng hoặc email…' : 'Search action, target, or email…'}
+          />
         </div>
-        <div className="flex space-x-2">
-          <Button variant="outline" className="flex items-center space-x-2" onClick={() => setIsExportModalOpen(true)}>
-            <Download size={16} />
-            <span>{t('audit.export')}</span>
+        <div className="w-full sm:w-[180px]">
+          <Select
+            value={timeFilter}
+            onValueChange={(v) => {
+              setPage(1);
+              setTimeFilter(v);
+            }}
+            options={[
+              { value: 'all', label: isVi ? 'Mọi thời gian' : 'All time' },
+              { value: 'today', label: isVi ? 'Hôm nay' : 'Today' },
+              { value: 'last7Days', label: isVi ? '7 ngày qua' : 'Last 7 days' },
+              { value: 'last30Days', label: isVi ? '30 ngày qua' : 'Last 30 days' },
+              { value: 'thisYear', label: isVi ? 'Năm nay' : 'This year' },
+            ]}
+          />
+        </div>
+      </div>
+
+      {error ? (
+        <div
+          role="alert"
+          className="rounded-[12px] border border-[var(--ws-danger-border)] bg-[var(--ws-danger-bg)] p-4 flex items-start justify-between gap-3"
+        >
+          <div className="flex items-start gap-2.5 text-[14px] text-[var(--ws-danger)]">
+            <AlertTriangle {...uiIconProps('small')} className="mt-0.5 flex-none" />
+            <span>{error}</span>
+          </div>
+          <Button variant="secondary" onClick={() => void loadLogs()}>
+            {isVi ? 'Thử lại' : 'Retry'}
           </Button>
         </div>
-      </div>
-
-      <div className="bg-white dark:bg-slate-900 border border-cf-border dark:border-slate-800 rounded-lg shadow-sm overflow-hidden">
-        <div className="p-4 border-b border-cf-border dark:border-slate-800 flex flex-wrap items-center gap-4 bg-gray-50/50 dark:bg-slate-800/50">
-          <div className="relative flex-1 min-w-[200px] max-w-sm">
-            <SearchInput 
-              placeholder={t('audit.search')} 
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              onClear={() => setSearchQuery('')}
-            />
-          </div>
-          <div className="relative min-w-[180px] flex items-center gap-2">
-             <Select
-                value={timeFilter}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  if (val === 'custom') {
-                    setCustomDateContext('main');
-                    setShowCustomDateModal(true);
-                  } else {
-                    setTimeFilter(val);
-                    setPage(1);
-                  }
-                }}
-              >
-                {timeFilters.map((filter) => (
-                  <option key={filter.value} value={filter.value}>
-                    {filter.label}
-                  </option>
-                ))}
-              </Select>
-              {timeFilter === 'custom' && appliedCustomDate.start && appliedCustomDate.end && (
-                <div className="flex items-center gap-1">
-                  <button
-                    onClick={() => {
-                      setCustomDateContext('main');
-                      setShowCustomDateModal(true);
-                    }}
-                    className="px-3 py-1.5 bg-blue-50 text-blue-700 text-sm font-medium rounded-md border border-blue-200 hover:bg-blue-100 transition-colors whitespace-nowrap"
-                  >
-                    {new Date(appliedCustomDate.start).toLocaleDateString()} - {new Date(appliedCustomDate.end).toLocaleDateString()}
-                  </button>
-                  <button
-                    onClick={() => {
-                      setTimeFilter('all');
-                      setPage(1);
-                    }}
-                    className="p-1.5 text-gray-400 dark:text-slate-500 hover:text-red-500 hover:bg-red-50 rounded-md transition-colors"
-                  >
-                    <X size={16} />
-                  </button>
-                </div>
-              )}
-          </div>
+      ) : loading ? (
+        <div className="rounded-[12px] border border-[var(--ws-line)] bg-[var(--ws-surface)] p-5 space-y-3" aria-busy="true">
+          <div className="h-4 w-56 rounded bg-[var(--ws-fill)] animate-pulse" />
+          <div className="h-4 w-72 rounded bg-[var(--ws-fill)] animate-pulse" />
         </div>
-
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead>{t('audit.columns.action')}</TableHead>
-              <TableHead>{t('audit.columns.user')}</TableHead>
-              <TableHead>{t('audit.columns.details')}</TableHead>
-              <TableHead>{t('audit.columns.date')}</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {loading && logs.length === 0 ? (
-              <TableRow>
-                <TableCell colSpan={4} className="text-center text-gray-500 dark:text-slate-400 py-8">
-                  {t('common.loading')}
-                </TableCell>
-              </TableRow>
-            ) : logs.length === 0 ? (
-              <TableRow>
-                <TableCell colSpan={4} className="text-center text-gray-500 dark:text-slate-400 py-8">
-                  {t('common.noData')}
-                </TableCell>
-              </TableRow>
-            ) : (
-              logs.map(log => (
-                <TableRow key={log.id}>
-                  <TableCell>
-                    <div className="flex items-center space-x-3">
-                      <div className="p-1.5 rounded-full bg-blue-100 dark:bg-blue-900/50 text-blue-600 dark:text-blue-400">
-                        <Activity size={14} />
-                      </div>
-                      <span className="font-medium text-cf-text dark:text-slate-200">{log.action}</span>
+      ) : logs.length === 0 ? (
+        <div className="rounded-[12px] border border-[var(--ws-line)] bg-[var(--ws-surface)] p-8 text-center text-[14px] text-[var(--ws-muted)]">
+          <ScrollText {...uiIconProps('tile')} className="mx-auto mb-2 opacity-60" />
+          {isVi ? 'Không có bản ghi nào phù hợp.' : 'No matching audit entries.'}
+        </div>
+      ) : (
+        <div className="rounded-[12px] border border-[var(--ws-line)] bg-[var(--ws-surface)] divide-y divide-[var(--ws-line-soft)]">
+          {logs.map((entry) => {
+            const expanded = Boolean(expandedIds[entry.id]);
+            return (
+              <div key={entry.id} className="p-3.5 space-y-2">
+                <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2.5">
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[14px] text-[var(--ws-ink)] break-words">
+                      {buildPlainSentence(entry, isVi)}
                     </div>
-                  </TableCell>
-                  <TableCell className="text-gray-600 dark:text-slate-400">
-                    {log.userEmail || t('common.system')}
-                  </TableCell>
-                  <TableCell className="text-gray-500 dark:text-slate-400 max-w-xs truncate" title={log.changes ? JSON.stringify(log.changes) : ''}>
-                    {log.resourceType}: {log.resourceTitle}
-                  </TableCell>
-                  <TableCell className="text-gray-500 dark:text-slate-400">
-                    {new Date(log.createdAt).toLocaleString()}
-                  </TableCell>
-                </TableRow>
-              ))
-            )}
-          </TableBody>
-        </Table>
-        
-        {/* Simple pagination */}
-        <div className="p-4 border-t border-cf-border dark:border-slate-800 flex items-center justify-between">
-          <span className="text-sm text-gray-500 dark:text-slate-400">
-            {t('common.total')}: {total}
-          </span>
-          <div className="flex items-center space-x-2">
-            <Button 
-              variant="outline"
-              size="sm"
-              disabled={page === 1} 
-              onClick={() => setPage(p => p - 1)}
-            >
-              {t('common.prev')}
-            </Button>
-            <span className="text-sm text-gray-700 dark:text-slate-300 mx-2">{t('common.page')} {page}</span>
-            <Button 
-              variant="outline"
-              size="sm"
-              disabled={logs.length < 20} 
-              onClick={() => setPage(p => p + 1)}
-            >
-              {t('common.next')}
-            </Button>
-          </div>
-        </div>
-      </div>
-
-      <Modal
-        isOpen={isExportModalOpen}
-        onClose={() => setIsExportModalOpen(false)}
-        title={t('audit.exportModal.title')}
-        maxWidth="md"
-        footer={
-          <>
-            <Button variant="outline" onClick={() => setIsExportModalOpen(false)}>
-              {t('audit.exportModal.cancel')}
-            </Button>
-            <Button onClick={handleExport} disabled={loading}>
-              {t('audit.exportModal.export')}
-            </Button>
-          </>
-        }
-      >
-        <div className="space-y-4">
-          <div className="flex flex-col sm:flex-row gap-4">
-            <div className="flex-1">
-              <label className="block text-sm font-medium text-gray-700 dark:text-slate-300 mb-1">
-                {t('audit.exportModal.timeRange')}
-              </label>
-              <div className="flex flex-col gap-2">
-                <Select
-                  value={exportTimeRange}
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    if (val === 'custom') {
-                      setCustomDateContext('export');
-                      setShowCustomDateModal(true);
-                    } else {
-                      setExportTimeRange(val);
-                    }
-                  }}
-                  wrapperClassName="w-full flex"
-                >
-                  {timeFilters.map((filter) => (
-                    <option key={filter.value} value={filter.value}>
-                      {filter.label}
-                    </option>
-                  ))}
-                </Select>
-                {exportTimeRange === 'custom' && appliedCustomDate.start && appliedCustomDate.end && (
-                  <div className="flex items-center gap-1">
-                    <button
-                      onClick={() => {
-                        setCustomDateContext('export');
-                        setShowCustomDateModal(true);
-                      }}
-                      className="px-3 py-1.5 bg-blue-50 text-blue-700 text-sm font-medium rounded-md border border-blue-200 hover:bg-blue-100 transition-colors whitespace-nowrap"
-                    >
-                      {new Date(appliedCustomDate.start).toLocaleDateString()} - {new Date(appliedCustomDate.end).toLocaleDateString()}
-                    </button>
-                    <button
-                      onClick={() => setExportTimeRange('all')}
-                      className="p-1.5 text-gray-400 dark:text-slate-500 hover:text-red-500 hover:bg-red-50 rounded-md transition-colors"
-                    >
-                      <X size={16} />
-                    </button>
+                    <div className="text-[12.5px] text-[var(--ws-muted)] mt-0.5">
+                      {formatAuditTimestamp(entry.createdAt, isVi)}
+                    </div>
                   </div>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => setExpandedIds((prev) => ({ ...prev, [entry.id]: !prev[entry.id] }))}
+                  >
+                    {expanded ? <ChevronDown {...uiIconProps('small')} /> : <ChevronRight {...uiIconProps('small')} />}
+                    <span>{isVi ? 'Chi tiết kỹ thuật' : 'Technical details'}</span>
+                  </Button>
+                </div>
+                {expanded && (
+                  <pre className="rounded-[8px] bg-[var(--ws-fill)] p-3 text-[12px] text-[var(--ws-muted)] overflow-x-auto">
+                    {JSON.stringify(
+                      {
+                        action: entry.action,
+                        resourceType: entry.resourceType,
+                        resourceId: entry.resourceId,
+                        actorType: entry.actorType ?? (entry.userId ? 'user' : 'system'),
+                        ...(entry.apiKeyName ? { apiKeyName: entry.apiKeyName } : {}),
+                        method: entry.method,
+                        route: entry.route,
+                        ipAddress: entry.ipAddress,
+                        changes: entry.changes ? (() => { try { return JSON.parse(entry.changes); } catch { return entry.changes; } })() : undefined,
+                      },
+                      null,
+                      2
+                    )}
+                  </pre>
                 )}
               </div>
-            </div>
-            <div className="flex-1">
-              <label className="block text-sm font-medium text-gray-700 dark:text-slate-300 mb-1">
-                {t('audit.exportModal.format')}
-              </label>
-              <Select
-                value={exportFormat}
-                onChange={(e) => setExportFormat(e.target.value)}
-                wrapperClassName="w-full flex"
-              >
-                <option value="txt">{t('audit.exportModal.formatText')}</option>
-                <option value="csv">{t('audit.exportModal.formatCsv')}</option>
-              </Select>
-            </div>
-          </div>
+            );
+          })}
         </div>
-      </Modal>
+      )}
 
-      {/* ─── Custom Date Modal ────────────────────────── */}
-      <Modal
-        isOpen={showCustomDateModal}
-        onClose={() => setShowCustomDateModal(false)}
-        title={t('audit.timeFilters.custom')}
-        maxWidth="sm"
-        footer={
-          <>
-            <Button
-              variant="outline"
-              onClick={() => {
-                setShowCustomDateModal(false);
-                if (customDateContext === 'main' && timeFilter === 'custom' && (!customDateRange.start || !customDateRange.end)) {
-                  setTimeFilter('all');
-                } else if (customDateContext === 'export' && exportTimeRange === 'custom' && (!customDateRange.start || !customDateRange.end)) {
-                  setExportTimeRange('all');
-                }
-              }}
-            >
-              {t('common.actions.cancel')}
+      {totalPages > 1 && (
+        <div className="flex items-center justify-between text-[13px] text-[var(--ws-muted)]">
+          <span>
+            {isVi ? `Trang ${page} / ${totalPages}` : `Page ${page} of ${totalPages}`}
+          </span>
+          <div className="flex items-center gap-2">
+            <Button variant="secondary" disabled={page <= 1} onClick={() => setPage((p) => Math.max(1, p - 1))}>
+              {isVi ? 'Trước' : 'Previous'}
             </Button>
-            <Button
-              onClick={() => {
-                setAppliedCustomDate(customDateRange);
-                if (customDateContext === 'main') {
-                  setTimeFilter('custom');
-                  setPage(1);
-                } else {
-                  setExportTimeRange('custom');
-                }
-                setShowCustomDateModal(false);
-              }}
-              disabled={!customDateRange.start || !customDateRange.end}
-            >
-              {t('audit.timeFilters.apply')}
+            <Button variant="secondary" disabled={page >= totalPages} onClick={() => setPage((p) => Math.min(totalPages, p + 1))}>
+              {isVi ? 'Sau' : 'Next'}
             </Button>
-          </>
-        }
-      >
-        <div className="space-y-4 pt-2">
-          <div>
-            <label className="block text-sm font-medium text-gray-700 dark:text-slate-300 mb-1">{t('audit.timeFilters.startDate')}</label>
-            <input
-              type="date"
-              value={customDateRange.start}
-              onChange={e => setCustomDateRange(p => ({ ...p, start: e.target.value }))}
-              className="w-full px-3 py-2 bg-white dark:bg-slate-900 text-cf-text dark:text-slate-100 border border-gray-300 dark:border-slate-700 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500 dark:[color-scheme:dark]"
-            />
-          </div>
-          <div>
-            <label className="block text-sm font-medium text-gray-700 dark:text-slate-300 mb-1">{t('audit.timeFilters.endDate')}</label>
-            <input
-              type="date"
-              value={customDateRange.end}
-              onChange={e => setCustomDateRange(p => ({ ...p, end: e.target.value }))}
-              className="w-full px-3 py-2 bg-white dark:bg-slate-900 text-cf-text dark:text-slate-100 border border-gray-300 dark:border-slate-700 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500 dark:[color-scheme:dark]"
-            />
           </div>
         </div>
-      </Modal>
+      )}
     </div>
   );
-};
-
-export default AuditLogsPage;
+}

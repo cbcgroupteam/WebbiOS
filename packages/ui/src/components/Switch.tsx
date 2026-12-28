@@ -8,7 +8,7 @@ const Switch = React.forwardRef<HTMLInputElement, SwitchProps>(
     return (
       <label
         className={cn(
-          "relative inline-flex items-center justify-center flex-none min-w-[44px] min-h-[42px] ws-touch-icon",
+          "relative inline-flex items-center justify-center flex-none w-[36px] h-[20px] ws-touch-icon max-[760px]:min-w-[44px] max-[760px]:min-h-[42px]",
           disabled ? "cursor-not-allowed opacity-50" : "cursor-pointer",
           className
         )}

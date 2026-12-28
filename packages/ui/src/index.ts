@@ -38,3 +38,4 @@ export * from './lib/utils';
 export * from './lib/ThemeContext';
 export * from './lib/popover-state';
 export * from './lib/dialog-stack';
+export * from './lib/icons';

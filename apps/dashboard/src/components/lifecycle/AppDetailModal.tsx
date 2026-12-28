@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Clock, ExternalLink, Info, Terminal, X } from 'lucide-react';
-import { Badge, Button } from '@webbios/ui';
+import { Badge, Button, UI_ICON_STROKE } from '@webbios/ui';
 import { useTranslation } from 'react-i18next';
 import {
   formatLifecycleDate,
@@ -245,7 +245,7 @@ export function AppDetailModal({
             className="w-[30px] h-[30px] ws-touch-icon rounded-[8px] flex items-center justify-center text-[var(--ws-muted)] hover:bg-[var(--ws-hover)] hover:text-[var(--ws-ink)]"
             aria-label={t('common.close', 'Close')}
           >
-            <X className="w-[18px] h-[18px]" strokeWidth={1.75} />
+            <X className="w-[18px] h-[18px]" strokeWidth={UI_ICON_STROKE} />
           </button>
         </div>
 
@@ -272,7 +272,7 @@ export function AppDetailModal({
                     : 'border-transparent text-[var(--ws-muted)] hover:text-[var(--ws-ink)]'
                 }`}
               >
-                <Icon className="w-[14px] h-[14px]" strokeWidth={1.75} />
+                <Icon className="w-[14px] h-[14px]" strokeWidth={UI_ICON_STROKE} />
                 <span>{tab.label}</span>
               </button>
             );

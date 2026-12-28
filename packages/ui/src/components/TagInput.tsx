@@ -1,5 +1,6 @@
 import { useState, useRef, useEffect, useMemo } from 'react';
 import { Search, Tag as TagIcon, Plus, X } from 'lucide-react';
+import { uiIconProps } from '../lib/icons';
 import { Input } from './Input';
 
 export interface TagInputProps {
@@ -77,7 +78,7 @@ export function TagInput({
         <Input
           type="text"
           disabled={disabled}
-          icon={<Search className="h-4 w-4 text-cf-gray-text dark:text-slate-400" />}
+          icon={<Search className="text-[var(--ws-muted)]" {...uiIconProps('small')} />}
           value={searchTerm}
           onChange={(e) => {
             setSearchTerm(e.target.value);
@@ -95,7 +96,7 @@ export function TagInput({
             }
           }}
           placeholder={placeholder}
-          className="h-10 text-sm font-normal"
+          className="text-[14px] font-normal"
         />
 
         {isOpen && !disabled && (filteredSuggestions.length > 0 || showCreateOption) && (

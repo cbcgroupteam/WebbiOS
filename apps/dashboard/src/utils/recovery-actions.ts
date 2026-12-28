@@ -57,6 +57,18 @@ export interface LifecycleRecoverySnapshot {
     readonly startedAt: string | null;
     readonly lastHeartbeatAt: string | null;
   } | null;
+  readonly budgetExhausted?: {
+    readonly errorCode: 'DAILY_BUDGET_EXHAUSTED';
+    readonly resetAtUtc: string | null;
+    readonly instanceTimezone: string | null;
+  } | null;
+  readonly executorCheckInProgress?: {
+    readonly opId: string;
+    readonly targetVersion: string | null;
+    readonly startedAt: string;
+    readonly retryAfterSeconds: number;
+    readonly retryAtUtc: string;
+  } | null;
   readonly releaseCheck: {
     readonly status: 'up_to_date' | 'available' | 'failed' | 'not_checked';
     readonly checkedAt: string | null;
@@ -250,11 +262,38 @@ export function normalizeLifecycleSnapshot(raw: unknown): LifecycleRecoverySnaps
       ? (obj.observation as LifecycleRecoverySnapshot['observation'])
       : null;
 
+  const rawBudget = obj.budgetExhausted as Record<string, unknown> | null | undefined;
+  const budgetExhausted =
+    rawBudget && typeof rawBudget === 'object' && rawBudget.errorCode === 'DAILY_BUDGET_EXHAUSTED'
+      ? {
+          errorCode: 'DAILY_BUDGET_EXHAUSTED' as const,
+          resetAtUtc: typeof rawBudget.resetAtUtc === 'string' ? rawBudget.resetAtUtc : null,
+          instanceTimezone: typeof rawBudget.instanceTimezone === 'string' ? rawBudget.instanceTimezone : null,
+        }
+      : null;
+
+  const rawExecCheck = obj.executorCheckInProgress as Record<string, unknown> | null | undefined;
+  const executorCheckInProgress =
+    rawExecCheck && typeof rawExecCheck === 'object' && typeof rawExecCheck.opId === 'string'
+      ? {
+          opId: rawExecCheck.opId,
+          targetVersion: typeof rawExecCheck.targetVersion === 'string' ? rawExecCheck.targetVersion : null,
+          startedAt: typeof rawExecCheck.startedAt === 'string' ? rawExecCheck.startedAt : '',
+          retryAfterSeconds:
+            typeof rawExecCheck.retryAfterSeconds === 'number' && Number.isFinite(rawExecCheck.retryAfterSeconds)
+              ? Math.max(1, Math.ceil(rawExecCheck.retryAfterSeconds))
+              : 30,
+          retryAtUtc: typeof rawExecCheck.retryAtUtc === 'string' ? rawExecCheck.retryAtUtc : '',
+        }
+      : null;
+
   return {
     schemaVersion: '1.0.0',
     view,
     subject,
     progress,
+    budgetExhausted,
+    executorCheckInProgress,
     releaseCheck,
     blockedBy,
     liveDashboard,
@@ -280,6 +319,106 @@ export interface LifecycleViewCopy {
   readonly title: LocalizedText;
   readonly description: LocalizedText;
   readonly threeAnswers?: LifecycleThreeAnswers;
+}
+
+export function formatDailyBudgetExhaustedCopy(
+  resetAtUtc: string | null | undefined,
+  instanceTimezone: string | null | undefined,
+  stillWorks: LocalizedText = {
+    en: 'Everything keeps working as before. Nothing changed on your system.',
+    vi: 'Mọi thứ vẫn hoạt động như cũ. Hệ thống không có thay đổi nào.',
+  },
+  nowMs: number = Date.now()
+): LifecycleViewCopy {
+  const tz =
+    instanceTimezone ||
+    (typeof Intl !== 'undefined' ? Intl.DateTimeFormat().resolvedOptions().timeZone : 'UTC');
+
+  const resetMs = resetAtUtc ? Date.parse(resetAtUtc) : NaN;
+
+  // After the reset time has passed, tell the user updates are possible again
+  if (Number.isFinite(resetMs) && nowMs >= resetMs) {
+    return {
+      badge: { en: 'Ready again', vi: 'Đã sẵn sàng lại' },
+      variant: 'info',
+      title: {
+        en: 'The daily update limit has reset. Updates are available again.',
+        vi: 'Hạn mức cập nhật trong ngày đã được làm mới. Bạn có thể cập nhật lại ngay bây giờ.',
+      },
+      description: {
+        en: 'Nothing changed on your system. You can start the update again now.',
+        vi: 'Hệ thống chưa thay đổi gì. Bạn có thể bắt đầu cập nhật lại ngay bây giờ.',
+      },
+      threeAnswers: {
+        whatHappened: {
+          en: 'The previous attempt stopped because the daily update limit had been reached at that time.',
+          vi: 'Lần thử trước đã dừng do chạm hạn mức cập nhật trong ngày tại thời điểm đó.',
+        },
+        stillWorks,
+        nextStep: {
+          en: 'The limit has reset. Try starting the update again now.',
+          vi: 'Hạn mức đã được làm mới. Hãy thử cập nhật lại ngay bây giờ.',
+        },
+      },
+    };
+  }
+
+  let timeLabel = '00:00';
+  let dayWordEn = 'tomorrow';
+  let dayWordVi = 'ngày mai';
+  if (Number.isFinite(resetMs)) {
+    try {
+      const dt = new Date(resetMs);
+      const parts = new Intl.DateTimeFormat('en-GB', {
+        timeZone: tz,
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      }).formatToParts(dt);
+      const hh = parts.find((p) => p.type === 'hour')?.value ?? '00';
+      const mm = parts.find((p) => p.type === 'minute')?.value ?? '00';
+      timeLabel = `${hh === '24' ? '00' : hh}:${mm}`;
+
+      const dateFmt = new Intl.DateTimeFormat('en-CA', {
+        timeZone: tz,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      });
+      const resetDay = dateFmt.format(dt);
+      const todayDay = dateFmt.format(new Date(nowMs));
+      if (resetDay === todayDay) {
+        dayWordEn = 'today';
+        dayWordVi = 'hôm nay';
+      }
+    } catch {
+      timeLabel = '00:00';
+    }
+  }
+
+  return {
+    badge: { en: 'Daily limit reached', vi: 'Hết lượt hôm nay' },
+    variant: 'warning',
+    title: {
+      en: `Today's update limit has been reached. Try again after ${timeLabel} ${dayWordEn}.`,
+      vi: `Hôm nay đã dùng hết lượt cập nhật. Hãy thử lại sau ${timeLabel} ${dayWordVi}.`,
+    },
+    description: {
+      en: 'Nothing changed on your system. Recovery actions remain available if needed.',
+      vi: 'Hệ thống chưa thay đổi gì. Các thao tác khôi phục vẫn sẵn sàng nếu cần.',
+    },
+    threeAnswers: {
+      whatHappened: {
+        en: 'The daily update allowance was used up before starting this operation.',
+        vi: 'Hạn mức lượt cập nhật trong ngày đã được dùng hết trước khi bắt đầu thao tác này.',
+      },
+      stillWorks,
+      nextStep: {
+        en: `Wait until ${timeLabel} ${dayWordEn}, then try again.`,
+        vi: `Hãy thử lại sau ${timeLabel} ${dayWordVi}.`,
+      },
+    },
+  };
 }
 
 export function getLifecycleViewCopy(
@@ -636,7 +775,14 @@ export function getLifecycleViewCopy(
           vi: 'Tất cả thành phần đã đồng bộ và hoạt động bình thường.',
         },
       };
-    case 'failed_unchanged':
+    case 'failed_unchanged': {
+      if (snapshot.budgetExhausted?.errorCode === 'DAILY_BUDGET_EXHAUSTED') {
+        return formatDailyBudgetExhaustedCopy(
+          snapshot.budgetExhausted.resetAtUtc,
+          snapshot.budgetExhausted.instanceTimezone,
+          unchangedStillWorks
+        );
+      }
       return {
         badge: { en: 'No changes made', vi: 'Chưa thay đổi gì' },
         variant: 'warning',
@@ -660,6 +806,7 @@ export function getLifecycleViewCopy(
           },
         },
       };
+    }
     case 'closed':
       return {
         badge: { en: 'Closed', vi: 'Đã đóng' },

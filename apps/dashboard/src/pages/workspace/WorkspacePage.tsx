@@ -1,3 +1,4 @@
+import { UI_ICON_STROKE } from '@webbios/ui';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate, useParams, useSearchParams, Navigate } from 'react-router-dom';
@@ -482,7 +483,7 @@ export function WorkspacePage() {
           className="w-full max-w-[760px] mx-auto rounded-[12px] border border-amber-300/70 dark:border-amber-700/60 bg-amber-50/80 dark:bg-amber-950/30 p-3.5 text-sm text-amber-900 dark:text-amber-200 flex items-start justify-between gap-3"
         >
           <div className="flex items-start gap-2.5">
-            <AlertTriangle className="w-4 h-4 mt-0.5 flex-none text-amber-600 dark:text-amber-400" strokeWidth={1.5} />
+            <AlertTriangle className="w-4 h-4 mt-0.5 flex-none text-amber-600 dark:text-amber-400" strokeWidth={UI_ICON_STROKE} />
             <div>
               <div className="font-medium">{info.title}</div>
               <p className="text-xs opacity-90 mt-0.5">{info.body}</p>
@@ -513,7 +514,7 @@ export function WorkspacePage() {
               title={t('workspace.refresh', 'Refresh')}
               aria-label={t('workspace.refresh', 'Refresh')}
             >
-              <RefreshCw className="w-3.5 h-3.5" strokeWidth={1.5} />
+              <RefreshCw className="w-3.5 h-3.5" strokeWidth={UI_ICON_STROKE} />
             </button>
           </div>
         </div>
@@ -586,7 +587,7 @@ export function WorkspacePage() {
                                 }}
                                 className="opacity-0 group-hover:opacity-100 focus:opacity-100 inline-flex items-center gap-1 text-xs text-[var(--ws-muted)] hover:text-[var(--ws-ink)] px-2 py-0.5 rounded-[7px] transition-opacity"
                               >
-                                <Pencil className="w-3 h-3" strokeWidth={1.5} />
+                                <Pencil className="w-3 h-3" strokeWidth={UI_ICON_STROKE} />
                                 <span>{t('workspace.chat.editResubmit', 'Edit & resubmit')}</span>
                               </button>
                             )}
@@ -609,7 +610,7 @@ export function WorkspacePage() {
                           <SafeMarkdown content={msg.content} />
                         ) : msg.status === 'streaming' ? (
                           <div className="inline-flex items-center gap-2 text-sm text-[var(--ws-muted)]">
-                            <Sparkles className="w-4 h-4 animate-pulse text-[var(--ws-brand)]" strokeWidth={1.5} />
+                            <Sparkles className="w-4 h-4 animate-pulse text-[var(--ws-brand)]" strokeWidth={UI_ICON_STROKE} />
                             <span>{t('workspace.chat.generating', 'Generating response…')}</span>
                           </div>
                         ) : null}
@@ -618,7 +619,7 @@ export function WorkspacePage() {
                       {/* Truthful interrupted / failed badge — never hides incomplete state */}
                       {(msg.status === 'interrupted' || msg.status === 'failed') && (
                         <div className="inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-[9px] bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800">
-                          <AlertTriangle className="w-3.5 h-3.5" strokeWidth={1.5} />
+                          <AlertTriangle className="w-3.5 h-3.5" strokeWidth={UI_ICON_STROKE} />
                           <span>
                             {msg.status === 'interrupted'
                               ? t('workspace.chat.interruptedBadge', 'Response interrupted — partial output preserved')
@@ -638,9 +639,9 @@ export function WorkspacePage() {
                               className="inline-flex items-center gap-1 px-2 py-1 rounded-[8px] hover:bg-[var(--ws-hover)] text-[var(--ws-icon)] hover:text-[var(--ws-ink)] transition-colors"
                             >
                               {copiedId === msg.id ? (
-                                <Check className="w-3.5 h-3.5 text-emerald-500" strokeWidth={1.75} />
+                                <Check className="w-3.5 h-3.5 text-emerald-500" strokeWidth={UI_ICON_STROKE} />
                               ) : (
-                                <Copy className="w-3.5 h-3.5" strokeWidth={1.5} />
+                                <Copy className="w-3.5 h-3.5" strokeWidth={UI_ICON_STROKE} />
                               )}
                               <span>
                                 {copiedId === msg.id
@@ -656,7 +657,7 @@ export function WorkspacePage() {
                               onClick={() => void regenerateResponse(prevUserMsg.id)}
                               className="inline-flex items-center gap-1 px-2 py-1 rounded-[8px] hover:bg-[var(--ws-hover)] text-[var(--ws-icon)] hover:text-[var(--ws-ink)] transition-colors"
                             >
-                              <RotateCcw className="w-3.5 h-3.5" strokeWidth={1.5} />
+                              <RotateCcw className="w-3.5 h-3.5" strokeWidth={UI_ICON_STROKE} />
                               <span>{t('workspace.chat.regenerate', 'Regenerate')}</span>
                             </button>
                           )}
@@ -674,7 +675,7 @@ export function WorkspacePage() {
                               onClick={() => handleSendToApp(msg.id, msg.content, eligibleHandoffApps[0])}
                               className="inline-flex items-center gap-1 px-2.5 py-1 rounded-[8px] border border-cf-border bg-white text-cf-text hover:bg-cf-hover dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-800 font-medium transition-colors"
                             >
-                              <ArrowUpRight className="w-3.5 h-3.5" strokeWidth={1.5} />
+                              <ArrowUpRight className="w-3.5 h-3.5" strokeWidth={UI_ICON_STROKE} />
                               <span>
                                 {t('workspace.handoff.sendToApp', {
                                   appName: eligibleHandoffApps[0].name,
@@ -695,9 +696,9 @@ export function WorkspacePage() {
                                 onClick={() => setOpenChooserMsgId((cur) => (cur === msg.id ? null : msg.id))}
                                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded-[8px] border border-cf-border bg-white text-cf-text hover:bg-cf-hover dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-800 font-medium transition-colors"
                               >
-                                <ArrowUpRight className="w-3.5 h-3.5" strokeWidth={1.5} />
+                                <ArrowUpRight className="w-3.5 h-3.5" strokeWidth={UI_ICON_STROKE} />
                                 <span>{t('workspace.handoff.sendToAppChooser', 'Send to App')}</span>
-                                <ChevronDown className="w-3 h-3" strokeWidth={1.5} />
+                                <ChevronDown className="w-3 h-3" strokeWidth={UI_ICON_STROKE} />
                               </button>
                               {openChooserMsgId === msg.id && (
                                 <div
@@ -762,7 +763,7 @@ export function WorkspacePage() {
                   className="w-full max-w-[760px] mx-auto mb-2.5 rounded-[12px] border border-red-300/70 dark:border-red-800/70 bg-red-50/80 dark:bg-red-950/30 px-3.5 py-2.5 text-xs text-red-800 dark:text-red-200 flex items-center justify-between gap-3"
                 >
                   <div className="flex items-center gap-2">
-                    <AlertTriangle className="w-4 h-4 flex-none" strokeWidth={1.5} />
+                    <AlertTriangle className="w-4 h-4 flex-none" strokeWidth={UI_ICON_STROKE} />
                     <span>
                       <strong>{lastStreamError.code}:</strong> {lastStreamError.message}
                     </span>
@@ -819,7 +820,7 @@ export function WorkspacePage() {
                   className="w-full max-w-[760px] mx-auto mb-3 text-left rounded-[12px] border border-red-300/70 dark:border-red-800/70 bg-red-50/80 dark:bg-red-950/30 px-3.5 py-2.5 text-xs text-red-800 dark:text-red-200 flex items-center justify-between gap-3"
                 >
                   <div className="flex items-center gap-2">
-                    <AlertTriangle className="w-4 h-4 flex-none" strokeWidth={1.5} />
+                    <AlertTriangle className="w-4 h-4 flex-none" strokeWidth={UI_ICON_STROKE} />
                     <span>
                       <strong>{lastStreamError.code}:</strong> {lastStreamError.message}
                     </span>
@@ -984,7 +985,7 @@ export function WorkspacePage() {
                 className="p-1 rounded-[8px] hover:bg-[var(--ws-hover)] text-[var(--ws-muted)]"
                 aria-label={t('common.close', 'Close')}
               >
-                <X className="w-4 h-4" strokeWidth={1.5} />
+                <X className="w-4 h-4" strokeWidth={UI_ICON_STROKE} />
               </button>
             </div>
             <p className="text-[13.5px] text-[var(--ws-muted)] leading-relaxed">

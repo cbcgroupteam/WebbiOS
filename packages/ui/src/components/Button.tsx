@@ -20,10 +20,10 @@ const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
             'bg-[var(--ws-fill)] text-[var(--ws-ink)] hover:bg-[var(--ws-selected)]': variant === 'secondary' || variant === 'outline',
             'bg-transparent text-[var(--ws-ink)] hover:bg-[var(--ws-hover)]': variant === 'ghost',
             'bg-[var(--ws-danger)] text-[var(--ws-on-danger)] hover:brightness-95 font-medium': variant === 'danger',
-            'min-h-[28px] px-2.5 py-1 text-[13px]': size === 'sm',
-            'min-h-[30px] px-[11px] py-1 text-[14px]': size === 'md',
+            'min-h-[28px] px-2.5 py-0 text-[13px] leading-[1.2]': size === 'sm',
+            'min-h-[28px] px-[10px] py-0 text-[14px] leading-[1.2]': size === 'md',
             'min-h-[38px] px-4 py-2 text-[14px]': size === 'lg',
-            'w-[30px] h-[30px] p-0 ws-touch-icon text-[var(--ws-muted)] hover:text-[var(--ws-ink)]': size === 'icon',
+            'w-[28px] h-[28px] p-0 ws-touch-icon text-[var(--ws-muted)] hover:text-[var(--ws-ink)]': size === 'icon',
           },
           className
         )}

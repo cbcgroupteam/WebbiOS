@@ -1,4 +1,28 @@
 {
+  "cloudflareSection": {
+    "title": "Kết nối Cloudflare",
+    "description": "Quản lý tài khoản Cloudflare dùng cho cập nhật và triển khai tự động.",
+    "statusTitle": "Trạng thái kết nối",
+    "statusHint": "WebbiOS dùng kết nối Cloudflare này để triển khai bản cập nhật Core và ứng dụng.",
+    "connected": "Đã kết nối",
+    "notConnected": "Chưa kết nối",
+    "lastVerified": "Xác minh gần nhất: {{time}}",
+    "accountTitle": "Tài khoản đã kết nối",
+    "accountHint": "Tài khoản Cloudflare đang gắn với hệ thống WebbiOS này.",
+    "noAccount": "Chưa kết nối tài khoản Cloudflare",
+    "actionsTitle": "Quản lý kết nối",
+    "actionsHint": "Kết nối, kết nối lại hoặc ngắt kết nối tài khoản Cloudflare.",
+    "connect": "Kết nối Cloudflare",
+    "reconnect": "Kết nối lại Cloudflare",
+    "disconnect": "Ngắt kết nối",
+    "disconnectConfirmTitle": "Ngắt kết nối Cloudflare?",
+    "disconnectConfirmDesc": "Các bản cập nhật tự động sẽ tạm dừng cho đến khi bạn kết nối lại Cloudflare.",
+    "disconnectedNotice": "Đã ngắt kết nối tài khoản Cloudflare.",
+    "loadFailed": "Không thể tải trạng thái kết nối Cloudflare.",
+    "notConfigured": "Cloudflare OAuth chưa được cấu hình trên hệ thống này.",
+    "startFailed": "Không thể bắt đầu quy trình kết nối Cloudflare.",
+    "disconnectFailed": "Không thể ngắt kết nối tài khoản Cloudflare."
+  },
   "common": {
     "placeholders": {
       "selectIcon": "Chọn icon...",

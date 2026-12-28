@@ -16,7 +16,7 @@ export interface PhoneInputProps {
 
 // Custom input wrapper to strip out className injection that conflicts with the wrapper
 const CustomInput = React.forwardRef<HTMLInputElement, any>((props, ref) => {
-  return <Input {...props} ref={ref} className="border-0 focus-visible:ring-0 focus-visible:ring-offset-0 bg-transparent h-auto p-0" />;
+  return <Input {...props} ref={ref} className="border-0 focus:shadow-none focus:border-transparent bg-transparent h-[26px] min-h-[26px] p-0" />;
 });
 CustomInput.displayName = 'CustomInput';
 
@@ -24,8 +24,8 @@ export const PhoneInput = React.forwardRef<HTMLInputElement, PhoneInputProps>(
   ({ className, defaultCountry = 'VN', ...props }, ref) => {
     return (
       <div className={cn(
-        "flex h-9 w-full items-center rounded-md border border-cf-border bg-white px-3 py-1 text-sm shadow-sm transition-colors focus-within:outline-none focus-within:ring-1 focus-within:ring-primary focus-within:border-primary",
-        props.disabled ? "cursor-not-allowed opacity-50 bg-cf-gray-bg" : "",
+        "flex h-[28px] min-h-[28px] ws-touch-target w-full items-center rounded-[8px] border border-transparent bg-[var(--ws-fill)] px-[10px] py-0 text-[14px] text-[var(--ws-ink)] transition-colors hover:border-[var(--ws-edge)] focus-within:border-[var(--ws-brand)] focus-within:shadow-[0_0_0_3px_var(--ws-focus-ring)]",
+        props.disabled ? "cursor-not-allowed opacity-50" : "",
         className
       )}>
         <PhoneInputLib

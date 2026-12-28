@@ -1,3 +1,4 @@
+import { UI_ICON_STROKE } from '../lib/icons';
 import * as React from "react"
 import { cn } from "../lib/utils"
 import { HelpCircle } from "lucide-react"
@@ -38,7 +39,7 @@ export function PageHeader({
               className="text-cf-gray-text hover:text-blue-600 dark:hover:text-blue-400 transition-colors focus:outline-none"
               title={t('common.viewGuide', 'View user guide')}
             >
-              <HelpCircle size={18} strokeWidth={1.5} />
+              <HelpCircle size={18} strokeWidth={UI_ICON_STROKE} />
             </button>
           )}
         </div>

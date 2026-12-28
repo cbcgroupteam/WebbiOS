@@ -2,7 +2,7 @@ import { useContext, useEffect, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Loader2, X } from 'lucide-react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { Button } from '@webbios/ui';
+import { Button, UI_ICON_STROKE } from '@webbios/ui';
 import { SettingsOverlayOpenContext } from '../../App';
 import { useLifecycle } from '../../contexts/LifecycleContext';
 import {
@@ -231,7 +231,7 @@ export function LifecycleActivityBar() {
           data-testid="lifecycle-activity-dismiss-btn"
           className="w-[26px] h-[26px] ws-touch-icon rounded-[7px] flex items-center justify-center text-[var(--ws-muted)] hover:text-[var(--ws-ink)] hover:bg-[var(--ws-hover)] flex-none"
         >
-          <X className="w-[15px] h-[15px]" strokeWidth={1.75} />
+          <X className="w-[15px] h-[15px]" strokeWidth={UI_ICON_STROKE} />
         </button>
       )}
     </div>

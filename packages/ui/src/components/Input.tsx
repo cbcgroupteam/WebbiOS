@@ -42,11 +42,11 @@ const Input = React.forwardRef<HTMLInputElement, InputProps>(
             onFocus={handleFocus}
             aria-invalid={isInvalid || undefined}
             className={cn(
-              "flex w-full rounded-[8px] border border-transparent bg-[var(--ws-fill)] px-[11px] py-[5px] text-[14px] text-[var(--ws-ink)] transition-colors file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-[var(--ws-muted)] hover:border-[var(--ws-edge)] focus:outline-none focus:border-[var(--ws-brand)] focus:shadow-[0_0_0_3px_var(--ws-focus-ring)] disabled:cursor-not-allowed disabled:opacity-50 ws-touch-target",
-              inputSize === 'lg' ? "min-h-[40px] rounded-[10px] px-[13px]" : "min-h-[32px]",
+              "flex w-full rounded-[8px] border border-transparent bg-[var(--ws-fill)] px-[10px] py-0 text-[14px] leading-[1.35] text-[var(--ws-ink)] transition-colors file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-[var(--ws-muted)] hover:border-[var(--ws-edge)] focus:outline-none focus:border-[var(--ws-brand)] focus:shadow-[0_0_0_3px_var(--ws-focus-ring)] disabled:cursor-not-allowed disabled:opacity-50 ws-touch-target",
+              inputSize === 'lg' ? "min-h-[40px] rounded-[10px] px-[13px] py-2" : "h-[28px] min-h-[28px]",
               isInvalid && "border-[var(--ws-danger)] focus:border-[var(--ws-danger)]",
-              icon && "pl-9",
-              suffix && "pr-9",
+              icon && "pl-8",
+              suffix && "pr-8",
               className
             )}
             ref={ref}
