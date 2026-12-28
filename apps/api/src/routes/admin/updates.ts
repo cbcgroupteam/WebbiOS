@@ -36,7 +36,9 @@ import {
   markOperationVerifying,
   parseOperationEnvelope,
   parseTrustedJwksJson,
+  readInstanceTimezoneSetting,
   reconcileOperationRecovery,
+  reconcileStuckExecutorUpgradeLocks,
   recordOperationDispatch,
   resolveInstanceBindingSnapshot,
   resolveNormalizedHttpsBaseUrl,
@@ -745,6 +747,11 @@ app.post('/executor/prerequisite-upgrade', authMiddleware, checkPermission('sett
 
   // Expire any stale unclaimed `approved` operation on this instance before checking concurrency
   const nowIso = new Date().toISOString();
+  await reconcileStuckExecutorUpgradeLocks(c.env.DB, {
+    lockKey: identity.lockKey,
+    executorDispatchUrl: c.env.EXECUTOR_DISPATCH_URL,
+    nowIso,
+  }).catch(() => {});
   const approvedRows = await c.env.DB.prepare(
     `SELECT * FROM wb_operation_journal WHERE instance_lock_key = ?1 AND state = 'approved' LIMIT 10`
   )
@@ -757,12 +764,13 @@ app.post('/executor/prerequisite-upgrade', authMiddleware, checkPermission('sett
   // Atomically acquire the canonical per-instance lock in `wb_operation_journal` (`uq_wb_op_journal_active_lock`).
   const execOpId = `op_${ulid()}`;
   const planHash = await sha256HexString(`executor_self_update:${identity.instanceId}:${execOpId}:${signedDescriptorJwt}`);
+  const recordedTargetVersion = typeof body.targetVersion === 'string' && body.targetVersion.trim() ? body.targetVersion.trim() : '';
   const initialSteps = JSON.stringify([
     {
       at: nowIso,
       state: 'locked_executing',
       event: 'executor_prerequisite_upgrade_started',
-      detail: `actor=${actor.sub}`,
+      detail: recordedTargetVersion ? `actor=${actor.sub} targetVersion=${recordedTargetVersion}` : `actor=${actor.sub}`,
     },
   ]);
 
@@ -885,6 +893,11 @@ app.post(
     if (!identity) {
       return jsonResponse(503, { success: false, error_code: 'INSTANCE_UNCONFIGURED', error: 'CORE_INSTANCE_ID must be configured.' });
     }
+    await reconcileStuckExecutorUpgradeLocks(c.env.DB, {
+      lockKey: identity.lockKey,
+      executorDispatchUrl: c.env.EXECUTOR_DISPATCH_URL,
+      nowIso: new Date().toISOString(),
+    }).catch(() => {});
     const res = await checkRecoveryOperation(c.env.DB, c.env, {
       instanceId: identity.instanceId,
       opId: c.req.param('opId'),
@@ -920,6 +933,11 @@ app.post(
     if (!identity) {
       return jsonResponse(503, { success: false, error_code: 'INSTANCE_UNCONFIGURED', error: 'CORE_INSTANCE_ID must be configured.' });
     }
+    await reconcileStuckExecutorUpgradeLocks(c.env.DB, {
+      lockKey: identity.lockKey,
+      executorDispatchUrl: c.env.EXECUTOR_DISPATCH_URL,
+      nowIso: new Date().toISOString(),
+    }).catch(() => {});
     let body: unknown;
     try {
       body = await c.req.json();
@@ -1214,6 +1232,11 @@ app.post(
     if (!identity) {
       return jsonResponse(503, { success: false, error_code: 'INSTANCE_UNCONFIGURED', error: 'CORE_INSTANCE_ID must be configured.' });
     }
+    await reconcileStuckExecutorUpgradeLocks(c.env.DB, {
+      lockKey: identity.lockKey,
+      executorDispatchUrl: c.env.EXECUTOR_DISPATCH_URL,
+      nowIso: new Date().toISOString(),
+    }).catch(() => {});
     const publisherKeys = parseTrustedJwksJson(c.env.RELEASE_PUBLISHER_JWKS_JSON);
     if (!publisherKeys) {
       return jsonResponse(503, { success: false, error_code: 'PUBLISHER_JWKS_UNCONFIGURED', error: 'RELEASE_PUBLISHER_JWKS_JSON is not configured.' });
@@ -1282,6 +1305,11 @@ app.post(
     if (!identity) {
       return jsonResponse(503, { success: false, error_code: 'INSTANCE_UNCONFIGURED', error: 'CORE_INSTANCE_ID must be configured.' });
     }
+    await reconcileStuckExecutorUpgradeLocks(c.env.DB, {
+      lockKey: identity.lockKey,
+      executorDispatchUrl: c.env.EXECUTOR_DISPATCH_URL,
+      nowIso: new Date().toISOString(),
+    }).catch(() => {});
     const publisherKeys = parseTrustedJwksJson(c.env.RELEASE_PUBLISHER_JWKS_JSON);
     if (!publisherKeys) {
       return jsonResponse(503, { success: false, error_code: 'PUBLISHER_JWKS_UNCONFIGURED', error: 'RELEASE_PUBLISHER_JWKS_JSON is not configured.' });
@@ -1405,6 +1433,11 @@ app.post(
     if (!identity) {
       return jsonResponse(503, { success: false, error_code: 'INSTANCE_UNCONFIGURED', error: 'CORE_INSTANCE_ID must be configured.' });
     }
+    await reconcileStuckExecutorUpgradeLocks(c.env.DB, {
+      lockKey: identity.lockKey,
+      executorDispatchUrl: c.env.EXECUTOR_DISPATCH_URL,
+      nowIso: new Date().toISOString(),
+    }).catch(() => {});
 
     let expectedPlanHash = '';
     let approvalTtlSeconds: number | undefined;
@@ -1463,7 +1496,21 @@ app.post(
     const refreshed = (await c.env.DB.prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
       .bind(appRes.row.op_id)
       .first()) as OperationJournalRow;
-    return jsonResponse(200, { success: true, data: sanitizeOperationForAdmin(refreshed), dispatch });
+    const isBudgetExhausted =
+      dispatch.accepted === false && dispatch.httpStatus === 429 && dispatch.errorCode === 'DAILY_BUDGET_EXHAUSTED';
+    const instanceTimezone = isBudgetExhausted ? await readInstanceTimezoneSetting(c.env.DB) : null;
+    return jsonResponse(200, {
+      success: true,
+      data: sanitizeOperationForAdmin(refreshed),
+      dispatch,
+      ...(isBudgetExhausted
+        ? {
+            dailyBudgetExhausted: true,
+            resetAtUtc: dispatch.resetAtUtc ?? null,
+            instanceTimezone,
+          }
+        : {}),
+    });
   }
 );
 
@@ -1485,6 +1532,11 @@ app.post(
     if (!identity) {
       return jsonResponse(503, { success: false, error_code: 'INSTANCE_UNCONFIGURED', error: 'CORE_INSTANCE_ID must be configured.' });
     }
+    await reconcileStuckExecutorUpgradeLocks(c.env.DB, {
+      lockKey: identity.lockKey,
+      executorDispatchUrl: c.env.EXECUTOR_DISPATCH_URL,
+      nowIso: new Date().toISOString(),
+    }).catch(() => {});
     const opId = c.req.param('opId');
     const row = (await c.env.DB.prepare(
       `SELECT * FROM wb_operation_journal WHERE op_id = ?1 AND operation_type = 'core_update' LIMIT 1`
@@ -1524,7 +1576,21 @@ app.post(
     )
       .bind(row.op_id)
       .first()) as OperationJournalRow;
-    return jsonResponse(200, { success: true, data: sanitizeOperationForAdmin(refreshed), dispatch });
+    const isBudgetExhausted =
+      dispatch.accepted === false && dispatch.httpStatus === 429 && dispatch.errorCode === 'DAILY_BUDGET_EXHAUSTED';
+    const instanceTimezone = isBudgetExhausted ? await readInstanceTimezoneSetting(c.env.DB) : null;
+    return jsonResponse(200, {
+      success: true,
+      data: sanitizeOperationForAdmin(refreshed),
+      dispatch,
+      ...(isBudgetExhausted
+        ? {
+            dailyBudgetExhausted: true,
+            resetAtUtc: dispatch.resetAtUtc ?? null,
+            instanceTimezone,
+          }
+        : {}),
+    });
   }
 );
 
@@ -1801,6 +1867,11 @@ app.post(
     if (!identity) {
       return jsonResponse(503, { success: false, error_code: 'INSTANCE_UNCONFIGURED', error: 'CORE_INSTANCE_ID must be configured.' });
     }
+    await reconcileStuckExecutorUpgradeLocks(c.env.DB, {
+      lockKey: identity.lockKey,
+      executorDispatchUrl: c.env.EXECUTOR_DISPATCH_URL,
+      nowIso: new Date().toISOString(),
+    }).catch(() => {});
 
     let body: unknown;
     try {

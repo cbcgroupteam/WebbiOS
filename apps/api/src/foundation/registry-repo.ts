@@ -19,6 +19,7 @@
  * - Live Cloudflare provisioning state is NOT called or verified here (`liveProvisionVerification: 'NOT_VERIFIED'`).
  */
 
+import { compareSemverRc, probeExecutorHealth } from './executor-prerequisite';
 import {
   Es256PublicJwk,
   importEs256PublicKey,
@@ -1748,6 +1749,8 @@ export interface OperationDispatchRecord {
   httpStatus: number | null;
   externalRef: string | null;
   note: string;
+  errorCode?: string | null;
+  resetAtUtc?: string | null;
 }
 
 export interface OperationReceiptPayload {
@@ -3695,6 +3698,7 @@ export async function dispatchApprovedOperation(params: {
     const accepted = res.status >= 200 && res.status < 300;
     let externalRef: string | null = null;
     let sanitizedErrorCode: string | null = null;
+    let sanitizedResetAtUtc: string | null = null;
     try {
       const refHeader = res.headers.get('x-dispatch-id') || res.headers.get('x-request-id');
       if (refHeader && SAFE_ID_RE.test(refHeader.trim())) {
@@ -3703,7 +3707,7 @@ export async function dispatchApprovedOperation(params: {
       if (!accepted) {
         const rawText = (await res.text()).slice(0, 4096);
         try {
-          const parsed = JSON.parse(rawText) as { error_code?: unknown; code?: unknown };
+          const parsed = JSON.parse(rawText) as { error_code?: unknown; code?: unknown; resetAtUtc?: unknown };
           const candidate =
             typeof parsed.error_code === 'string'
               ? parsed.error_code.trim()
@@ -3712,6 +3716,12 @@ export async function dispatchApprovedOperation(params: {
                 : '';
           if (/^[A-Z][A-Z0-9_]{2,63}$/.test(candidate)) {
             sanitizedErrorCode = candidate;
+          }
+          if (
+            typeof parsed.resetAtUtc === 'string' &&
+            /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(parsed.resetAtUtc.trim())
+          ) {
+            sanitizedResetAtUtc = parsed.resetAtUtc.trim();
           }
         } catch {
           // Ignore non-JSON error body; never echo raw upstream response
@@ -3727,6 +3737,8 @@ export async function dispatchApprovedOperation(params: {
       accepted,
       httpStatus: res.status,
       externalRef,
+      errorCode: sanitizedErrorCode,
+      resetAtUtc: sanitizedResetAtUtc,
       note: accepted
         ? 'Dispatch request accepted by external endpoint (NOT deployment completion; awaiting signed claim and receipt).'
         : sanitizedErrorCode
@@ -3861,6 +3873,11 @@ export async function recordOperationDispatch(
   const envelope = parseOperationEnvelope(row.steps_json);
   if (!envelope) return;
   const nowIso = nextMonotonicIso(params.dispatch.dispatchedAt, row.updated_at);
+  const isDailyBudgetExhausted =
+    params.dispatch.accepted === false &&
+    params.dispatch.httpStatus === 429 &&
+    params.dispatch.errorCode === 'DAILY_BUDGET_EXHAUSTED';
+  const nextState: 'approved' | 'failed' = isDailyBudgetExhausted ? 'failed' : 'approved';
   const nextEnvelope: OperationJournalEnvelope = {
     ...envelope,
     dispatch: params.dispatch,
@@ -3868,19 +3885,149 @@ export async function recordOperationDispatch(
       ...envelope.steps,
       {
         at: nowIso,
-        state: 'approved',
-        event: params.dispatch.accepted ? 'DISPATCH_ACCEPTED_PENDING_CLAIM' : 'DISPATCH_NOT_SENT_OR_REJECTED',
+        state: nextState,
+        event: params.dispatch.accepted
+          ? 'DISPATCH_ACCEPTED_PENDING_CLAIM'
+          : isDailyBudgetExhausted
+            ? 'DISPATCH_REJECTED_DAILY_BUDGET_EXHAUSTED'
+            : 'DISPATCH_NOT_SENT_OR_REJECTED',
+        ...(isDailyBudgetExhausted && params.dispatch.resetAtUtc ? { detail: params.dispatch.resetAtUtc } : {}),
       },
     ],
   };
   await db
     .prepare(
       `UPDATE wb_operation_journal
-       SET steps_json = ?1, updated_at = ?2
-       WHERE op_id = ?3 AND state = 'approved' AND plan_hash = ?4 AND updated_at = ?5`
+       SET state = ?1, steps_json = ?2, updated_at = ?3
+       WHERE op_id = ?4 AND state = 'approved' AND plan_hash = ?5 AND updated_at = ?6`
     )
-    .bind(JSON.stringify(nextEnvelope), nowIso, row.op_id, row.plan_hash, row.updated_at)
+    .bind(nextState, JSON.stringify(nextEnvelope), nowIso, row.op_id, row.plan_hash, row.updated_at)
     .run();
+}
+
+export async function readInstanceTimezoneSetting(db: D1Database): Promise<string | null> {
+  try {
+    const row = (await db
+      .prepare(
+        `SELECT value FROM wb_settings WHERE key IN ('site_timezone', 'site.timezone', 'general.timezone', 'timezone') LIMIT 1`
+      )
+      .first()) as { value?: string | null } | null;
+    const tz = typeof row?.value === 'string' ? row.value.trim() : '';
+    if (!tz) return null;
+    try {
+      new Intl.DateTimeFormat('en-US', { timeZone: tz }).format(new Date());
+      return tz;
+    } catch {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * L3 (Directive 2A PR P3): Automatically detect and release stuck `webbios-executor`
+ * `locked_executing` rows left behind when the browser closes, network drops, or the
+ * Worker isolate terminates before `prerequisite-upgrade` finishes its `finally` block.
+ */
+export async function reconcileStuckExecutorUpgradeLocks(
+  db: D1Database,
+  params: {
+    readonly lockKey: string;
+    readonly executorDispatchUrl: string | undefined;
+    readonly nowIso: string;
+    readonly maxAgeSeconds?: number;
+    readonly fetchImpl?: typeof fetch;
+  }
+): Promise<{ readonly releasedCount: number; readonly outcomes: Array<{ opId: string; newState: 'succeeded' | 'failed'; reason: string }> }> {
+  const maxAgeMs = Math.max(30, Math.floor(params.maxAgeSeconds ?? 180)) * 1000;
+  const nowMs = Date.parse(params.nowIso);
+  const res = await db
+    .prepare(
+      `SELECT * FROM wb_operation_journal
+       WHERE instance_lock_key = ?1 AND target_slug = 'webbios-executor' AND state = 'locked_executing'
+       LIMIT 5`
+    )
+    .bind(params.lockKey)
+    .all();
+  const rows = (res.results ?? []) as unknown as OperationJournalRow[];
+  if (rows.length === 0) return { releasedCount: 0, outcomes: [] };
+
+  let health: Awaited<ReturnType<typeof probeExecutorHealth>> | undefined;
+  const getHealth = async () => {
+    if (health === undefined) {
+      health = await probeExecutorHealth(params.executorDispatchUrl, {
+        fetchImpl: params.fetchImpl,
+        timeoutMs: 3_000,
+      });
+    }
+    return health;
+  };
+
+  const outcomes: Array<{ opId: string; newState: 'succeeded' | 'failed'; reason: string }> = [];
+  for (const row of rows) {
+    const createdMs = Date.parse(row.created_at);
+    const ageMs = Number.isFinite(nowMs) && Number.isFinite(createdMs) ? Math.max(0, nowMs - createdMs) : maxAgeMs;
+    let stepsArr: Array<Record<string, unknown>> = [];
+    let targetVersion: string | null = null;
+    try {
+      const parsed = JSON.parse(row.steps_json);
+      if (Array.isArray(parsed)) {
+        stepsArr = parsed as Array<Record<string, unknown>>;
+        for (const s of stepsArr) {
+          const detail = typeof s?.detail === 'string' ? s.detail : '';
+          const m = detail.match(/(?:^|\s)targetVersion=([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)/);
+          if (m) targetVersion = m[1];
+        }
+      }
+    } catch {
+      stepsArr = [];
+    }
+
+    let newState: 'succeeded' | 'failed' | null = null;
+    let reason = '';
+    const h = await getHealth();
+    if (h && h.ok && h.version) {
+      if (targetVersion) {
+        const cmp = compareSemverRc(h.version, targetVersion);
+        if (cmp !== null && cmp >= 0) {
+          newState = 'succeeded';
+          reason = `executor_lock_reconciled_live_version=${h.version}`;
+        }
+      } else if (ageMs >= 30_000) {
+        newState = 'succeeded';
+        reason = `executor_lock_reconciled_healthy_legacy=${h.version}`;
+      }
+    }
+    if (!newState && ageMs >= maxAgeMs) {
+      newState = 'failed';
+      reason = `executor_lock_reconciled_expired_age_s=${Math.floor(ageMs / 1000)}`;
+    }
+    if (!newState) continue;
+
+    const doneIso = nextMonotonicIso(params.nowIso, row.updated_at);
+    const nextSteps = [
+      ...stepsArr,
+      {
+        at: doneIso,
+        state: newState,
+        event: newState === 'succeeded' ? 'executor_prerequisite_upgrade_reconciled_succeeded' : 'executor_prerequisite_upgrade_reconciled_expired',
+        detail: reason,
+      },
+    ];
+    const upd = await db
+      .prepare(
+        `UPDATE wb_operation_journal
+         SET state = ?1, steps_json = ?2, updated_at = ?3
+         WHERE op_id = ?4 AND state = 'locked_executing' AND updated_at = ?5`
+      )
+      .bind(newState, JSON.stringify(nextSteps), doneIso, row.op_id, row.updated_at)
+      .run();
+    if (Number(upd.meta?.changes ?? 0) === 1) {
+      outcomes.push({ opId: row.op_id, newState, reason });
+    }
+  }
+  return { releasedCount: outcomes.length, outcomes };
 }
 
 /**
