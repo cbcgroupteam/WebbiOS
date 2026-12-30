@@ -7,6 +7,10 @@ import { DatabaseSync } from 'node:sqlite';
 import { hasBlockingOperation } from '../foundation/registry-repo.ts';
 import { getTemporaryReleaseNotes } from '../../../dashboard/src/content/release-notes.ts';
 import { getLifecycleActionLabel } from '../../../dashboard/src/utils/recovery-actions.ts';
+import {
+  extractAnswerBoxTitle,
+  formatSourceLinkSentTime,
+} from '../../../dashboard/src/pages/workspace/workspace-app-box-helpers.ts';
 
 function createSqliteD1(db: DatabaseSync) {
   return {
@@ -85,18 +89,47 @@ test('Release notes include localized VI/EN entries for ai-content@1.0.0-rc.7 an
   assert.equal(getLifecycleActionLabel('return_previous', 'vi'), 'Quay về phiên bản trước');
 });
 
-test('Workspace toolbar single-slot handoff/view-article controls and localized keys are present without separate card', () => {
+test('WorkspaceAppBox helpers, generic component, and localized W1 keys follow revised W1 rules', () => {
+  const longBody = 'Nội dung kỹ thuật chi tiết về cách vệ sinh và bảo dưỡng thiết bị đúng cách. '.repeat(12);
+  // Short answer (< 500 chars) returns null even with H1
+  assert.equal(extractAnswerBoxTitle('# Short heading\n\nShort body.'), null);
+  // Long answer (>= 500 chars) with H1 returns H1
+  assert.equal(extractAnswerBoxTitle(`Intro paragraph.\n\n# Hướng dẫn bảo dưỡng\n\n${longBody}`), 'Hướng dẫn bảo dưỡng');
+  // Long answer with standalone bold line among first 3 blocks returns bold title
+  assert.equal(extractAnswerBoxTitle(`**Tiêu đề in đậm**\n\n${longBody}`), 'Tiêu đề in đậm');
+  // Long answer with no heading or bold line returns null
+  assert.equal(extractAnswerBoxTitle(longBody), null);
+
+  // Sent time formatting: today shows HH:mm, yesterday includes date, invalid returns null
+  const now = new Date(2026, 11, 30, 20, 0, 0);
+  const todayIso = new Date(2026, 11, 30, 19, 32, 0).toISOString();
+  const yesterdayIso = new Date(2026, 11, 29, 19, 32, 0).toISOString();
+  assert.equal(formatSourceLinkSentTime(todayIso, 'vi', now), '19:32');
+  const yestFormatted = formatSourceLinkSentTime(yesterdayIso, 'vi', now);
+  assert.ok(yestFormatted && yestFormatted.includes('29') && yestFormatted.includes('19:32'), `Expected date+time, got ${yestFormatted}`);
+  assert.equal(formatSourceLinkSentTime('not-a-date', 'vi', now), null);
+  assert.equal(formatSourceLinkSentTime(null, 'vi', now), null);
+
   const repoRoot = path.resolve(process.cwd());
-  const wsPath = path.join(repoRoot, 'apps/dashboard/src/pages/workspace/WorkspacePage.tsx');
-  const src = fs.readFileSync(wsPath, 'utf8');
-  assert.equal(src.includes('workspace-linked-article-card'), false, 'Separate article card must be removed');
-  assert.ok(src.includes('btn-view-linked-article'));
-  assert.ok(src.includes('btn-linked-actions-menu'));
-  assert.ok(src.includes('btn-create-new-from-answer'));
-  assert.ok(src.includes('workspace-handoff-loading-slot'));
+  const boxSrc = fs.readFileSync(path.join(repoRoot, 'apps/dashboard/src/pages/workspace/WorkspaceAppBox.tsx'), 'utf8');
+  assert.ok(boxSrc.includes('border-[var(--ws-edge)]'));
+  assert.ok(boxSrc.includes('rounded-[16px]'));
+  assert.ok(boxSrc.includes('min-h-[42px]'));
+  assert.ok(boxSrc.includes('sm:h-[28px]'));
+  assert.equal(boxSrc.toLowerCase().includes('ai-content'), false, 'WorkspaceAppBox must stay generic');
+
+  const wsSrc = fs.readFileSync(path.join(repoRoot, 'apps/dashboard/src/pages/workspace/WorkspacePage.tsx'), 'utf8');
+  assert.ok(wsSrc.includes('<WorkspaceAppBox'));
+  assert.ok(wsSrc.includes('btn-toolbar-more-handoff'));
 
   const en = JSON.parse(fs.readFileSync(path.join(repoRoot, 'apps/dashboard/src/locales/en.json'), 'utf8'));
   const vi = JSON.parse(fs.readFileSync(path.join(repoRoot, 'apps/dashboard/src/locales/vi.json'), 'utf8'));
   assert.equal(en.workspace.handoff.createNewFromAnswer, 'Create a new article from this answer');
   assert.equal(vi.workspace.handoff.createNewFromAnswer, 'Tạo bài mới từ câu trả lời này');
+  assert.equal(en.workspace.handoff.articleKind, 'Article');
+  assert.equal(vi.workspace.handoff.articleKind, 'Bài viết');
+  assert.equal(en.workspace.handoff.editingNotSaved, 'Editing, not saved');
+  assert.equal(vi.workspace.handoff.editingNotSaved, 'Đang soạn, chưa lưu');
+  assert.equal(en.workspace.handoff.statusUnpublished, 'Withdrawn');
+  assert.equal(vi.workspace.handoff.statusUnpublished, 'Đã gỡ');
 });

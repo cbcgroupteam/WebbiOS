@@ -21,11 +21,13 @@ import { useWorkspace } from '../../contexts/WorkspaceContext';
 import { SafeMarkdown } from './SafeMarkdown';
 import { WorkspaceComposer } from './WorkspaceComposer';
 import { WorkspaceAppPane, type WorkspaceAppHandoffSession } from './WorkspaceAppPane';
+import { WorkspaceAppBox, type WorkspaceAppBoxMenuItem } from './WorkspaceAppBox';
+import { extractAnswerBoxTitle, formatSourceLinkSentTime } from './workspace-app-box-helpers';
 import { extractSelectedMarkdownFromContainer, type MarkdownSelectionResult } from './markdownSelection';
 import { MFE_TEXT_HANDOFF_MAX_CHARS } from '../../utils/mfe-host-bridge';
 
 export function WorkspacePage() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const navigate = useNavigate();
   const { conversationId: routeConversationId } = useParams<{ conversationId?: string }>();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -81,6 +83,9 @@ export function WorkspacePage() {
     if (key === 'published') return t('workspace.handoff.statusPublished', 'Published');
     if (key === 'published_with_changes' || key === 'unpublished_changes') {
       return t('workspace.handoff.statusPublishedWithChanges', 'Unpublished changes');
+    }
+    if (key === 'unpublished' || key === 'withdrawn') {
+      return t('workspace.handoff.statusUnpublished', 'Withdrawn');
     }
     return '';
   };
@@ -820,233 +825,177 @@ export function WorkspacePage() {
                         </div>
                       )}
 
-                      {/* W1: Assistant message toolbar — one button position (Send to App <-> View article + "..."), Copy, Regenerate, Usage */}
+                      {/* W1: Generic WorkspaceAppBox directly under answer text, ABOVE Copy & Regenerate */}
+                      {msg.status === 'completed' && msg.content.trim().length > 0 && (() => {
+                        const msgLinks = linksByMessage[msg.id] ?? [];
+                        const answerTitle = extractAnswerBoxTitle(msg.content);
+                        const isOpenUnsavedInPane = Boolean(
+                          handoffSession &&
+                            handoffSession.origin?.messageId === msg.id &&
+                            msgLinks.length === 0
+                        );
+
+                        // Rule 9: While source-links list is loading, reserve box space with no button
+                        if (isSourceLinksLoading && (answerTitle !== null || sourceLinksApps.length > 0)) {
+                          return (
+                            <WorkspaceAppBox
+                              icon={<FileText className="w-4 h-4" strokeWidth={UI_ICON_STROKE} />}
+                              title=""
+                              statusLine=""
+                              loading={true}
+                            />
+                          );
+                        }
+
+                        // State 4: At least one saved article (always shows the box)
+                        if (msgLinks.length > 0) {
+                          const latest = msgLinks[0]!;
+                          const others = msgLinks.slice(1);
+                          const matchingHandoffApp = eligibleHandoffApps.find((a) => a.slug === latest.appSlug);
+                          const otherHandoffApps = eligibleHandoffApps.filter((a) => a.slug !== latest.appSlug);
+                          const localizedStatus = formatLinkedItemStatus(latest.status);
+                          const sentTime = formatSourceLinkSentTime(latest.createdAt, i18n.language || 'en');
+                          const statusParts = [
+                            latest.appName,
+                            localizedStatus,
+                            sentTime ? t('workspace.handoff.sentAt', { time: sentTime, defaultValue: `Sent at ${sentTime}` }) : '',
+                          ].filter(Boolean);
+
+                          const menuItems: WorkspaceAppBoxMenuItem[] = [];
+                          if (matchingHandoffApp) {
+                            menuItems.push({
+                              id: 'create-new',
+                              label: t('workspace.handoff.createNewFromAnswer', 'Create a new article from this answer'),
+                              testId: 'btn-create-new-from-answer',
+                              handoffTrigger: true,
+                              onSelect: () => handleSendToApp(msg.id, msg.content, matchingHandoffApp),
+                            });
+                          }
+                          others.forEach((o, idx) => {
+                            menuItems.push({
+                              id: `open-${o.itemId}`,
+                              label: o.title,
+                              meta: formatLinkedItemStatus(o.status) || undefined,
+                              testId: `btn-open-linked-article-${o.itemId}`,
+                              separatorBefore: idx === 0 && menuItems.length > 0,
+                              onSelect: () => handleOpenLinkedItem(o),
+                            });
+                          });
+                          otherHandoffApps.forEach((app, idx) => {
+                            menuItems.push({
+                              id: `send-other-${app.slug}`,
+                              label: t('workspace.handoff.sendToApp', {
+                                appName: app.name,
+                                defaultValue: `Send to ${app.name}`,
+                              }),
+                              testId: `menu-send-to-app-${app.slug}`,
+                              separatorBefore: idx === 0 && menuItems.length > 0,
+                              handoffTrigger: true,
+                              onSelect: () => handleSendToApp(msg.id, msg.content, app),
+                            });
+                          });
+
+                          return (
+                            <WorkspaceAppBox
+                              testId="workspace-linked-article-card"
+                              icon={<FileText className="w-4 h-4" strokeWidth={UI_ICON_STROKE} />}
+                              title={latest.title}
+                              statusLine={statusParts.join(' · ')}
+                              moreActionsLabel={t('workspace.handoff.moreActions', 'More actions')}
+                              onMenuTriggerMouseDown={() => captureSelectionForMessage(msg.id, false)}
+                              onMenuTriggerFocus={() => captureSelectionForMessage(msg.id, true)}
+                              mainAction={{
+                                label: t('workspace.handoff.viewArticle', 'View article'),
+                                variant: 'light',
+                                icon: <ArrowUpRight className="w-3.5 h-3.5" strokeWidth={UI_ICON_STROKE} />,
+                                testId: 'btn-view-linked-article',
+                                onClick: () => handleOpenLinkedItem(latest),
+                              }}
+                              menuItems={menuItems}
+                            />
+                          );
+                        }
+
+                        // State 3: Answer is currently open unsaved in the pane (no main button)
+                        if (isOpenUnsavedInPane && handoffSession) {
+                          return (
+                            <WorkspaceAppBox
+                              testId="workspace-app-box-editing"
+                              icon={<FileText className="w-4 h-4" strokeWidth={UI_ICON_STROKE} />}
+                              title={answerTitle || handoffSession.appName}
+                              statusLine={`${handoffSession.appName} · ${t('workspace.handoff.editingNotSaved', 'Editing, not saved')}`}
+                              mainAction={null}
+                            />
+                          );
+                        }
+
+                        // State 2: Not saved yet — show box ONLY when answer has a qualifying title and >= 500 chars
+                        if (answerTitle !== null && eligibleHandoffApps.length > 0) {
+                          if (eligibleHandoffApps.length === 1) {
+                            const app = eligibleHandoffApps[0]!;
+                            return (
+                              <WorkspaceAppBox
+                                testId="workspace-app-box-send"
+                                icon={<FileText className="w-4 h-4" strokeWidth={UI_ICON_STROKE} />}
+                                title={answerTitle}
+                                statusLine={t('workspace.handoff.articleKind', 'Article')}
+                                mainAction={{
+                                  label: t('workspace.handoff.sendToApp', {
+                                    appName: app.name,
+                                    defaultValue: `Send to ${app.name}`,
+                                  }),
+                                  variant: 'primary',
+                                  icon: <FileText className="w-3.5 h-3.5" strokeWidth={UI_ICON_STROKE} />,
+                                  testId: `btn-send-to-app-${app.slug}`,
+                                  handoffTrigger: true,
+                                  onMouseDown: () => captureSelectionForMessage(msg.id, false),
+                                  onFocus: () => captureSelectionForMessage(msg.id, true),
+                                  onBlur: () => {
+                                    pendingSelectionRef.current = null;
+                                  },
+                                  onClick: () => handleSendToApp(msg.id, msg.content, app),
+                                }}
+                              />
+                            );
+                          }
+                          return (
+                            <WorkspaceAppBox
+                              testId="workspace-app-box-send"
+                              icon={<FileText className="w-4 h-4" strokeWidth={UI_ICON_STROKE} />}
+                              title={answerTitle}
+                              statusLine={t('workspace.handoff.articleKind', 'Article')}
+                              mainAction={{
+                                label: t('workspace.handoff.sendToAppChooser', 'Send to App'),
+                                variant: 'primary',
+                                icon: <FileText className="w-3.5 h-3.5" strokeWidth={UI_ICON_STROKE} />,
+                                trailingIcon: <ChevronDown className="w-3 h-3" strokeWidth={UI_ICON_STROKE} />,
+                                testId: 'btn-send-to-app-chooser',
+                                handoffTrigger: true,
+                                onMouseDown: () => captureSelectionForMessage(msg.id),
+                                onFocus: () => captureSelectionForMessage(msg.id),
+                                onClick: () => setOpenChooserMsgId((cur) => (cur === msg.id ? null : msg.id)),
+                                dropdownOpen: openChooserMsgId === msg.id,
+                                dropdownItems: eligibleHandoffApps.map((app) => ({
+                                  id: app.slug,
+                                  label: t('workspace.handoff.sendToApp', {
+                                    appName: app.name,
+                                    defaultValue: `Send to ${app.name}`,
+                                  }),
+                                  testId: `menu-send-to-app-${app.slug}`,
+                                  handoffTrigger: true,
+                                  onSelect: () => handleSendToApp(msg.id, msg.content, app),
+                                })),
+                              }}
+                            />
+                          );
+                        }
+
+                        return null;
+                      })()}
+
+                      {/* Assistant message toolbar: Copy, Regenerate, overflow "..." (only for short/titleless answers without a box), Usage */}
                       {msg.status !== 'streaming' && (
                         <div className="flex flex-wrap items-center gap-1.5 text-xs text-[var(--ws-muted)]">
-                          {msg.status === 'completed' && msg.content.trim().length > 0 && (() => {
-                            const msgLinks = linksByMessage[msg.id] ?? [];
-                            // W1.5: While source-links list is loading for this conversation, show neither state and reserve space
-                            if (isSourceLinksLoading) {
-                              return (
-                                <span
-                                  data-testid="workspace-handoff-loading-slot"
-                                  aria-hidden="true"
-                                  className="inline-flex h-[28px] w-[148px] shrink-0 rounded-[8px]"
-                                />
-                              );
-                            }
-
-                            // W1.1 & W1.3: At least one saved article -> light "View article · Status" + optional "..." menu
-                            if (msgLinks.length > 0) {
-                              const latest = msgLinks[0]!;
-                              const others = msgLinks.slice(1);
-                              const matchingHandoffApp = eligibleHandoffApps.find((a) => a.slug === latest.appSlug);
-                              const otherHandoffApps = eligibleHandoffApps.filter((a) => a.slug !== latest.appSlug);
-                              const localizedStatus = formatLinkedItemStatus(latest.status);
-                              const viewLabel = t('workspace.handoff.viewArticle', 'View article');
-                              const buttonText = localizedStatus ? `${viewLabel} · ${localizedStatus}` : viewLabel;
-                              const accessibleName = `${buttonText}: ${latest.title}`;
-                              const hasOverflowItems = Boolean(
-                                matchingHandoffApp || others.length > 0 || otherHandoffApps.length > 0
-                              );
-
-                              return (
-                                <div className="inline-flex flex-nowrap items-center gap-1 shrink-0 max-w-full">
-                                  <button
-                                    type="button"
-                                    data-testid="btn-view-linked-article"
-                                    title={latest.title}
-                                    aria-label={accessibleName}
-                                    onClick={() => handleOpenLinkedItem(latest)}
-                                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[8px] border border-[var(--ws-brand-border)] bg-[var(--ws-tint)] text-[var(--ws-brand)] hover:opacity-90 font-medium transition-opacity whitespace-nowrap"
-                                  >
-                                    <ArrowUpRight className="w-3.5 h-3.5 shrink-0" strokeWidth={UI_ICON_STROKE} />
-                                    <span className="truncate max-w-[230px] sm:max-w-none">{buttonText}</span>
-                                  </button>
-
-                                  {hasOverflowItems && (
-                                    <div className="relative inline-flex shrink-0">
-                                      <button
-                                        ref={(node) => {
-                                          if (node) cardMenuTriggerRefs.current.set(msg.id, node);
-                                          else cardMenuTriggerRefs.current.delete(msg.id);
-                                        }}
-                                        type="button"
-                                        data-wb-handoff-trigger="1"
-                                        data-testid="btn-linked-actions-menu"
-                                        aria-haspopup="menu"
-                                        aria-expanded={openCardMenuMsgId === msg.id}
-                                        aria-label={t('workspace.handoff.moreActions', 'More actions')}
-                                        onMouseDown={() => captureSelectionForMessage(msg.id, false)}
-                                        onFocus={() => captureSelectionForMessage(msg.id, true)}
-                                        onClick={() => setOpenCardMenuMsgId((cur) => (cur === msg.id ? null : msg.id))}
-                                        className="inline-flex items-center justify-center px-2 py-1 rounded-[8px] border border-[var(--ws-line)] bg-[var(--ws-surface)] hover:bg-[var(--ws-hover)] text-[var(--ws-icon)] hover:text-[var(--ws-ink)] transition-colors"
-                                      >
-                                        <MoreHorizontal className="w-3.5 h-3.5" strokeWidth={UI_ICON_STROKE} />
-                                      </button>
-
-                                      {openCardMenuMsgId === msg.id && (
-                                        <div
-                                          ref={cardMenuPanelRef}
-                                          role="menu"
-                                          data-testid="linked-actions-menu-panel"
-                                          className="absolute left-0 sm:left-0 bottom-[calc(100%+4px)] z-30 min-w-[220px] max-w-[300px] rounded-lg border border-[var(--ws-line)] bg-[var(--ws-surface)] shadow-lg py-1"
-                                        >
-                                          {matchingHandoffApp && (
-                                            <button
-                                              type="button"
-                                              role="menuitem"
-                                              data-wb-handoff-trigger="1"
-                                              data-testid="btn-create-new-from-answer"
-                                              onClick={() => {
-                                                setOpenCardMenuMsgId(null);
-                                                handleSendToApp(msg.id, msg.content, matchingHandoffApp);
-                                              }}
-                                              className="w-full text-left px-3 py-1.5 text-xs text-[var(--ws-ink)] hover:bg-[var(--ws-hover)] focus:bg-[var(--ws-hover)] focus:outline-none"
-                                            >
-                                              {t(
-                                                'workspace.handoff.createNewFromAnswer',
-                                                'Create a new article from this answer'
-                                              )}
-                                            </button>
-                                          )}
-
-                                          {others.length > 0 && (
-                                            <>
-                                              {matchingHandoffApp && (
-                                                <div className="my-1 border-t border-[var(--ws-line)]" role="separator" />
-                                              )}
-                                              {others.map((o) => {
-                                                const oStatus = formatLinkedItemStatus(o.status);
-                                                return (
-                                                  <button
-                                                    key={o.itemId}
-                                                    type="button"
-                                                    role="menuitem"
-                                                    data-testid={`btn-open-linked-article-${o.itemId}`}
-                                                    onClick={() => {
-                                                      setOpenCardMenuMsgId(null);
-                                                      handleOpenLinkedItem(o);
-                                                    }}
-                                                    className="w-full text-left px-3 py-1.5 text-xs text-[var(--ws-ink)] hover:bg-[var(--ws-hover)] focus:bg-[var(--ws-hover)] focus:outline-none flex items-center justify-between gap-2"
-                                                  >
-                                                    <span className="truncate">{o.title}</span>
-                                                    {oStatus && (
-                                                      <span className="text-[11px] text-[var(--ws-muted)] shrink-0">
-                                                        {oStatus}
-                                                      </span>
-                                                    )}
-                                                  </button>
-                                                );
-                                              })}
-                                            </>
-                                          )}
-
-                                          {otherHandoffApps.length > 0 && (
-                                            <>
-                                              {(matchingHandoffApp || others.length > 0) && (
-                                                <div className="my-1 border-t border-[var(--ws-line)]" role="separator" />
-                                              )}
-                                              {otherHandoffApps.map((app) => (
-                                                <button
-                                                  key={app.slug}
-                                                  type="button"
-                                                  role="menuitem"
-                                                  data-wb-handoff-trigger="1"
-                                                  data-testid={`menu-send-to-app-${app.slug}`}
-                                                  onClick={() => {
-                                                    setOpenCardMenuMsgId(null);
-                                                    handleSendToApp(msg.id, msg.content, app);
-                                                  }}
-                                                  className="w-full text-left px-3 py-1.5 text-xs text-[var(--ws-ink)] hover:bg-[var(--ws-hover)] focus:bg-[var(--ws-hover)] focus:outline-none"
-                                                >
-                                                  {t('workspace.handoff.sendToApp', {
-                                                    appName: app.name,
-                                                    defaultValue: `Send to ${app.name}`,
-                                                  })}
-                                                </button>
-                                              ))}
-                                            </>
-                                          )}
-                                        </div>
-                                      )}
-                                    </div>
-                                  )}
-                                </div>
-                              );
-                            }
-
-                            // W1.1: No saved article -> blue "Send to <App>" button (or chooser)
-                            if (eligibleHandoffApps.length === 1) {
-                              return (
-                                <button
-                                  type="button"
-                                  data-wb-handoff-trigger="1"
-                                  data-testid={`btn-send-to-app-${eligibleHandoffApps[0].slug}`}
-                                  onMouseDown={() => captureSelectionForMessage(msg.id, false)}
-                                  onFocus={() => captureSelectionForMessage(msg.id, true)}
-                                  onBlur={() => {
-                                    pendingSelectionRef.current = null;
-                                  }}
-                                  onClick={() => handleSendToApp(msg.id, msg.content, eligibleHandoffApps[0])}
-                                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[8px] bg-[var(--ws-brand)] text-white hover:opacity-95 font-medium transition-opacity"
-                                >
-                                  <FileText className="w-3.5 h-3.5" strokeWidth={UI_ICON_STROKE} />
-                                  <span>
-                                    {t('workspace.handoff.sendToApp', {
-                                      appName: eligibleHandoffApps[0].name,
-                                      defaultValue: `Send to ${eligibleHandoffApps[0].name}`,
-                                    })}
-                                  </span>
-                                </button>
-                              );
-                            }
-
-                            if (eligibleHandoffApps.length > 1) {
-                              return (
-                                <div className="relative inline-flex">
-                                  <button
-                                    type="button"
-                                    data-wb-handoff-trigger="1"
-                                    data-testid="btn-send-to-app-chooser"
-                                    onMouseDown={() => captureSelectionForMessage(msg.id)}
-                                    onFocus={() => captureSelectionForMessage(msg.id)}
-                                    onClick={() => setOpenChooserMsgId((cur) => (cur === msg.id ? null : msg.id))}
-                                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[8px] bg-[var(--ws-brand)] text-white hover:opacity-95 font-medium transition-opacity"
-                                  >
-                                    <FileText className="w-3.5 h-3.5" strokeWidth={UI_ICON_STROKE} />
-                                    <span>{t('workspace.handoff.sendToAppChooser', 'Send to App')}</span>
-                                    <ChevronDown className="w-3 h-3" strokeWidth={UI_ICON_STROKE} />
-                                  </button>
-                                  {openChooserMsgId === msg.id && (
-                                    <div
-                                      role="menu"
-                                      className="absolute left-0 bottom-[calc(100%+4px)] z-30 min-w-[180px] rounded-lg border border-cf-border dark:border-slate-700 bg-white dark:bg-slate-900 shadow-lg py-1"
-                                    >
-                                      {eligibleHandoffApps.map((app) => (
-                                        <button
-                                          key={app.slug}
-                                          type="button"
-                                          role="menuitem"
-                                          data-wb-handoff-trigger="1"
-                                          data-testid={`menu-send-to-app-${app.slug}`}
-                                          onClick={() => handleSendToApp(msg.id, msg.content, app)}
-                                          className="w-full text-left px-3 py-1.5 text-xs text-cf-text dark:text-slate-100 hover:bg-cf-hover dark:hover:bg-slate-800"
-                                        >
-                                          {t('workspace.handoff.sendToApp', {
-                                            appName: app.name,
-                                            defaultValue: `Send to ${app.name}`,
-                                          })}
-                                        </button>
-                                      ))}
-                                    </div>
-                                  )}
-                                </div>
-                              );
-                            }
-
-                            return null;
-                          })()}
 
                           {msg.content && (
                             <button
@@ -1077,6 +1026,64 @@ export function WorkspacePage() {
                               <span>{t('workspace.chat.regenerate', 'Regenerate')}</span>
                             </button>
                           )}
+
+                          {/* W1.6: For completed answers WITHOUT a box (short or no title), "..." after Regenerate holds Send to App */}
+                          {msg.status === 'completed' &&
+                            msg.content.trim().length > 0 &&
+                            !isSourceLinksLoading &&
+                            eligibleHandoffApps.length > 0 &&
+                            (linksByMessage[msg.id]?.length ?? 0) === 0 &&
+                            handoffSession?.origin?.messageId !== msg.id &&
+                            extractAnswerBoxTitle(msg.content) === null && (
+                              <div className="relative inline-flex">
+                                <button
+                                  ref={(node) => {
+                                    if (node) cardMenuTriggerRefs.current.set(msg.id, node);
+                                    else cardMenuTriggerRefs.current.delete(msg.id);
+                                  }}
+                                  type="button"
+                                  data-wb-handoff-trigger="1"
+                                  data-testid="btn-toolbar-more-handoff"
+                                  aria-haspopup="menu"
+                                  aria-expanded={openCardMenuMsgId === msg.id}
+                                  aria-label={t('workspace.handoff.moreActions', 'More actions')}
+                                  onMouseDown={() => captureSelectionForMessage(msg.id, false)}
+                                  onFocus={() => captureSelectionForMessage(msg.id, true)}
+                                  onClick={() => setOpenCardMenuMsgId((cur) => (cur === msg.id ? null : msg.id))}
+                                  className="inline-flex items-center justify-center px-1.5 py-1 rounded-[8px] hover:bg-[var(--ws-hover)] text-[var(--ws-icon)] hover:text-[var(--ws-ink)] transition-colors"
+                                >
+                                  <MoreHorizontal className="w-3.5 h-3.5" strokeWidth={UI_ICON_STROKE} />
+                                </button>
+                                {openCardMenuMsgId === msg.id && (
+                                  <div
+                                    ref={cardMenuPanelRef}
+                                    role="menu"
+                                    data-testid="toolbar-more-handoff-menu"
+                                    className="absolute left-0 bottom-[calc(100%+4px)] z-30 min-w-[200px] rounded-lg border border-[var(--ws-edge)] bg-[var(--ws-surface)] shadow-lg py-1"
+                                  >
+                                    {eligibleHandoffApps.map((app) => (
+                                      <button
+                                        key={app.slug}
+                                        type="button"
+                                        role="menuitem"
+                                        data-wb-handoff-trigger="1"
+                                        data-testid={`menu-send-to-app-${app.slug}`}
+                                        onClick={() => {
+                                          setOpenCardMenuMsgId(null);
+                                          handleSendToApp(msg.id, msg.content, app);
+                                        }}
+                                        className="w-full text-left px-3 py-1.5 text-xs text-[var(--ws-ink)] hover:bg-[var(--ws-hover)] focus:bg-[var(--ws-hover)] focus:outline-none"
+                                      >
+                                        {t('workspace.handoff.sendToApp', {
+                                          appName: app.name,
+                                          defaultValue: `Send to ${app.name}`,
+                                        })}
+                                      </button>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            )}
 
                           {(msg.input_tokens > 0 || msg.output_tokens > 0 || msg.neurons_est > 0) && (
                             <span className="relative group/usage ml-auto inline-flex items-center">
