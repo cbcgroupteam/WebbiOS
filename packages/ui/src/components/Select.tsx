@@ -103,7 +103,9 @@ const Select = React.forwardRef<HTMLButtonElement, SelectProps>(
 
     React.useImperativeHandle(ref, () => triggerRef.current as HTMLButtonElement);
 
-    const selectedOption = options.find((o) => o.value === currentValue) ?? options[0];
+    const hasPlaceholder = typeof placeholder === 'string' && placeholder.trim().length > 0;
+    const matchedOption = options.find((o) => o.value === currentValue);
+    const selectedOption = matchedOption ?? (hasPlaceholder ? undefined : options[0]);
 
     const closeMenu = React.useCallback((restoreFocus = true) => {
       setIsOpen(false);
@@ -273,7 +275,9 @@ const Select = React.forwardRef<HTMLButtonElement, SelectProps>(
           )}
           {...props}
         >
-          <span className="truncate text-left">{selectedOption?.label ?? placeholder}</span>
+          <span className={cn("truncate text-left", !selectedOption && "text-[var(--ws-muted)]")}>
+            {selectedOption?.label ?? placeholder}
+          </span>
           <ChevronDown className="flex-none text-[var(--ws-muted)]" {...uiIconProps('small')} />
         </button>
 

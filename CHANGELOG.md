@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [1.1.0-rc.14] — 2026-12-28 (Release Candidate Preparation — Preview Channel)
+
+### Added & Improved
+- **Refreshed Admin Screens:** Updated Users, Roles & Permissions (combined), API Keys, Audit Log, Domains, Cloudflare Connection in Settings, Media Library, and Website Themes to match the unified admin design in light and dark modes across desktop and mobile viewports.
+- **Typography & Compact Controls:** Self-hosted Hanken Grotesk Variable font (Latin and Vietnamese subsets) with unified icon stroke styling and compact desktop controls while keeping comfortable touch hit areas on mobile devices.
+- **Stricter Account & Permission Checks:** Enforced stricter permission checks across user, role, permission, and API key management, protected against accidental Owner removal or role deletion while in use, improved Vietnamese name search, and ensured API key actions and settings changes are recorded in the audit log.
+- **Safer Update Recovery & Daily Limit Handling:** Automatically closes interrupted updater preparation locks and displays clearer status when the update system is still being checked or when the daily update limit is reached (with reset time in the instance time zone).
+- **Database Migrations:** No database migration is added in this release; existing schemas and data remain unchanged.
+
+### Verification
+- Verified `@webbios/sdk`, `@webbios/api`, and `@webbios/dashboard` typechecks, builds, and unit/integration test suites.
+
+---
+
 ## [1.1.0-rc.13] — 2026-12-27 (Release Candidate Preparation — Preview Channel)
 
 ### Added & Improved

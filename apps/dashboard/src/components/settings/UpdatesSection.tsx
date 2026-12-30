@@ -1832,17 +1832,39 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
 
       {renderConnectionBanner()}
 
-      {/* Section 3.1: Executor upgrade shown honestly as preparing update system, NEVER as Core update */}
+      {/* Section 3.1 + R4: Executor upgrade shown honestly as preparing update system, with remaining time if interrupted */}
       {executorUpgradeActive && (
         <div
           role="status"
           data-testid="updates-executor-preparing-banner"
-          className="rounded-[10px] border border-[var(--ws-brand-border)] bg-[var(--ws-tint)] px-3.5 py-2.5 text-[13.5px] text-[var(--ws-ink)] flex items-center gap-2.5"
+          className="rounded-[10px] border border-[var(--ws-brand-border)] bg-[var(--ws-tint)] px-3.5 py-2.5 text-[13.5px] text-[var(--ws-ink)] flex flex-wrap items-center justify-between gap-2.5"
         >
-          <Loader2 className="w-[16px] h-[16px] animate-spin text-[var(--ws-brand)] flex-none" />
-          <span>
-            {lang === 'vi' ? 'Đang chuẩn bị hệ thống cập nhật' : 'Preparing the update system'}
-          </span>
+          <div className="flex items-start gap-2.5 min-w-0 flex-1">
+            <Loader2 className="w-[16px] h-[16px] mt-0.5 animate-spin text-[var(--ws-brand)] flex-none" />
+            <div className="space-y-0.5">
+              <div className="font-medium">
+                {lang === 'vi' ? 'Đang chuẩn bị hệ thống cập nhật' : 'Preparing the update system'}
+              </div>
+              {coreRecovery?.executorCheckInProgress?.retryAfterSeconds && (
+                <div className="text-[13px] text-[var(--ws-muted)]" data-testid="updates-executor-retry-hint">
+                  {lang === 'vi'
+                    ? `Nếu quá trình này bị gián đoạn, bạn có thể cập nhật lại sau khoảng ${coreRecovery.executorCheckInProgress.retryAfterSeconds} giây.`
+                    : `If this was interrupted, you can update again in about ${coreRecovery.executorCheckInProgress.retryAfterSeconds} seconds.`}
+                </div>
+              )}
+            </div>
+          </div>
+          {coreRecovery?.executorCheckInProgress && (
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              onClick={() => void refreshNow()}
+              data-testid="executor-check-retry-btn"
+            >
+              {lang === 'vi' ? 'Kiểm tra lại' : 'Check again'}
+            </Button>
+          )}
         </div>
       )}
 

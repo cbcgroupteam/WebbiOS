@@ -20,6 +20,32 @@ export interface VersionedReleaseNoteEntry {
  * notes for unknown versions and never includes pilot/private/infrastructure details.
  */
 const TEMPORARY_RELEASE_NOTES_INDEX: Readonly<Record<string, VersionedReleaseNoteEntry>> = {
+  'webbios-core@1.1.0-rc.14': {
+    productSlug: 'webbios-core',
+    version: '1.1.0-rc.14',
+    locales: {
+      vi: {
+        summary: 'Hoàn thiện các màn hình quản trị mới, kiểm tra quyền chặt chẽ hơn, nâng cấp phông chữ và cải thiện độ ổn định khi cập nhật.',
+        highlights: [
+          'Làm mới đồng bộ các trang Tài khoản, Vai trò & Quyền hạn, Khóa API, Nhật ký hoạt động, Tên miền, Kết nối Cloudflare, Thư viện tệp và Giao diện website ở cả chế độ sáng và tối.',
+          'Áp dụng phông chữ Hanken Grotesk tự lưu trữ hỗ trợ tiếng Việt mượt mà cùng bộ điều khiển gọn gàng hơn trên máy tính và dễ chạm trên điện thoại.',
+          'Kiểm tra quyền chặt chẽ hơn khi quản lý tài khoản, vai trò và khóa API; tìm kiếm tên tiếng Việt chính xác hơn và ghi nhận đầy đủ hoạt động vào nhật ký.',
+          'Cải thiện xử lý khi quá trình chuẩn bị cập nhật bị gián đoạn và hiển thị rõ ràng thời điểm thử lại khi chạm giới hạn cập nhật trong ngày.',
+          'Không thay đổi cấu trúc cơ sở dữ liệu; toàn bộ dữ liệu và cài đặt hiện có được giữ nguyên.',
+        ],
+      },
+      en: {
+        summary: 'Completed the refreshed admin screens, added stricter permission checks, updated typography and controls, and improved update reliability.',
+        highlights: [
+          'Refreshed Users, Roles & Permissions, API Keys, Audit Log, Domains, Cloudflare Connection, Media Library, and Website Themes across light and dark modes.',
+          'Switched to self-hosted Hanken Grotesk typography with unified icon styling and compact desktop controls while preserving touch-friendly sizing on mobile.',
+          'Added stricter permission checks across user, role, and API key management, improved Vietnamese name search, and recorded API key and settings actions in the audit log.',
+          'Improved recovery from interrupted updater preparation and added clearer guidance when the daily update limit is reached.',
+          'No database migration is added; existing data and settings remain unchanged.',
+        ],
+      },
+    },
+  },
   'webbios-core@1.1.0-rc.13': {
     productSlug: 'webbios-core',
     version: '1.1.0-rc.13',

@@ -147,6 +147,19 @@ export function sanitizeAdminError(
     (typeof (obj?.data as any)?.error_code === 'string' && (obj?.data as any).error_code) ||
     (typeof (obj?.response as any)?.data?.error_code === 'string' && (obj?.response as any).data.error_code) ||
     '';
+  if (code === 'ROLE_IN_USE') {
+    const rawCount =
+      obj?.userCount ?? (obj?.data as any)?.userCount ?? (obj?.response as any)?.data?.userCount;
+    const count = typeof rawCount === 'number' && Number.isFinite(rawCount) && rawCount > 0 ? Math.floor(rawCount) : null;
+    if (count !== null) {
+      return isVi
+        ? `Không thể xóa vai trò này vì đang được gán cho ${count} tài khoản.`
+        : `Cannot delete this role because it is assigned to ${count} ${count === 1 ? 'user' : 'users'}.`;
+    }
+    return isVi
+      ? 'Không thể xóa vai trò đang được gán cho tài khoản.'
+      : 'Cannot delete a role that is assigned to users.';
+  }
   if (code && ERROR_CODE_MESSAGES[code]) {
     return isVi ? ERROR_CODE_MESSAGES[code].vi : ERROR_CODE_MESSAGES[code].en;
   }

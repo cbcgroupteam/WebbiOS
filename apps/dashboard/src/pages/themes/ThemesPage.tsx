@@ -5,6 +5,7 @@ import { AlertTriangle, CheckCircle2, Info, Palette, Power, RefreshCw } from 'lu
 import { ApiHttpError, type ThemeInventoryRecord } from '@webbios/sdk';
 import { webbios } from '../../api';
 import { useAuth, hasRouteAccess } from '../../App';
+import { sanitizeAdminError } from '../../utils/admin-i18n';
 
 export default function ThemesPage() {
   const { i18n } = useTranslation();
@@ -26,16 +27,10 @@ export default function ThemesPage() {
       if (res.success && Array.isArray(res.data)) {
         setThemes(res.data);
       } else {
-        setLoadError(isVi ? 'Không thể tải danh sách giao diện.' : 'Could not load website themes.');
+        setLoadError(sanitizeAdminError(res, 'Không thể tải danh sách giao diện.', 'Could not load website themes.', isVi));
       }
     } catch (error: unknown) {
-      setLoadError(
-        error instanceof Error
-          ? error.message
-          : isVi
-            ? 'Không thể kết nối tới máy chủ.'
-            : 'Could not connect to server.'
-      );
+      setLoadError(sanitizeAdminError(error, 'Không thể tải danh sách giao diện.', 'Could not load website themes.', isVi));
     } finally {
       setIsLoading(false);
     }
@@ -87,12 +82,7 @@ export default function ThemesPage() {
       } else {
         setStatusMessage({
           type: 'error',
-          text:
-            error instanceof Error
-              ? error.message
-              : isVi
-                ? 'Không thể cập nhật trạng thái giao diện.'
-                : 'Could not update theme state.',
+          text: sanitizeAdminError(error, 'Không thể cập nhật trạng thái giao diện.', 'Could not update theme state.', isVi),
         });
       }
     } finally {

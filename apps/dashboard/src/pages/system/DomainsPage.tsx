@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { AlertTriangle, CheckCircle2, Globe, RefreshCw } from 'lucide-react';
 import { Badge, Button, PageHeader, uiIconProps } from '@webbios/ui';
 import { getRuntimeConfig, webbios } from '../../api';
+import { sanitizeAdminError } from '../../utils/admin-i18n';
 import type { DomainStatusSnapshot } from '../../utils/security';
 
 const DomainsPage = () => {
@@ -26,10 +27,10 @@ const DomainsPage = () => {
       if (res?.success && res.data) {
         setStatus(res.data);
       } else {
-        setError(res?.error || (isVi ? 'Không thể tải trạng thái tên miền.' : 'Failed to load domain status.'));
+        setError(sanitizeAdminError(res, 'Không thể tải trạng thái tên miền.', 'Failed to load domain status.', isVi));
       }
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : isVi ? 'Lỗi kết nối Core API.' : 'Core API connection error.');
+      setError(sanitizeAdminError(err, 'Không thể tải trạng thái tên miền.', 'Failed to load domain status.', isVi));
     } finally {
       setLoading(false);
     }
