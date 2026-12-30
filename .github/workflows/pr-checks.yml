@@ -41,4 +41,5 @@ jobs:
       - name: Quick Tests
         run: |
           pnpm --filter @webbios/sdk build
+          pnpm --filter @webbios/dashboard build
           pnpm --filter @webbios/dashboard test
