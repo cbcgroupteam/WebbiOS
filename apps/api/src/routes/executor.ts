@@ -212,6 +212,7 @@ executorApp.post(
     return jsonResponse(200, {
       success: true,
       authMode: auth.authMode,
+      supportsReturnedReceipt: true,
       data: sanitizeOperationForAdmin(res.row),
       plan: res.envelope.plan,
       approval: res.envelope.approval,

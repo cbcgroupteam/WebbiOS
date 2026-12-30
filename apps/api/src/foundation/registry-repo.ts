@@ -1688,6 +1688,11 @@ export interface ImmutableOperationPlanPayload {
     observedApiDigest: string;
     observedDashboardDigest: string;
   };
+  /** 5.6.2: Signed owner-initiated return-to-previous intent (mutually exclusive with `repair`). */
+  returnToPrevious?: {
+    sourceOpId: string;
+    sourcePlanHash: string;
+  };
 }
 
 export interface OperationApprovalPayload {
@@ -1789,6 +1794,14 @@ export interface OperationReceiptPayload {
   errorCode?: string | null;
   errorDetail?: string | null;
   reconcileFromRecovery?: boolean;
+  /** 5.5.1: Optional signed proof of verified return to the previous version. */
+  returned?: {
+    previousVersion: string;
+    previousDigest: string;
+    workerVersionId: string;
+    pagesDeploymentId: string | null;
+    verifiedAt: string;
+  };
   iat: number;
   exp: number;
 }
@@ -2882,7 +2895,7 @@ export async function disableLocalInstallationGuarded(
   if (!SLUG_RE.test(params.slug)) {
     return { ok: false, status: 400, code: 'INVALID_SLUG', error: `Invalid app slug: ${params.slug}` };
   }
-  const lockCheck = await hasBlockingOperation(db, params.instanceLockKey);
+  const lockCheck = await hasBlockingOperation(db, params.instanceLockKey, params.slug);
   if (lockCheck.blocked) {
     return {
       ok: false,
@@ -2942,7 +2955,10 @@ export async function disableLocalInstallationGuarded(
            AND NOT EXISTS (
              SELECT 1 FROM wb_operation_journal j
              WHERE j.instance_lock_key = ?7
-               AND j.state IN ('locked_executing', 'verifying', 'recovery_required')
+               AND (
+                 j.state IN ('locked_executing', 'verifying')
+                 OR (j.state = 'recovery_required' AND (j.operation_type = 'core_update' OR j.target_slug = ?2))
+               )
            )`
       )
       .bind(nowIso, params.slug, current.status, current.revocation_epoch, current.updated_at, activeCount, params.instanceLockKey),
@@ -3012,7 +3028,7 @@ export async function uninstallLocalInstallationGuarded(
   if (!SLUG_RE.test(params.slug)) {
     return { ok: false, status: 400, code: 'INVALID_SLUG', error: `Invalid app slug: ${params.slug}` };
   }
-  const lockCheck = await hasBlockingOperation(db, params.instanceLockKey);
+  const lockCheck = await hasBlockingOperation(db, params.instanceLockKey, params.slug);
   if (lockCheck.blocked) {
     return {
       ok: false,
@@ -3069,7 +3085,10 @@ export async function uninstallLocalInstallationGuarded(
            AND NOT EXISTS (
              SELECT 1 FROM wb_operation_journal j
              WHERE j.instance_lock_key = ?7
-               AND j.state IN ('locked_executing', 'verifying', 'recovery_required')
+               AND (
+                 j.state IN ('locked_executing', 'verifying')
+                 OR (j.state = 'recovery_required' AND (j.operation_type = 'core_update' OR j.target_slug = ?2))
+               )
            )`
       )
       .bind(nowIso, params.slug, current.status, current.revocation_epoch, current.updated_at, activeCount, params.instanceLockKey),
@@ -3258,7 +3277,10 @@ export async function enableLocalInstallationGuarded(
            AND NOT EXISTS (
              SELECT 1 FROM wb_operation_journal j
              WHERE j.instance_lock_key = ?6
-               AND j.state IN ('locked_executing', 'verifying', 'recovery_required')
+               AND (
+                 j.state IN ('locked_executing', 'verifying')
+                 OR (j.state = 'recovery_required' AND (j.operation_type = 'core_update' OR j.target_slug = ?2))
+               )
            )`
       )
       .bind(
@@ -3301,7 +3323,7 @@ export async function enableLocalInstallationGuarded(
   ]);
 
   if (Number(batchRes[0]?.meta?.changes ?? 0) !== 1) {
-    const lockCheck = await hasBlockingOperation(db, params.instanceLockKey);
+    const lockCheck = await hasBlockingOperation(db, params.instanceLockKey, params.slug);
     if (lockCheck.blocked) {
       return {
         ok: false,
@@ -7197,6 +7219,121 @@ export async function commitOperationReceipt(
           ? 'Readiness check was not verified; activation blocked fail-closed.'
           : 'Executor reported failure.');
       if (targetState === 'recovery_required') {
+        // 5.5.3 & 5.5.4: Valid signed `returned` object matching the plan's expected OLD version & digest:
+        // In ONE atomic db.batch, finish the operation as `failed` with event `RETURNED_TO_PREVIOUS`,
+        // keep App `active` on old version/digest & keep old host active (or save Core old aligned state),
+        // and write who/when/from/to/why to `wb_audit_logs`. Any difference -> normal `recovery_required`.
+        const retObj = receipt.returned;
+        const expectedOldVersion =
+          plan.artifactType === 'core'
+            ? (plan.expectedCoreReleaseVersion ?? plan.expectedObservedVersion ?? null)
+            : (plan.expectedObservedVersion ?? null);
+        const expectedOldDigest =
+          plan.artifactType === 'core'
+            ? (plan.expectedPrevCoreApiDigest ?? plan.expectedObservedDigest ?? null)
+            : (plan.expectedObservedDigest ?? null);
+        const returnedMatchesOld = Boolean(
+          retObj &&
+            typeof retObj.previousVersion === 'string' &&
+            typeof retObj.previousDigest === 'string' &&
+            typeof retObj.workerVersionId === 'string' &&
+            retObj.workerVersionId.trim().length > 0 &&
+            expectedOldVersion &&
+            expectedOldDigest &&
+            retObj.previousVersion.trim() === expectedOldVersion.trim() &&
+            retObj.previousDigest.trim().toLowerCase() === expectedOldDigest.trim().toLowerCase()
+        );
+        if (returnedMatchesOld && retObj) {
+          const retStmts: D1PreparedStatement[] = [];
+          if (plan.artifactType === 'app') {
+            retStmts.push(
+              db
+                .prepare(
+                  `UPDATE wb_local_installations
+                   SET status = 'active',
+                       desired_version = ?1,
+                       desired_digest = ?2,
+                       observed_version = ?1,
+                       observed_digest = ?2,
+                       updated_at = ?3
+                   WHERE slug = ?4 AND status != 'uninstalled' AND ${winnerGuardSql}`
+                )
+                .bind(expectedOldVersion, expectedOldDigest, commitIso, plan.targetSlug, ...winnerGuardArgs)
+            );
+            // Keep old host active; revoke only any stray host bound to the failed target digest
+            retStmts.push(
+              db
+                .prepare(
+                  `UPDATE wb_provisioned_hosts
+                   SET status = 'revoked', revoked_at = ?1
+                   WHERE slug = ?2 AND release_digest = ?3 AND release_digest != ?4 AND ${winnerGuardSql}`
+                )
+                .bind(commitIso, plan.targetSlug, plan.targetDigest, expectedOldDigest, ...winnerGuardArgs)
+            );
+          } else if (plan.artifactType === 'core') {
+            const restoredCore: ObservedCoreRuntimeRecord = {
+              coreReleaseVersion: expectedOldVersion,
+              apiVersion: expectedOldVersion,
+              apiReleaseDigest: expectedOldDigest,
+              dashboardVersion: expectedOldVersion,
+              dashboardReleaseDigest: plan.expectedPrevCoreDashboardDigest ?? expectedOldDigest,
+              sdkCompatVersion: null,
+              overlayConfigVersion: plan.expectedPrevOverlayConfigVersion ?? 1,
+              overlayDigest: plan.expectedPrevOverlayDigest ?? null,
+              versionState: 'aligned',
+              lastDeploymentId: receipt.deploymentId ?? null,
+              lastOpId: row.op_id,
+              observedAt: commitIso,
+              source: 'receipt_verified',
+            };
+            retStmts.push(buildPersistCoreStmt(restoredCore, commitIso));
+          }
+          // 5.5.4: Audit log (who, when, from, to, why)
+          retStmts.push(
+            db
+              .prepare(
+                `INSERT INTO wb_audit_logs (id, user_id, action, resource_type, resource_id, resource_title, changes, route, created_at)
+                 SELECT ?1, ?2, 'return_to_previous', ?3, ?4, ?5, ?6, '/v1/executor/operations/receipt', ?7
+                 WHERE ${winnerGuardSql}`
+              )
+              .bind(
+                `aud_ret_${row.op_id.slice(-16)}_${Date.now().toString(36)}`,
+                'system:executor',
+                plan.artifactType === 'core' ? 'core_update' : 'app_installation',
+                plan.targetSlug,
+                `${plan.targetSlug} ${expectedOldVersion}`,
+                JSON.stringify({
+                  who: 'executor',
+                  when: commitIso,
+                  from: plan.targetVersion,
+                  to: expectedOldVersion,
+                  why: detail,
+                  workerVersionId: retObj.workerVersionId,
+                  pagesDeploymentId: retObj.pagesDeploymentId ?? null,
+                  verifiedAt: retObj.verifiedAt,
+                }),
+                commitIso,
+                ...winnerGuardArgs
+              )
+          );
+          retStmts.push(buildFinalizeJournalStmt('failed', 'RETURNED_TO_PREVIOUS', detail, commitIso));
+          const retBatchRes = await db.batch(retStmts);
+          const retJournalChanges = Number(retBatchRes[retBatchRes.length - 1]?.meta?.changes ?? 0);
+          if (retJournalChanges !== 1) {
+            return {
+              ok: false,
+              status: 409,
+              code: 'OPERATION_FENCED_OR_RECONCILED',
+              error: 'Operation was concurrently fenced or finalized during return-to-previous commit.',
+            };
+          }
+          const updatedRet = (await db
+            .prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
+            .bind(row.op_id)
+            .first()) as OperationJournalRow;
+          return { ok: true, finalState: 'failed', row: updatedRet, detail: 'RETURNED_TO_PREVIOUS' };
+        }
+
         const coreRec: ObservedCoreRuntimeRecord | undefined =
           plan.artifactType === 'core'
             ? {

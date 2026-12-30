@@ -835,8 +835,9 @@ export function WorkspacePage() {
                             msgLinks.length === 0
                         );
 
-                        // Rule 9: While source-links list is loading, reserve box space with no button
-                        if (isSourceLinksLoading && (answerTitle !== null || sourceLinksApps.length > 0)) {
+                        // Rule 9 (W1-2): While source-links list is loading, reserve box space ONLY for answers
+                        // that meet the title and 500-character rule (no layout shift on short answers).
+                        if (isSourceLinksLoading && answerTitle !== null) {
                           return (
                             <WorkspaceAppBox
                               icon={<FileText className="w-4 h-4" strokeWidth={UI_ICON_STROKE} />}
@@ -922,7 +923,7 @@ export function WorkspacePage() {
                             <WorkspaceAppBox
                               testId="workspace-app-box-editing"
                               icon={<FileText className="w-4 h-4" strokeWidth={UI_ICON_STROKE} />}
-                              title={answerTitle || handoffSession.appName}
+                              title={answerTitle || t('workspace.handoff.articleKind', 'Article')}
                               statusLine={`${handoffSession.appName} · ${t('workspace.handoff.editingNotSaved', 'Editing, not saved')}`}
                               mainAction={null}
                             />

@@ -783,7 +783,10 @@ app.post('/executor/prerequisite-upgrade', authMiddleware, checkPermission('sett
        WHERE NOT EXISTS (
          SELECT 1 FROM wb_operation_journal
          WHERE instance_lock_key = ?2
-           AND state IN ('approved', 'locked_executing', 'verifying', 'recovery_required')
+           AND (
+             state IN ('approved', 'locked_executing', 'verifying')
+             OR (state = 'recovery_required' AND operation_type = 'core_update')
+           )
        )`
     )
       .bind(execOpId, identity.lockKey, planHash, initialSteps, nowIso)
@@ -985,6 +988,7 @@ app.post(
       data: {
         ...res.snapshot,
         ...(res.repairPlan ? { repairPlan: res.repairPlan } : {}),
+        ...(res.returnPlan ? { returnPlan: res.returnPlan } : {}),
       },
     });
   }
@@ -1119,13 +1123,6 @@ async function createVerifiedCoreUpdatePlan(params: {
   }
 
   const installedAppsSnapshot = await captureInstalledAppsSnapshot(env.DB);
-  if (installedAppsSnapshot.some((a) => a.status === 'recovery_required')) {
-    return jsonResponse(409, {
-      success: false,
-      error_code: 'APP_RECOVERY_REQUIRED',
-      error: 'Cannot plan Core update while an installed app requires operator recovery.',
-    });
-  }
   const appCompat = await evaluateInstalledAppsCoreCompatibility(env.DB, descriptor.version);
   const incompatible = appCompat.filter((a) => !a.compatible);
   if (incompatible.length > 0) {
@@ -1733,6 +1730,7 @@ app.post(
     }
     return jsonResponse(200, {
       success: true,
+      supportsReturnedReceipt: true,
       data: sanitizeOperationForAdmin(res.row),
       plan: res.envelope.plan,
       approval: res.envelope.approval,
