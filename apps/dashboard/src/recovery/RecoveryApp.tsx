@@ -9,6 +9,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Button, Card, Input } from '@webbios/ui';
+import { useUpdateReloadReadiness, refreshInterfaceAssetsBeforeReload, waitForNewAssetsReady } from '../utils/update-reload-guard';
 import type { InstanceRuntimeConfig } from '../config/runtime-config';
 import { webbios } from '../api';
 import {
@@ -71,7 +72,7 @@ function clearStoredTokens(): void {
 
 export default function RecoveryApp({ config, initialVersionState }: RecoveryAppProps) {
   const [lang, setLang] = useState<'en' | 'vi'>(detectLanguage);
-  const [mode, setMode] = useState<'updating' | 'recovery' | 'aligned_stale_cache'>(
+  const [mode, setMode] = useState<'updating' | 'preparing_reload' | 'recovery' | 'aligned_stale_cache'>(
     initialVersionState === 'updating' ? 'updating' : 'recovery'
   );
   const [pollAttempt, setPollAttempt] = useState(0);
@@ -107,7 +108,16 @@ export default function RecoveryApp({ config, initialVersionState }: RecoveryApp
     };
   }, []);
 
-  const triggerAlignedReloadOnce = useCallback(() => {
+  const [expectedBuildLabel, setExpectedBuildLabel] = useState<string | null>(null);
+  const alignedReloadReadiness = useUpdateReloadReadiness(mode === 'aligned_stale_cache', {
+    expectedBuildLabel,
+  });
+
+  const triggerAlignedReloadOnce = useCallback((targetVersion?: string | null) => {
+    const resolvedTarget = targetVersion ?? expectedBuildLabel;
+    if (resolvedTarget && resolvedTarget !== expectedBuildLabel) {
+      setExpectedBuildLabel(resolvedTarget);
+    }
     try {
       const prev = Number(sessionStorage.getItem(RELOAD_GUARD_KEY) || '0');
       const now = Date.now();
@@ -115,12 +125,22 @@ export default function RecoveryApp({ config, initialVersionState }: RecoveryApp
         setMode('aligned_stale_cache');
         return;
       }
-      sessionStorage.setItem(RELOAD_GUARD_KEY, String(now));
     } catch {
       // ignore storage errors
     }
-    window.location.reload();
-  }, []);
+    setMode('preparing_reload');
+    void waitForNewAssetsReady({ expectedBuildLabel: resolvedTarget }).then(() => {
+      if (!mountedRef.current) return;
+      try {
+        sessionStorage.setItem(RELOAD_GUARD_KEY, String(Date.now()));
+      } catch {
+        // ignore storage errors
+      }
+      void refreshInterfaceAssetsBeforeReload().finally(() => {
+        window.location.reload();
+      });
+    });
+  }, [expectedBuildLabel]);
 
   // Section 7.3: "Update in progress" — no sign-in required; polls public metadata at 3..15s backoff
   const checkPublicMetadata = useCallback(async () => {
@@ -136,7 +156,13 @@ export default function RecoveryApp({ config, initialVersionState }: RecoveryApp
       const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
       if (!mountedRef.current) return;
       if (res.status === 200 && body?.versionState === 'aligned') {
-        triggerAlignedReloadOnce();
+        const targetVersion =
+          typeof body.dashboardVersion === 'string' && body.dashboardVersion.trim()
+            ? body.dashboardVersion.trim()
+            : typeof body.coreReleaseVersion === 'string' && body.coreReleaseVersion.trim()
+              ? body.coreReleaseVersion.trim()
+              : null;
+        triggerAlignedReloadOnce(targetVersion);
         return;
       }
       if (res.status === 503 && body?.versionState === 'intermediate_mismatch') {
@@ -410,6 +436,23 @@ export default function RecoveryApp({ config, initialVersionState }: RecoveryApp
           </Card>
         )}
 
+        {mode === 'preparing_reload' && (
+          <Card
+            collapsible={false}
+            className="rounded-[12px] bg-[var(--ws-surface)] border border-[var(--ws-line)] shadow-none"
+            data-testid="recovery-preparing-reload-view"
+          >
+            <h1 className="text-[18px] font-semibold text-[var(--ws-ink)]">
+              {lang === 'vi' ? 'Cập nhật đã hoàn tất' : 'Update complete'}
+            </h1>
+            <p className="text-[14px] text-[var(--ws-muted)]">
+              {lang === 'vi'
+                ? 'Bản cập nhật đã hoàn tất. Hệ thống đang chuẩn bị giao diện mới và sẽ tự động tải lại ngay khi sẵn sàng.'
+                : 'The update is finished. Preparing the new interface — this page will reload automatically once ready.'}
+            </p>
+          </Card>
+        )}
+
         {mode === 'aligned_stale_cache' && (
           <Card
             collapsible={false}
@@ -424,20 +467,34 @@ export default function RecoveryApp({ config, initialVersionState }: RecoveryApp
                 ? 'Hệ thống đã đồng bộ nhưng trình duyệt hoặc bộ nhớ đệm vẫn giữ tệp giao diện cũ. Vui lòng tải lại cứng (Ctrl+Shift+R) hoặc bấm nút bên dưới.'
                 : 'The system is aligned, but your browser or CDN cache still served an older page. Please hard-refresh or click below.'}
             </p>
-            <Button
-              type="button"
-              variant="primary"
-              onClick={() => {
-                try {
-                  sessionStorage.removeItem(RELOAD_GUARD_KEY);
-                } catch {
-                  // ignore
-                }
-                window.location.reload();
-              }}
-            >
-              {lang === 'vi' ? 'Tải lại trang' : 'Reload page'}
-            </Button>
+            {alignedReloadReadiness.warningMessage && (
+              <p className="text-[13px] text-amber-700 dark:text-amber-300" data-testid="recovery-reload-timeout-warning">
+                {lang === 'vi' ? alignedReloadReadiness.warningMessage.vi : alignedReloadReadiness.warningMessage.en}
+              </p>
+            )}
+            {alignedReloadReadiness.canReload ? (
+              <Button
+                type="button"
+                variant="primary"
+                data-testid="recovery-aligned-reload-btn"
+                onClick={() => {
+                  try {
+                    sessionStorage.removeItem(RELOAD_GUARD_KEY);
+                  } catch {
+                    // ignore
+                  }
+                  void refreshInterfaceAssetsBeforeReload().finally(() => {
+                    window.location.reload();
+                  });
+                }}
+              >
+                {lang === 'vi' ? 'Tải lại trang' : 'Reload page'}
+              </Button>
+            ) : (
+              <p className="text-[13px] text-[var(--ws-muted)]" data-testid="recovery-checking-assets">
+                {lang === 'vi' ? 'Đang kiểm tra tệp giao diện mới...' : 'Checking new interface files...'}
+              </p>
+            )}
           </Card>
         )}
 

@@ -4,10 +4,20 @@ import './index.css';
 import { initializeRuntimeConfig } from './api';
 
 declare const __WEBBIOS_DASHBOARD_BUILD_LABEL__: string | undefined;
+
+declare global {
+  interface Window {
+    __WEBBIOS_BOOT_OK__?: boolean;
+    __WEBBIOS_MARK_BOOT_OK__?: () => void;
+    __WEBBIOS_CLEAR_BOOT_OK__?: () => void;
+    __WEBBIOS_SHOW_BOOT_ERROR__?: (opts?: { skipAutoReload?: boolean }) => void;
+  }
+}
+
 const DASHBOARD_BUILD_LABEL =
   typeof __WEBBIOS_DASHBOARD_BUILD_LABEL__ === 'string' && __WEBBIOS_DASHBOARD_BUILD_LABEL__.trim()
     ? __WEBBIOS_DASHBOARD_BUILD_LABEL__.trim()
-    : '1.0.0-rc.6';
+    : 'unknown';
 try {
   document.documentElement.dataset.webbiosBuild = DASHBOARD_BUILD_LABEL;
 } catch {
@@ -19,6 +29,11 @@ const root = createRoot(rootEl);
 
 function isVietnameseBrowser(): boolean {
   try {
+    const stored =
+      window.localStorage?.getItem('webbios_user_language') ||
+      window.localStorage?.getItem('i18nextLng') ||
+      '';
+    if (stored) return stored.toLowerCase().startsWith('vi');
     const lang = (document.documentElement.lang || navigator.language || 'vi').toLowerCase();
     return lang.startsWith('vi');
   } catch {
@@ -26,7 +41,56 @@ function isVietnameseBrowser(): boolean {
   }
 }
 
+function markBootSucceeded() {
+  try {
+    if (typeof window.__WEBBIOS_MARK_BOOT_OK__ === 'function') {
+      window.__WEBBIOS_MARK_BOOT_OK__();
+    } else {
+      window.__WEBBIOS_BOOT_OK__ = true;
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function renderAssetLoadFailureFallback() {
+  if (typeof window.__WEBBIOS_SHOW_BOOT_ERROR__ === 'function') {
+    window.__WEBBIOS_SHOW_BOOT_ERROR__();
+    return;
+  }
+  const isVi = isVietnameseBrowser();
+  const message = isVi
+    ? 'Giao diện chưa tải xong. Hãy tải lại trang.'
+    : 'The interface did not finish loading. Please reload the page.';
+  const btnLabel = isVi ? 'Tải lại trang' : 'Reload page';
+
+  root.render(
+    <StrictMode>
+      <div
+        role="alert"
+        data-testid="boot-guard-fallback"
+        className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950 p-6 text-slate-900 dark:text-slate-100"
+      >
+        <div className="max-w-md w-full rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-sm p-6 text-center space-y-4">
+          <p data-testid="boot-guard-message" className="text-[15px] font-medium">
+            {message}
+          </p>
+          <button
+            type="button"
+            data-testid="boot-guard-reload-btn"
+            onClick={() => window.location.reload()}
+            className="px-4 py-2 rounded-md text-sm font-medium bg-primary text-white hover:opacity-95"
+          >
+            {btnLabel}
+          </button>
+        </div>
+      </div>
+    </StrictMode>
+  );
+}
+
 function renderBootstrapError(code: string, message: string, recoveryRequired?: boolean) {
+  // U1-6: Do NOT mark boot succeeded on the config error screen so Retry can still catch failed assets
   const isVi = isVietnameseBrowser();
   const title = isVi
     ? 'Không thể xác minh cấu hình phiên bản WebbiOS'
@@ -58,7 +122,10 @@ function renderBootstrapError(code: string, message: string, recoveryRequired?: 
           <p className="text-xs text-slate-500 dark:text-slate-400">{recoveryHint}</p>
           <button
             type="button"
-            onClick={() => void bootstrap(true)}
+            onClick={() => {
+              window.__WEBBIOS_CLEAR_BOOT_OK__?.();
+              void bootstrap(true);
+            }}
             className="px-4 py-2 rounded-md text-sm font-medium bg-primary text-white hover:opacity-95 focus:outline-none focus:ring-2 focus:ring-blue-500"
           >
             {isVi ? 'Thử lại' : 'Retry'}
@@ -70,31 +137,37 @@ function renderBootstrapError(code: string, message: string, recoveryRequired?: 
 }
 
 async function bootstrap(forceReload = false) {
-  const result = await initializeRuntimeConfig({ forceReload });
-  if (!result.ok) {
-    if (result.status === 'recovery') {
-      const { default: RecoveryApp } = await import('./recovery/RecoveryApp');
-      root.render(
-        <StrictMode>
-          <RecoveryApp config={result.config} initialVersionState={result.versionState} />
-        </StrictMode>
-      );
+  try {
+    const result = await initializeRuntimeConfig({ forceReload });
+    if (!result.ok) {
+      if (result.status === 'recovery') {
+        const { default: RecoveryApp } = await import('./recovery/RecoveryApp');
+        markBootSucceeded();
+        root.render(
+          <StrictMode>
+            <RecoveryApp config={result.config} initialVersionState={result.versionState} />
+          </StrictMode>
+        );
+        return;
+      }
+      renderBootstrapError(result.code, result.error, result.recoveryRequired);
       return;
     }
-    renderBootstrapError(result.code, result.error, result.recoveryRequired);
-    return;
+
+    // Import shared UI, i18n, and App strictly AFTER runtime config verification succeeds
+    await import('./shared-ui');
+    await import('./i18n');
+    const { default: App } = await import('./App.tsx');
+
+    markBootSucceeded();
+    root.render(
+      <StrictMode>
+        <App />
+      </StrictMode>
+    );
+  } catch {
+    renderAssetLoadFailureFallback();
   }
-
-  // Import shared UI, i18n, and App strictly AFTER runtime config verification succeeds
-  await import('./shared-ui');
-  await import('./i18n');
-  const { default: App } = await import('./App.tsx');
-
-  root.render(
-    <StrictMode>
-      <App />
-    </StrictMode>
-  );
 }
 
 void bootstrap();

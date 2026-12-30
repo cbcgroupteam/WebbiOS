@@ -1,6 +1,7 @@
 import { AlertTriangle, CheckCircle2, Loader2, RefreshCw } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@webbios/ui';
+import { useUpdateReloadReadiness, refreshInterfaceAssetsBeforeReload } from '../../utils/update-reload-guard';
 import {
   mapOperationToProgress,
   type ClientLifecycleStage,
@@ -34,8 +35,13 @@ export const OperationProgressBanner = ({
   onReconcileReadiness,
   actionBusy = false,
 }: OperationProgressBannerProps) => {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const lang = (i18n.language || 'en').toLowerCase().startsWith('vi') ? 'vi' : 'en';
   const progress = mapOperationToProgress(operation, clientStage);
+  const reloadCheckActive = Boolean(showReloadAction && progress.variant === 'success');
+  const reloadReadiness = useUpdateReloadReadiness(reloadCheckActive, {
+    expectedBuildLabel: operation?.targetVersion ?? null,
+  });
 
   if (!progress.visible) return null;
 
@@ -84,11 +90,27 @@ export const OperationProgressBanner = ({
             </span>
           )}
           {progress.percent === 100 && <span className="text-xs font-semibold">100%</span>}
-          {showReloadAction && progress.variant === 'success' && (
-            <Button type="button" size="sm" onClick={() => window.location.reload()}>
-              <RefreshCw size={13} className="mr-1.5" />
-              {t('lifecycle.actions.reloadPage')}
-            </Button>
+          {showReloadAction && progress.variant === 'success' && reloadReadiness.canReload && (
+            <div className="inline-flex items-center gap-2">
+              {reloadReadiness.warningMessage && (
+                <span className="text-xs text-amber-700 dark:text-amber-300" data-testid="banner-reload-timeout-warning">
+                  {lang === 'vi' ? reloadReadiness.warningMessage.vi : reloadReadiness.warningMessage.en}
+                </span>
+              )}
+              <Button
+                type="button"
+                size="sm"
+                data-testid="banner-reload-page-btn"
+                onClick={() => {
+                  void refreshInterfaceAssetsBeforeReload().finally(() => {
+                    window.location.reload();
+                  });
+                }}
+              >
+                <RefreshCw size={13} className="mr-1.5" />
+                {t('lifecycle.actions.reloadPage')}
+              </Button>
+            </div>
           )}
           {operation?.state === 'planned' && onApprovePending && (
             <Button

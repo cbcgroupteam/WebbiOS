@@ -23,6 +23,7 @@ import {
   WifiOff,
 } from 'lucide-react';
 import { Badge, Button, uiIconProps, UI_ICON_STROKE } from '@webbios/ui';
+import { useUpdateReloadReadiness, refreshInterfaceAssetsBeforeReload } from '../../utils/update-reload-guard';
 import { useLifecycle } from '../../contexts/LifecycleContext';
 import { useWorkspace } from '../../contexts/WorkspaceContext';
 import {
@@ -234,13 +235,19 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
   const openCoreReview = () => navigateUpdates('?sub=review&target=webbios-core');
   const openOperation = (opId: string) => navigateUpdates(`?op=${encodeURIComponent(opId)}`);
 
+  const reloadReadiness = useUpdateReloadReadiness(dashboardReload.needed, {
+    expectedBuildLabel: dashboardReload.liveVersion,
+  });
+
   const handleReloadDashboard = () => {
     guardNavigationAction(
       lang === 'vi'
         ? 'Bạn có thay đổi chưa lưu trong ứng dụng đang mở. Tải lại trang sẽ làm mất các thay đổi đó.'
         : 'You have unsaved work in the open application. Reloading the page will discard it.',
       () => {
-        window.location.reload();
+        void refreshInterfaceAssetsBeforeReload().finally(() => {
+          window.location.reload();
+        });
       }
     );
   };
@@ -318,39 +325,57 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
     );
   };
 
-  // Section 5.4: Reload prompt when `liveDashboard` differs from loaded Dashboard
+  // Section 5.4 / U1.3: Reload prompt when `liveDashboard` differs from loaded Dashboard
   const renderDashboardReloadBanner = () => {
     if (!dashboardReload.needed) return null;
     const verLabel = dashboardReload.liveVersion || observedCoreVersion || '';
+    const warningText = reloadReadiness.warningMessage
+      ? lang === 'vi'
+        ? reloadReadiness.warningMessage.vi
+        : reloadReadiness.warningMessage.en
+      : null;
     return (
       <div
         role="status"
         data-testid="updates-dashboard-reload-banner"
         className="rounded-[10px] border border-[var(--ws-brand-border)] bg-[var(--ws-tint)] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3"
       >
-        <div className="text-[13.5px] text-[var(--ws-ink)]">
-          {lang === 'vi'
-            ? `Giao diện quản trị phiên bản mới${verLabel ? ` (${verLabel})` : ''} đã sẵn sàng.`
-            : `A newer Dashboard${verLabel ? ` (${verLabel})` : ''} is ready.`}
-        </div>
-        <Button
-          type="button"
-          size="sm"
-          variant="primary"
-          data-testid="updates-reload-dashboard-btn"
-          onClick={handleReloadDashboard}
-        >
-          <RefreshCw className="w-[14px] h-[14px]" />
-          <span>
-            {verLabel
+        <div className="space-y-0.5 text-[13.5px] text-[var(--ws-ink)]">
+          <div>
+            {reloadReadiness.canReload
               ? lang === 'vi'
-                ? `Tải lại để dùng phiên bản ${verLabel}`
-                : `Reload to use version ${verLabel}`
+                ? `Giao diện quản trị phiên bản mới${verLabel ? ` (${verLabel})` : ''} đã sẵn sàng.`
+                : `A newer Dashboard${verLabel ? ` (${verLabel})` : ''} is ready.`
               : lang === 'vi'
-                ? 'Tải lại để dùng phiên bản mới'
-                : 'Reload to use the new version'}
-          </span>
-        </Button>
+                ? `Đang kiểm tra tệp giao diện phiên bản mới${verLabel ? ` (${verLabel})` : ''}...`
+                : `Checking new Dashboard files${verLabel ? ` (${verLabel})` : ''}...`}
+          </div>
+          {warningText && (
+            <div data-testid="updates-reload-timeout-warning" className="text-[12px] text-amber-700 dark:text-amber-300">
+              {warningText}
+            </div>
+          )}
+        </div>
+        {reloadReadiness.canReload && (
+          <Button
+            type="button"
+            size="sm"
+            variant="primary"
+            data-testid="updates-reload-dashboard-btn"
+            onClick={handleReloadDashboard}
+          >
+            <RefreshCw className="w-[14px] h-[14px]" />
+            <span>
+              {verLabel
+                ? lang === 'vi'
+                  ? `Tải lại để dùng phiên bản ${verLabel}`
+                  : `Reload to use version ${verLabel}`
+                : lang === 'vi'
+                  ? 'Tải lại để dùng phiên bản mới'
+                  : 'Reload to use the new version'}
+            </span>
+          </Button>
+        )}
       </div>
     );
   };
