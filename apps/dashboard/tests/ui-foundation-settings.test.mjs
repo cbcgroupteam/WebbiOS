@@ -240,11 +240,16 @@ test('[UI Foundation] Q2 daily budget reset copy distinguishes tomorrow (before 
 });
 
 test('[Stage 3A] R1-R4 leftovers and 1.1.0-rc.14 VI/EN release notes', () => {
-  // 1.1.0-rc.14 release notes present in VI and EN, public-safe
+  // 1.1.0-rc.14 and 1.1.0-rc.15 release notes present in VI and EN, public-safe
   const viNotes = getTemporaryReleaseNotes('webbios-core', '1.1.0-rc.14', 'vi');
   const enNotes = getTemporaryReleaseNotes('webbios-core', '1.1.0-rc.14', 'en');
   assert.ok(viNotes && viNotes.highlights.length >= 4, 'Missing VI 1.1.0-rc.14 release notes');
   assert.ok(enNotes && enNotes.highlights.length >= 4, 'Missing EN 1.1.0-rc.14 release notes');
+
+  const viNotes15 = getTemporaryReleaseNotes('webbios-core', '1.1.0-rc.15', 'vi');
+  const enNotes15 = getTemporaryReleaseNotes('webbios-core', '1.1.0-rc.15', 'en');
+  assert.ok(viNotes15 && viNotes15.highlights.length >= 4, 'Missing VI 1.1.0-rc.15 release notes');
+  assert.ok(enNotes15 && enNotes15.highlights.length >= 4, 'Missing EN 1.1.0-rc.15 release notes');
 
   // R1: Add user drawer does NOT preselect roles[0] (Owner)
   const usersSrc = fs.readFileSync(path.join(root, 'src/pages/system/UsersPage.tsx'), 'utf8');

@@ -20,6 +20,30 @@ export interface VersionedReleaseNoteEntry {
  * notes for unknown versions and never includes pilot/private/infrastructure details.
  */
 const TEMPORARY_RELEASE_NOTES_INDEX: Readonly<Record<string, VersionedReleaseNoteEntry>> = {
+  'webbios-core@1.1.0-rc.15': {
+    productSlug: 'webbios-core',
+    version: '1.1.0-rc.15',
+    locales: {
+      vi: {
+        summary: 'Chống màn hình trắng sau khi cập nhật, tự động kiểm tra tệp giao diện mới trước khi tải lại và cải thiện hiển thị bảng cùng thẻ nội dung đã lưu trong khung trò chuyện AI.',
+        highlights: [
+          'Ngăn màn hình trắng khi trình duyệt hoặc bộ nhớ đệm giữ tệp cũ sau cập nhật, kèm thông báo rõ ràng và nút tải lại an toàn.',
+          'Màn hình cập nhật kiểm tra trực tiếp phiên bản giao diện mới, thông báo khi bản cập nhật đã xong và tự tải lại ngay khi các tệp sẵn sàng.',
+          'Cải thiện khung trò chuyện AI: bảng nhiều cột có thể cuộn ngang gọn gàng, chặn liên kết không an toàn và hiển thị thẻ mở nhanh mục đã lưu trong ứng dụng.',
+          'Không thay đổi cấu trúc cơ sở dữ liệu; toàn bộ dữ liệu và cài đặt hiện có được giữ nguyên.',
+        ],
+      },
+      en: {
+        summary: 'Prevents blank screens after updates, verifies new interface files before reloading, and improves tables and saved-item cards in AI Workspace chat.',
+        highlights: [
+          'Prevents blank screens when cached files go stale after an update, showing a clear message and safe reload action.',
+          'The update screen checks the new interface files directly, shows when the update is complete, and reloads automatically once files are ready.',
+          'Improved AI Workspace chat with horizontally scrollable tables, unsafe link blocking, and localized cards linking directly to saved items in Apps.',
+          'No database migration is added; existing data and settings remain unchanged.',
+        ],
+      },
+    },
+  },
   'webbios-core@1.1.0-rc.14': {
     productSlug: 'webbios-core',
     version: '1.1.0-rc.14',
