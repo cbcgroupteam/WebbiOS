@@ -1407,6 +1407,7 @@
       "sendToAppChooser": "Send to App",
       "viewArticle": "View article",
       "moreActions": "More actions",
+      "createNewFromAnswer": "Create a new article from this answer",
       "sendAgain": "Send again",
       "statusDraft": "Draft",
       "statusInReview": "In review",

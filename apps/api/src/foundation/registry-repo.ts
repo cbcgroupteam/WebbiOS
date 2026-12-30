@@ -2830,16 +2830,36 @@ export async function checkRequiredDependencies(
 
 export async function hasBlockingOperation(
   db: D1Database,
-  instanceLockKey: string
+  instanceLockKey: string,
+  targetSlug?: string
 ): Promise<{ blocked: boolean; opId?: string; state?: JournalOperationState }> {
-  const row = (await db
-    .prepare(
-      `SELECT op_id, state FROM wb_operation_journal
-       WHERE instance_lock_key = ?1 AND state IN ('locked_executing', 'verifying', 'recovery_required')
-       ORDER BY updated_at DESC LIMIT 1`
-    )
-    .bind(instanceLockKey)
-    .first()) as { op_id: string; state: JournalOperationState } | null;
+  const row = (
+    targetSlug
+      ? await db
+          .prepare(
+            `SELECT op_id, state FROM wb_operation_journal
+             WHERE instance_lock_key = ?1
+               AND (
+                 state IN ('locked_executing', 'verifying')
+                 OR (state = 'recovery_required' AND (target_slug = 'webbios-core' OR target_slug = ?2))
+               )
+             ORDER BY updated_at DESC LIMIT 1`
+          )
+          .bind(instanceLockKey, targetSlug)
+          .first()
+      : await db
+          .prepare(
+            `SELECT op_id, state FROM wb_operation_journal
+             WHERE instance_lock_key = ?1
+               AND (
+                 state IN ('locked_executing', 'verifying')
+                 OR (state = 'recovery_required' AND target_slug = 'webbios-core')
+               )
+             ORDER BY updated_at DESC LIMIT 1`
+          )
+          .bind(instanceLockKey)
+          .first()
+  ) as { op_id: string; state: JournalOperationState } | null;
   if (!row) return { blocked: false };
   return { blocked: true, opId: row.op_id, state: row.state };
 }
@@ -3459,7 +3479,10 @@ export async function createOperationPlan(
          WHERE NOT EXISTS (
            SELECT 1 FROM wb_operation_journal
            WHERE instance_lock_key = ?2
-             AND state IN ('locked_executing', 'verifying', 'recovery_required')
+             AND (
+               state IN ('locked_executing', 'verifying')
+               OR (state = 'recovery_required' AND (target_slug = 'webbios-core' OR target_slug = ?4))
+             )
          )`
       )
       .bind(
@@ -3474,7 +3497,7 @@ export async function createOperationPlan(
       .run();
 
     if (Number(res.meta?.changes ?? 0) !== 1) {
-      const blocking = await hasBlockingOperation(db, plan.instanceLockKey);
+      const blocking = await hasBlockingOperation(db, plan.instanceLockKey, plan.targetSlug);
       return {
         ok: false,
         status: 409,
@@ -3621,7 +3644,10 @@ export async function approveOperationPlan(
          AND NOT EXISTS (
            SELECT 1 FROM wb_operation_journal j
            WHERE j.instance_lock_key = wb_operation_journal.instance_lock_key
-             AND j.state IN ('locked_executing', 'verifying', 'recovery_required')
+             AND (
+               j.state IN ('locked_executing', 'verifying')
+               OR (j.state = 'recovery_required' AND (j.target_slug = 'webbios-core' OR j.target_slug = wb_operation_journal.target_slug))
+             )
          )`
     )
     .bind(JSON.stringify(nextEnvelope), nowIso, row.op_id, row.plan_hash, row.updated_at)
@@ -4710,14 +4736,9 @@ export async function claimOperationPlan(
       }
     }
     const liveApps = await captureInstalledAppsSnapshot(db);
-    if (liveApps.some((a) => a.status === 'recovery_required')) {
-      return {
-        ok: false,
-        status: 409,
-        code: 'APP_RECOVERY_REQUIRED',
-        error: 'Cannot claim Core update while an installed app requires operator recovery.',
-      };
-    }
+    // B.6: One failed App in recovery_required must NOT block Core updates or other Apps.
+    // Core still verifies compatibility.core for every non-uninstalled App (including recovery_required Apps)
+    // and never alters the failed App's state.
     if (plan.expectedInstalledAppsSnapshot !== undefined) {
       if (canonicalJsonSerialize(liveApps) !== canonicalJsonSerialize(plan.expectedInstalledAppsSnapshot)) {
         return {
@@ -4750,7 +4771,6 @@ export async function claimOperationPlan(
     }
     const cntP = nextBind(liveApps.length);
     extraClauses.push(`AND (SELECT COUNT(*) FROM wb_local_installations i WHERE i.status != 'uninstalled') = ${cntP}`);
-    extraClauses.push(`AND NOT EXISTS (SELECT 1 FROM wb_local_installations i WHERE i.status = 'recovery_required')`);
     for (const appSnap of liveApps) {
       const as = nextBind(appSnap.slug);
       const ast = nextBind(appSnap.status);
@@ -4803,7 +4823,10 @@ export async function claimOperationPlan(
          AND NOT EXISTS (
            SELECT 1 FROM wb_operation_journal j
            WHERE j.instance_lock_key = wb_operation_journal.instance_lock_key
-             AND j.state IN ('locked_executing', 'verifying', 'recovery_required')
+             AND (
+               j.state IN ('locked_executing', 'verifying')
+               OR (j.state = 'recovery_required' AND (j.target_slug = 'webbios-core' OR j.target_slug = wb_operation_journal.target_slug))
+             )
          )
          ${extraClauses.join('\n         ')}`;
 

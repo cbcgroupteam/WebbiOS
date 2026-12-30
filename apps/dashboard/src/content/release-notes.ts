@@ -20,6 +20,30 @@ export interface VersionedReleaseNoteEntry {
  * notes for unknown versions and never includes pilot/private/infrastructure details.
  */
 const TEMPORARY_RELEASE_NOTES_INDEX: Readonly<Record<string, VersionedReleaseNoteEntry>> = {
+  'ai-content@1.0.0-rc.7': {
+    productSlug: 'ai-content',
+    version: '1.0.0-rc.7',
+    locales: {
+      vi: {
+        summary: 'Thêm tự động lưu bản nháp khi đang viết, quy trình duyệt bài hai chiều có ghi chú, liên kết nhanh từ khung trò chuyện AI và thông báo rõ khi đạt giới hạn bản nháp.',
+        highlights: [
+          'Tự động lưu bản nháp theo từng người dùng trong lúc soạn thảo và cho phép tiếp tục hoặc bỏ bản nháp khi quay lại.',
+          'Bổ sung quy trình gửi duyệt và trả lại bài viết kèm ghi chú, giữ nguyên lịch sử trao đổi duyệt bài.',
+          'Ghi nhận liên kết giữa bài viết đã lưu và câu trả lời gốc trong khung trò chuyện AI.',
+          'Bổ sung một tệp nâng cấp cơ sở dữ liệu chỉ thêm bảng mới; toàn bộ bài viết, phiên bản và cài đặt hiện có được giữ nguyên.',
+        ],
+      },
+      en: {
+        summary: 'Adds automatic draft saving while writing, two-way editorial review with notes, source links back to AI Workspace answers, and clearer draft-limit guidance.',
+        highlights: [
+          'Automatically saves per-user drafts while editing and lets you continue or discard unsaved copies when returning.',
+          'Adds two-way review submission and return-with-notes workflow with an append-only review log.',
+          'Records source links between saved articles and the originating AI Workspace answer.',
+          'Applies one strictly additive database migration; existing articles, revisions, and settings remain unchanged.',
+        ],
+      },
+    },
+  },
   'webbios-core@1.1.0-rc.15': {
     productSlug: 'webbios-core',
     version: '1.1.0-rc.15',

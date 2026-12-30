@@ -33,6 +33,7 @@ export type RecoveryAction =
   | 'close_old'
   | 'confirm_new'
   | 'finish_update'
+  | 'return_previous'
   | 'close_failed_app'
   | null;
 
@@ -876,6 +877,7 @@ export function getLifecycleActionLabel(action: NonNullable<RecoveryAction>, lan
     close_old: { en: 'Close the update', vi: 'Đóng bản cập nhật' },
     confirm_new: { en: 'Confirm the update', vi: 'Xác nhận bản cập nhật' },
     finish_update: { en: 'Finish the update', vi: 'Hoàn tất cập nhật' },
+    return_previous: { en: 'Return to the previous version', vi: 'Quay về phiên bản trước' },
     close_failed_app: { en: 'Close the failed operation', vi: 'Đóng thao tác lỗi' },
   };
   return labels[action][lang];
