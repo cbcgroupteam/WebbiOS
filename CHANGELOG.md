@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [1.1.0-rc.15] — 2026-12-30 (Release Candidate Preparation — Preview Channel)
+
+### Added & Improved
+- **Blank-Page Prevention After Updates:** Added a blocking startup check, a missing-asset fallback, and post-update interface file verification so the admin interface stays readable and reloads safely once new files are ready.
+- **Faster, Clearer Recovery Reload:** The recovery screen now verifies the target interface version directly, shows when the update has finished and the new interface is being prepared, and aborts stalled asset checks within their time limit.
+- **Improved AI Workspace Chat & App Handoff:** Tables in AI replies scroll horizontally without breaking the layout, unsafe links are blocked, and saved items opened from chat show a localized card with direct navigation back to the App.
+- **Dynamic Dashboard Build Label:** Reads the build label from package metadata instead of a static fallback.
+- **Database Migrations:** No database migration is added in this release; existing schemas and data remain unchanged.
+
+### Verification
+- Verified `@webbios/api` and `@webbios/dashboard` typechecks, builds, and unit/browser test suites.
+
+---
+
 ## [1.1.0-rc.14] — 2026-12-28 (Release Candidate Preparation — Preview Channel)
 
 ### Added & Improved
