@@ -32,6 +32,13 @@ export interface WorkspaceTextHandoffCapability {
   maxChars: number;
 }
 
+export interface WorkspaceSourceLinksCapability {
+  enabled: true;
+  listRoute: string;
+  openSubPathTemplate: string;
+  requiredPermission: string;
+}
+
 export interface WorkspaceCapabilitiesPayload {
   instanceId: string;
   advisoryOnly: boolean;
@@ -44,6 +51,7 @@ export interface WorkspaceCapabilitiesPayload {
     experienceMode: string;
     entryRoute?: string | null;
     textHandoff?: WorkspaceTextHandoffCapability | null;
+    sourceLinks?: WorkspaceSourceLinksCapability | null;
   }>;
 }
 

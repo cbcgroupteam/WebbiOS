@@ -40,6 +40,13 @@ export interface WorkspaceTextHandoffCapability {
   maxChars: number;
 }
 
+export interface WorkspaceSourceLinksCapability {
+  enabled: true;
+  listRoute: string;
+  openSubPathTemplate: string;
+  requiredPermission: string;
+}
+
 export interface WorkspaceDiscoveredApp {
   slug: string;
   name: string;
@@ -47,6 +54,7 @@ export interface WorkspaceDiscoveredApp {
   experienceMode: WorkspaceExperienceMode;
   entryRoute: string | null;
   textHandoff: WorkspaceTextHandoffCapability | null;
+  sourceLinks: WorkspaceSourceLinksCapability | null;
   actions: WorkspaceDiscoveredAction[];
 }
 
@@ -257,6 +265,66 @@ export function extractVerifiedWorkspaceTextHandoff(params: {
     subPath,
     requiredPermission,
     maxChars,
+  };
+}
+
+const SAFE_SOURCE_LINKS_ROUTE_RE = /^\/[a-zA-Z0-9/_:-]{1,120}$/;
+
+/**
+ * Strictly validate an App's optional `workspace.sourceLinks` manifest declaration fail-closed
+ * (EX-73-CORE-01 / B3).
+ */
+export function extractVerifiedWorkspaceSourceLinks(params: {
+  manifest: Record<string, unknown>;
+  hasSingleBundleMfe: boolean;
+  declaredPermissions: ReadonlySet<string>;
+  callerPermissions: ReadonlySet<string>;
+  isOwner: boolean;
+}): WorkspaceSourceLinksCapability | null {
+  const { manifest, hasSingleBundleMfe, declaredPermissions, callerPermissions, isOwner } = params;
+  if (!hasSingleBundleMfe) return null;
+
+  const ws = manifest.workspace;
+  if (!ws || typeof ws !== 'object' || Array.isArray(ws)) return null;
+  const raw = (ws as Record<string, unknown>).sourceLinks;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+
+  const rec = raw as Record<string, unknown>;
+  if (rec.enabled !== true) return null;
+
+  const listRoute = typeof rec.listRoute === 'string' ? rec.listRoute.trim() : '';
+  const openSubPathTemplate =
+    typeof rec.openSubPathTemplate === 'string' ? rec.openSubPathTemplate.trim() : '';
+  if (
+    !SAFE_HANDOFF_SUBPATH_RE.test(listRoute) ||
+    listRoute.includes('..') ||
+    listRoute.includes('//')
+  ) {
+    return null;
+  }
+  if (
+    !SAFE_SOURCE_LINKS_ROUTE_RE.test(openSubPathTemplate) ||
+    !openSubPathTemplate.includes(':id') ||
+    openSubPathTemplate.includes('..') ||
+    openSubPathTemplate.includes('//')
+  ) {
+    return null;
+  }
+
+  const requiredPermission =
+    typeof rec.requiredPermission === 'string' ? rec.requiredPermission.trim() : '';
+  if (!requiredPermission || !declaredPermissions.has(requiredPermission)) {
+    return null;
+  }
+  if (!isOwner && !callerPermissions.has(requiredPermission)) {
+    return null;
+  }
+
+  return {
+    enabled: true,
+    listRoute,
+    openSubPathTemplate,
+    requiredPermission,
   };
 }
 
@@ -471,6 +539,13 @@ workspaceApp.get('/capabilities', async (c) => {
         callerPermissions: callerPerms,
         isOwner,
       });
+      const sourceLinks = extractVerifiedWorkspaceSourceLinks({
+        manifest: parsed,
+        hasSingleBundleMfe: exp.entryRoute !== null,
+        declaredPermissions,
+        callerPermissions: callerPerms,
+        isOwner,
+      });
 
       apps.push({
         slug: row.slug,
@@ -479,6 +554,7 @@ workspaceApp.get('/capabilities', async (c) => {
         experienceMode: exp.mode,
         entryRoute: exp.entryRoute,
         textHandoff,
+        sourceLinks,
         actions: permittedActions,
       });
     }

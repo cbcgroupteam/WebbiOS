@@ -26,10 +26,16 @@ export const MFE_CLEANUP_TIMEOUT_MS = 2_000;
 export const MFE_TEXT_HANDOFF_MAX_CHARS = 100_000;
 const MAX_VERIFIED_MODULE_CACHE_ENTRIES = 16;
 
+export interface MfeInitialTextHandoffOriginV1 {
+  readonly conversationId: string;
+  readonly messageId: string;
+}
+
 export interface MfeInitialTextHandoffV1 {
   readonly format: 'markdown';
   readonly text: string;
   readonly source: 'workspace-chat';
+  readonly origin?: MfeInitialTextHandoffOriginV1;
 }
 
 export type MfeLocale = 'vi' | 'en';
@@ -45,6 +51,8 @@ export interface MfeHostUserSnapshot {
   readonly id: string;
   readonly role: string;
   readonly permissions: readonly string[];
+  /** Full name of the signed-in person, or null. Never contains email, phone, or login name (B3). */
+  readonly displayName?: string | null;
 }
 
 export interface MfeMediaAssetMetadata {
@@ -82,6 +90,8 @@ export interface MfeHostBridgeV1 {
   openMediaPicker?(options?: MfeMediaPickerOptions): Promise<MfeMediaPickerResult>;
   consumeInitialTextHandoff?(): MfeInitialTextHandoffV1 | null;
   reportUnsavedChanges?(dirty: boolean): void;
+  /** Optional content-free notice from App to Core that an item was saved, triggering link refresh (B3). */
+  notifyContentSaved?(): void;
   formatCurrency(amountMinor: number, currency?: string, minorUnit?: number): string;
   formatDate(isoOrDate: string | Date, options?: Intl.DateTimeFormatOptions): string;
 }
@@ -210,7 +220,12 @@ export interface CreateMfeHostBridgeParams {
   subPath: string;
   locale: string;
   signal: AbortSignal;
-  user?: { id?: string; role?: string; permissions?: readonly string[] } | null;
+  user?: {
+    id?: string;
+    role?: string;
+    permissions?: readonly string[];
+    displayName?: string | null;
+  } | null;
   navigateImpl: (safeInternalPath: string) => void;
   requestAppGatewayImpl: (
     slug: string,
@@ -221,8 +236,14 @@ export interface CreateMfeHostBridgeParams {
     options: MfeMediaPickerOptions,
     signal: AbortSignal
   ) => Promise<MfeMediaPickerResult>;
-  initialTextHandoff?: { readonly handoffId?: string; readonly text: string; readonly maxChars?: number } | null;
+  initialTextHandoff?: {
+    readonly handoffId?: string;
+    readonly text: string;
+    readonly maxChars?: number;
+    readonly origin?: { readonly conversationId: string; readonly messageId: string };
+  } | null;
   onUnsavedChangesChange?: (dirty: boolean) => void;
+  onContentSaved?: () => void;
   onLifecycleRevoked: (reasonCode: string) => void;
 }
 
@@ -280,6 +301,7 @@ export function createMfeHostBridge(params: CreateMfeHostBridgeParams): MfeHostB
     openMediaPickerImpl,
     initialTextHandoff,
     onUnsavedChangesChange,
+    onContentSaved,
     onLifecycleRevoked,
   } = params;
   const handoffId =
@@ -301,14 +323,34 @@ export function createMfeHostBridge(params: CreateMfeHostBridgeParams): MfeHostB
         : MFE_TEXT_HANDOFF_MAX_CHARS;
     const boundedText = initialTextHandoff.text.slice(0, boundMax);
     if (boundedText.trim().length > 0) {
+      const rawOrigin = initialTextHandoff.origin;
+      const safeOrigin: MfeInitialTextHandoffOriginV1 | undefined =
+        rawOrigin &&
+        typeof rawOrigin.conversationId === 'string' &&
+        rawOrigin.conversationId.trim() &&
+        typeof rawOrigin.messageId === 'string' &&
+        rawOrigin.messageId.trim()
+          ? Object.freeze({
+              conversationId: rawOrigin.conversationId.trim().slice(0, 128),
+              messageId: rawOrigin.messageId.trim().slice(0, 128),
+            })
+          : undefined;
       pendingTextHandoff = Object.freeze({
         format: 'markdown',
         text: boundedText,
         source: 'workspace-chat',
+        ...(safeOrigin ? { origin: safeOrigin } : {}),
       });
     }
   }
   const normalizedLocale = normalizeMfeLocale(params.locale);
+  const rawDisplayName =
+    typeof params.user?.displayName === 'string' ? params.user.displayName.trim() : '';
+  // B3 privacy invariant: never leak email addresses or phone numbers as displayName
+  const safeDisplayName =
+    rawDisplayName && !rawDisplayName.includes('@') && !/^\+?[\d\s()-]{7,}$/.test(rawDisplayName)
+      ? rawDisplayName.slice(0, 120)
+      : null;
   const frozenUser: MfeHostUserSnapshot = Object.freeze({
     id: typeof params.user?.id === 'string' ? params.user.id : '',
     role: typeof params.user?.role === 'string' ? params.user.role : '',
@@ -317,6 +359,7 @@ export function createMfeHostBridge(params: CreateMfeHostBridgeParams): MfeHostB
         ? params.user.permissions.filter((p): p is string => typeof p === 'string')
         : []
     ),
+    displayName: safeDisplayName,
   });
 
   const bridge: MfeHostBridgeV1 = {
@@ -512,6 +555,14 @@ export function createMfeHostBridge(params: CreateMfeHostBridgeParams): MfeHostB
           reportUnsavedChanges(dirty: boolean) {
             if (signal.aborted) return;
             onUnsavedChangesChange(Boolean(dirty));
+          },
+        }
+      : {}),
+    ...(onContentSaved
+      ? {
+          notifyContentSaved() {
+            if (signal.aborted) return;
+            onContentSaved();
           },
         }
       : {}),

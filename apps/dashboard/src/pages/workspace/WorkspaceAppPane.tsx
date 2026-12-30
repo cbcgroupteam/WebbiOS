@@ -20,6 +20,7 @@ export interface WorkspaceAppHandoffSession {
   readonly subPath: string;
   readonly text: string;
   readonly maxChars: number;
+  readonly origin?: { readonly conversationId: string; readonly messageId: string };
 }
 
 interface WorkspaceAppPaneProps {
@@ -28,6 +29,7 @@ interface WorkspaceAppPaneProps {
   onRequestOpenFullPage: (entryRoute: string) => void;
   onRequestAppNavigate: (safePath: string) => void;
   onUnsavedChangesChange: (dirty: boolean) => void;
+  onContentSaved?: () => void;
 }
 
 export function WorkspaceAppPane({
@@ -36,6 +38,7 @@ export function WorkspaceAppPane({
   onRequestOpenFullPage,
   onRequestAppNavigate,
   onUnsavedChangesChange,
+  onContentSaved,
 }: WorkspaceAppPaneProps) {
   const { t } = useTranslation();
   const [descriptor, setDescriptor] = useState<MfeRuntimeDescriptor | null>(null);
@@ -106,12 +109,16 @@ export function WorkspaceAppPane({
   }, [session.sessionId, loadValidatedRuntime]);
 
   const initialTextHandoff = useMemo(
-    () => ({
-      handoffId: session.sessionId,
-      text: session.text,
-      maxChars: session.maxChars,
-    }),
-    [session.sessionId, session.text, session.maxChars]
+    () =>
+      session.text
+        ? {
+            handoffId: session.sessionId,
+            text: session.text,
+            maxChars: session.maxChars,
+            ...(session.origin ? { origin: session.origin } : {}),
+          }
+        : null,
+    [session.sessionId, session.text, session.maxChars, session.origin]
   );
 
   const handleReloadAfterHandoffConsumed = useCallback(() => {
@@ -217,6 +224,7 @@ export function WorkspaceAppPane({
               subPath={session.subPath}
               initialTextHandoff={initialTextHandoff}
               onUnsavedChangesChange={onUnsavedChangesChange}
+              onContentSaved={onContentSaved}
               onNavigateRequest={onRequestAppNavigate}
               onReloadAfterHandoffConsumed={handleReloadAfterHandoffConsumed}
               onRefreshRuntime={fetchRuntimeDescriptor}

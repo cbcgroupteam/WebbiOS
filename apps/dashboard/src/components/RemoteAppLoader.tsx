@@ -37,8 +37,14 @@ interface RemoteAppLoaderProps {
   runtimeDescriptor?: MfeRuntimeDescriptor | null;
   apiOrigin?: string;
   subPath?: string;
-  initialTextHandoff?: { readonly handoffId?: string; readonly text: string; readonly maxChars?: number } | null;
+  initialTextHandoff?: {
+    readonly handoffId?: string;
+    readonly text: string;
+    readonly maxChars?: number;
+    readonly origin?: { readonly conversationId: string; readonly messageId: string };
+  } | null;
   onUnsavedChangesChange?: (dirty: boolean) => void;
+  onContentSaved?: () => void;
   onNavigateRequest?: (safePath: string) => void;
   onReloadAfterHandoffConsumed?: () => void;
   onRefreshRuntime?: (signal: AbortSignal) => Promise<MfeRuntimeDescriptor | null>;
@@ -133,6 +139,7 @@ export default function RemoteAppLoader({
   subPath = '',
   initialTextHandoff = null,
   onUnsavedChangesChange,
+  onContentSaved,
   onNavigateRequest,
   onReloadAfterHandoffConsumed,
   onRefreshRuntime,
@@ -177,8 +184,14 @@ export default function RemoteAppLoader({
   useEffect(() => {
     registerDirtyAppRef.current = lifecycle?.registerDirtyApp;
   }, [lifecycle?.registerDirtyApp]);
-  const initialTextHandoffRef = useRef<{ readonly handoffId?: string; readonly text: string; readonly maxChars?: number } | null>(initialTextHandoff);
+  const initialTextHandoffRef = useRef<{
+    readonly handoffId?: string;
+    readonly text: string;
+    readonly maxChars?: number;
+    readonly origin?: { readonly conversationId: string; readonly messageId: string };
+  } | null>(initialTextHandoff);
   const onUnsavedChangesRef = useRef<((dirty: boolean) => void) | undefined>(onUnsavedChangesChange);
+  const onContentSavedRef = useRef<(() => void) | undefined>(onContentSaved);
   const onNavigateRequestRef = useRef<((safePath: string) => void) | undefined>(onNavigateRequest);
   const onReloadAfterHandoffConsumedRef = useRef<(() => void) | undefined>(onReloadAfterHandoffConsumed);
   const onRefreshRuntimeRef = useRef<((signal: AbortSignal) => Promise<MfeRuntimeDescriptor | null>) | undefined>(onRefreshRuntime);
@@ -190,6 +203,7 @@ export default function RemoteAppLoader({
 
   initialTextHandoffRef.current = initialTextHandoff;
   onUnsavedChangesRef.current = onUnsavedChangesChange;
+  onContentSavedRef.current = onContentSaved;
   onNavigateRequestRef.current = onNavigateRequest;
   onReloadAfterHandoffConsumedRef.current = onReloadAfterHandoffConsumed;
   onRefreshRuntimeRef.current = onRefreshRuntime;
@@ -500,6 +514,13 @@ export default function RemoteAppLoader({
                   id: typeof userRef.current.id === 'string' ? userRef.current.id : '',
                   role: typeof userRef.current.role === 'string' ? userRef.current.role : '',
                   permissions: permissionsRef.current,
+                  displayName: (() => {
+                    const u = userRef.current as Record<string, unknown>;
+                    const first = typeof u.firstName === 'string' ? u.firstName.trim() : typeof u.first_name === 'string' ? u.first_name.trim() : '';
+                    const last = typeof u.lastName === 'string' ? u.lastName.trim() : typeof u.last_name === 'string' ? u.last_name.trim() : '';
+                    const full = [first, last].filter(Boolean).join(' ').trim();
+                    return full || null;
+                  })(),
                 }
               : null,
             navigateImpl: (safePath) => {
@@ -525,6 +546,9 @@ export default function RemoteAppLoader({
                 setMediaPickerSession(session);
               }),
             initialTextHandoff: currentHandoff,
+            onContentSaved: () => {
+              onContentSavedRef.current?.();
+            },
             onUnsavedChangesChange: (dirty) => {
               isDirtyRef.current = Boolean(dirty);
               registerDirtyAppRef.current?.(appSlug, Boolean(dirty));

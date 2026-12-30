@@ -9,6 +9,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Button, Card, Input } from '@webbios/ui';
+import { useUpdateReloadReadiness, refreshInterfaceAssetsBeforeReload, waitForNewAssetsReady } from '../utils/update-reload-guard';
 import type { InstanceRuntimeConfig } from '../config/runtime-config';
 import { webbios } from '../api';
 import {
@@ -107,6 +108,8 @@ export default function RecoveryApp({ config, initialVersionState }: RecoveryApp
     };
   }, []);
 
+  const alignedReloadReadiness = useUpdateReloadReadiness(mode === 'aligned_stale_cache');
+
   const triggerAlignedReloadOnce = useCallback(() => {
     try {
       const prev = Number(sessionStorage.getItem(RELOAD_GUARD_KEY) || '0');
@@ -119,7 +122,12 @@ export default function RecoveryApp({ config, initialVersionState }: RecoveryApp
     } catch {
       // ignore storage errors
     }
-    window.location.reload();
+    void waitForNewAssetsReady().then(() => {
+      if (!mountedRef.current) return;
+      void refreshInterfaceAssetsBeforeReload().finally(() => {
+        window.location.reload();
+      });
+    });
   }, []);
 
   // Section 7.3: "Update in progress" — no sign-in required; polls public metadata at 3..15s backoff
@@ -424,20 +432,34 @@ export default function RecoveryApp({ config, initialVersionState }: RecoveryApp
                 ? 'Hệ thống đã đồng bộ nhưng trình duyệt hoặc bộ nhớ đệm vẫn giữ tệp giao diện cũ. Vui lòng tải lại cứng (Ctrl+Shift+R) hoặc bấm nút bên dưới.'
                 : 'The system is aligned, but your browser or CDN cache still served an older page. Please hard-refresh or click below.'}
             </p>
-            <Button
-              type="button"
-              variant="primary"
-              onClick={() => {
-                try {
-                  sessionStorage.removeItem(RELOAD_GUARD_KEY);
-                } catch {
-                  // ignore
-                }
-                window.location.reload();
-              }}
-            >
-              {lang === 'vi' ? 'Tải lại trang' : 'Reload page'}
-            </Button>
+            {alignedReloadReadiness.warningMessage && (
+              <p className="text-[13px] text-amber-700 dark:text-amber-300" data-testid="recovery-reload-timeout-warning">
+                {lang === 'vi' ? alignedReloadReadiness.warningMessage.vi : alignedReloadReadiness.warningMessage.en}
+              </p>
+            )}
+            {alignedReloadReadiness.canReload ? (
+              <Button
+                type="button"
+                variant="primary"
+                data-testid="recovery-aligned-reload-btn"
+                onClick={() => {
+                  try {
+                    sessionStorage.removeItem(RELOAD_GUARD_KEY);
+                  } catch {
+                    // ignore
+                  }
+                  void refreshInterfaceAssetsBeforeReload().finally(() => {
+                    window.location.reload();
+                  });
+                }}
+              >
+                {lang === 'vi' ? 'Tải lại trang' : 'Reload page'}
+              </Button>
+            ) : (
+              <p className="text-[13px] text-[var(--ws-muted)]" data-testid="recovery-checking-assets">
+                {lang === 'vi' ? 'Đang kiểm tra tệp giao diện mới...' : 'Checking new interface files...'}
+              </p>
+            )}
           </Card>
         )}
 
