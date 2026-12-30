@@ -44,7 +44,8 @@ function parseSeparatorRow(line: string, expectedCols: number): Array<'left' | '
   const aligns: Array<'left' | 'center' | 'right'> = [];
   for (const c of cells) {
     const clean = c.trim();
-    if (!/^:?-{3,}:?$/.test(clean)) return null;
+    // S11: GFM allows 1+ dashes per column (e.g. `|-|-|` or `|:---|:---:|`)
+    if (!/^:?-{1,}:?$/.test(clean)) return null;
     if (clean.startsWith(':') && clean.endsWith(':')) aligns.push('center');
     else if (clean.endsWith(':')) aligns.push('right');
     else aligns.push('left');
@@ -136,33 +137,42 @@ function CodeBlock({ children, className }: { children: React.ReactNode; classNa
 }
 
 function InlineCellMarkdown({ text }: { text: string }) {
+  // S11: Preserve `<br>`, `<br/>`, `<br />` inside table cells as real line breaks
+  const parts = text.split(/<br\s*\/?>/i);
   return (
-    <ReactMarkdown
-      skipHtml
-      components={{
-        p: ({ children }) => <>{children}</>,
-        a: ({ href, children }) =>
-          isSafeHref(href) ? (
-            <a
-              href={href}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="text-[var(--ws-brand)] underline hover:opacity-80"
-            >
-              {children}
-            </a>
-          ) : (
-            <span>{children}</span>
-          ),
-        code: ({ children }) => (
-          <code className="px-1 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[12.5px] font-mono">
-            {children}
-          </code>
-        ),
-      }}
-    >
-      {text}
-    </ReactMarkdown>
+    <>
+      {parts.map((part, idx) => (
+        <span key={idx}>
+          {idx > 0 && <br />}
+          <ReactMarkdown
+            skipHtml
+            components={{
+              p: ({ children }) => <>{children}</>,
+              a: ({ href, children }) =>
+                isSafeHref(href) ? (
+                  <a
+                    href={href}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-[var(--ws-brand)] underline hover:opacity-80"
+                  >
+                    {children}
+                  </a>
+                ) : (
+                  <span>{children}</span>
+                ),
+              code: ({ children }) => (
+                <code className="px-1 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[12.5px] font-mono">
+                  {children}
+                </code>
+              ),
+            }}
+          >
+            {part}
+          </ReactMarkdown>
+        </span>
+      ))}
+    </>
   );
 }
 

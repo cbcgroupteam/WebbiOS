@@ -9,6 +9,7 @@ declare global {
   interface Window {
     __WEBBIOS_BOOT_OK__?: boolean;
     __WEBBIOS_MARK_BOOT_OK__?: () => void;
+    __WEBBIOS_CLEAR_BOOT_OK__?: () => void;
     __WEBBIOS_SHOW_BOOT_ERROR__?: (opts?: { skipAutoReload?: boolean }) => void;
   }
 }
@@ -28,7 +29,10 @@ const root = createRoot(rootEl);
 
 function isVietnameseBrowser(): boolean {
   try {
-    const stored = window.localStorage?.getItem('i18nextLng') || '';
+    const stored =
+      window.localStorage?.getItem('webbios_user_language') ||
+      window.localStorage?.getItem('i18nextLng') ||
+      '';
     if (stored) return stored.toLowerCase().startsWith('vi');
     const lang = (document.documentElement.lang || navigator.language || 'vi').toLowerCase();
     return lang.startsWith('vi');
@@ -86,7 +90,7 @@ function renderAssetLoadFailureFallback() {
 }
 
 function renderBootstrapError(code: string, message: string, recoveryRequired?: boolean) {
-  markBootSucceeded();
+  // U1-6: Do NOT mark boot succeeded on the config error screen so Retry can still catch failed assets
   const isVi = isVietnameseBrowser();
   const title = isVi
     ? 'Không thể xác minh cấu hình phiên bản WebbiOS'
@@ -118,7 +122,10 @@ function renderBootstrapError(code: string, message: string, recoveryRequired?: 
           <p className="text-xs text-slate-500 dark:text-slate-400">{recoveryHint}</p>
           <button
             type="button"
-            onClick={() => void bootstrap(true)}
+            onClick={() => {
+              window.__WEBBIOS_CLEAR_BOOT_OK__?.();
+              void bootstrap(true);
+            }}
             className="px-4 py-2 rounded-md text-sm font-medium bg-primary text-white hover:opacity-95 focus:outline-none focus:ring-2 focus:ring-blue-500"
           >
             {isVi ? 'Thử lại' : 'Retry'}

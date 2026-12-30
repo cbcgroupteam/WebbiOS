@@ -235,7 +235,9 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
   const openCoreReview = () => navigateUpdates('?sub=review&target=webbios-core');
   const openOperation = (opId: string) => navigateUpdates(`?op=${encodeURIComponent(opId)}`);
 
-  const reloadReadiness = useUpdateReloadReadiness(dashboardReload.needed);
+  const reloadReadiness = useUpdateReloadReadiness(dashboardReload.needed, {
+    expectedBuildLabel: dashboardReload.liveVersion,
+  });
 
   const handleReloadDashboard = () => {
     guardNavigationAction(

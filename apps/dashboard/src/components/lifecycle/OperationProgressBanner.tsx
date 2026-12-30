@@ -39,7 +39,9 @@ export const OperationProgressBanner = ({
   const lang = (i18n.language || 'en').toLowerCase().startsWith('vi') ? 'vi' : 'en';
   const progress = mapOperationToProgress(operation, clientStage);
   const reloadCheckActive = Boolean(showReloadAction && progress.variant === 'success');
-  const reloadReadiness = useUpdateReloadReadiness(reloadCheckActive);
+  const reloadReadiness = useUpdateReloadReadiness(reloadCheckActive, {
+    expectedBuildLabel: operation?.targetVersion ?? null,
+  });
 
   if (!progress.visible) return null;
 

@@ -71,6 +71,16 @@ export function WorkspacePage() {
     readonly createdAt: string;
   }
   const [linksByMessage, setLinksByMessage] = useState<Record<string, LinkedContentItem[]>>({});
+  const formatLinkedItemStatus = (rawStatus: string): string => {
+    const key = rawStatus.trim().toLowerCase();
+    if (key === 'draft') return t('workspace.handoff.statusDraft', 'Draft');
+    if (key === 'in_review') return t('workspace.handoff.statusInReview', 'In review');
+    if (key === 'published') return t('workspace.handoff.statusPublished', 'Published');
+    if (key === 'published_with_changes' || key === 'unpublished_changes') {
+      return t('workspace.handoff.statusPublishedWithChanges', 'Unpublished changes');
+    }
+    return '';
+  };
   const sourceLinksApps = (capabilities?.apps ?? []).filter(
     (
       a
@@ -888,7 +898,10 @@ export function WorkspacePage() {
                                     {latest.title}
                                   </div>
                                   <div className="text-[11.5px] text-[var(--ws-muted)]" data-testid="linked-article-status">
-                                    {latest.appName} · {latest.status}
+                                    {(() => {
+                                      const localizedStatus = formatLinkedItemStatus(latest.status);
+                                      return localizedStatus ? `${latest.appName} · ${localizedStatus}` : latest.appName;
+                                    })()}
                                   </div>
                                 </div>
                               </div>
@@ -956,7 +969,13 @@ export function WorkspacePage() {
                                     {others.map((o) => (
                                       <div key={o.itemId} className="flex items-center justify-between gap-2 text-xs">
                                         <span className="truncate text-[var(--ws-ink)]">
-                                          {o.title} <span className="text-[var(--ws-muted)]">({o.status})</span>
+                                          {o.title}
+                                          {(() => {
+                                            const localizedStatus = formatLinkedItemStatus(o.status);
+                                            return localizedStatus ? (
+                                              <span className="text-[var(--ws-muted)]"> ({localizedStatus})</span>
+                                            ) : null;
+                                          })()}
                                         </span>
                                         <button
                                           type="button"

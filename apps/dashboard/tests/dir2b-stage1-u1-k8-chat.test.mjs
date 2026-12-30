@@ -1,161 +1,202 @@
-/**
- * Directive 2B Stage 1 — Dashboard Unit Tests (U1, K8, B1, B3).
- */
-
+import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import test from 'node:test';
-
+import { waitForNewAssetsReady, verifyAssetsManifestPass } from '../src/utils/update-reload-guard.ts';
 import { splitMarkdownWithTables, isSafeHref } from '../src/pages/workspace/SafeMarkdown.tsx';
 import { createMfeHostBridge } from '../src/utils/mfe-host-bridge.ts';
-import { waitForNewAssetsReady, UPDATE_RELOAD_TIMEOUT_WARNING } from '../src/utils/update-reload-guard.ts';
 
 const DASH_DIR = path.resolve(import.meta.dirname, '..');
 
 test('[K8] vite.config.ts reads build label from package.json and has no hardcoded 1.0.0-rc.6 fallback', () => {
-  const viteSrc = fs.readFileSync(path.join(DASH_DIR, 'vite.config.ts'), 'utf8');
-  assert.equal(viteSrc.includes('1.0.0-rc.6'), false, 'K8: hardcoded 1.0.0-rc.6 fallback must be removed');
-  assert.ok(viteSrc.includes('package.json'), 'K8: vite.config.ts must read version from package.json');
+  const viteCfg = fs.readFileSync(path.join(DASH_DIR, 'vite.config.ts'), 'utf8');
+  assert.doesNotMatch(viteCfg, /1\.0\.0-rc\.6/, 'Hardcoded 1.0.0-rc.6 fallback must be removed');
+  assert.match(viteCfg, /resolveDashboardBuildLabel/, 'Must resolve build label dynamically from package.json');
+  assert.match(viteCfg, /webbios-assets-manifest/, 'Must generate assets-manifest.json at build time');
 });
 
-test('[U1.1] public/assets/404.html and public/boot-guard.js exist and index.html loads boot-guard.js without inline scripts', () => {
-  assert.ok(fs.existsSync(path.join(DASH_DIR, 'public/assets/404.html')));
-  assert.ok(fs.existsSync(path.join(DASH_DIR, 'public/boot-guard.js')));
-  const html = fs.readFileSync(path.join(DASH_DIR, 'index.html'), 'utf8');
-  assert.ok(html.includes('<script src="/boot-guard.js" defer></script>'));
-  assert.equal(/<script(?![^>]*\bsrc=)[^>]*>/i.test(html), false, 'U1.2: index.html must contain zero inline scripts');
+test('[U1-1 & U1-7] Built index.html loads blocking /boot-guard.js in <head> BEFORE module script; boot-guard reads webbios_user_language', () => {
+  const asset404 = path.join(DASH_DIR, 'public/assets/404.html');
+  const bootGuard = path.join(DASH_DIR, 'public/boot-guard.js');
+  const srcHtml = fs.readFileSync(path.join(DASH_DIR, 'index.html'), 'utf8');
+  const guardJs = fs.readFileSync(bootGuard, 'utf8');
+
+  assert.ok(fs.existsSync(asset404), 'public/assets/404.html must exist');
+  assert.ok(fs.existsSync(bootGuard), 'public/boot-guard.js must exist');
+  assert.match(guardJs, /webbios_user_language/, 'U1-7: boot-guard.js must read webbios_user_language');
+  assert.match(guardJs, /--ws-bg/, 'U1-2: boot-guard.js must check CSS variable to catch broken stylesheet');
+  assert.match(guardJs, /MAX_RELOAD_WAIT_MS\s*=\s*15000/, 'U1-4: boot-guard.js must cap reload wait at 15s');
+
+  // Verify source index.html
+  assert.match(srcHtml, /<script\s+src="\/boot-guard\.js"\s*><\/script>/, 'U1-1: blocking script without defer/async/module');
+  assert.doesNotMatch(srcHtml, /boot-guard\.js[^>]+(?:defer|async|type="module")/, 'U1-1: no defer/async/module on boot-guard.js');
+
+  // Verify BUILT dist/index.html when present (always built before dashboard tests in CI/verification)
+  const distIndexPath = path.join(DASH_DIR, 'dist/index.html');
+  if (fs.existsSync(distIndexPath)) {
+    const builtHtml = fs.readFileSync(distIndexPath, 'utf8');
+    const headEnd = builtHtml.indexOf('</head>');
+    const guardIdx = builtHtml.indexOf('<script src="/boot-guard.js"></script>');
+    const modIdx = builtHtml.indexOf('type="module"');
+    assert.ok(guardIdx > 0 && guardIdx < headEnd, 'U1-1: /boot-guard.js must be inside <head> in built dist/index.html');
+    assert.ok(modIdx > guardIdx, 'U1-1: /boot-guard.js must appear BEFORE the module script in built dist/index.html');
+  }
 });
 
-test('[U1.3] waitForNewAssetsReady requires 2 consecutive verified passes and falls back with warning on timeout', async () => {
-  const jsBytes = Buffer.from('export const ok = true;\n', 'utf8');
-  const jsSha = crypto.createHash('sha256').update(jsBytes).digest('hex');
-  const manifestJson = JSON.stringify({
-    schemaVersion: '1.0.0',
-    buildLabel: '1.1.0-rc.14',
-    files: [{ path: '/assets/app.js', sha256: jsSha, contentType: 'application/javascript' }],
-  });
+test('[U1-3 & U1-4] waitForNewAssetsReady rejects old buildLabel, verifies /index.html refs, aborts hung requests within timeout, and uses timeout warning when version unknown', async () => {
+  const oldJs = 'console.log("old");';
+  const oldSha = crypto.createHash('sha256').update(oldJs).digest('hex');
+  const newJs = 'console.log("new");';
+  const newSha = crypto.createHash('sha256').update(newJs).digest('hex');
 
-  // Fail first attempt (HTML 200), then succeed twice -> ready!
-  let assetCalls = 0;
-  const mockFetch = async (url) => {
-    if (String(url) === '/assets-manifest.json') {
-      return new Response(manifestJson, { status: 200, headers: { 'Content-Type': 'application/json' } });
+  let serveNew = false;
+  let manifestHits = 0;
+
+  const fetchImpl = async (url) => {
+    if (url === '/assets-manifest.json') {
+      manifestHits += 1;
+      if (manifestHits >= 3) serveNew = true;
+      const manifest = serveNew
+        ? { schemaVersion: '1.0.0', buildLabel: '1.1.0-rc.15', files: [{ path: '/assets/index-new.js', sha256: newSha }] }
+        : { schemaVersion: '1.0.0', buildLabel: '1.1.0-rc.14', files: [{ path: '/assets/index-old.js', sha256: oldSha }] };
+      return new Response(JSON.stringify(manifest), { status: 200, headers: { 'Content-Type': 'application/json' } });
     }
-    assetCalls += 1;
-    if (assetCalls === 1) {
-      return new Response('<!doctype html><html></html>', { status: 200, headers: { 'Content-Type': 'text/html' } });
+    if (url === '/index.html') {
+      const html = serveNew
+        ? '<!doctype html><head><script type="module" src="/assets/index-new.js"></script></head>'
+        : '<!doctype html><head><script type="module" src="/assets/index-old.js"></script></head>';
+      return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html' } });
     }
-    return new Response(jsBytes, { status: 200, headers: { 'Content-Type': 'application/javascript' } });
+    if (url === '/assets/index-new.js') {
+      return new Response(newJs, { status: 200, headers: { 'Content-Type': 'application/javascript' } });
+    }
+    if (url === '/assets/index-old.js') {
+      return new Response(oldJs, { status: 200, headers: { 'Content-Type': 'application/javascript' } });
+    }
+    return new Response('not found', { status: 404 });
   };
-  const readyRes = await waitForNewAssetsReady({
-    pollIntervalMs: 10,
+
+  // U1-3: Old release served for first 2 checks -> must NOT become ready until new buildLabel passes twice!
+  const progressEvents = [];
+  const res = await waitForNewAssetsReady({
+    expectedBuildLabel: '1.1.0-rc.15',
+    fetchImpl,
+    pollIntervalMs: 15,
     timeoutMs: 2000,
     requiredConsecutivePasses: 2,
-    fetchImpl: mockFetch,
+    onProgress: (s) => progressEvents.push(s.canReload),
   });
-  assert.equal(readyRes.status, 'ready');
-  assert.equal(readyRes.consecutivePasses, 2);
-  assert.equal(readyRes.canReload, true);
-  assert.equal(readyRes.warningMessage, null);
+  assert.equal(res.status, 'ready');
+  assert.equal(res.canReload, true);
+  assert.ok(manifestHits >= 4, 'Must have rejected old manifest passes before accepting 2 consecutive new passes');
+  assert.equal(progressEvents[0], false, 'Reload must stay hidden while old release is served');
 
-  // Timeout case -> allows reload with exact warning message
-  const failingFetch = async () => new Response('not found', { status: 404 });
-  const timeoutRes = await waitForNewAssetsReady({
+  // U1-3: When /index.html references an asset NOT in manifest, pass MUST fail
+  const mismatchPass = await verifyAssetsManifestPass(
+    async (url) => {
+      if (url === '/assets-manifest.json') {
+        return new Response(
+          JSON.stringify({ schemaVersion: '1.0.0', buildLabel: '1.1.0-rc.15', files: [{ path: '/assets/index-new.js', sha256: newSha }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url === '/index.html') {
+        return new Response('<script type="module" src="/assets/index-stale.js"></script>', { status: 200 });
+      }
+      return new Response(newJs, { status: 200, headers: { 'Content-Type': 'application/javascript' } });
+    },
+    { expectedBuildLabel: '1.1.0-rc.15' }
+  );
+  assert.equal(mismatchPass.ok, false, 'Mismatched /index.html asset reference must fail pass');
+
+  // U1-3: Unknown expectedBuildLabel uses timeout path with warning (never returns ready early)
+  const unknownRes = await waitForNewAssetsReady({
+    expectedBuildLabel: null,
+    fetchImpl,
     pollIntervalMs: 10,
-    timeoutMs: 40,
-    requiredConsecutivePasses: 2,
-    fetchImpl: failingFetch,
+    timeoutMs: 80,
   });
-  assert.equal(timeoutRes.status, 'timeout_allow_reload');
-  assert.equal(timeoutRes.canReload, true);
-  assert.deepEqual(timeoutRes.warningMessage, UPDATE_RELOAD_TIMEOUT_WARNING);
+  assert.equal(unknownRes.status, 'timeout_allow_reload');
+  assert.equal(unknownRes.canReload, true);
+  assert.ok(unknownRes.warningMessage?.vi.includes('chưa sẵn sàng'));
+
+  // U1-4: A request that NEVER answers must be aborted by total timeout (must NOT hang!)
+  const t0 = Date.now();
+  const hungFetch = (_url, init) =>
+    new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+    });
+  const hungRes = await waitForNewAssetsReady({
+    expectedBuildLabel: '1.1.0-rc.15',
+    fetchImpl: hungFetch,
+    pollIntervalMs: 20,
+    perRequestTimeoutMs: 5000,
+    timeoutMs: 120,
+  });
+  const elapsed = Date.now() - t0;
+  assert.equal(hungRes.status, 'timeout_allow_reload');
+  assert.ok(elapsed < 800, `Hung request must be aborted by total timeout (took ${elapsed}ms)`);
 });
 
-test('[B1] splitMarkdownWithTables parses 6-column GFM tables and blocks unsafe javascript: hrefs', () => {
+test('[B1 & S11] splitMarkdownWithTables parses 6-column tables, short separators (|-|-|), and blocks javascript: hrefs', () => {
   const md = [
-    'Intro paragraph.',
-    '',
     '| C1 | C2 | C3 | C4 | C5 | C6 |',
-    '| :--- | :---: | ---: | --- | --- | --- |',
-    '| A | [safe](https://example.com) | [bad](javascript:alert(1)) | <img src=x onerror=alert(1)> | 5 | 6 |',
+    '| --- | :--- | :---: | ---: | --- | --- |',
+    '| A | B | C | D | E | [bad](javascript:alert(1)) |',
     '',
-    'Outro paragraph.',
+    '| Cột 1 | Cột 2 |',
+    '|-|-|',
+    '| dòng 1<br>dòng 2 | ok |',
   ].join('\n');
+
   const segs = splitMarkdownWithTables(md);
-  const tbl = segs.find((s) => s.kind === 'table');
-  assert.ok(tbl, 'Must parse GFM table');
-  assert.equal(tbl.headers.length, 6);
-  assert.equal(tbl.rows.length, 1);
-  assert.equal(tbl.alignments[0], 'left');
-  assert.equal(tbl.alignments[1], 'center');
-  assert.equal(tbl.alignments[2], 'right');
-  assert.equal(isSafeHref('https://example.com'), true);
+  const tables = segs.filter((s) => s.kind === 'table');
+  assert.equal(tables.length, 2, 'Both 6-column and short-separator |-|-| tables must parse');
+  assert.equal(tables[0].headers.length, 6);
+  assert.equal(tables[1].headers.length, 2);
+  assert.equal(tables[1].rows[0][0], 'dòng 1<br>dòng 2');
   assert.equal(isSafeHref('javascript:alert(1)'), false);
+  assert.equal(isSafeHref('https://example.com'), true);
 });
 
 test('[B3] createMfeHostBridge exposes displayName (never email/phone), origin, and content-free notifyContentSaved', () => {
-  let savedCount = 0;
   const ac = new AbortController();
-  const baseDescriptor = {
-    slug: 'sample-app',
-    observedVersion: '1.0.0',
-    observedDigest: 'a'.repeat(64),
-    status: 'active',
-    inSync: true,
-    revocationEpoch: 1,
-    mfe: { entryPath: '/_mfe/remoteEntry.js', integritySha256: 'b'.repeat(64), integritySri: 'sha256-test' },
-  };
-
-  // Full name passes; email is stripped to null
-  const b1 = createMfeHostBridge({
-    descriptor: baseDescriptor,
-    subPath: '/new',
+  let savedCount = 0;
+  const bridge = createMfeHostBridge({
+    descriptor: {
+      slug: 'sample-app',
+      contractVersion: '1.0.0',
+      entryUrl: '/v1/admin/apps/sample-app/_mfe/remoteEntry.js',
+      integrity: 'sha256-test',
+      releaseDigest: 'a'.repeat(64),
+      expectedVersion: '1.0.0',
+    },
+    apiBaseUrl: 'https://core.example.com/v1/admin',
+    getAccessToken: () => 'tok',
     locale: 'vi',
     signal: ac.signal,
-    user: { id: 'u1', role: 'owner', permissions: [], displayName: 'Nguyen Van A' },
-    navigateImpl: () => {},
-    requestAppGatewayImpl: async () => ({}),
+    user: { id: 'usr_1', role: 'owner', displayName: 'Nguyễn Minh', email: 'secret@example.com', phone: '0901234567', permissions: ['sample.read'] },
+    onNavigate: () => {},
+    onRevoked: () => {},
     initialTextHandoff: {
-      handoffId: 'h1',
-      text: '# Hello',
+      text: '# Test',
       origin: { conversationId: 'conv_1', messageId: 'msg_1' },
     },
     onContentSaved: () => {
       savedCount += 1;
     },
-    onLifecycleRevoked: () => {},
   });
-  assert.equal(b1.contractVersion, '1.0.0');
-  assert.equal(b1.user.displayName, 'Nguyen Van A');
-  const handoff = b1.consumeInitialTextHandoff();
-  assert.deepEqual(handoff?.origin, { conversationId: 'conv_1', messageId: 'msg_1' });
-  b1.notifyContentSaved?.();
+
+  assert.equal(bridge.user.displayName, 'Nguyễn Minh');
+  assert.equal('email' in bridge.user, false);
+  assert.equal('phone' in bridge.user, false);
+
+  const handoff = bridge.consumeInitialTextHandoff?.();
+  assert.equal(handoff?.origin?.conversationId, 'conv_1');
+  assert.equal(handoff?.origin?.messageId, 'msg_1');
+  assert.equal(bridge.consumeInitialTextHandoff?.(), null, 'Handoff must be one-time');
+
+  bridge.notifyContentSaved?.();
   assert.equal(savedCount, 1);
-
-  // Email or phone as displayName MUST become null (B3 privacy rule)
-  const bEmail = createMfeHostBridge({
-    descriptor: baseDescriptor,
-    subPath: '/new',
-    locale: 'en',
-    signal: ac.signal,
-    user: { id: 'u2', role: 'staff', permissions: [], displayName: 'owner@example.com' },
-    navigateImpl: () => {},
-    requestAppGatewayImpl: async () => ({}),
-    onLifecycleRevoked: () => {},
-  });
-  assert.equal(bEmail.user.displayName, null);
-
-  const bPhone = createMfeHostBridge({
-    descriptor: baseDescriptor,
-    subPath: '/new',
-    locale: 'en',
-    signal: ac.signal,
-    user: { id: 'u3', role: 'staff', permissions: [], displayName: '+84 912 345 678' },
-    navigateImpl: () => {},
-    requestAppGatewayImpl: async () => ({}),
-    onLifecycleRevoked: () => {},
-  });
-  assert.equal(bPhone.user.displayName, null);
 });

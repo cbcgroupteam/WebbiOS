@@ -108,9 +108,16 @@ export default function RecoveryApp({ config, initialVersionState }: RecoveryApp
     };
   }, []);
 
-  const alignedReloadReadiness = useUpdateReloadReadiness(mode === 'aligned_stale_cache');
+  const [expectedBuildLabel, setExpectedBuildLabel] = useState<string | null>(null);
+  const alignedReloadReadiness = useUpdateReloadReadiness(mode === 'aligned_stale_cache', {
+    expectedBuildLabel,
+  });
 
-  const triggerAlignedReloadOnce = useCallback(() => {
+  const triggerAlignedReloadOnce = useCallback((targetVersion?: string | null) => {
+    const resolvedTarget = targetVersion ?? expectedBuildLabel;
+    if (resolvedTarget && resolvedTarget !== expectedBuildLabel) {
+      setExpectedBuildLabel(resolvedTarget);
+    }
     try {
       const prev = Number(sessionStorage.getItem(RELOAD_GUARD_KEY) || '0');
       const now = Date.now();
@@ -122,13 +129,13 @@ export default function RecoveryApp({ config, initialVersionState }: RecoveryApp
     } catch {
       // ignore storage errors
     }
-    void waitForNewAssetsReady().then(() => {
+    void waitForNewAssetsReady({ expectedBuildLabel: resolvedTarget }).then(() => {
       if (!mountedRef.current) return;
       void refreshInterfaceAssetsBeforeReload().finally(() => {
         window.location.reload();
       });
     });
-  }, []);
+  }, [expectedBuildLabel]);
 
   // Section 7.3: "Update in progress" — no sign-in required; polls public metadata at 3..15s backoff
   const checkPublicMetadata = useCallback(async () => {

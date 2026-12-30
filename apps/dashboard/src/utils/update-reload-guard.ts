@@ -1,11 +1,14 @@
 /**
- * Post-Update Asset Readiness Guard (U1.3 / EX-71-CORE-04).
+ * Post-Update Asset Readiness Guard (U1.3, U1-3, U1-4 / EX-71-CORE-04).
  *
- * Reads `/assets-manifest.json` (`cache: 'reload'`), loads every listed `/assets/` file
- * with `cache: 'reload'`, verifies its Content-Type and SHA-256, and requires TWO
- * consecutive complete passes ~5 seconds apart before enabling Reload.
- *
- * After 2 minutes without two consecutive passes, still allows Reload with a clear warning.
+ * - Reads `/assets-manifest.json` (`cache: 'reload'`), verifies `buildLabel` matches
+ *   `expectedBuildLabel` (when known), verifies `/index.html` references files in that
+ *   manifest, and verifies every listed `/assets/` file's Content-Type and SHA-256.
+ * - Requires TWO consecutive complete passes ~5 seconds apart before enabling Reload.
+ * - Enforces a 10-second per-request timeout AND aborts an in-flight pass immediately
+ *   when the total deadline (`timeoutMs`, default 2 minutes) expires.
+ * - When `expectedBuildLabel` is unknown, waits for the 2-minute timeout path and offers
+ *   Reload with a clear warning rather than accepting an unverified old manifest early.
  */
 
 import { useEffect, useState } from 'react';
@@ -37,6 +40,9 @@ export const UPDATE_RELOAD_TIMEOUT_WARNING = Object.freeze({
   en: 'Some files are not ready yet. The page may need another reload.',
 });
 
+export const DEFAULT_PER_REQUEST_TIMEOUT_MS = 10_000;
+export const MAX_RELOAD_REFRESH_WAIT_MS = 15_000;
+
 async function sha256Hex(buf: ArrayBuffer): Promise<string> {
   const hashBuf = await crypto.subtle.digest('SHA-256', buf);
   const bytes = new Uint8Array(hashBuf);
@@ -59,17 +65,68 @@ function isExpectedAssetContentType(assetPath: string, contentTypeHeader: string
   return true;
 }
 
-export async function verifyAssetsManifestPass(
-  fetchImpl: typeof fetch = globalThis.fetch.bind(globalThis),
-  signal?: AbortSignal
-): Promise<{ ok: boolean; manifest?: AssetsManifestV1 }> {
+async function fetchBounded(
+  fetchImpl: typeof fetch,
+  url: string,
+  parentSignal: AbortSignal | undefined,
+  perRequestTimeoutMs: number
+): Promise<Response> {
+  const ctrl = new AbortController();
+  const onParentAbort = () => ctrl.abort();
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      ctrl.abort();
+    } else {
+      parentSignal.addEventListener('abort', onParentAbort, { once: true });
+    }
+  }
+  const timer = setTimeout(() => ctrl.abort(), perRequestTimeoutMs);
   try {
-    const mRes = await fetchImpl('/assets-manifest.json', {
+    return await fetchImpl(url, {
       method: 'GET',
       cache: 'reload',
       credentials: 'same-origin',
-      signal,
+      signal: ctrl.signal,
     });
+  } finally {
+    clearTimeout(timer);
+    parentSignal?.removeEventListener('abort', onParentAbort);
+  }
+}
+
+function extractIndexHtmlAssetPaths(html: string): string[] {
+  const out: string[] = [];
+  const re = /(?:src|href)=["'](\/assets\/[^"']+\.(?:m?js|css))["']/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(html)) !== null) {
+    if (m[1]) out.push(m[1]);
+  }
+  return out;
+}
+
+export interface VerifyAssetsManifestOptions {
+  readonly expectedBuildLabel?: string | null;
+  readonly perRequestTimeoutMs?: number;
+  readonly signal?: AbortSignal;
+}
+
+export async function verifyAssetsManifestPass(
+  fetchImpl: typeof fetch = globalThis.fetch.bind(globalThis),
+  signalOrOptions?: AbortSignal | VerifyAssetsManifestOptions
+): Promise<{ ok: boolean; manifest?: AssetsManifestV1 }> {
+  const opts: VerifyAssetsManifestOptions =
+    signalOrOptions && 'aborted' in signalOrOptions
+      ? { signal: signalOrOptions }
+      : (signalOrOptions ?? {});
+  const signal = opts.signal;
+  const perRequestTimeoutMs = opts.perRequestTimeoutMs ?? DEFAULT_PER_REQUEST_TIMEOUT_MS;
+  const expectedBuildLabel =
+    typeof opts.expectedBuildLabel === 'string' && opts.expectedBuildLabel.trim()
+      ? opts.expectedBuildLabel.trim()
+      : null;
+
+  try {
+    const mRes = await fetchBounded(fetchImpl, '/assets-manifest.json', signal, perRequestTimeoutMs);
     if (!mRes.ok) return { ok: false };
     const mCt = (mRes.headers.get('content-type') || '').toLowerCase();
     if (mCt.includes('text/html')) return { ok: false };
@@ -78,6 +135,15 @@ export async function verifyAssetsManifestPass(
       return { ok: false };
     }
 
+    // U1-3: Compare buildLabel against the expected new version when provided
+    if (expectedBuildLabel) {
+      const actualLabel = typeof manifest.buildLabel === 'string' ? manifest.buildLabel.trim() : '';
+      if (actualLabel !== expectedBuildLabel) {
+        return { ok: false };
+      }
+    }
+
+    const manifestPaths = new Set<string>();
     for (const entry of manifest.files) {
       if (!entry || typeof entry.path !== 'string' || !entry.path.startsWith('/assets/')) {
         return { ok: false };
@@ -85,12 +151,24 @@ export async function verifyAssetsManifestPass(
       if (typeof entry.sha256 !== 'string' || !/^[a-f0-9]{64}$/i.test(entry.sha256)) {
         return { ok: false };
       }
-      const res = await fetchImpl(entry.path, {
-        method: 'GET',
-        cache: 'reload',
-        credentials: 'same-origin',
-        signal,
-      });
+      manifestPaths.add(entry.path);
+    }
+
+    // U1-3: Verify /index.html references files in this manifest (and zero unknown /assets/*.js|css)
+    const idxRes = await fetchBounded(fetchImpl, '/index.html', signal, perRequestTimeoutMs);
+    if (!idxRes.ok) return { ok: false };
+    const idxHtml = await idxRes.text();
+    const referencedAssets = extractIndexHtmlAssetPaths(idxHtml);
+    if (referencedAssets.length === 0) return { ok: false };
+    for (const refPath of referencedAssets) {
+      if (!manifestPaths.has(refPath)) {
+        return { ok: false };
+      }
+    }
+
+    for (const entry of manifest.files) {
+      if (signal?.aborted) return { ok: false };
+      const res = await fetchBounded(fetchImpl, entry.path, signal, perRequestTimeoutMs);
       if (!res.ok) return { ok: false };
       if (!isExpectedAssetContentType(entry.path, res.headers.get('content-type') || '')) {
         return { ok: false };
@@ -108,19 +186,35 @@ export async function verifyAssetsManifestPass(
 }
 
 export async function refreshInterfaceAssetsBeforeReload(
-  fetchImpl: typeof fetch = globalThis.fetch.bind(globalThis)
+  fetchImpl: typeof fetch = globalThis.fetch.bind(globalThis),
+  maxWaitMs: number = MAX_RELOAD_REFRESH_WAIT_MS
 ): Promise<void> {
+  const ctrl = new AbortController();
+  const hardTimer = setTimeout(() => ctrl.abort(), maxWaitMs);
   try {
-    await fetchImpl('/', { cache: 'reload', credentials: 'same-origin' }).catch(() => {});
-    await verifyAssetsManifestPass(fetchImpl);
+    await Promise.race([
+      (async () => {
+        await fetchBounded(fetchImpl, '/', ctrl.signal, DEFAULT_PER_REQUEST_TIMEOUT_MS).catch(() => {});
+        await verifyAssetsManifestPass(fetchImpl, {
+          signal: ctrl.signal,
+          perRequestTimeoutMs: DEFAULT_PER_REQUEST_TIMEOUT_MS,
+        });
+      })(),
+      new Promise<void>((resolve) => setTimeout(resolve, maxWaitMs)),
+    ]);
   } catch {
     // best effort before reload
+  } finally {
+    clearTimeout(hardTimer);
+    ctrl.abort();
   }
 }
 
 export interface WaitForNewAssetsOptions {
+  readonly expectedBuildLabel?: string | null;
   readonly pollIntervalMs?: number;
   readonly timeoutMs?: number;
+  readonly perRequestTimeoutMs?: number;
   readonly requiredConsecutivePasses?: number;
   readonly fetchImpl?: typeof fetch;
   readonly signal?: AbortSignal;
@@ -132,38 +226,57 @@ export async function waitForNewAssetsReady(
 ): Promise<UpdateReloadReadinessState> {
   const pollIntervalMs = options.pollIntervalMs ?? 5_000;
   const timeoutMs = options.timeoutMs ?? 120_000;
+  const perRequestTimeoutMs = options.perRequestTimeoutMs ?? DEFAULT_PER_REQUEST_TIMEOUT_MS;
   const requiredConsecutivePasses = options.requiredConsecutivePasses ?? 2;
   const fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
-  const signal = options.signal;
+  const externalSignal = options.signal;
+  const expectedBuildLabel =
+    typeof options.expectedBuildLabel === 'string' && options.expectedBuildLabel.trim()
+      ? options.expectedBuildLabel.trim()
+      : null;
+
+  // U1-4: Deadline controller aborts any in-flight pass immediately when timeoutMs is reached
+  const deadlineCtrl = new AbortController();
+  let timedOutFlag = false;
+  const deadlineTimer = setTimeout(() => {
+    timedOutFlag = true;
+    deadlineCtrl.abort();
+  }, timeoutMs);
+
+  const onExternalAbort = () => deadlineCtrl.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      deadlineCtrl.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
 
   const deadline = Date.now() + timeoutMs;
   let consecutivePasses = 0;
 
-  while (!signal?.aborted) {
-    const pass = await verifyAssetsManifestPass(fetchImpl, signal);
-    if (signal?.aborted) {
-      return { status: 'idle', consecutivePasses, canReload: false, warningMessage: null };
-    }
-    if (pass.ok) {
-      consecutivePasses += 1;
-      if (consecutivePasses >= requiredConsecutivePasses) {
-        const done: UpdateReloadReadinessState = {
-          status: 'ready',
-          consecutivePasses,
-          canReload: true,
-          warningMessage: null,
-        };
-        options.onProgress?.(done);
-        return done;
+  try {
+    // U1-3: If the expected new version is NOT known, use the 2-minute path with its warning
+    if (!expectedBuildLabel) {
+      options.onProgress?.({
+        status: 'checking',
+        consecutivePasses: 0,
+        canReload: false,
+        warningMessage: null,
+      });
+      await new Promise<void>((resolve) => {
+        if (deadlineCtrl.signal.aborted) {
+          resolve();
+          return;
+        }
+        deadlineCtrl.signal.addEventListener('abort', () => resolve(), { once: true });
+      });
+      if (externalSignal?.aborted) {
+        return { status: 'idle', consecutivePasses: 0, canReload: false, warningMessage: null };
       }
-    } else {
-      consecutivePasses = 0;
-    }
-
-    if (Date.now() >= deadline) {
       const timedOut: UpdateReloadReadinessState = {
         status: 'timeout_allow_reload',
-        consecutivePasses,
+        consecutivePasses: 0,
         canReload: true,
         warningMessage: UPDATE_RELOAD_TIMEOUT_WARNING,
       };
@@ -171,33 +284,92 @@ export async function waitForNewAssetsReady(
       return timedOut;
     }
 
-    options.onProgress?.({
-      status: 'checking',
-      consecutivePasses,
-      canReload: false,
-      warningMessage: null,
-    });
+    while (!externalSignal?.aborted) {
+      const pass = await verifyAssetsManifestPass(fetchImpl, {
+        expectedBuildLabel,
+        perRequestTimeoutMs: Math.min(perRequestTimeoutMs, Math.max(50, deadline - Date.now())),
+        signal: deadlineCtrl.signal,
+      });
+      if (externalSignal?.aborted) {
+        return { status: 'idle', consecutivePasses, canReload: false, warningMessage: null };
+      }
+      if (timedOutFlag || Date.now() >= deadline) {
+        const timedOut: UpdateReloadReadinessState = {
+          status: 'timeout_allow_reload',
+          consecutivePasses,
+          canReload: true,
+          warningMessage: UPDATE_RELOAD_TIMEOUT_WARNING,
+        };
+        options.onProgress?.(timedOut);
+        return timedOut;
+      }
 
-    const waitMs = Math.min(pollIntervalMs, Math.max(50, deadline - Date.now()));
-    await new Promise<void>((resolve) => {
-      const timer = setTimeout(() => {
-        signal?.removeEventListener('abort', onAbort);
-        resolve();
-      }, waitMs);
-      const onAbort = () => {
-        clearTimeout(timer);
-        resolve();
-      };
-      signal?.addEventListener('abort', onAbort, { once: true });
-    });
+      if (pass.ok) {
+        consecutivePasses += 1;
+        if (consecutivePasses >= requiredConsecutivePasses) {
+          const done: UpdateReloadReadinessState = {
+            status: 'ready',
+            consecutivePasses,
+            canReload: true,
+            warningMessage: null,
+          };
+          options.onProgress?.(done);
+          return done;
+        }
+      } else {
+        consecutivePasses = 0;
+      }
+
+      options.onProgress?.({
+        status: 'checking',
+        consecutivePasses,
+        canReload: false,
+        warningMessage: null,
+      });
+
+      const waitMs = Math.min(pollIntervalMs, Math.max(50, deadline - Date.now()));
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          deadlineCtrl.signal.removeEventListener('abort', onWaitAbort);
+          resolve();
+        }, waitMs);
+        const onWaitAbort = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        if (deadlineCtrl.signal.aborted) {
+          clearTimeout(timer);
+          resolve();
+          return;
+        }
+        deadlineCtrl.signal.addEventListener('abort', onWaitAbort, { once: true });
+      });
+
+      if (externalSignal?.aborted) {
+        return { status: 'idle', consecutivePasses, canReload: false, warningMessage: null };
+      }
+      if (timedOutFlag || Date.now() >= deadline) {
+        const timedOut: UpdateReloadReadinessState = {
+          status: 'timeout_allow_reload',
+          consecutivePasses,
+          canReload: true,
+          warningMessage: UPDATE_RELOAD_TIMEOUT_WARNING,
+        };
+        options.onProgress?.(timedOut);
+        return timedOut;
+      }
+    }
+
+    return { status: 'idle', consecutivePasses, canReload: false, warningMessage: null };
+  } finally {
+    clearTimeout(deadlineTimer);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
   }
-
-  return { status: 'idle', consecutivePasses, canReload: false, warningMessage: null };
 }
 
 export function useUpdateReloadReadiness(
   active: boolean,
-  opts: { pollIntervalMs?: number; timeoutMs?: number } = {}
+  opts: { expectedBuildLabel?: string | null; pollIntervalMs?: number; timeoutMs?: number } = {}
 ): UpdateReloadReadinessState {
   const [state, setState] = useState<UpdateReloadReadinessState>({
     status: active ? 'checking' : 'idle',
@@ -214,6 +386,7 @@ export function useUpdateReloadReadiness(
     const controller = new AbortController();
     setState({ status: 'checking', consecutivePasses: 0, canReload: false, warningMessage: null });
     void waitForNewAssetsReady({
+      expectedBuildLabel: opts.expectedBuildLabel,
       pollIntervalMs: opts.pollIntervalMs,
       timeoutMs: opts.timeoutMs,
       signal: controller.signal,
@@ -224,7 +397,7 @@ export function useUpdateReloadReadiness(
     return () => {
       controller.abort();
     };
-  }, [active, opts.pollIntervalMs, opts.timeoutMs]);
+  }, [active, opts.expectedBuildLabel, opts.pollIntervalMs, opts.timeoutMs]);
 
   return state;
 }
