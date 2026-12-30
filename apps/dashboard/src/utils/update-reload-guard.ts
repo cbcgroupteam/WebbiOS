@@ -65,12 +65,33 @@ function isExpectedAssetContentType(assetPath: string, contentTypeHeader: string
   return true;
 }
 
-async function fetchBounded(
+async function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new DOMException('Aborted', 'AbortError'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
+async function fetchBoundedRead<T>(
   fetchImpl: typeof fetch,
   url: string,
   parentSignal: AbortSignal | undefined,
-  perRequestTimeoutMs: number
-): Promise<Response> {
+  perRequestTimeoutMs: number,
+  readBody: (res: Response) => Promise<T>
+): Promise<{ res: Response; body: T }> {
   const ctrl = new AbortController();
   const onParentAbort = () => ctrl.abort();
   if (parentSignal) {
@@ -82,12 +103,17 @@ async function fetchBounded(
   }
   const timer = setTimeout(() => ctrl.abort(), perRequestTimeoutMs);
   try {
-    return await fetchImpl(url, {
-      method: 'GET',
-      cache: 'reload',
-      credentials: 'same-origin',
-      signal: ctrl.signal,
-    });
+    const res = await raceWithAbort(
+      fetchImpl(url, {
+        method: 'GET',
+        cache: 'reload',
+        credentials: 'same-origin',
+        signal: ctrl.signal,
+      }),
+      ctrl.signal
+    );
+    const body = await raceWithAbort(readBody(res), ctrl.signal);
+    return { res, body };
   } finally {
     clearTimeout(timer);
     parentSignal?.removeEventListener('abort', onParentAbort);
@@ -126,12 +152,19 @@ export async function verifyAssetsManifestPass(
       : null;
 
   try {
-    const mRes = await fetchBounded(fetchImpl, '/assets-manifest.json', signal, perRequestTimeoutMs);
-    if (!mRes.ok) return { ok: false };
-    const mCt = (mRes.headers.get('content-type') || '').toLowerCase();
-    if (mCt.includes('text/html')) return { ok: false };
-    const manifest = (await mRes.json().catch(() => null)) as AssetsManifestV1 | null;
-    if (!manifest || !Array.isArray(manifest.files) || manifest.files.length === 0) {
+    const { res: mRes, body: manifest } = await fetchBoundedRead(
+      fetchImpl,
+      '/assets-manifest.json',
+      signal,
+      perRequestTimeoutMs,
+      async (res) => {
+        if (!res.ok) return null;
+        const mCt = (res.headers.get('content-type') || '').toLowerCase();
+        if (mCt.includes('text/html')) return null;
+        return (await res.json().catch(() => null)) as AssetsManifestV1 | null;
+      }
+    );
+    if (!mRes.ok || !manifest || !Array.isArray(manifest.files) || manifest.files.length === 0) {
       return { ok: false };
     }
 
@@ -154,10 +187,15 @@ export async function verifyAssetsManifestPass(
       manifestPaths.add(entry.path);
     }
 
-    // U1-3: Verify /index.html references files in this manifest (and zero unknown /assets/*.js|css)
-    const idxRes = await fetchBounded(fetchImpl, '/index.html', signal, perRequestTimeoutMs);
+    // U1-3 + U1-9: Verify /index.html references files in this manifest with timer kept through body read
+    const { res: idxRes, body: idxHtml } = await fetchBoundedRead(
+      fetchImpl,
+      '/index.html',
+      signal,
+      perRequestTimeoutMs,
+      async (res) => (res.ok ? res.text() : '')
+    );
     if (!idxRes.ok) return { ok: false };
-    const idxHtml = await idxRes.text();
     const referencedAssets = extractIndexHtmlAssetPaths(idxHtml);
     if (referencedAssets.length === 0) return { ok: false };
     for (const refPath of referencedAssets) {
@@ -168,12 +206,20 @@ export async function verifyAssetsManifestPass(
 
     for (const entry of manifest.files) {
       if (signal?.aborted) return { ok: false };
-      const res = await fetchBounded(fetchImpl, entry.path, signal, perRequestTimeoutMs);
-      if (!res.ok) return { ok: false };
-      if (!isExpectedAssetContentType(entry.path, res.headers.get('content-type') || '')) {
-        return { ok: false };
-      }
-      const buf = await res.arrayBuffer();
+      const { res, body: buf } = await fetchBoundedRead(
+        fetchImpl,
+        entry.path,
+        signal,
+        perRequestTimeoutMs,
+        async (r) => {
+          if (!r.ok) return null;
+          if (!isExpectedAssetContentType(entry.path, r.headers.get('content-type') || '')) {
+            return null;
+          }
+          return r.arrayBuffer();
+        }
+      );
+      if (!res.ok || !buf) return { ok: false };
       const digest = await sha256Hex(buf);
       if (digest !== entry.sha256.toLowerCase()) {
         return { ok: false };
@@ -194,7 +240,9 @@ export async function refreshInterfaceAssetsBeforeReload(
   try {
     await Promise.race([
       (async () => {
-        await fetchBounded(fetchImpl, '/', ctrl.signal, DEFAULT_PER_REQUEST_TIMEOUT_MS).catch(() => {});
+        await fetchBoundedRead(fetchImpl, '/', ctrl.signal, DEFAULT_PER_REQUEST_TIMEOUT_MS, (r) =>
+          r.text().catch(() => '')
+        ).catch(() => {});
         await verifyAssetsManifestPass(fetchImpl, {
           signal: ctrl.signal,
           perRequestTimeoutMs: DEFAULT_PER_REQUEST_TIMEOUT_MS,

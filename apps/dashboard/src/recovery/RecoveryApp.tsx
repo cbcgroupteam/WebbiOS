@@ -72,7 +72,7 @@ function clearStoredTokens(): void {
 
 export default function RecoveryApp({ config, initialVersionState }: RecoveryAppProps) {
   const [lang, setLang] = useState<'en' | 'vi'>(detectLanguage);
-  const [mode, setMode] = useState<'updating' | 'recovery' | 'aligned_stale_cache'>(
+  const [mode, setMode] = useState<'updating' | 'preparing_reload' | 'recovery' | 'aligned_stale_cache'>(
     initialVersionState === 'updating' ? 'updating' : 'recovery'
   );
   const [pollAttempt, setPollAttempt] = useState(0);
@@ -125,12 +125,17 @@ export default function RecoveryApp({ config, initialVersionState }: RecoveryApp
         setMode('aligned_stale_cache');
         return;
       }
-      sessionStorage.setItem(RELOAD_GUARD_KEY, String(now));
     } catch {
       // ignore storage errors
     }
+    setMode('preparing_reload');
     void waitForNewAssetsReady({ expectedBuildLabel: resolvedTarget }).then(() => {
       if (!mountedRef.current) return;
+      try {
+        sessionStorage.setItem(RELOAD_GUARD_KEY, String(Date.now()));
+      } catch {
+        // ignore storage errors
+      }
       void refreshInterfaceAssetsBeforeReload().finally(() => {
         window.location.reload();
       });
@@ -151,7 +156,13 @@ export default function RecoveryApp({ config, initialVersionState }: RecoveryApp
       const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
       if (!mountedRef.current) return;
       if (res.status === 200 && body?.versionState === 'aligned') {
-        triggerAlignedReloadOnce();
+        const targetVersion =
+          typeof body.dashboardVersion === 'string' && body.dashboardVersion.trim()
+            ? body.dashboardVersion.trim()
+            : typeof body.coreReleaseVersion === 'string' && body.coreReleaseVersion.trim()
+              ? body.coreReleaseVersion.trim()
+              : null;
+        triggerAlignedReloadOnce(targetVersion);
         return;
       }
       if (res.status === 503 && body?.versionState === 'intermediate_mismatch') {
@@ -422,6 +433,23 @@ export default function RecoveryApp({ config, initialVersionState }: RecoveryApp
                 {lang === 'vi' ? 'Kiểm tra lại' : 'Check again'}
               </Button>
             </div>
+          </Card>
+        )}
+
+        {mode === 'preparing_reload' && (
+          <Card
+            collapsible={false}
+            className="rounded-[12px] bg-[var(--ws-surface)] border border-[var(--ws-line)] shadow-none"
+            data-testid="recovery-preparing-reload-view"
+          >
+            <h1 className="text-[18px] font-semibold text-[var(--ws-ink)]">
+              {lang === 'vi' ? 'Cập nhật đã hoàn tất' : 'Update complete'}
+            </h1>
+            <p className="text-[14px] text-[var(--ws-muted)]">
+              {lang === 'vi'
+                ? 'Bản cập nhật đã hoàn tất. Hệ thống đang chuẩn bị giao diện mới và sẽ tự động tải lại ngay khi sẵn sàng.'
+                : 'The update is finished. Preparing the new interface — this page will reload automatically once ready.'}
+            </p>
           </Card>
         )}
 

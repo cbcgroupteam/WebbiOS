@@ -200,3 +200,93 @@ test('[B3] createMfeHostBridge exposes displayName (never email/phone), origin, 
   bridge.notifyContentSaved?.();
   assert.equal(savedCount, 1);
 });
+
+test('[U1-9] waitForNewAssetsReady aborts within timeout for all 3 stall cases: no headers, stopped body of a file, and stopped body of the manifest list', { timeout: 2500 }, async () => {
+  const newJs = 'console.log("ok");';
+  const newSha = crypto.createHash('sha256').update(newJs).digest('hex');
+
+  const makeStalledBodyResponse = (contentType, signal) => {
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{'));
+        // Never close the stream — simulates headers received then body stalled forever
+        signal?.addEventListener('abort', () => {
+          try {
+            controller.error(new DOMException('Aborted', 'AbortError'));
+          } catch {}
+        });
+      },
+    });
+    return new Response(stream, { status: 200, headers: { 'Content-Type': contentType } });
+  };
+
+  // Case 1: no headers
+  const t1 = Date.now();
+  const r1 = await waitForNewAssetsReady({
+    expectedBuildLabel: '1.1.0-rc.15',
+    fetchImpl: (_url, init) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+      }),
+    pollIntervalMs: 20,
+    perRequestTimeoutMs: 120,
+    timeoutMs: 250,
+  });
+  assert.equal(r1.status, 'timeout_allow_reload');
+  assert.ok(Date.now() - t1 < 900, 'Case 1 (no headers) must finish within timeout');
+
+  // Case 2: stopped body of the manifest list (/assets-manifest.json)
+  const t2 = Date.now();
+  const r2 = await waitForNewAssetsReady({
+    expectedBuildLabel: '1.1.0-rc.15',
+    fetchImpl: async (url, init) => {
+      if (url === '/assets-manifest.json') {
+        return makeStalledBodyResponse('application/json', init?.signal);
+      }
+      return new Response('', { status: 404 });
+    },
+    pollIntervalMs: 20,
+    perRequestTimeoutMs: 120,
+    timeoutMs: 250,
+  });
+  assert.equal(r2.status, 'timeout_allow_reload');
+  assert.ok(Date.now() - t2 < 900, `Case 2 (stopped body of manifest list) must finish within timeout (took ${Date.now() - t2}ms)`);
+
+  // Case 3: stopped body of an asset file (/assets/index-new.js)
+  const t3 = Date.now();
+  const r3 = await waitForNewAssetsReady({
+    expectedBuildLabel: '1.1.0-rc.15',
+    fetchImpl: async (url, init) => {
+      if (url === '/assets-manifest.json') {
+        return new Response(
+          JSON.stringify({ schemaVersion: '1.0.0', buildLabel: '1.1.0-rc.15', files: [{ path: '/assets/index-new.js', sha256: newSha }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url === '/index.html') {
+        return new Response('<script type="module" src="/assets/index-new.js"></script>', { status: 200, headers: { 'Content-Type': 'text/html' } });
+      }
+      if (url === '/assets/index-new.js') {
+        return makeStalledBodyResponse('application/javascript', init?.signal);
+      }
+      return new Response('', { status: 404 });
+    },
+    pollIntervalMs: 20,
+    perRequestTimeoutMs: 120,
+    timeoutMs: 250,
+  });
+  assert.equal(r3.status, 'timeout_allow_reload');
+  assert.ok(Date.now() - t3 < 900, `Case 3 (stopped body of file) must finish within timeout (took ${Date.now() - t3}ms)`);
+});
+
+test('[U1-8] RecoveryApp passes dashboardVersion/coreReleaseVersion to triggerAlignedReloadOnce and shows preparing-new-interface state', () => {
+  const recoverySrc = fs.readFileSync(path.join(DASH_DIR, 'src/recovery/RecoveryApp.tsx'), 'utf8');
+  assert.doesNotMatch(
+    recoverySrc,
+    /triggerAlignedReloadOnce\(\s*\)/,
+    'U1-8: triggerAlignedReloadOnce must receive the version from metadata (not empty args)'
+  );
+  assert.match(recoverySrc, /dashboardVersion/, 'U1-8: must read dashboardVersion from metadata');
+  assert.match(recoverySrc, /coreReleaseVersion/, 'U1-8: must fall back to coreReleaseVersion from metadata');
+  assert.match(recoverySrc, /preparing_reload/, 'U1-8: must show update-finished / preparing-new-interface state while checking files');
+});
