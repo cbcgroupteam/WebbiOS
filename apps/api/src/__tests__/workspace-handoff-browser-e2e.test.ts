@@ -823,7 +823,7 @@ test('WP-69-04A Real-Browser E2E: pane runtime, mount stability, all unsaved gua
       );
     } catch (e) {
       const diag = await cdp.evalJs(
-        `({ url: location.href, text: document.body.innerText.slice(0, 400), errors: ${JSON.stringify(cdp.pageErrors)} })`
+        `({ url: location.href, text: (document.body?.innerText || '').slice(0, 400), errors: ${JSON.stringify(cdp.pageErrors)} })`
       );
       throw new Error(`${e instanceof Error ? e.message : e} | diag=${JSON.stringify(diag)}`);
     }
@@ -866,7 +866,7 @@ test('WP-69-04A Real-Browser E2E: pane runtime, mount stability, all unsaved gua
     })()`);
 
     await waitUntil(
-      async () => (await cdp!.evalJs<string>(`document.body.innerText`)).includes('Streamed follow-up reply'),
+      async () => (await cdp!.evalJs<string>(`(document.body?.innerText || '')`)).includes('Streamed follow-up reply'),
       8000,
       'Streamed SSE follow-up reply'
     );
@@ -1342,14 +1342,14 @@ test('WP-69-04A Real-Browser E2E: pane runtime, mount stability, all unsaved gua
     await waitUntil(
       async () =>
         !(await cdp!.evalJs<boolean>(`Boolean(document.querySelector('[data-testid="workspace-app-pane"]'))`)) &&
-        (await cdp!.evalJs<string>(`document.body.innerText`)).includes('Trò chuyện mới'),
+        (await cdp!.evalJs<string>(`(document.body?.innerText || '')`)).includes('Trò chuyện mới'),
       5000,
       'R2 Language switch Continue switches UI to Vietnamese'
     );
     // Switch back to English cleanly in Appearance and close Settings for remaining assertions
     await cdp.evalJs(`Array.from(document.querySelectorAll('[role="dialog"] button')).find((b) => (b.textContent || '').trim() === 'English').click()`);
     await waitUntil(
-      async () => (await cdp!.evalJs<string>(`document.body.innerText`)).includes('New Chat'),
+      async () => (await cdp!.evalJs<string>(`(document.body?.innerText || '')`)).includes('New Chat'),
       5000,
       'Restored English UI'
     );
@@ -1438,7 +1438,7 @@ test('WP-69-04A Real-Browser E2E: pane runtime, mount stability, all unsaved gua
     capabilitiesMode = 'no_permission';
     await cdp.send('Page.navigate', { url: `${adminBase}/c/conv_1` });
     await waitUntil(
-      async () => (await cdp!.evalJs<string>(`document.body.innerText`)).includes('Overview Section'),
+      async () => (await cdp!.evalJs<string>(`(document.body?.innerText || '')`)).includes('Overview Section'),
       8000,
       'Reloaded thread without permission'
     );
@@ -1451,7 +1451,7 @@ test('WP-69-04A Real-Browser E2E: pane runtime, mount stability, all unsaved gua
     capabilitiesMode = 'no_declaration';
     await cdp.send('Page.navigate', { url: `${adminBase}/c/conv_1` });
     await waitUntil(
-      async () => (await cdp!.evalJs<string>(`document.body.innerText`)).includes('Overview Section'),
+      async () => (await cdp!.evalJs<string>(`(document.body?.innerText || '')`)).includes('Overview Section'),
       8000,
       'Reloaded thread without manifest declaration'
     );
