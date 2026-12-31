@@ -344,8 +344,8 @@ export function getReturnUnavailableReasonText(reason: ReturnUnavailableReason, 
   switch (reason) {
     case 'no_declaration':
       return lang === 'vi'
-        ? 'Bản cập nhật này không hỗ trợ quay về phiên bản trước; hãy hoàn tất bản cập nhật.'
-        : 'This update does not support returning to the previous version; finish the update instead.';
+        ? 'Bản cập nhật này không hỗ trợ quay về phiên bản trước.'
+        : 'This update does not support returning to the previous version.';
     case 'image_storage':
       return lang === 'vi'
         ? 'Không thể quay về vì phiên bản trước không hỗ trợ bộ lưu trữ hình ảnh hiện tại.'

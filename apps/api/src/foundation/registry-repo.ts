@@ -4401,65 +4401,137 @@ export async function claimOperationPlan(
           error: `${plan.operationType} plan for "${plan.targetSlug}" is stale (installation row missing).`,
         };
       }
-      if (plan.operationType === 'reinstall' && liveApp.status !== 'uninstalled') {
-        return {
-          ok: false,
-          status: 409,
-          code: 'STALE_PLAN_STATE_DRIFT',
-          error: `Reinstall plan requires "uninstalled" state, found "${liveApp.status}".`,
-        };
+      if (plan.returnToPrevious) {
+        // R-4(c): Explicit claim branch for owner-initiated App returnToPrevious.
+        // Accept `recovery_required` (normal failed receipt) OR `active` (when the source op's receipt was lost
+        // before transitioning the installation row out of `active`).
+        if (liveApp.status !== 'recovery_required' && liveApp.status !== 'active') {
+          return {
+            ok: false,
+            status: 409,
+            code: 'STALE_PLAN_STATE_DRIFT',
+            error: `App returnToPrevious requires live status "recovery_required" or "active", found "${liveApp.status}".`,
+          };
+        }
+        const ret = plan.returnToPrevious;
+        const sourceRow = (await db
+          .prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
+          .bind(ret.sourceOpId)
+          .first()) as OperationJournalRow | null;
+        const sourceEnv = sourceRow ? parseOperationEnvelope(sourceRow.steps_json) : null;
+        const sourceRec = sourceEnv?.reconciliation as { resolution?: string; supersededByOpId?: string } | null;
+        const sourceObs = (
+          sourceEnv as
+            | (OperationJournalEnvelope & {
+                serverObservation?: { execution?: string; chainStatus?: string; ledgerRunMatched?: boolean };
+              })
+            | null
+        )?.serverObservation;
+        const sourceVerifiedStopped =
+          sourceObs?.execution === 'stopped' ||
+          (sourceObs?.chainStatus === 'root_absent_or_expired' && sourceObs?.ledgerRunMatched === true);
+        const isSourceValidState =
+          sourceRow?.state === 'recovery_required' ||
+          (sourceRow?.state === 'failed' &&
+            sourceRec?.resolution === 'superseded_by_return' &&
+            sourceRec?.supersededByOpId === row.op_id);
+        if (
+          !sourceRow ||
+          !sourceEnv ||
+          sourceRow.plan_hash !== ret.sourcePlanHash ||
+          sourceRow.target_slug !== plan.targetSlug ||
+          !isSourceValidState ||
+          !sourceVerifiedStopped
+        ) {
+          return {
+            ok: false,
+            status: 409,
+            code: 'RETURN_SOURCE_INVALID',
+            error: 'App returnToPrevious source operation is missing, not superseded_by_return/recovery_required, or not verified stopped.',
+          };
+        }
+        const newestPrior = (await db
+          .prepare(
+            `SELECT op_id FROM wb_operation_journal
+             WHERE target_slug = ?1 AND op_id != ?2
+             ORDER BY created_at DESC LIMIT 1`
+          )
+          .bind(plan.targetSlug, row.op_id)
+          .first()) as { op_id?: string } | null;
+        if (!newestPrior?.op_id || newestPrior.op_id !== sourceRow.op_id) {
+          return {
+            ok: false,
+            status: 409,
+            code: 'RETURN_SOURCE_NOT_NEWEST',
+            error: 'App returnToPrevious source operation is not the newest operation for this App.',
+          };
+        }
+        const slugP = nextBind(plan.targetSlug);
+        extraClauses.push(
+          `AND EXISTS (SELECT 1 FROM wb_local_installations i WHERE i.slug = ${slugP} AND i.status = 'recovery_required')`
+        );
+        effectiveInstallationEpoch = liveApp.revocation_epoch;
+      } else {
+        if (plan.operationType === 'reinstall' && liveApp.status !== 'uninstalled') {
+          return {
+            ok: false,
+            status: 409,
+            code: 'STALE_PLAN_STATE_DRIFT',
+            error: `Reinstall plan requires "uninstalled" state, found "${liveApp.status}".`,
+          };
+        }
+        if (
+          plan.operationType === 'update' &&
+          liveApp.status !== 'installed_inactive' &&
+          liveApp.status !== 'disabled' &&
+          liveApp.status !== 'active'
+        ) {
+          return {
+            ok: false,
+            status: 409,
+            code: 'STALE_PLAN_STATE_DRIFT',
+            error: `Update plan cannot run from live status "${liveApp.status}".`,
+          };
+        }
+        if (
+          liveApp.status !== plan.expectedStatus ||
+          liveApp.revocation_epoch !== plan.expectedRevocationEpoch ||
+          (expectedDesired !== null && liveApp.desired_version !== expectedDesired) ||
+          (liveApp.observed_version ?? null) !== plan.expectedObservedVersion ||
+          (liveApp.observed_digest ?? null) !== plan.expectedObservedDigest
+        ) {
+          return {
+            ok: false,
+            status: 409,
+            code: 'STALE_PLAN_STATE_DRIFT',
+            error: `Live installation snapshot for "${plan.targetSlug}" drifted since plan creation (status/epoch/version/digest mismatch).`,
+          };
+        }
+        const semCmp = compareSemVer(plan.targetVersion, liveApp.desired_version);
+        if ((plan.operationType === 'update' && semCmp <= 0) || (plan.operationType === 'reinstall' && semCmp < 0)) {
+          return {
+            ok: false,
+            status: 409,
+            code: 'DOWNGRADE_BLOCKED',
+            error: `Target version "${plan.targetVersion}" violates anti-downgrade policy against "${liveApp.desired_version}".`,
+          };
+        }
+        const slugP = nextBind(plan.targetSlug);
+        const stP = nextBind(liveApp.status);
+        const epP = nextBind(liveApp.revocation_epoch);
+        const dvP = nextBind(liveApp.desired_version);
+        const ovCond =
+          liveApp.observed_version === null
+            ? 'i.observed_version IS NULL'
+            : `i.observed_version = ${nextBind(liveApp.observed_version)}`;
+        const odCond =
+          liveApp.observed_digest === null
+            ? 'i.observed_digest IS NULL'
+            : `i.observed_digest = ${nextBind(liveApp.observed_digest)}`;
+        extraClauses.push(
+          `AND EXISTS (SELECT 1 FROM wb_local_installations i WHERE i.slug = ${slugP} AND i.status = ${stP} AND i.revocation_epoch = ${epP} AND i.desired_version = ${dvP} AND ${ovCond} AND ${odCond})`
+        );
       }
-      if (
-        plan.operationType === 'update' &&
-        liveApp.status !== 'installed_inactive' &&
-        liveApp.status !== 'disabled' &&
-        liveApp.status !== 'active'
-      ) {
-        return {
-          ok: false,
-          status: 409,
-          code: 'STALE_PLAN_STATE_DRIFT',
-          error: `Update plan cannot run from live status "${liveApp.status}".`,
-        };
-      }
-      if (
-        liveApp.status !== plan.expectedStatus ||
-        liveApp.revocation_epoch !== plan.expectedRevocationEpoch ||
-        (expectedDesired !== null && liveApp.desired_version !== expectedDesired) ||
-        (liveApp.observed_version ?? null) !== plan.expectedObservedVersion ||
-        (liveApp.observed_digest ?? null) !== plan.expectedObservedDigest
-      ) {
-        return {
-          ok: false,
-          status: 409,
-          code: 'STALE_PLAN_STATE_DRIFT',
-          error: `Live installation snapshot for "${plan.targetSlug}" drifted since plan creation (status/epoch/version/digest mismatch).`,
-        };
-      }
-      const semCmp = compareSemVer(plan.targetVersion, liveApp.desired_version);
-      if ((plan.operationType === 'update' && semCmp <= 0) || (plan.operationType === 'reinstall' && semCmp < 0)) {
-        return {
-          ok: false,
-          status: 409,
-          code: 'DOWNGRADE_BLOCKED',
-          error: `Target version "${plan.targetVersion}" violates anti-downgrade policy against "${liveApp.desired_version}".`,
-        };
-      }
-      const slugP = nextBind(plan.targetSlug);
-      const stP = nextBind(liveApp.status);
-      const epP = nextBind(liveApp.revocation_epoch);
-      const dvP = nextBind(liveApp.desired_version);
-      const ovCond =
-        liveApp.observed_version === null
-          ? 'i.observed_version IS NULL'
-          : `i.observed_version = ${nextBind(liveApp.observed_version)}`;
-      const odCond =
-        liveApp.observed_digest === null
-          ? 'i.observed_digest IS NULL'
-          : `i.observed_digest = ${nextBind(liveApp.observed_digest)}`;
-      extraClauses.push(
-        `AND EXISTS (SELECT 1 FROM wb_local_installations i WHERE i.slug = ${slugP} AND i.status = ${stP} AND i.revocation_epoch = ${epP} AND i.desired_version = ${dvP} AND ${ovCond} AND ${odCond})`
-      );
 
       if (plan.operationType === 'reinstall') {
         const retainCheck = await validateRetainedResourcesForReinstall(db, plan.targetSlug, plan.resourceRefs);
@@ -4720,6 +4792,69 @@ export async function claimOperationPlan(
           status: 409,
           code: 'REPAIR_OVERLAY_VERSION_NOT_HIGHER',
           error: 'Repair plan expectedOverlayConfigVersion must be strictly greater than stored overlayConfigVersion.',
+        };
+      }
+    } else if (plan.returnToPrevious) {
+      // R-4(c): Explicit claim branch for owner-initiated Core returnToPrevious.
+      if (liveCore.versionState === 'aligned') {
+        return {
+          ok: false,
+          status: 409,
+          code: 'CORE_ALREADY_ALIGNED',
+          error: 'Core is already aligned; returnToPrevious is not applicable.',
+        };
+      }
+      const ret = plan.returnToPrevious;
+      const sourceRow = (await db
+        .prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
+        .bind(ret.sourceOpId)
+        .first()) as OperationJournalRow | null;
+      const sourceEnv = sourceRow ? parseOperationEnvelope(sourceRow.steps_json) : null;
+      const sourceRec = sourceEnv?.reconciliation as { resolution?: string; supersededByOpId?: string } | null;
+      const sourceObs = (
+        sourceEnv as
+          | (OperationJournalEnvelope & {
+              serverObservation?: { execution?: string; chainStatus?: string; ledgerRunMatched?: boolean };
+            })
+          | null
+      )?.serverObservation;
+      const sourceVerifiedStopped =
+        sourceObs?.execution === 'stopped' ||
+        (sourceObs?.chainStatus === 'root_absent_or_expired' && sourceObs?.ledgerRunMatched === true);
+      const isSourceValidState =
+        sourceRow?.state === 'recovery_required' ||
+        (sourceRow?.state === 'failed' &&
+          sourceRec?.resolution === 'superseded_by_return' &&
+          sourceRec?.supersededByOpId === row.op_id);
+      if (
+        !sourceRow ||
+        !sourceEnv ||
+        sourceRow.plan_hash !== ret.sourcePlanHash ||
+        sourceRow.operation_type !== 'core_update' ||
+        !isSourceValidState ||
+        !sourceVerifiedStopped
+      ) {
+        return {
+          ok: false,
+          status: 409,
+          code: 'RETURN_SOURCE_INVALID',
+          error: 'Core returnToPrevious source operation is missing, not superseded_by_return/recovery_required, or not verified stopped.',
+        };
+      }
+      const newestPrior = (await db
+        .prepare(
+          `SELECT op_id FROM wb_operation_journal
+           WHERE operation_type = 'core_update' AND target_slug = 'webbios-core' AND op_id != ?1
+           ORDER BY created_at DESC LIMIT 1`
+        )
+        .bind(row.op_id)
+        .first()) as { op_id?: string } | null;
+      if (!newestPrior?.op_id || newestPrior.op_id !== sourceRow.op_id) {
+        return {
+          ok: false,
+          status: 409,
+          code: 'RETURN_SOURCE_NOT_NEWEST',
+          error: 'Core returnToPrevious source operation is not the newest Core operation.',
         };
       }
     } else {
@@ -5423,6 +5558,10 @@ export interface ApprovedOperationPlanForSigner {
     observedApiDigest: string;
     observedDashboardDigest: string;
   } | null;
+  returnToPrevious?: {
+    sourceOpId: string;
+    sourcePlanHash: string;
+  } | null;
   planExpiresAt: string;
   approval: {
     expectedPlanHash: string;
@@ -5542,6 +5681,7 @@ export async function readApprovedOperationPlanForSigner(
           }
         : null,
       repair: envelope.plan.repair ?? null,
+      returnToPrevious: envelope.plan.returnToPrevious ?? null,
       planExpiresAt: envelope.plan.expiresAt,
       approval: {
         expectedPlanHash: envelope.approval.expectedPlanHash,
@@ -7251,22 +7391,38 @@ export async function commitOperationReceipt(
                 .prepare(
                   `UPDATE wb_local_installations
                    SET status = 'active',
-                       desired_version = ?1,
-                       desired_digest = ?2,
-                       observed_version = ?1,
-                       observed_digest = ?2,
-                       updated_at = ?3
-                   WHERE slug = ?4 AND status != 'uninstalled' AND ${winnerGuardSql}`
+                       desired_version = ?,
+                       desired_digest = ?,
+                       observed_version = ?,
+                       observed_digest = ?,
+                       updated_at = ?
+                   WHERE slug = ? AND status != 'uninstalled' AND ${winnerGuardSql}`
                 )
-                .bind(expectedOldVersion, expectedOldDigest, commitIso, plan.targetSlug, ...winnerGuardArgs)
+                .bind(
+                  expectedOldVersion,
+                  expectedOldDigest,
+                  expectedOldVersion,
+                  expectedOldDigest,
+                  commitIso,
+                  plan.targetSlug,
+                  ...winnerGuardArgs
+                )
             );
-            // Keep old host active; revoke only any stray host bound to the failed target digest
+            // R-4(c): Restore old host to provisioned (in case recovery check had revoked it),
+            // and revoke only any stray host bound to the failed target digest.
             retStmts.push(
               db
                 .prepare(
                   `UPDATE wb_provisioned_hosts
-                   SET status = 'revoked', revoked_at = ?1
-                   WHERE slug = ?2 AND release_digest = ?3 AND release_digest != ?4 AND ${winnerGuardSql}`
+                   SET status = 'provisioned', revoked_at = NULL
+                   WHERE slug = ? AND release_digest = ? AND status = 'revoked' AND ${winnerGuardSql}`
+                )
+                .bind(plan.targetSlug, expectedOldDigest, ...winnerGuardArgs),
+              db
+                .prepare(
+                  `UPDATE wb_provisioned_hosts
+                   SET status = 'revoked', revoked_at = ?
+                   WHERE slug = ? AND release_digest = ? AND release_digest != ? AND ${winnerGuardSql}`
                 )
                 .bind(commitIso, plan.targetSlug, plan.targetDigest, expectedOldDigest, ...winnerGuardArgs)
             );
@@ -7288,21 +7444,21 @@ export async function commitOperationReceipt(
             };
             retStmts.push(buildPersistCoreStmt(restoredCore, commitIso));
           }
-          // 5.5.4: Audit log (who, when, from, to, why)
+          // R-2 & 5.5.4: Audit log with user_id = NULL (FK-safe against wb_users) and actor in changes JSON
           retStmts.push(
             db
               .prepare(
                 `INSERT INTO wb_audit_logs (id, user_id, action, resource_type, resource_id, resource_title, changes, route, created_at)
-                 SELECT ?1, ?2, 'return_to_previous', ?3, ?4, ?5, ?6, '/v1/executor/operations/receipt', ?7
+                 SELECT ?, NULL, 'return_to_previous', ?, ?, ?, ?, '/v1/executor/operations/receipt', ?
                  WHERE ${winnerGuardSql}`
               )
               .bind(
                 `aud_ret_${row.op_id.slice(-16)}_${Date.now().toString(36)}`,
-                'system:executor',
                 plan.artifactType === 'core' ? 'core_update' : 'app_installation',
                 plan.targetSlug,
                 `${plan.targetSlug} ${expectedOldVersion}`,
                 JSON.stringify({
+                  actor: 'system:executor',
                   who: 'executor',
                   when: commitIso,
                   from: plan.targetVersion,

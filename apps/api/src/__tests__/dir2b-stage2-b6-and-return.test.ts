@@ -40,35 +40,21 @@ const D_OVERLAY_OLD = '8'.repeat(64);
 
 function createSqliteD1() {
   const raw = new DatabaseSync(':memory:');
-  raw.exec('PRAGMA foreign_keys = OFF;');
-  raw.exec(`
-    CREATE TABLE wb_roles (id text PRIMARY KEY, name text, slug text UNIQUE, description text, is_system integer DEFAULT 0, created_at text DEFAULT (datetime('now')));
-    CREATE TABLE wb_permissions (id text PRIMARY KEY, name text, slug text UNIQUE, group_name text, description text, sort_order integer DEFAULT 0, translations text DEFAULT '{}');
-    CREATE TABLE wb_role_permissions (role_id text, permission_id text, PRIMARY KEY (role_id, permission_id));
-    CREATE TABLE wb_user_permissions (user_id text, permission_id text, PRIMARY KEY (user_id, permission_id));
-    CREATE TABLE wb_users (id text PRIMARY KEY, email text UNIQUE, phone text, username text UNIQUE, password_hash text, first_name text, last_name text, avatar_url text, dob text, gender text, role_id text, status text NOT NULL DEFAULT 'active', last_login_at text, created_at text DEFAULT (datetime('now')), updated_at text DEFAULT (datetime('now')));
-    CREATE TABLE wb_sessions (id text PRIMARY KEY, user_id text, refresh_token text UNIQUE, user_agent text, ip_address text, expires_at text, created_at text DEFAULT (datetime('now')));
-    CREATE TABLE wb_settings (key text PRIMARY KEY, value text NOT NULL, category text DEFAULT 'general', updated_at text DEFAULT (datetime('now')));
-    CREATE TABLE wb_menus (id text PRIMARY KEY, label text, path text, icon text, parent_id text, sort_order integer DEFAULT 0, is_visible integer DEFAULT 1, app_slug text, is_system integer DEFAULT 0, is_category integer DEFAULT 0, translations text);
-    CREATE TABLE wb_audit_logs (id text PRIMARY KEY, user_id text, action text, resource_type text, resource_id text, resource_title text, changes text, route text, ip_address text, user_agent text, created_at text DEFAULT (datetime('now')));
-    CREATE TABLE wb_media (id text PRIMARY KEY, filename text);
-  `);
-  const m17 = fs.existsSync(MIGRATION_0017_PATH)
-    ? fs.readFileSync(MIGRATION_0017_PATH, 'utf8')
-    : fs.readFileSync(path.resolve(process.cwd(), 'apps/api/migrations/0017_foundation_registry.sql'), 'utf8');
-  const m18 = fs.existsSync(MIGRATION_0018_PATH)
-    ? fs.readFileSync(MIGRATION_0018_PATH, 'utf8')
-    : fs.readFileSync(path.resolve(process.cwd(), 'apps/api/migrations/0018_keys_and_replay.sql'), 'utf8');
-  raw.exec(m17);
-  raw.exec(m18);
+  raw.exec('PRAGMA foreign_keys = ON;');
+  const migDir = fs.existsSync(path.resolve(process.cwd(), 'migrations'))
+    ? path.resolve(process.cwd(), 'migrations')
+    : path.resolve(process.cwd(), 'apps/api/migrations');
+  for (const f of fs.readdirSync(migDir).filter((x) => x.endsWith('.sql')).sort()) {
+    raw.exec(fs.readFileSync(path.join(migDir, f), 'utf8'));
+  }
   const now = new Date().toISOString();
   const futureExp = new Date(Date.now() + 3600_000).toISOString();
   raw.exec(`
-    INSERT INTO wb_roles (id, name, slug, is_system) VALUES ('role_owner', 'Owner', 'owner', 1);
-    INSERT INTO wb_permissions (id, name, slug, group_name) VALUES ('p_se', 'Settings Edit', 'settings:edit', 'settings'), ('p_sv', 'Settings View', 'settings:view', 'settings'), ('p_am', 'Apps Manage', 'apps:manage', 'apps');
-    INSERT INTO wb_role_permissions (role_id, permission_id) VALUES ('role_owner', 'p_se'), ('role_owner', 'p_sv'), ('role_owner', 'p_am');
-    INSERT INTO wb_users (id, email, password_hash, first_name, role_id, status) VALUES ('usr_owner', 'owner@example.test', 'x', 'Owner', 'role_owner', 'active');
-    INSERT INTO wb_sessions (id, user_id, refresh_token, expires_at) VALUES ('sid_1', 'usr_owner', 'rt_1', '${futureExp}');
+    INSERT OR IGNORE INTO wb_roles (id, name, slug, is_system) VALUES ('role_owner', 'Owner', 'owner', 1);
+    INSERT OR IGNORE INTO wb_permissions (id, name, slug, group_name) VALUES ('p_se', 'Settings Edit', 'settings:edit', 'settings'), ('p_sv', 'Settings View', 'settings:view', 'settings'), ('p_am', 'Apps Manage', 'apps:manage', 'apps');
+    INSERT OR IGNORE INTO wb_role_permissions (role_id, permission_id) VALUES ('role_owner', 'p_se'), ('role_owner', 'p_sv'), ('role_owner', 'p_am');
+    INSERT OR IGNORE INTO wb_users (id, email, password_hash, first_name, role_id, status) VALUES ('usr_owner', 'owner@example.test', 'x', 'Owner', 'role_owner', 'active');
+    INSERT OR IGNORE INTO wb_sessions (id, user_id, refresh_token, expires_at) VALUES ('sid_1', 'usr_owner', 'rt_1', '${futureExp}');
   `);
   const wrap = (sql: string, args: unknown[] = []): D1PreparedStatement => ({
     bind: (...v: unknown[]) => wrap(sql, v.map((x) => (x === undefined ? null : x))),
@@ -148,7 +134,7 @@ test('[B.6] One failed App in recovery_required does NOT block Core update, Exec
 
   // Seed aligned Core state
   raw
-    .prepare(`INSERT INTO wb_settings (key, value, category) VALUES ('core.runtime.observed', ?1, 'system')`)
+    .prepare(`INSERT INTO wb_settings (key, value, group_name) VALUES ('core.runtime.observed', ?1, 'system')`)
     .run(
       JSON.stringify({
         coreReleaseVersion: '1.1.0-rc.15',
@@ -327,7 +313,7 @@ test('[5.5 & 5.6] Core commitOperationReceipt handles signed returned proof atom
 
   // Seed aligned Core state + active App before update
   raw
-    .prepare(`INSERT INTO wb_settings (key, value, category) VALUES ('core.runtime.observed', ?1, 'system')`)
+    .prepare(`INSERT INTO wb_settings (key, value, group_name) VALUES ('core.runtime.observed', ?1, 'system')`)
     .run(
       JSON.stringify({
         coreReleaseVersion: '1.1.0-rc.15',
@@ -528,8 +514,10 @@ test('[5.5 & 5.6] Core commitOperationReceipt handles signed returned proof atom
   assert.equal(instRow.observed_digest, D_OLD);
   const hostRow = raw.prepare(`SELECT status FROM wb_provisioned_hosts WHERE slug = 'ai-content'`).get() as any;
   assert.equal(hostRow.status, 'provisioned', '5.5.3: Old App host must stay active');
-  const auditRow = raw.prepare(`SELECT action, resource_id, changes FROM wb_audit_logs WHERE action = 'return_to_previous'`).get() as any;
-  assert.ok(auditRow, '5.5.4: Audit log entry must be written');
+  const auditRow = raw.prepare(`SELECT user_id, action, resource_id, changes FROM wb_audit_logs WHERE action = 'return_to_previous'`).get() as any;
+  assert.ok(auditRow, '5.5.4: Audit log entry must be written with FK ON');
+  assert.equal(auditRow.user_id, null, 'R-2: audit log user_id must be NULL for system:executor');
+  assert.equal(JSON.parse(auditRow.changes).actor, 'system:executor');
   assert.equal(auditRow.resource_id, 'ai-content');
 
   // 2. computeLifecycleView marks RETURNED_TO_PREVIOUS as closed + returnedToPrevious: true (NOT an error state!)
@@ -558,4 +546,67 @@ test('[5.5 & 5.6] Core commitOperationReceipt handles signed returned proof atom
   });
   assert.equal(snap.view, 'closed');
   assert.equal(snap.returnedToPrevious, true);
+
+  // 3. R-4(a): Actually call resolveRecoveryOperation with action='return_previous' on an App in recovery_app!
+  raw
+    .prepare(`UPDATE wb_operation_journal SET state = 'recovery_required' WHERE op_id = 'op_ret_app_01'`)
+    .run();
+  raw
+    .prepare(`UPDATE wb_local_installations SET status = 'recovery_required' WHERE slug = 'ai-content'`)
+    .run();
+  const origFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          success: true,
+          opId: 'op_ret_app_01',
+          planHash: opRow.plan_hash,
+          execution: 'stopped',
+          chainStatus: 'failed',
+          claimId: 'claim_ret_01',
+          ledgerRunMatched: true,
+          checkedAt: now,
+          returnRecord: {
+            state: 'failed',
+            previousVersion: '1.0.0-rc.7',
+            previousDigest: D_OLD,
+            previousHasR2Binding: false,
+            hasNewWorkerVersionId: true,
+            failureCode: null,
+            reason: null,
+            requestedBy: 'automatic',
+          },
+          returnEligibility: {
+            reserveRemainingOk: true,
+            liveDriftDetected: false,
+            imageStorageBlocked: false,
+          },
+          live: { dashboard: { status: 'unknown' } },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )) as typeof fetch;
+
+    const resolveRes = await resolveRecoveryOperation(db, {
+      CORE_INSTANCE_ID: INSTANCE_ID,
+      EXECUTOR_DISPATCH_URL: 'https://executor.example.org/v1/dispatch/approved',
+      EXECUTOR_DISPATCH_TOKEN: 'tok_disp_123456',
+      RELEASE_PUBLISHER_JWKS_JSON: JSON.stringify({ keys: [{ ...pubKp.publicJwk, kid: 'pub-ret', alg: 'ES256', use: 'sig' }] }),
+    } as unknown as Env, {
+      instanceId: INSTANCE_ID,
+      opId: 'op_ret_app_01',
+      expectedPlanHash: opRow.plan_hash,
+      expectedView: 'recovery_app',
+      action: 'return_previous',
+      actorSub: 'usr_owner',
+      actorSid: 'sid_1',
+    });
+    assert.equal(resolveRes.ok, true, `R-4(a): resolveRecoveryOperation(return_previous) must succeed, got: ${JSON.stringify(resolveRes)}`);
+    if (resolveRes.ok) {
+      assert.ok(resolveRes.returnPlan?.opId);
+      assert.equal(resolveRes.returnPlan?.sourceOpId, 'op_ret_app_01');
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });

@@ -93,8 +93,15 @@ export interface ExecutorReturnRecordSummary {
   readonly previousDigest: string;
   readonly previousHasR2Binding: boolean;
   readonly hasNewWorkerVersionId: boolean;
+  readonly failureCode?: string | null;
   readonly reason: string | null;
   readonly requestedBy: 'automatic' | 'owner' | null;
+}
+
+export interface ExecutorLiveReturnEligibility {
+  readonly reserveRemainingOk: boolean;
+  readonly liveDriftDetected: boolean;
+  readonly imageStorageBlocked: boolean;
 }
 
 export interface ServerExecutorObservation {
@@ -112,6 +119,7 @@ export interface ServerExecutorObservation {
   readonly ledgerRunMatched?: boolean;
   readonly uploadedWorkerVersionId?: string | null;
   readonly returnRecord?: ExecutorReturnRecordSummary | null;
+  readonly returnEligibility?: ExecutorLiveReturnEligibility | null;
   readonly live: {
     readonly dashboard: {
       readonly status: 'verified' | 'unknown';
@@ -323,7 +331,8 @@ export function computeLifecycleView(input: ComputeViewInput): LifecycleRecovery
     furtherActions: Exclude<RecoveryAction, null>[];
     returnUnavailableReason: ReturnUnavailableReason;
   } => {
-    if (view !== 'recovery_mixed' && view !== 'recovery_app') {
+    // Section 4 PO decision: offer return in recovery_mixed, recovery_new, and recovery_app under the same conditions.
+    if (view !== 'recovery_mixed' && view !== 'recovery_new' && view !== 'recovery_app') {
       return { furtherActions: [], returnUnavailableReason: null };
     }
     const compatList = decodeDescriptorRollbackList(plan.descriptorJwt);
@@ -339,15 +348,24 @@ export function computeLifecycleView(input: ComputeViewInput): LifecycleRecovery
     if (!rec || !rec.hasNewWorkerVersionId) {
       return { furtherActions: [], returnUnavailableReason: 'record_missing' };
     }
-    const reasonText = (rec.reason ?? '').toUpperCase();
-    if (reasonText.includes('R2_BINDING') || reasonText.includes('IMAGE_STORAGE')) {
+    // R-8: Decide availability strictly from LIVE current facts (live reserve, live Cloudflare state,
+    // live R2 binding check), NEVER by searching saved free-text reason strings.
+    const elig = obs.returnEligibility ?? null;
+    if (elig) {
+      if (elig.imageStorageBlocked) {
+        return { furtherActions: [], returnUnavailableReason: 'image_storage' };
+      }
+      if (elig.liveDriftDetected) {
+        return { furtherActions: [], returnUnavailableReason: 'changed_outside' };
+      }
+      if (!elig.reserveRemainingOk) {
+        return { furtherActions: [], returnUnavailableReason: 'limit_used_up' };
+      }
+      return { furtherActions: ['return_previous'], returnUnavailableReason: null };
+    }
+    // Fallback if an older Executor omits returnEligibility: check fixed failureCode column only (never free-text reason)
+    if (rec.failureCode === 'RETURN_R2_BINDING_INCOMPATIBLE') {
       return { furtherActions: [], returnUnavailableReason: 'image_storage' };
-    }
-    if (reasonText.includes('EXTERNAL_DEPLOYMENT_DRIFT') || reasonText.includes('EXTERNAL_PAGES_DEPLOYMENT_DRIFT')) {
-      return { furtherActions: [], returnUnavailableReason: 'changed_outside' };
-    }
-    if (reasonText.includes('RESERVE_EXHAUSTED') || reasonText.includes('BUDGET_EXCEEDED')) {
-      return { furtherActions: [], returnUnavailableReason: 'limit_used_up' };
     }
     return { furtherActions: ['return_previous'], returnUnavailableReason: null };
   };
@@ -588,9 +606,39 @@ function resolveExecutorObserveUrl(env: Env): string | null {
   }
 }
 
+/**
+ * R-5: Walk `returnToPrevious.sourceOpId` / `repair.sourceOpId` back to the original operation
+ * that holds the durable pre-change `wb_exec_returns` record.
+ */
+async function resolveRootSourceOpId(
+  db: D1Database,
+  startOpId: string,
+  startEnvelope: OperationJournalEnvelope
+): Promise<string> {
+  let currentOpId = startOpId;
+  let currentEnv: OperationJournalEnvelope | null = startEnvelope;
+  const visited = new Set<string>([startOpId]);
+  for (let hop = 0; hop < 8; hop += 1) {
+    const parentOpId = currentEnv?.plan?.returnToPrevious?.sourceOpId ?? currentEnv?.plan?.repair?.sourceOpId ?? null;
+    if (!parentOpId || visited.has(parentOpId)) break;
+    visited.add(parentOpId);
+    const parentRow = (await db
+      .prepare(`SELECT steps_json FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
+      .bind(parentOpId)
+      .first()) as { steps_json?: string } | null;
+    if (!parentRow?.steps_json) {
+      currentOpId = parentOpId;
+      break;
+    }
+    currentOpId = parentOpId;
+    currentEnv = parseOperationEnvelope(parentRow.steps_json);
+  }
+  return currentOpId;
+}
+
 export async function observeOperationFromExecutor(
   env: Env,
-  params: { instanceId: string; opId: string; planHash: string }
+  params: { instanceId: string; opId: string; planHash: string; rootSourceOpId?: string | null }
 ): Promise<
   | { ok: true; observation: ServerExecutorObservation }
   | { ok: false; status: 502 | 503; code: string; error: string }
@@ -618,6 +666,9 @@ export async function observeOperationFromExecutor(
         instanceId: params.instanceId,
         opId: params.opId,
         planHash: params.planHash,
+        ...(params.rootSourceOpId && params.rootSourceOpId !== params.opId
+          ? { rootSourceOpId: params.rootSourceOpId }
+          : {}),
       }),
     });
   } catch (err) {
@@ -679,6 +730,10 @@ export async function observeOperationFromExecutor(
             previousDigest: String((body.returnRecord as Record<string, unknown>).previousDigest ?? ''),
             previousHasR2Binding: (body.returnRecord as Record<string, unknown>).previousHasR2Binding === true,
             hasNewWorkerVersionId: (body.returnRecord as Record<string, unknown>).hasNewWorkerVersionId === true,
+            failureCode:
+              typeof (body.returnRecord as Record<string, unknown>).failureCode === 'string'
+                ? String((body.returnRecord as Record<string, unknown>).failureCode)
+                : null,
             reason:
               typeof (body.returnRecord as Record<string, unknown>).reason === 'string'
                 ? String((body.returnRecord as Record<string, unknown>).reason)
@@ -688,6 +743,14 @@ export async function observeOperationFromExecutor(
               (body.returnRecord as Record<string, unknown>).requestedBy === 'owner'
                 ? ((body.returnRecord as Record<string, unknown>).requestedBy as 'automatic' | 'owner')
                 : null,
+          }
+        : null,
+    returnEligibility:
+      body.returnEligibility && typeof body.returnEligibility === 'object' && !Array.isArray(body.returnEligibility)
+        ? {
+            reserveRemainingOk: (body.returnEligibility as Record<string, unknown>).reserveRemainingOk === true,
+            liveDriftDetected: (body.returnEligibility as Record<string, unknown>).liveDriftDetected === true,
+            imageStorageBlocked: (body.returnEligibility as Record<string, unknown>).imageStorageBlocked === true,
           }
         : null,
     live: {
@@ -902,10 +965,12 @@ export async function checkRecoveryOperation(
     return { ok: false, status: 409, code: 'INSTANCE_MISMATCH', error: 'Operation does not belong to this instance.' };
   }
 
+  const rootSourceOpId = await resolveRootSourceOpId(db, row.op_id, envelope);
   const obsRes = await observeOperationFromExecutor(env, {
     instanceId: params.instanceId,
     opId: row.op_id,
     planHash: row.plan_hash,
+    rootSourceOpId,
   });
   if (!obsRes.ok) {
     const err = obsRes as { ok: false; status: 502 | 503; code: string; error: string };
@@ -1051,10 +1116,12 @@ export async function resolveRecoveryOperation(
   // For a pending unclaimed repair plan (C2), observe its claimed source op instead of the unclaimed repair opId.
   const obsTargetOpId = isPendingUnclaimedRepair ? envelope.plan.repair!.sourceOpId : row.op_id;
   const obsTargetPlanHash = isPendingUnclaimedRepair ? envelope.plan.repair!.sourcePlanHash : row.plan_hash;
+  const rootSourceOpId = await resolveRootSourceOpId(db, row.op_id, envelope);
   const obsRes = await observeOperationFromExecutor(env, {
     instanceId: params.instanceId,
     opId: obsTargetOpId,
     planHash: obsTargetPlanHash,
+    rootSourceOpId,
   });
   if (!obsRes.ok) {
     const err = obsRes as { ok: false; status: 502 | 503; code: string; error: string };
@@ -1095,7 +1162,8 @@ export async function resolveRecoveryOperation(
     };
   }
   const expectedAction = actionForView(liveSnapshot.view);
-  if (!expectedAction || params.action !== expectedAction) {
+  const allowedFurther = Array.isArray(liveSnapshot.furtherActions) && liveSnapshot.furtherActions.includes(params.action as Exclude<RecoveryAction, null>);
+  if ((!expectedAction || params.action !== expectedAction) && !allowedFurther) {
     return {
       ok: false,
       status: 400,
@@ -1401,6 +1469,9 @@ export async function resolveRecoveryOperation(
     const createdAtIso = new Date(createdAtMs).toISOString();
     const expiresAtIso = new Date(createdAtMs + 15 * 60 * 1000).toISOString();
 
+    // R-5: Explicitly strip `returnToPrevious` when building a `repair` ("Finish the update") plan
+    // so a failed owner return can always proceed cleanly to Finish the update.
+    const { returnToPrevious: _omitReturn, ...basePlanWithoutReturn } = plan;
     const repairPlanPayload: ImmutableOperationPlanPayload & {
       repair: {
         sourceOpId: string;
@@ -1409,7 +1480,7 @@ export async function resolveRecoveryOperation(
         observedDashboardDigest: string;
       };
     } = {
-      ...plan,
+      ...basePlanWithoutReturn,
       opId: repairOpId,
       expectedOverlayConfigVersion: nextOverlayConfigVersion,
       expectedStatus: 'intermediate_mismatch',
@@ -1529,12 +1600,49 @@ export async function resolveRecoveryOperation(
     };
   }
 
-  // Case 5 (5.6.2): Owner-initiated `return_previous` for `recovery_mixed` (Core) or `recovery_app` (App).
+  // Case 5 (5.6.2 & Section 4): Owner-initiated `return_previous` for `recovery_mixed`, `recovery_new` (Core), or `recovery_app` (App).
   // Creates a signed `returnToPrevious` plan (never accepting version IDs from the browser) and writes an audit log.
   if (
-    (liveSnapshot.view === 'recovery_mixed' || liveSnapshot.view === 'recovery_app') &&
+    (liveSnapshot.view === 'recovery_mixed' ||
+      liveSnapshot.view === 'recovery_new' ||
+      liveSnapshot.view === 'recovery_app') &&
     params.action === 'return_previous'
   ) {
+    // Idempotency guard for duplicate "Return to the previous version" presses:
+    // if this source op was already superseded by a return plan, reuse that planned/approved plan instead of creating a second one.
+    const existingRec = envelope.reconciliation as { resolution?: string; supersededByOpId?: string } | null | undefined;
+    if (
+      existingRec?.resolution === 'superseded_by_return' &&
+      typeof existingRec?.supersededByOpId === 'string' &&
+      existingRec.supersededByOpId
+    ) {
+      const existingRet = (await db
+        .prepare(`SELECT op_id, plan_hash, state, steps_json FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
+        .bind(existingRec.supersededByOpId)
+        .first()) as { op_id: string; plan_hash: string; state: string; steps_json: string } | null;
+      if (existingRet && (existingRet.state === 'planned' || existingRet.state === 'approved')) {
+        const existingEnv = parseOperationEnvelope(existingRet.steps_json);
+        return {
+          ok: true,
+          snapshot: liveSnapshot,
+          returnPlan: {
+            opId: existingRet.op_id,
+            planHash: existingRet.plan_hash,
+            sourceOpId: row.op_id,
+            sourcePlanHash: row.plan_hash,
+            targetSlug: plan.targetSlug,
+            targetVersion: existingEnv?.plan.targetVersion ?? plan.targetVersion,
+          },
+        };
+      }
+      return {
+        ok: false,
+        status: 409,
+        code: 'RETURN_ALREADY_SUPERSEDED',
+        error: 'This operation was already superseded by a return plan.',
+        view: liveSnapshot.view,
+      };
+    }
     if (!liveSnapshot.furtherActions?.includes('return_previous')) {
       return {
         ok: false,
