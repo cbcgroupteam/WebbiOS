@@ -79,6 +79,7 @@ export const wbOperationJournal = sqliteTable('wb_operation_journal', {
   opId: text('op_id').primaryKey(),
   instanceLockKey: text('instance_lock_key').notNull(),
   operationType: text('operation_type').notNull(), // install | update | disable | uninstall | reinstall | rollback | core_update
+  operationSubtype: text('operation_subtype'), // nullable marker (e.g. 'attach_address') preserving uq_wb_op_journal_active_lock
   targetSlug: text('target_slug').notNull(),
   planHash: text('plan_hash').notNull(),
   state: text('state').notNull().default('planned'), // planned | approved | locked_executing | verifying | succeeded | failed | compensated | recovery_required
@@ -88,6 +89,33 @@ export const wbOperationJournal = sqliteTable('wb_operation_journal', {
 }, (table) => ({
   lockIdx: index('idx_wb_op_journal_lock').on(table.instanceLockKey, table.state),
   targetIdx: index('idx_wb_op_journal_target').on(table.targetSlug, table.createdAt),
+  subtypeIdx: index('idx_wb_op_journal_subtype').on(table.operationSubtype, table.targetSlug, table.createdAt),
+}));
+
+// ============================================================
+// 4b. wb_app_public_addresses — Generic App Public Addresses (1 per App)
+// ============================================================
+export const wbAppPublicAddresses = sqliteTable('wb_app_public_addresses', {
+  id: text('id').primaryKey(),
+  slug: text('slug').notNull().unique(),
+  hostname: text('hostname').notNull().unique(),
+  label: text('label').notNull(),
+  workerScriptId: text('worker_script_id').notNull(),
+  instanceId: text('instance_id').notNull(),
+  status: text('status').notNull().default('creating'), // creating | being_prepared | working | needs_attention
+  attachedAt: text('attached_at'),
+  lastCheckedAt: text('last_checked_at'),
+  reachableAt: text('reachable_at'),
+  lastOpId: text('last_op_id'),
+  lastErrorCode: text('last_error_code'),
+  lastErrorDetail: text('last_error_detail'),
+  conflictKind: text('conflict_kind'), // another_app | another_worker | dns_record
+  createdAt: text('created_at').notNull().default(sql`(datetime('now'))`),
+  updatedAt: text('updated_at').notNull().default(sql`(datetime('now'))`),
+}, (table) => ({
+  slugUq: uniqueIndex('uq_wb_app_public_addresses_slug').on(table.slug),
+  hostnameUq: uniqueIndex('uq_wb_app_public_addresses_hostname').on(table.hostname),
+  statusIdx: index('idx_wb_app_public_addresses_status').on(table.status),
 }));
 
 // ============================================================

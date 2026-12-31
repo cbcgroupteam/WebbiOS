@@ -20,6 +20,32 @@ export interface VersionedReleaseNoteEntry {
  * notes for unknown versions and never includes pilot/private/infrastructure details.
  */
 const TEMPORARY_RELEASE_NOTES_INDEX: Readonly<Record<string, VersionedReleaseNoteEntry>> = {
+  'webbios-core@1.1.0-rc.18': {
+    productSlug: 'webbios-core',
+    version: '1.1.0-rc.18',
+    locales: {
+      vi: {
+        summary: 'Hỗ trợ gắn địa chỉ công khai cho các ứng dụng ngay trong WebbiOS với màn hình xác nhận rõ ràng, kiểm tra trạng thái chuẩn bị DNS/HTTPS riêng biệt và nút khôi phục trực tiếp.',
+        highlights: [
+          'Ứng dụng có thể khai báo địa chỉ công khai gợi ý trong tệp cấu hình để chủ trang xác nhận và gắn ngay trong WebbiOS.',
+          'Hiển thị rõ từng trạng thái: chưa cài đặt, đang tạo, đang chuẩn bị DNS/HTTPS, đang hoạt động, tên đang được sử dụng hoặc cần chú ý.',
+          'Tự động nhận diện địa chỉ đã gắn sẵn trên cùng ứng dụng và từ chối ghi đè nếu tên đang được dịch vụ hoặc bản ghi DNS khác dùng.',
+          'Hỗ trợ nút kiểm tra lại, đóng thao tác và bắt đầu lại ngay trên WebbiOS khi thao tác bị gián đoạn.',
+          'Bổ sung bảng dữ liệu mới để lưu địa chỉ công khai của ứng dụng; các ứng dụng và dữ liệu hiện có không bị thay đổi.',
+        ],
+      },
+      en: {
+        summary: 'Set up public addresses for Apps directly inside WebbiOS with a clear Core confirmation screen, separate DNS/HTTPS preparation checks, and built-in recovery buttons.',
+        highlights: [
+          'Apps can declare a suggested public address in their manifest so site owners can review and attach it directly inside WebbiOS.',
+          'Clear plain-language states for not set up, creating, being prepared (DNS/HTTPS), working, already in use, and needs attention.',
+          'Recognizes addresses already attached to the same App without changes and refuses to overwrite names used by another Worker or DNS record.',
+          'Includes check again, close, and start again recovery actions directly inside WebbiOS if an operation stops.',
+          'Adds a strictly additive table for App public addresses; existing Apps and data remain unchanged.',
+        ],
+      },
+    },
+  },
   'webbios-core@1.1.0-rc.17': {
     productSlug: 'webbios-core',
     version: '1.1.0-rc.17',

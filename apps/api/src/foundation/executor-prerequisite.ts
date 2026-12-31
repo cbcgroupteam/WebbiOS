@@ -23,6 +23,7 @@
 const SEMVER_RC_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-rc\.([1-9]\d*))?$/;
 
 export const MIN_EXECUTOR_VERSION_FOR_AI_BINDING = '0.2.0-rc.1' as const;
+export const MIN_EXECUTOR_VERSION_FOR_PUBLIC_ADDRESS = '0.2.0-rc.6' as const;
 
 export interface ExecutorHealthSnapshot {
   readonly ok: boolean;
@@ -69,12 +70,15 @@ function isSafeHttpsOrigin(raw: string): boolean {
 }
 
 export function deriveMinExecutorVersion(params: {
-  readonly operationType: 'core_update' | 'install' | 'update' | 'reinstall';
+  readonly operationType: 'core_update' | 'install' | 'update' | 'reinstall' | 'attach_address';
   readonly manifestRequiresAiBinding?: boolean;
   readonly explicitMinExecutorVersion?: string | null;
 }): string | null {
   if (params.explicitMinExecutorVersion && SEMVER_RC_RE.test(params.explicitMinExecutorVersion.trim())) {
     return params.explicitMinExecutorVersion.trim();
+  }
+  if (params.operationType === 'attach_address') {
+    return MIN_EXECUTOR_VERSION_FOR_PUBLIC_ADDRESS;
   }
   // Core updates NEVER require a newer Executor by default (prevents circular legacy rc.7 deadlock)
   if (params.operationType === 'core_update') {
@@ -89,17 +93,19 @@ export function deriveMinExecutorVersion(params: {
 export function evaluateExecutorPrerequisite(params: {
   readonly instanceId: string;
   readonly minRequiredVersion: string | null;
+  readonly requiredCapability?: string | null;
   readonly executorHealth: ExecutorHealthSnapshot | null;
   readonly platformBootstrapOrigin?: string;
   readonly adminReturnOrigin?: string;
   readonly resumeSlug?: string;
   readonly resumeOpId?: string;
-  readonly resumeOperationType?: 'install' | 'update' | 'reinstall' | 'core_update';
+  readonly resumeOperationType?: 'install' | 'update' | 'reinstall' | 'core_update' | 'attach_address';
 }): ExecutorPrerequisiteEvaluation {
   const health = params.executorHealth;
   const currentVersion = health && typeof health.version === 'string' ? health.version.trim() : null;
   const capabilities = Array.isArray(health?.capabilities) ? health.capabilities : [];
   const supportsSelfUpdate = capabilities.includes('executor_self_update');
+  const hasRequiredCapability = !params.requiredCapability || capabilities.includes(params.requiredCapability);
 
   // If no minimum Executor version is required (e.g. standard Core Update), legacy rc.7 is compatible!
   if (!params.minRequiredVersion) {
@@ -134,7 +140,7 @@ export function evaluateExecutorPrerequisite(params: {
   }
 
   const cmp = compareSemverRc(currentVersion, params.minRequiredVersion);
-  if (cmp !== null && cmp >= 0 && supportsSelfUpdate) {
+  if (cmp !== null && cmp >= 0 && supportsSelfUpdate && hasRequiredCapability) {
     return {
       required: false,
       mode: 'compatible',
