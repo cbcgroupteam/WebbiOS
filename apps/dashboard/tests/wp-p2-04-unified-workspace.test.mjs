@@ -81,7 +81,7 @@ test('[WP-P2-04] Public Workspace source contains zero prototype personal data, 
     'src/pages/workspace/WorkspacePage.tsx',
     'src/pages/workspace/WorkspaceComposer.tsx',
     'src/pages/workspace/SafeMarkdown.tsx',
-    'src/pages/workspace/AiSettingsPanel.tsx',
+    'src/components/settings/AiSettingsSection.tsx',
   ];
 
   for (const rel of filesToCheck) {

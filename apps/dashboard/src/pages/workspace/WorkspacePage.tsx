@@ -25,6 +25,7 @@ import { WorkspaceAppBox, type WorkspaceAppBoxMenuItem } from './WorkspaceAppBox
 import { extractAnswerBoxTitle, formatSourceLinkSentTime } from './workspace-app-box-helpers';
 import { extractSelectedMarkdownFromContainer, type MarkdownSelectionResult } from './markdownSelection';
 import { MFE_TEXT_HANDOFF_MAX_CHARS } from '../../utils/mfe-host-bridge';
+import { aiErrorNeedsSettingsLink, translateAiError } from '../../utils/aiErrorMessages';
 
 export function WorkspacePage() {
   const { t, i18n } = useTranslation();
@@ -37,7 +38,12 @@ export function WorkspacePage() {
     availabilityError,
     models,
     selectedModel,
+    settingsDefaultChatModel,
+    isFollowingSettings,
+    hasExternalProvider,
+    settings,
     setSelectedModel,
+    resetModelToSettings,
     activeConversation,
     messages,
     draft,
@@ -817,10 +823,11 @@ export function WorkspacePage() {
                         <div className="inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-[9px] bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800">
                           <AlertTriangle className="w-3.5 h-3.5" strokeWidth={UI_ICON_STROKE} />
                           <span>
-                            {msg.status === 'interrupted'
-                              ? t('workspace.chat.interruptedBadge', 'Response interrupted — partial output preserved')
-                              : t('workspace.chat.failedBadge', 'Generation failed')}
-                            {msg.error_code ? ` (${msg.error_code})` : ''}
+                            {msg.error_code
+                              ? translateAiError(t, msg.error_code)
+                              : msg.status === 'interrupted'
+                                ? t('workspace.chat.interruptedBadge', 'Response interrupted — partial output preserved')
+                                : t('workspace.chat.failedBadge', 'Generation failed')}
                           </span>
                         </div>
                       )}
@@ -1086,26 +1093,49 @@ export function WorkspacePage() {
                               </div>
                             )}
 
-                          {(msg.input_tokens > 0 || msg.output_tokens > 0 || msg.neurons_est > 0) && (
-                            <span className="relative group/usage ml-auto inline-flex items-center">
-                              <span
-                                tabIndex={0}
-                                className="text-[11px] text-[var(--ws-muted)]/85 hover:text-[var(--ws-ink)] cursor-help transition-colors"
-                              >
-                                {msg.input_tokens + msg.output_tokens}{' '}
-                                {t('workspace.chat.tokenUnit', 'tokens')} · ~{msg.neurons_est} Neurons
+                          {(msg.input_tokens > 0 ||
+                            msg.output_tokens > 0 ||
+                            msg.neurons_est > 0 ||
+                            (msg.estimated_cost_usd_micros ?? 0) > 0) && (() => {
+                            const isPaidReply =
+                              (msg.estimated_cost_usd_micros ?? 0) > 0 ||
+                              (Boolean(msg.provider_id) && msg.provider_id !== 'cloudflare-workers-ai');
+                            const costUsd = (msg.estimated_cost_usd_micros ?? 0) / 1_000_000;
+                            const formattedUsd =
+                              costUsd === 0
+                                ? '$0.00'
+                                : costUsd < 0.0001
+                                  ? '<$0.0001'
+                                  : costUsd < 0.01
+                                    ? `$${costUsd.toFixed(4)}`
+                                    : `$${costUsd.toFixed(2)}`;
+                            return (
+                              <span className="relative group/usage ml-auto inline-flex items-center">
+                                <span
+                                  tabIndex={0}
+                                  className="text-[11px] text-[var(--ws-muted)]/85 hover:text-[var(--ws-ink)] cursor-help transition-colors"
+                                >
+                                  {msg.input_tokens + msg.output_tokens}{' '}
+                                  {t('workspace.chat.tokenUnit', 'tokens')} ·{' '}
+                                  {isPaidReply ? `~${formattedUsd}` : `~${msg.neurons_est} Neurons`}
+                                </span>
+                                <span
+                                  role="tooltip"
+                                  className="pointer-events-none opacity-0 group-hover/usage:opacity-100 group-focus-within/usage:opacity-100 transition-opacity absolute bottom-[calc(100%+6px)] right-0 z-30 w-[260px] px-3 py-2 rounded-[10px] bg-[#1f2328] dark:bg-[#111111] text-white text-[11.5px] leading-[1.45] font-normal shadow-lg text-left"
+                                >
+                                  {isPaidReply
+                                    ? t(
+                                        'workspace.chat.costTooltip',
+                                        "Tokens measure processed input and output text. Cost is an estimate based on your saved model prices; your provider's bill is what counts."
+                                      )
+                                    : t(
+                                        'workspace.chat.usageTooltip',
+                                        'Tokens measure processed input and output text. Neurons are Cloudflare Workers AI daily free-tier usage units (local estimate).'
+                                      )}
+                                </span>
                               </span>
-                              <span
-                                role="tooltip"
-                                className="pointer-events-none opacity-0 group-hover/usage:opacity-100 group-focus-within/usage:opacity-100 transition-opacity absolute bottom-[calc(100%+6px)] right-0 z-30 w-[260px] px-3 py-2 rounded-[10px] bg-[#1f2328] dark:bg-[#111111] text-white text-[11.5px] leading-[1.45] font-normal shadow-lg text-left"
-                              >
-                                {t(
-                                  'workspace.chat.usageTooltip',
-                                  'Tokens measure processed input and output text. Neurons are Cloudflare Workers AI daily free-tier usage units (local estimate).'
-                                )}
-                              </span>
-                            </span>
-                          )}
+                            );
+                          })()}
                         </div>
                       )}
 
@@ -1126,28 +1156,45 @@ export function WorkspacePage() {
                 >
                   <div className="flex items-center gap-2">
                     <AlertTriangle className="w-4 h-4 flex-none" strokeWidth={UI_ICON_STROKE} />
-                    <span>
-                      <strong>{lastStreamError.code}:</strong> {lastStreamError.message}
-                    </span>
+                    <span>{translateAiError(t, lastStreamError.code, lastStreamError.message)}</span>
                   </div>
-                  {lastStreamError.code === 'FREE_QUOTA_EXHAUSTED' ||
-                  lastStreamError.code === 'BUDGET_EXCEEDED' ? (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        guardUnsavedPane(
-                          t(
-                            'workspace.handoff.unsavedNavigate',
-                            'You have unsaved edits in the open application pane. Leaving this page will discard them.'
-                          ),
-                          () => setSearchParams({ panel: 'usage' })
-                        )
-                      }
-                      className="underline whitespace-nowrap font-medium"
-                    >
-                      {t('workspace.usage.viewUsage', 'View usage')}
-                    </button>
-                  ) : null}
+                  <div className="flex items-center gap-3 flex-none">
+                    {aiErrorNeedsSettingsLink(lastStreamError.code) && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          guardUnsavedPane(
+                            t(
+                              'workspace.handoff.unsavedNavigate',
+                              'You have unsaved edits in the open application pane. Leaving this page will discard them.'
+                            ),
+                            () => navigate('/settings/ai')
+                          )
+                        }
+                        className="underline whitespace-nowrap font-medium"
+                      >
+                        {t('workspace.chat.goToAiSettings', 'Open Settings > AI')}
+                      </button>
+                    )}
+                    {(lastStreamError.code === 'FREE_QUOTA_EXHAUSTED' ||
+                      lastStreamError.code === 'BUDGET_EXCEEDED') && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          guardUnsavedPane(
+                            t(
+                              'workspace.handoff.unsavedNavigate',
+                              'You have unsaved edits in the open application pane. Leaving this page will discard them.'
+                            ),
+                            () => setSearchParams({ panel: 'usage' })
+                          )
+                        }
+                        className="underline whitespace-nowrap font-medium"
+                      >
+                        {t('workspace.usage.viewUsage', 'View usage')}
+                      </button>
+                    )}
+                  </div>
                 </div>
               )}
 
@@ -1156,7 +1203,24 @@ export function WorkspacePage() {
                 onDraftChange={setDraft}
                 models={models}
                 selectedModel={selectedModel}
+                settingsDefaultChatModel={settingsDefaultChatModel}
+                isFollowingSettings={isFollowingSettings}
+                activeModelUnavailable={
+                  activeConversation?.effective_model_status === 'requires_paid_plan' ||
+                  activeConversation?.effective_model_status === 'unavailable'
+                }
+                canManageAiSettings={settings !== null}
                 onSelectModel={setSelectedModel}
+                onFollowSettings={resetModelToSettings}
+                onAddAiModel={() =>
+                  guardUnsavedPane(
+                    t(
+                      'workspace.handoff.unsavedNavigate',
+                      'You have unsaved edits in the open application pane. Leaving this page will discard them.'
+                    ),
+                    () => navigate(`/settings/ai?focus=${hasExternalProvider ? 'models' : 'providers'}`)
+                  )
+                }
                 isGenerating={isGenerating}
                 disabled={isChatDisabled}
                 onSend={() => void sendMessage()}
@@ -1183,28 +1247,45 @@ export function WorkspacePage() {
                 >
                   <div className="flex items-center gap-2">
                     <AlertTriangle className="w-4 h-4 flex-none" strokeWidth={UI_ICON_STROKE} />
-                    <span>
-                      <strong>{lastStreamError.code}:</strong> {lastStreamError.message}
-                    </span>
+                    <span>{translateAiError(t, lastStreamError.code, lastStreamError.message)}</span>
                   </div>
-                  {lastStreamError.code === 'FREE_QUOTA_EXHAUSTED' ||
-                  lastStreamError.code === 'BUDGET_EXCEEDED' ? (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        guardUnsavedPane(
-                          t(
-                            'workspace.handoff.unsavedNavigate',
-                            'You have unsaved edits in the open application pane. Leaving this page will discard them.'
-                          ),
-                          () => setSearchParams({ panel: 'usage' })
-                        )
-                      }
-                      className="underline whitespace-nowrap font-medium"
-                    >
-                      {t('workspace.usage.viewUsage', 'View usage')}
-                    </button>
-                  ) : null}
+                  <div className="flex items-center gap-3 flex-none">
+                    {aiErrorNeedsSettingsLink(lastStreamError.code) && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          guardUnsavedPane(
+                            t(
+                              'workspace.handoff.unsavedNavigate',
+                              'You have unsaved edits in the open application pane. Leaving this page will discard them.'
+                            ),
+                            () => navigate('/settings/ai')
+                          )
+                        }
+                        className="underline whitespace-nowrap font-medium"
+                      >
+                        {t('workspace.chat.goToAiSettings', 'Open Settings > AI')}
+                      </button>
+                    )}
+                    {(lastStreamError.code === 'FREE_QUOTA_EXHAUSTED' ||
+                      lastStreamError.code === 'BUDGET_EXCEEDED') && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          guardUnsavedPane(
+                            t(
+                              'workspace.handoff.unsavedNavigate',
+                              'You have unsaved edits in the open application pane. Leaving this page will discard them.'
+                            ),
+                            () => setSearchParams({ panel: 'usage' })
+                          )
+                        }
+                        className="underline whitespace-nowrap font-medium"
+                      >
+                        {t('workspace.usage.viewUsage', 'View usage')}
+                      </button>
+                    )}
+                  </div>
                 </div>
               )}
 
@@ -1213,7 +1294,24 @@ export function WorkspacePage() {
                 onDraftChange={setDraft}
                 models={models}
                 selectedModel={selectedModel}
+                settingsDefaultChatModel={settingsDefaultChatModel}
+                isFollowingSettings={isFollowingSettings}
+                activeModelUnavailable={
+                  activeConversation?.effective_model_status === 'requires_paid_plan' ||
+                  activeConversation?.effective_model_status === 'unavailable'
+                }
+                canManageAiSettings={settings !== null}
                 onSelectModel={setSelectedModel}
+                onFollowSettings={resetModelToSettings}
+                onAddAiModel={() =>
+                  guardUnsavedPane(
+                    t(
+                      'workspace.handoff.unsavedNavigate',
+                      'You have unsaved edits in the open application pane. Leaving this page will discard them.'
+                    ),
+                    () => navigate(`/settings/ai?focus=${hasExternalProvider ? 'models' : 'providers'}`)
+                  )
+                }
                 isGenerating={isGenerating}
                 disabled={isChatDisabled}
                 onSend={() => void sendMessage()}
@@ -1222,15 +1320,24 @@ export function WorkspacePage() {
               />
 
               <p className="mt-3.5 text-[11.5px] text-[var(--ws-muted)]/85">
-                {availability === 'ready' || availability === 'ready_unverified_live'
-                  ? t(
-                      'workspace.home.footerReady',
-                      'Cloudflare Workers AI · Owner-only Chitchat Pilot · Local usage estimates only'
-                    )
-                  : t(
+                {(() => {
+                  if (availability !== 'ready' && availability !== 'ready_unverified_live') {
+                    return t(
                       'workspace.home.footerUnavailable',
                       'Direct administration and Business Apps remain available without AI Services.'
-                    )}
+                    );
+                  }
+                  const activeItem = models.find((m) => m.id === selectedModel);
+                  const providerLabel =
+                    activeItem?.providerType === 'google-gemini' || selectedModel.startsWith('gemini-')
+                      ? 'Google Gemini'
+                      : activeItem?.providerType === 'anthropic' || selectedModel.startsWith('claude-')
+                        ? 'Anthropic Claude'
+                        : 'Cloudflare Workers AI';
+                  return t('workspace.home.footerByProvider', '{{provider}} · Local usage estimates only', {
+                    provider: providerLabel,
+                  });
+                })()}
               </p>
             </section>
           </div>

@@ -17,10 +17,13 @@
 import { ApiHttpError } from '@webbios/sdk';
 import type {
   AiAvailabilityState,
+  AiChatEligibleModel,
   AiConversation,
   AiMessage,
   AiModelItem,
   AiProviderHealth,
+  AiPurposeAssignmentView,
+  AiRegisteredModelView,
   AiSettingsData,
   AiUsageSummary,
   WorkspaceCapabilitiesPayload,
@@ -28,7 +31,6 @@ import type {
 import type { AppGatewaySseEvent, AppGatewaySseResult } from '@webbios/sdk';
 
 const DEFAULT_AI_MODEL_ID = '@cf/google/gemma-4-26b-a4b-it';
-const ALT_AI_MODEL_ID = '@cf/aisingapore/gemma-sea-lion-v4-27b-it';
 
 function createIdempotencyKey(prefix = 'ai'): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -40,14 +42,30 @@ function createIdempotencyKey(prefix = 'ai'): string {
 export interface WorkspaceServiceAdapter {
   getCapabilities(): Promise<WorkspaceCapabilitiesPayload>;
   getProviderHealth(): Promise<AiProviderHealth>;
-  getModels(): Promise<{ defaultModel: string; models: AiModelItem[] }>;
+  getModels(): Promise<{
+    defaultModel: string;
+    providerPolicy?: 'free_only' | 'owner_keys';
+    hasExternalProvider?: boolean;
+    settingsEffectiveModelId?: string;
+    chatEligibleModels?: AiChatEligibleModel[];
+    models: AiModelItem[];
+    registeredModels?: AiRegisteredModelView[];
+  }>;
+  listPurposes?(): Promise<AiPurposeAssignmentView[]>;
   getSettings(): Promise<AiSettingsData>;
   updateSettings(patch: Partial<AiSettingsData>): Promise<AiSettingsData>;
   getUsage(): Promise<AiUsageSummary>;
   listConversations(query?: string): Promise<AiConversation[]>;
-  createConversation(input: { title?: string; modelId?: string }): Promise<AiConversation>;
+  createConversation(input: {
+    title?: string;
+    modelId?: string;
+    modelSelectionMode?: 'follow_settings' | 'fixed';
+  }): Promise<AiConversation>;
   getConversation(conversationId: string): Promise<{ conversation: AiConversation; messages: AiMessage[] }>;
-  updateConversation(conversationId: string, patch: { title: string }): Promise<AiConversation>;
+  updateConversation(
+    conversationId: string,
+    patch: { title?: string; modelId?: string; modelSelectionMode?: 'follow_settings' | 'fixed' }
+  ): Promise<AiConversation>;
   deleteConversation(conversationId: string): Promise<void | { deleted: boolean; id: string }>;
   streamMessage(params: {
     conversationId: string;
@@ -74,6 +92,9 @@ export interface WorkspaceStateSnapshot {
   providerHealth: AiProviderHealth | null;
   models: AiModelItem[];
   selectedModel: string;
+  settingsDefaultChatModel: string;
+  isFollowingSettings: boolean;
+  hasExternalProvider: boolean;
   settings: AiSettingsData | null;
   usage: AiUsageSummary | null;
   conversations: AiConversation[];
@@ -88,7 +109,9 @@ export const FALLBACK_MODELS: AiModelItem[] = [
   {
     id: DEFAULT_AI_MODEL_ID,
     providerId: 'cloudflare-workers-ai',
-    displayName: 'Gemma 4 26B',
+    providerType: 'cloudflare-workers-ai',
+    displayName: 'Gemma 4 26B A4B (Workers AI)',
+    pricingTier: 'free',
     isDefault: true,
     contextWindow: 256_000,
     maxOutputTokens: 16_384,
@@ -97,19 +120,6 @@ export const FALLBACK_MODELS: AiModelItem[] = [
     supportsStreaming: true,
     supportsVietnamese: true,
     notes: 'Default Free-first model on Cloudflare Workers AI.',
-  },
-  {
-    id: ALT_AI_MODEL_ID,
-    providerId: 'cloudflare-workers-ai',
-    displayName: 'SEA-LION v4 27B',
-    isDefault: false,
-    contextWindow: 128_000,
-    maxOutputTokens: 8_192,
-    inputNeuronsPerMillion: 31_876,
-    outputNeuronsPerMillion: 50_488,
-    supportsStreaming: true,
-    supportsVietnamese: true,
-    notes: 'Southeast Asian language-specialised alternative.',
   },
 ];
 
@@ -121,6 +131,9 @@ export function createInitialWorkspaceState(): WorkspaceStateSnapshot {
     providerHealth: null,
     models: [...FALLBACK_MODELS],
     selectedModel: DEFAULT_AI_MODEL_ID,
+    settingsDefaultChatModel: DEFAULT_AI_MODEL_ID,
+    isFollowingSettings: true,
+    hasExternalProvider: false,
     settings: null,
     usage: null,
     conversations: [],
@@ -160,6 +173,17 @@ export class WorkspaceStore {
   private pendingSelectionEpoch: number | null = null;
   private activeGenerationToken: number | null = null;
   private activeAbortController: AbortController | null = null;
+  /** R3-1: Per-new-chat explicit choice (NEVER bleeds into other conversations or reloads). */
+  private pendingNewChatModel: string | null = null;
+  /** S4-2 & S5-1: Track in-flight per-conversation model PATCH so Send & Regenerate await it and failures revert immediately. */
+  private pendingModelSave: {
+    convId: string;
+    seq: number;
+    promise: Promise<{ ok: boolean; errorCode?: string; errorMessage?: string }>;
+  } | null = null;
+  private modelSaveSeq = 0;
+  /** R3-1: Server-derived Settings model used when starting a brand-new conversation. */
+  private settingsEffectiveChatModel: string = DEFAULT_AI_MODEL_ID;
 
   constructor(service: WorkspaceServiceAdapter) {
     this.service = service;
@@ -214,6 +238,8 @@ export class WorkspaceStore {
     this.refreshSeq += 1;
     this.generationSeq += 1;
     this.pendingSelectionEpoch = null;
+    this.pendingNewChatModel = null;
+    this.pendingModelSave = null;
     this.abortActiveGeneration();
     this.state = createInitialWorkspaceState();
     for (const listener of this.listeners) {
@@ -231,7 +257,191 @@ export class WorkspaceStore {
   }
 
   setSelectedModel(modelId: string): void {
-    this.setState((prev) => ({ ...prev, selectedModel: modelId }));
+    const activeConv = this.state.activeConversation;
+    if (!activeConv) {
+      // Brand-new unsaved conversation: pin only this new chat
+      this.pendingNewChatModel = modelId;
+      this.setState((prev) => ({ ...prev, selectedModel: modelId, isFollowingSettings: false }));
+      return;
+    }
+
+    // Existing saved conversation: persist explicit fixed model to server for THIS conversation only
+    this.pendingNewChatModel = null;
+    const mySessionEpoch = this.sessionEpoch;
+    const targetConvId = activeConv.id;
+    const mySaveSeq = ++this.modelSaveSeq;
+    // S5-1: Snapshot last server-confirmed state from conversations list (or current activeConv) so a failed save reverts cleanly
+    const serverConvSnapshot =
+      this.state.conversations.find((c) => c.id === targetConvId) ?? activeConv;
+    const serverModelSnapshot =
+      serverConvSnapshot.effective_model_id || serverConvSnapshot.model_id || this.settingsEffectiveChatModel;
+    const serverFollowingSnapshot = serverConvSnapshot.model_selection_mode !== 'fixed';
+
+    this.setState((prev) => ({
+      ...prev,
+      selectedModel: modelId,
+      isFollowingSettings: false,
+      lastStreamError: prev.lastStreamError?.code === 'MODEL_SAVE_FAILED' ? null : prev.lastStreamError,
+      activeConversation:
+        prev.activeConversation?.id === targetConvId
+          ? {
+              ...prev.activeConversation,
+              model_id: modelId,
+              model_selection_mode: 'fixed',
+              effective_model_id: modelId,
+            }
+          : prev.activeConversation,
+    }));
+
+    if (typeof this.service.updateConversation === 'function') {
+      const savePromise = this.service
+        .updateConversation(targetConvId, { modelId, modelSelectionMode: 'fixed' })
+        .then((updated) => {
+          if (!this.enabled || mySessionEpoch !== this.sessionEpoch || mySaveSeq !== this.modelSaveSeq) {
+            return { ok: false, errorCode: 'MODEL_SAVE_FAILED', errorMessage: 'Session changed.' };
+          }
+          const serverEffective = updated.effective_model_id || updated.model_id || modelId;
+          this.setState((prev) => ({
+            ...prev,
+            conversations: prev.conversations.map((c) => (c.id === targetConvId ? updated : c)),
+            activeConversation: prev.activeConversation?.id === targetConvId ? updated : prev.activeConversation,
+            selectedModel: prev.activeConversation?.id === targetConvId ? serverEffective : prev.selectedModel,
+            isFollowingSettings:
+              prev.activeConversation?.id === targetConvId
+                ? updated.model_selection_mode !== 'fixed'
+                : prev.isFollowingSettings,
+          }));
+          return { ok: true };
+        })
+        .catch((err) => {
+          const parsed = extractApiError(err);
+          const errMessage = parsed.message || 'Could not switch the conversation model.';
+          // S5-1: Immediately revert UI back to the server's model & mode and show MODEL_SAVE_FAILED at once
+          if (this.enabled && mySessionEpoch === this.sessionEpoch && mySaveSeq === this.modelSaveSeq) {
+            this.setState((prev) => {
+              if (prev.activeConversation?.id !== targetConvId) return prev;
+              return {
+                ...prev,
+                activeConversation: serverConvSnapshot,
+                selectedModel: serverModelSnapshot,
+                isFollowingSettings: serverFollowingSnapshot,
+                lastStreamError: {
+                  code: 'MODEL_SAVE_FAILED',
+                  message: errMessage,
+                },
+              };
+            });
+          }
+          return {
+            ok: false,
+            errorCode: 'MODEL_SAVE_FAILED',
+            errorMessage: errMessage,
+          };
+        });
+
+      const entry = { convId: targetConvId, seq: mySaveSeq, promise: savePromise };
+      this.pendingModelSave = entry;
+      void savePromise.finally(() => {
+        if (this.pendingModelSave === entry) {
+          this.pendingModelSave = null;
+        }
+      });
+    }
+  }
+
+  /** S4-3 & S5-1: Return the active conversation (or brand-new chat) to following Settings > AI. */
+  resetModelToSettings(): void {
+    const activeConv = this.state.activeConversation;
+    if (!activeConv) {
+      this.pendingNewChatModel = null;
+      this.setState((prev) => ({
+        ...prev,
+        selectedModel: this.settingsEffectiveChatModel,
+        isFollowingSettings: true,
+      }));
+      return;
+    }
+
+    this.pendingNewChatModel = null;
+    const mySessionEpoch = this.sessionEpoch;
+    const targetConvId = activeConv.id;
+    const mySaveSeq = ++this.modelSaveSeq;
+    const serverConvSnapshot =
+      this.state.conversations.find((c) => c.id === targetConvId) ?? activeConv;
+    const serverModelSnapshot =
+      serverConvSnapshot.effective_model_id || serverConvSnapshot.model_id || this.settingsEffectiveChatModel;
+    const serverFollowingSnapshot = serverConvSnapshot.model_selection_mode !== 'fixed';
+
+    this.setState((prev) => ({
+      ...prev,
+      selectedModel: this.settingsEffectiveChatModel,
+      isFollowingSettings: true,
+      lastStreamError: prev.lastStreamError?.code === 'MODEL_SAVE_FAILED' ? null : prev.lastStreamError,
+      activeConversation:
+        prev.activeConversation?.id === targetConvId
+          ? {
+              ...prev.activeConversation,
+              model_selection_mode: 'follow_settings',
+              effective_model_id: this.settingsEffectiveChatModel,
+              effective_model_status: 'ok',
+            }
+          : prev.activeConversation,
+    }));
+
+    if (typeof this.service.updateConversation === 'function') {
+      const savePromise = this.service
+        .updateConversation(targetConvId, { modelSelectionMode: 'follow_settings' })
+        .then((updated) => {
+          if (!this.enabled || mySessionEpoch !== this.sessionEpoch || mySaveSeq !== this.modelSaveSeq) {
+            return { ok: false, errorCode: 'MODEL_SAVE_FAILED', errorMessage: 'Session changed.' };
+          }
+          const serverEffective = updated.effective_model_id || this.settingsEffectiveChatModel;
+          this.setState((prev) => ({
+            ...prev,
+            conversations: prev.conversations.map((c) => (c.id === targetConvId ? updated : c)),
+            activeConversation: prev.activeConversation?.id === targetConvId ? updated : prev.activeConversation,
+            selectedModel: prev.activeConversation?.id === targetConvId ? serverEffective : prev.selectedModel,
+            isFollowingSettings:
+              prev.activeConversation?.id === targetConvId
+                ? updated.model_selection_mode !== 'fixed'
+                : prev.isFollowingSettings,
+          }));
+          return { ok: true };
+        })
+        .catch((err) => {
+          const parsed = extractApiError(err);
+          const errMessage = parsed.message || 'Could not switch the conversation model.';
+          // S5-1: Immediately revert UI back to the server's fixed model & mode and show MODEL_SAVE_FAILED at once
+          if (this.enabled && mySessionEpoch === this.sessionEpoch && mySaveSeq === this.modelSaveSeq) {
+            this.setState((prev) => {
+              if (prev.activeConversation?.id !== targetConvId) return prev;
+              return {
+                ...prev,
+                activeConversation: serverConvSnapshot,
+                selectedModel: serverModelSnapshot,
+                isFollowingSettings: serverFollowingSnapshot,
+                lastStreamError: {
+                  code: 'MODEL_SAVE_FAILED',
+                  message: errMessage,
+                },
+              };
+            });
+          }
+          return {
+            ok: false,
+            errorCode: 'MODEL_SAVE_FAILED',
+            errorMessage: errMessage,
+          };
+        });
+
+      const entry = { convId: targetConvId, seq: mySaveSeq, promise: savePromise };
+      this.pendingModelSave = entry;
+      void savePromise.finally(() => {
+        if (this.pendingModelSave === entry) {
+          this.pendingModelSave = null;
+        }
+      });
+    }
   }
 
   setDraft(value: string): void {
@@ -312,30 +522,148 @@ export class WorkspaceStore {
         ]);
         if (isStale()) return;
 
+        // S4-6 #2: Use server-authoritative `chatEligibleModels` directly (Dashboard never re-computes eligibility)
+        let mergedModels: AiModelItem[];
+        if (Array.isArray(modelCatalog.chatEligibleModels)) {
+          mergedModels = modelCatalog.chatEligibleModels.map((em) => ({
+            id: em.id,
+            providerId: em.providerId,
+            providerType: em.providerType,
+            displayName: em.displayName,
+            pricingTier: em.pricingTier,
+            isDefault: em.isDefault,
+            contextWindow: 128_000,
+            maxOutputTokens: 16_384,
+            inputNeuronsPerMillion: 0,
+            outputNeuronsPerMillion: 0,
+            supportsStreaming: true,
+            supportsVietnamese: true,
+            notes: em.providerType,
+          }));
+        } else {
+          // Backward compatibility with older mock/server responses without `chatEligibleModels`
+          const builtInTextModels = (modelCatalog.models.length > 0 ? modelCatalog.models : FALLBACK_MODELS)
+            .filter(
+              (m) =>
+                !(m as unknown as { capabilities?: string[] }).capabilities ||
+                ((m as unknown as { capabilities?: string[] }).capabilities!.includes('text') &&
+                  !(m as unknown as { capabilities?: string[] }).capabilities!.includes('image'))
+            )
+            .map((m) => ({
+              ...m,
+              providerType: m.providerType ?? 'cloudflare-workers-ai',
+              pricingTier: (m.pricingTier ?? 'free') as 'free' | 'paid',
+            }));
+          const verifiedExternalTextModels: AiModelItem[] = (modelCatalog.registeredModels ?? [])
+            .filter(
+              (rm) =>
+                rm.providerId !== 'cloudflare-workers-ai' &&
+                rm.verifiedForSelection &&
+                rm.verifiedCapabilities.includes('text') &&
+                !rm.capabilities.includes('image') &&
+                rm.priceKnown
+            )
+            .map((rm) => ({
+              id: rm.modelId,
+              providerId: rm.providerId,
+              providerType: rm.providerType,
+              displayName: rm.displayName,
+              pricingTier: 'paid' as const,
+              isDefault: false,
+              contextWindow: 128_000,
+              maxOutputTokens: 16_384,
+              inputNeuronsPerMillion: 0,
+              outputNeuronsPerMillion: 0,
+              supportsStreaming: true,
+              supportsVietnamese: true,
+              notes: rm.providerType,
+            }));
+          mergedModels = [...builtInTextModels];
+          for (const ext of verifiedExternalTextModels) {
+            if (!mergedModels.some((m) => m.id === ext.id)) {
+              mergedModels.push(ext);
+            }
+          }
+        }
+
+        const serverSettingsModel =
+          modelCatalog.settingsEffectiveModelId || modelCatalog.defaultModel || DEFAULT_AI_MODEL_ID;
+        this.settingsEffectiveChatModel = serverSettingsModel;
+        const hasExtProvider =
+          modelCatalog.hasExternalProvider ??
+          (modelCatalog.registeredModels ?? []).some((rm) => rm.providerId !== 'cloudflare-workers-ai');
+
         const nextAvailability: AiAvailabilityState = !health.bindingAvailable
           ? 'binding_unavailable'
           : health.status === 'ready'
             ? 'ready'
             : 'ready_unverified_live';
 
-        this.setState((prev) => ({
-          ...prev,
-          providerHealth: health,
-          models: modelCatalog.models.length > 0 ? modelCatalog.models : prev.models,
-          selectedModel: prev.selectedModel || modelCatalog.defaultModel || DEFAULT_AI_MODEL_ID,
-          conversations: convList,
-          usage: usageData,
-          availability: nextAvailability,
-        }));
+        this.setState((prev) => {
+          const activeId = prev.activeConversation?.id;
+          const refreshedActive = activeId ? convList.find((c) => c.id === activeId) ?? prev.activeConversation : null;
+          const activeEffective =
+            refreshedActive?.effective_model_id || refreshedActive?.model_id || null;
+          const following = refreshedActive
+            ? refreshedActive.model_selection_mode !== 'fixed'
+            : this.pendingNewChatModel === null;
+          return {
+            ...prev,
+            providerHealth: health,
+            models: mergedModels,
+            hasExternalProvider: hasExtProvider,
+            settingsDefaultChatModel: serverSettingsModel,
+            isFollowingSettings: following,
+            activeConversation: refreshedActive,
+            selectedModel: activeEffective ?? this.pendingNewChatModel ?? serverSettingsModel,
+            conversations: convList,
+            usage: usageData,
+            availability: nextAvailability,
+          };
+        });
 
         try {
-          const settingsData = await this.service.getSettings();
+          const [settingsData, purposesData] = await Promise.all([
+            this.service.getSettings(),
+            this.service.listPurposes ? this.service.listPurposes().catch(() => []) : Promise.resolve([]),
+          ]);
           if (isStale()) return;
-          this.setState((prev) => ({
-            ...prev,
-            settings: settingsData,
-            selectedModel: settingsData.defaultModel || prev.selectedModel,
-          }));
+
+          // R3-1: Track server Settings model for new chats; open conversations ALWAYS show server `effective_model_id`
+          const chatPurpose = purposesData.find((p) => p.purpose === 'workspace_chat');
+          const effectiveChatModel =
+            modelCatalog.settingsEffectiveModelId ||
+            (settingsData.providerPolicy === 'owner_keys' &&
+            chatPurpose?.mode === 'explicit' &&
+            chatPurpose.primaryModelId &&
+            chatPurpose.primaryStatus === 'ok'
+              ? chatPurpose.primaryModelId
+              : settingsData.defaultModel || modelCatalog.defaultModel || DEFAULT_AI_MODEL_ID);
+          this.settingsEffectiveChatModel = effectiveChatModel;
+
+          const effectiveAvailability: AiAvailabilityState =
+            settingsData.providerPolicy === 'owner_keys' && nextAvailability === 'binding_unavailable'
+              ? 'ready'
+              : nextAvailability;
+
+          this.setState((prev) => {
+            const openConv = prev.activeConversation;
+            const openEffective = openConv
+              ? openConv.effective_model_id ||
+                (openConv.model_selection_mode === 'follow_settings' ? effectiveChatModel : openConv.model_id)
+              : null;
+            const following = openConv
+              ? openConv.model_selection_mode !== 'fixed'
+              : this.pendingNewChatModel === null;
+            return {
+              ...prev,
+              settings: settingsData,
+              settingsDefaultChatModel: effectiveChatModel,
+              isFollowingSettings: following,
+              availability: effectiveAvailability,
+              selectedModel: openEffective ?? this.pendingNewChatModel ?? effectiveChatModel,
+            };
+          });
         } catch {
           // Settings endpoint optional if caller lacks settings.manage
         }
@@ -384,12 +712,16 @@ export class WorkspaceStore {
     this.threadEpoch += 1;
     this.generationSeq += 1;
     this.pendingSelectionEpoch = null;
+    this.pendingNewChatModel = null;
+    this.pendingModelSave = null;
     this.abortActiveGeneration();
     this.setState((prev) => ({
       ...prev,
       isGenerating: false,
       activeConversation: null,
       messages: [],
+      selectedModel: this.settingsEffectiveChatModel,
+      isFollowingSettings: true,
       lastStreamError: null,
     }));
   }
@@ -401,6 +733,8 @@ export class WorkspaceStore {
     this.generationSeq += 1;
     const myThreadEpoch = this.threadEpoch;
     this.pendingSelectionEpoch = myThreadEpoch;
+    this.pendingNewChatModel = null;
+    this.pendingModelSave = null;
 
     this.abortActiveGeneration();
     // Immediately clear previous activeConversation/messages so no send/regenerate can
@@ -419,11 +753,18 @@ export class WorkspaceStore {
         return;
       }
 
+      // R3-1: Always display the server-computed effective_model_id for the opened conversation
+      const displayModel =
+        data.conversation.effective_model_id ||
+        data.conversation.model_id ||
+        this.settingsEffectiveChatModel;
+
       this.setState((prev) => ({
         ...prev,
         activeConversation: data.conversation,
         messages: data.messages,
-        selectedModel: data.conversation.model_id || prev.selectedModel,
+        selectedModel: displayModel,
+        isFollowingSettings: data.conversation.model_selection_mode !== 'fixed',
       }));
     } catch (err) {
       if (!this.enabled || mySessionEpoch !== this.sessionEpoch || myThreadEpoch !== this.threadEpoch) {
@@ -482,6 +823,9 @@ export class WorkspaceStore {
 
     const previousDraft = contentOverride === undefined ? this.state.draft : null;
     const modelForTurn = this.state.selectedModel;
+    // R3-1: New conversation uses `pendingNewChatModel` ONLY if picked on THIS new chat;
+    // existing conversations use server-persisted `model_selection_mode` + `model_id` (zero cross-conversation bleed).
+    const newChatExplicitModel = !this.state.activeConversation ? this.pendingNewChatModel ?? undefined : undefined;
     let conv = this.state.activeConversation;
     let streamStarted = false;
 
@@ -493,11 +837,32 @@ export class WorkspaceStore {
     }));
 
     try {
+      // S4-2: Wait for any pending per-conversation model PATCH before sending; fail closed if it failed!
+      if (conv && this.pendingModelSave && this.pendingModelSave.convId === conv.id) {
+        const saveRes = await this.pendingModelSave.promise;
+        if (!isCurrentGeneration() || controller.signal.aborted) {
+          return;
+        }
+        if (!saveRes.ok) {
+          this.setState((prev) => ({
+            ...prev,
+            draft: previousDraft !== null ? previousDraft : prev.draft,
+            lastStreamError: {
+              code: saveRes.errorCode ?? 'MODEL_SAVE_FAILED',
+              message: saveRes.errorMessage ?? 'Could not switch the conversation model.',
+            },
+          }));
+          return;
+        }
+        conv = this.state.activeConversation ?? conv;
+      }
+
       if (!conv) {
         const created = await this.service.createConversation({
           title: text.slice(0, 60),
-          modelId: modelForTurn,
+          ...(newChatExplicitModel ? { modelId: newChatExplicitModel, modelSelectionMode: 'fixed' as const } : {}),
         });
+        this.pendingNewChatModel = null;
         if (!isSameSession()) return;
         this.setState((prev) => ({
           ...prev,
@@ -507,9 +872,11 @@ export class WorkspaceStore {
           return;
         }
         conv = created;
+        const createdEffective = created.effective_model_id || created.model_id || modelForTurn;
         this.setState((prev) => ({
           ...prev,
           activeConversation: created,
+          selectedModel: createdEffective,
         }));
       }
 
@@ -559,7 +926,6 @@ export class WorkspaceStore {
       const result = await this.service.streamMessage({
         conversationId: conv.id,
         content: text,
-        modelId: modelForTurn,
         idempotencyKey: idempKey,
         signal: controller.signal,
         onEvent: (ev) => {
@@ -588,10 +954,13 @@ export class WorkspaceStore {
             try {
               const payload = JSON.parse(ev.data) as {
                 messageId?: string;
+                modelId?: string;
+                providerId?: string;
                 usage?: {
                   inputTokens?: number;
                   outputTokens?: number;
                   neuronsEst?: number;
+                  estimatedCostUsdMicros?: number;
                   usageAccuracy?: string;
                 };
               };
@@ -603,10 +972,14 @@ export class WorkspaceStore {
                     ? {
                         ...m,
                         id: payload.messageId ?? m.id,
+                        model_id: payload.modelId ?? m.model_id,
+                        provider_id: payload.providerId ?? m.provider_id,
                         status: 'completed',
                         input_tokens: payload.usage?.inputTokens ?? m.input_tokens,
                         output_tokens: payload.usage?.outputTokens ?? m.output_tokens,
                         neurons_est: payload.usage?.neuronsEst ?? m.neurons_est,
+                        estimated_cost_usd_micros:
+                          payload.usage?.estimatedCostUsdMicros ?? m.estimated_cost_usd_micros,
                         usage_source: payload.usage?.usageAccuracy ?? m.usage_source,
                       }
                     : m
@@ -622,7 +995,16 @@ export class WorkspaceStore {
                 message?: string;
                 interrupted?: boolean;
                 messageId?: string;
+                modelId?: string;
+                providerId?: string;
                 usageAccuracy?: string;
+                usage?: {
+                  inputTokens?: number;
+                  outputTokens?: number;
+                  neuronsEst?: number;
+                  estimatedCostUsdMicros?: number;
+                  usageAccuracy?: string;
+                };
               };
               this.setState((prev) => ({
                 ...prev,
@@ -636,9 +1018,16 @@ export class WorkspaceStore {
                     ? {
                         ...m,
                         id: payload.messageId ?? m.id,
+                        model_id: payload.modelId ?? m.model_id,
+                        provider_id: payload.providerId ?? m.provider_id,
                         status: 'interrupted',
                         error_code: payload.code ?? 'STREAM_INTERRUPTED',
-                        usage_source: payload.usageAccuracy ?? 'estimated_interrupted',
+                        input_tokens: payload.usage?.inputTokens ?? m.input_tokens,
+                        output_tokens: payload.usage?.outputTokens ?? m.output_tokens,
+                        neurons_est: payload.usage?.neuronsEst ?? m.neurons_est,
+                        estimated_cost_usd_micros:
+                          payload.usage?.estimatedCostUsdMicros ?? m.estimated_cost_usd_micros,
+                        usage_source: payload.usage?.usageAccuracy ?? payload.usageAccuracy ?? 'estimated_interrupted',
                       }
                     : m
                 ),
@@ -766,10 +1155,28 @@ export class WorkspaceStore {
     }));
 
     try {
+      // S4-2: Wait for any pending per-conversation model PATCH before regenerating; fail closed if it failed!
+      if (this.pendingModelSave && this.pendingModelSave.convId === conv.id) {
+        const saveRes = await this.pendingModelSave.promise;
+        if (!isCurrentGeneration() || controller.signal.aborted) {
+          return;
+        }
+        if (!saveRes.ok) {
+          this.setState((prev) => ({
+            ...prev,
+            messages: prev.messages.filter((m) => m.id !== tempAssistantId),
+            lastStreamError: {
+              code: saveRes.errorCode ?? 'MODEL_SAVE_FAILED',
+              message: saveRes.errorMessage ?? 'Could not switch the conversation model.',
+            },
+          }));
+          return;
+        }
+      }
+
       const result = await this.service.regenerateMessage({
         conversationId: conv.id,
         userMessageId,
-        modelId: modelForTurn,
         idempotencyKey: createIdempotencyKey('regen'),
         signal: controller.signal,
         onEvent: (ev) => {
@@ -787,6 +1194,91 @@ export class WorkspaceStore {
                   ),
                 }));
               }
+            } catch {
+              // ignore
+            }
+          } else if (ev.event === 'done') {
+            try {
+              const payload = JSON.parse(ev.data) as {
+                messageId?: string;
+                modelId?: string;
+                providerId?: string;
+                usage?: {
+                  inputTokens?: number;
+                  outputTokens?: number;
+                  neuronsEst?: number;
+                  estimatedCostUsdMicros?: number;
+                  usageAccuracy?: string;
+                };
+              };
+              this.setState((prev) => ({
+                ...prev,
+                availability: 'ready',
+                messages: prev.messages.map((m) =>
+                  m.id === tempAssistantId || (payload.messageId && m.id === payload.messageId)
+                    ? {
+                        ...m,
+                        id: payload.messageId ?? m.id,
+                        model_id: payload.modelId ?? m.model_id,
+                        provider_id: payload.providerId ?? m.provider_id,
+                        status: 'completed',
+                        input_tokens: payload.usage?.inputTokens ?? m.input_tokens,
+                        output_tokens: payload.usage?.outputTokens ?? m.output_tokens,
+                        neurons_est: payload.usage?.neuronsEst ?? m.neurons_est,
+                        estimated_cost_usd_micros:
+                          payload.usage?.estimatedCostUsdMicros ?? m.estimated_cost_usd_micros,
+                        usage_source: payload.usage?.usageAccuracy ?? m.usage_source,
+                      }
+                    : m
+                ),
+              }));
+            } catch {
+              // ignore
+            }
+          } else if (ev.event === 'error') {
+            try {
+              const payload = JSON.parse(ev.data) as {
+                code?: string;
+                message?: string;
+                interrupted?: boolean;
+                messageId?: string;
+                modelId?: string;
+                providerId?: string;
+                usageAccuracy?: string;
+                usage?: {
+                  inputTokens?: number;
+                  outputTokens?: number;
+                  neuronsEst?: number;
+                  estimatedCostUsdMicros?: number;
+                  usageAccuracy?: string;
+                };
+              };
+              this.setState((prev) => ({
+                ...prev,
+                lastStreamError: {
+                  code: payload.code ?? 'STREAM_INTERRUPTED',
+                  message: payload.message ?? 'Generation interrupted.',
+                  interrupted: true,
+                },
+                messages: prev.messages.map((m) =>
+                  m.id === tempAssistantId || (payload.messageId && m.id === payload.messageId)
+                    ? {
+                        ...m,
+                        id: payload.messageId ?? m.id,
+                        model_id: payload.modelId ?? m.model_id,
+                        provider_id: payload.providerId ?? m.provider_id,
+                        status: 'interrupted',
+                        error_code: payload.code ?? 'STREAM_INTERRUPTED',
+                        input_tokens: payload.usage?.inputTokens ?? m.input_tokens,
+                        output_tokens: payload.usage?.outputTokens ?? m.output_tokens,
+                        neurons_est: payload.usage?.neuronsEst ?? m.neurons_est,
+                        estimated_cost_usd_micros:
+                          payload.usage?.estimatedCostUsdMicros ?? m.estimated_cost_usd_micros,
+                        usage_source: payload.usage?.usageAccuracy ?? payload.usageAccuracy ?? 'estimated_interrupted',
+                      }
+                    : m
+                ),
+              }));
             } catch {
               // ignore
             }
@@ -910,8 +1402,9 @@ export class WorkspaceStore {
       this.setState((prev) => ({
         ...prev,
         settings: updated,
-        selectedModel: updated.defaultModel || prev.selectedModel,
       }));
+      // R3-1 #5 & #6: Refresh so open follow_settings conversation immediately reflects the new effective_model_id
+      await this.refreshWorkspace();
     }
     return updated;
   }
