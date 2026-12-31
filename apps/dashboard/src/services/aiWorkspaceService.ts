@@ -82,14 +82,123 @@ export interface AiProviderHealth {
 
 export interface AiSettingsData {
   defaultModel: string;
-  providerPolicy: 'free_only';
+  providerPolicy: 'free_only' | 'owner_keys';
   dailyLocalNeuronCap: number;
   maxOutputTokens: number;
   maxInputTokens: number;
+  spendLimitMode?: 'capped' | 'no_limit' | 'unconfigured';
+}
+
+export interface AiProviderDataNotice {
+  termsUrl: string;
+  summaryEn: string;
+  summaryVi: string;
+  freeTierNoticeEn?: string;
+  freeTierNoticeVi?: string;
+}
+
+export interface AiProviderView {
+  id: string;
+  providerType: string;
+  displayName: string;
+  builtIn: boolean;
+  requiresApiKey: boolean;
+  enabled: boolean;
+  capabilities: Array<'text' | 'image'>;
+  officialHost: string | null;
+  keyLast4: string | null;
+  keySetAt: string | null;
+  lastTestedAt: string | null;
+  lastTestStatus: string;
+  lastTestErrorCode: string | null;
+  isFreeTierKey: boolean;
+  dataNotice: AiProviderDataNotice;
+}
+
+export interface AiRegisteredModelView {
+  id: string;
+  providerId: string;
+  providerType: string;
+  modelId: string;
+  displayName: string;
+  capabilities: Array<'text' | 'image'>;
+  verifiedCapabilities: Array<'text' | 'image'>;
+  source: string;
+  lastTestedAt: string | null;
+  lastTestStatus: string;
+  lastTestErrorCode: string | null;
+  verifiedForSelection: boolean;
+  priceKnown: boolean;
+  supportsAspectRatio?: boolean;
+  supportsReferenceImages?: boolean;
+}
+
+export interface AiPurposeAssignmentView {
+  purpose: string;
+  mode: 'suggested' | 'explicit';
+  primaryProviderId: string | null;
+  primaryModelId: string | null;
+  backupProviderId: string | null;
+  backupModelId: string | null;
+  primaryStatus: 'ok' | 'missing' | 'key_unreadable' | 'disabled';
+  primaryStatusMessage?: string;
+}
+
+export interface AiPricingRateView {
+  providerType: string;
+  modelId: string;
+  inputUsdPer1M: number;
+  outputUsdPer1M: number;
+  imageUsdPerImage: number;
+  sourceUrl: string;
+  checkedDate: string;
+  isCustom: boolean;
+}
+
+export interface AiSpendLimitView {
+  scopeType: 'instance' | 'app';
+  scopeId: string;
+  dailyLimitUsd: number | null;
+  monthlyLimitUsd: number | null;
+  explicitlySet: boolean;
+  effectiveMode: 'capped' | 'no_limit' | 'unconfigured';
+}
+
+export interface AiAsyncJobView<T = unknown> {
+  jobId: string;
+  jobType: string;
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+  result: T | null;
+  errorCode: string | null;
+  normalizedErrorCode: string | null;
+  errorMessage: string | null;
+  durationMs: number | null;
+}
+
+export interface AiImageJobView {
+  jobId: string;
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+  providerId: string;
+  modelId: string;
+  aspectRatio: string;
+  imageCount: number;
+  resultCount: number;
+  estimatedCostUsd: number;
+  durationMs: number | null;
+  errorCode: string | null;
+  errorMessage: string | null;
+  images: Array<{
+    imageIndex: number;
+    mimeType: 'image/png' | 'image/jpeg' | 'image/webp';
+    totalBytes: number;
+    totalChunks: number;
+    sha256: string;
+  }>;
 }
 
 export interface AiUsageSummary {
   utcDate: string;
+  utcMonth?: string;
   policy: string;
   dailyLocalNeuronCap: number;
   localEstimatedNeuronsUsed: number;
@@ -101,6 +210,17 @@ export interface AiUsageSummary {
   requestCount: number;
   accountQuotaAuthoritative: false;
   disclaimer: string;
+  spending?: {
+    todayEstimatedUsd: number;
+    monthEstimatedUsd: number;
+    disclaimerEn: string;
+    disclaimerVi: string;
+    limits: AiSpendLimitView[];
+    byDay: Array<{ utcDate: string; estimatedUsd: number; requests: number }>;
+    byPurpose: Array<{ purpose: string; estimatedUsd: number; requests: number }>;
+    byApp: Array<{ appSlug: string; estimatedUsd: number; requests: number }>;
+    byModel: Array<{ providerType: string; modelId: string; estimatedUsd: number; requests: number }>;
+  };
 }
 
 export interface AiConversation {
@@ -156,11 +276,265 @@ export const aiWorkspaceService = {
     return res.data as AiProviderHealth;
   },
 
-  async getModels(): Promise<{ defaultModel: string; models: AiModelItem[] }> {
+  async getModels(): Promise<{
+    defaultModel: string;
+    models: AiModelItem[];
+    registeredModels?: AiRegisteredModelView[];
+  }> {
     const res = await webbios.client.requestAppGateway('ai-services', '/v1/models', {
       method: 'GET',
     });
-    return res.data as { defaultModel: string; models: AiModelItem[] };
+    return res.data as {
+      defaultModel: string;
+      models: AiModelItem[];
+      registeredModels?: AiRegisteredModelView[];
+    };
+  },
+
+  async listProviders(): Promise<{ providers: AiProviderView[]; supportedProviderTypes: string[] }> {
+    const res = await webbios.client.requestAppGateway('ai-services', '/v1/providers', { method: 'GET' });
+    return res.data as { providers: AiProviderView[]; supportedProviderTypes: string[] };
+  },
+
+  async createProvider(params: {
+    providerType: string;
+    displayName?: string;
+    apiKey: string;
+    isFreeTierKey?: boolean;
+  }): Promise<AiProviderView> {
+    const res = await webbios.client.requestAppGateway('ai-services', '/v1/providers', {
+      method: 'POST',
+      body: JSON.stringify(params),
+    });
+    return res.data as AiProviderView;
+  },
+
+  async updateProvider(
+    providerId: string,
+    patch: { displayName?: string; enabled?: boolean; apiKey?: string; isFreeTierKey?: boolean }
+  ): Promise<AiProviderView> {
+    const res = await webbios.client.requestAppGateway(
+      'ai-services',
+      `/v1/providers/${encodeURIComponent(providerId)}`,
+      { method: 'PATCH', body: JSON.stringify(patch) }
+    );
+    return res.data as AiProviderView;
+  },
+
+  async deleteProvider(providerId: string): Promise<void> {
+    await webbios.client.requestAppGateway('ai-services', `/v1/providers/${encodeURIComponent(providerId)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  async testProvider(providerId: string): Promise<{
+    ok: boolean;
+    providerId: string;
+    modelCount?: number;
+    errorCode?: string;
+    normalizedErrorCode?: string;
+    message: string;
+  }> {
+    const res = await webbios.client.requestAppGateway(
+      'ai-services',
+      `/v1/providers/${encodeURIComponent(providerId)}/test`,
+      { method: 'POST' }
+    );
+    return res.data as {
+      ok: boolean;
+      providerId: string;
+      modelCount?: number;
+      errorCode?: string;
+      normalizedErrorCode?: string;
+      message: string;
+    };
+  },
+
+  async discoverProviderModels(providerId: string): Promise<AiRegisteredModelView[]> {
+    const res = await webbios.client.requestAppGateway(
+      'ai-services',
+      `/v1/providers/${encodeURIComponent(providerId)}/models/discover`,
+      { method: 'GET' }
+    );
+    return ((res.data as { models?: AiRegisteredModelView[] })?.models ?? []) as AiRegisteredModelView[];
+  },
+
+  async addManualModel(
+    providerId: string,
+    params: { modelId: string; displayName?: string; capabilities: Array<'text' | 'image'> }
+  ): Promise<AiRegisteredModelView> {
+    const res = await webbios.client.requestAppGateway(
+      'ai-services',
+      `/v1/providers/${encodeURIComponent(providerId)}/models`,
+      { method: 'POST', body: JSON.stringify(params) }
+    );
+    return res.data as AiRegisteredModelView;
+  },
+
+  async startModelCheck(providerId: string, modelRecordId: string): Promise<AiAsyncJobView<AiRegisteredModelView>> {
+    const res = await webbios.client.requestAppGateway(
+      'ai-services',
+      `/v1/providers/${encodeURIComponent(providerId)}/models/${encodeURIComponent(modelRecordId)}/test`,
+      { method: 'POST' }
+    );
+    return res.data as AiAsyncJobView<AiRegisteredModelView>;
+  },
+
+  async getAsyncJob<T = unknown>(jobId: string): Promise<AiAsyncJobView<T>> {
+    const res = await webbios.client.requestAppGateway('ai-services', `/v1/jobs/${encodeURIComponent(jobId)}`, {
+      method: 'GET',
+    });
+    return res.data as AiAsyncJobView<T>;
+  },
+
+  async listPurposes(): Promise<AiPurposeAssignmentView[]> {
+    const res = await webbios.client.requestAppGateway('ai-services', '/v1/purposes', { method: 'GET' });
+    return ((res.data as { purposes?: AiPurposeAssignmentView[] })?.purposes ?? []) as AiPurposeAssignmentView[];
+  },
+
+  async updatePurpose(
+    purpose: string,
+    body: {
+      mode: 'suggested' | 'explicit';
+      primaryProviderId?: string | null;
+      primaryModelId?: string | null;
+      backupProviderId?: string | null;
+      backupModelId?: string | null;
+    }
+  ): Promise<AiPurposeAssignmentView> {
+    const res = await webbios.client.requestAppGateway('ai-services', `/v1/purposes/${encodeURIComponent(purpose)}`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    });
+    return res.data as AiPurposeAssignmentView;
+  },
+
+  async listPricing(): Promise<{ disclaimerEn: string; disclaimerVi: string; rates: AiPricingRateView[] }> {
+    const res = await webbios.client.requestAppGateway('ai-services', '/v1/pricing', { method: 'GET' });
+    return res.data as { disclaimerEn: string; disclaimerVi: string; rates: AiPricingRateView[] };
+  },
+
+  async updatePricing(params: {
+    providerType: string;
+    modelId: string;
+    inputUsdPer1M: number;
+    outputUsdPer1M: number;
+    imageUsdPerImage: number;
+    sourceUrl?: string;
+  }): Promise<AiPricingRateView> {
+    const res = await webbios.client.requestAppGateway('ai-services', '/v1/pricing', {
+      method: 'PUT',
+      body: JSON.stringify(params),
+    });
+    return res.data as AiPricingRateView;
+  },
+
+  async listLimits(): Promise<{
+    disclaimerEn: string;
+    disclaimerVi: string;
+    instanceLimitMode: 'capped' | 'no_limit' | 'unconfigured';
+    limits: AiSpendLimitView[];
+  }> {
+    const res = await webbios.client.requestAppGateway('ai-services', '/v1/limits', { method: 'GET' });
+    return res.data as {
+      disclaimerEn: string;
+      disclaimerVi: string;
+      instanceLimitMode: 'capped' | 'no_limit' | 'unconfigured';
+      limits: AiSpendLimitView[];
+    };
+  },
+
+  async updateLimit(params: {
+    scopeType: 'instance' | 'app';
+    scopeId: string;
+    dailyLimitUsd: number | null;
+    monthlyLimitUsd: number | null;
+  }): Promise<AiSpendLimitView> {
+    const res = await webbios.client.requestAppGateway('ai-services', '/v1/limits', {
+      method: 'PUT',
+      body: JSON.stringify(params),
+    });
+    return res.data as AiSpendLimitView;
+  },
+
+  async startTextTrial(params: {
+    prompt: string;
+    providerId?: string;
+    modelId?: string;
+  }): Promise<AiAsyncJobView<{ text: string; estimatedCostUsd: number; durationMs: number; truncated?: boolean }>> {
+    const res = await webbios.client.requestAppGateway('ai-services', '/v1/trial/text', {
+      method: 'POST',
+      headers: { 'Idempotency-Key': createIdempotencyKey('trtxt') },
+      body: JSON.stringify(params),
+    });
+    return res.data as AiAsyncJobView<{ text: string; estimatedCostUsd: number; durationMs: number; truncated?: boolean }>;
+  },
+
+  async getTextTrial(
+    jobId: string
+  ): Promise<AiAsyncJobView<{ text: string; estimatedCostUsd: number; durationMs: number; truncated?: boolean }>> {
+    const res = await webbios.client.requestAppGateway(
+      'ai-services',
+      `/v1/trial/text/${encodeURIComponent(jobId)}`,
+      { method: 'GET' }
+    );
+    return res.data as AiAsyncJobView<{ text: string; estimatedCostUsd: number; durationMs: number; truncated?: boolean }>;
+  },
+
+  async startImageTrial(params: {
+    prompt: string;
+    aspectRatio: string;
+    providerId?: string;
+    modelId?: string;
+  }): Promise<AiImageJobView> {
+    const res = await webbios.client.requestAppGateway('ai-services', '/v1/trial/image', {
+      method: 'POST',
+      headers: { 'Idempotency-Key': createIdempotencyKey('trimg') },
+      body: JSON.stringify(params),
+    });
+    return res.data as AiImageJobView;
+  },
+
+  async getImageTrial(jobId: string): Promise<AiImageJobView> {
+    const res = await webbios.client.requestAppGateway(
+      'ai-services',
+      `/v1/trial/image/${encodeURIComponent(jobId)}`,
+      { method: 'GET' }
+    );
+    return res.data as AiImageJobView;
+  },
+
+  async fetchTrialImageDataUrl(jobId: string, imageIndex = 0): Promise<string> {
+    const chunks: Uint8Array[] = [];
+    let mimeType = 'image/png';
+    let chunkIndex: number | null = 0;
+    while (chunkIndex !== null) {
+      const res = await webbios.client.requestAppGateway(
+        'ai-services',
+        `/v1/trial/image/${encodeURIComponent(jobId)}/result?imageIndex=${imageIndex}&chunkIndex=${chunkIndex}`,
+        { method: 'GET' }
+      );
+      const data = res.data as { dataB64: string; mimeType: string; nextChunkIndex: number | null };
+      mimeType = data.mimeType || mimeType;
+      const bin = atob(data.dataB64);
+      const arr = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+      chunks.push(arr);
+      chunkIndex = data.nextChunkIndex;
+    }
+    const totalLen = chunks.reduce((s, c) => s + c.byteLength, 0);
+    const merged = new Uint8Array(totalLen);
+    let offset = 0;
+    for (const c of chunks) {
+      merged.set(c, offset);
+      offset += c.byteLength;
+    }
+    let binOut = '';
+    const step = 0x8000;
+    for (let i = 0; i < merged.length; i += step) {
+      binOut += String.fromCharCode(...merged.subarray(i, i + step));
+    }
+    return `data:${mimeType};base64,${btoa(binOut)}`;
   },
 
   async getUsage(): Promise<AiUsageSummary> {
