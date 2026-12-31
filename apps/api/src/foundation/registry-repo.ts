@@ -4454,6 +4454,7 @@ export async function claimOperationPlan(
           .prepare(
             `SELECT op_id FROM wb_operation_journal
              WHERE target_slug = ?1 AND op_id != ?2
+               AND json_extract(steps_json, '$.claim') IS NOT NULL
              ORDER BY created_at DESC LIMIT 1`
           )
           .bind(plan.targetSlug, row.op_id)
@@ -4468,7 +4469,7 @@ export async function claimOperationPlan(
         }
         const slugP = nextBind(plan.targetSlug);
         extraClauses.push(
-          `AND EXISTS (SELECT 1 FROM wb_local_installations i WHERE i.slug = ${slugP} AND i.status = 'recovery_required')`
+          `AND EXISTS (SELECT 1 FROM wb_local_installations i WHERE i.slug = ${slugP} AND i.status IN ('recovery_required', 'active'))`
         );
         effectiveInstallationEpoch = liveApp.revocation_epoch;
       } else {
@@ -4845,6 +4846,7 @@ export async function claimOperationPlan(
         .prepare(
           `SELECT op_id FROM wb_operation_journal
            WHERE operation_type = 'core_update' AND target_slug = 'webbios-core' AND op_id != ?1
+             AND json_extract(steps_json, '$.claim') IS NOT NULL
            ORDER BY created_at DESC LIMIT 1`
         )
         .bind(row.op_id)

@@ -64,6 +64,7 @@ const MediaPage = () => {
   const [isUploading, setIsUploading] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [storageConfigured, setStorageConfigured] = useState<boolean | null>(null);
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
   const [confirmBulkDeleteOpen, setConfirmBulkDeleteOpen] = useState(false);
 
@@ -273,6 +274,9 @@ const MediaPage = () => {
       });
       if (res.success) {
         setMediaList(res.data);
+        if (typeof (res as any).storageConfigured === 'boolean') {
+          setStorageConfigured((res as any).storageConfigured);
+        }
         if (res.pagination) {
           setPagination({ total: res.pagination.total, totalPages: res.pagination.totalPages });
         }
@@ -437,10 +441,11 @@ const MediaPage = () => {
 
   // ─── Drag & Drop ──────────────────────────────────────────
   const handleDragOver = useCallback((e: React.DragEvent) => {
+    if (storageConfigured === false) return;
     e.preventDefault();
     e.stopPropagation();
     setIsDragOver(true);
-  }, []);
+  }, [storageConfigured]);
 
   const handleDragLeave = useCallback((e: React.DragEvent) => {
     e.preventDefault();
@@ -452,6 +457,7 @@ const MediaPage = () => {
     e.preventDefault();
     e.stopPropagation();
     setIsDragOver(false);
+    if (storageConfigured === false) return;
 
     const files = Array.from(e.dataTransfer.files);
     if (files.length === 0) return;
@@ -785,38 +791,42 @@ const MediaPage = () => {
         }
         actions={
           <div className="flex flex-wrap items-center gap-2">
-            <Button variant="secondary" onClick={() => setShowFolderModal(true)}>
-              <FolderPlus {...uiIconProps('small')} />
-              <span>{t('media.newFolder')}</span>
-            </Button>
-
-            <DropdownMenu
-              align="right"
-              trigger={
-                <Button variant="primary" disabled={isUploading}>
-                  {isUploading ? (
-                    <div className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" />
-                  ) : (
-                    <Upload {...uiIconProps('small')} />
-                  )}
-                  <span>{isUploading ? t('media.uploading') : t('media.upload')}</span>
-                  <ChevronDown {...uiIconProps('small')} />
+            {storageConfigured !== false && (
+              <>
+                <Button variant="secondary" onClick={() => setShowFolderModal(true)}>
+                  <FolderPlus {...uiIconProps('small')} />
+                  <span>{t('media.newFolder')}</span>
                 </Button>
-              }
-            >
-              <DropdownMenuItem
-                onClick={() => fileInputRef.current?.click()}
-                icon={<File {...uiIconProps('small')} />}
-              >
-                {t('media.uploadFile')}
-              </DropdownMenuItem>
-              <DropdownMenuItem
-                onClick={() => folderInputRef.current?.click()}
-                icon={<FolderUp {...uiIconProps('small')} />}
-              >
-                {t('media.uploadFolder')}
-              </DropdownMenuItem>
-            </DropdownMenu>
+
+                <DropdownMenu
+                  align="right"
+                  trigger={
+                    <Button variant="primary" disabled={isUploading}>
+                      {isUploading ? (
+                        <div className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" />
+                      ) : (
+                        <Upload {...uiIconProps('small')} />
+                      )}
+                      <span>{isUploading ? t('media.uploading') : t('media.upload')}</span>
+                      <ChevronDown {...uiIconProps('small')} />
+                    </Button>
+                  }
+                >
+                  <DropdownMenuItem
+                    onClick={() => fileInputRef.current?.click()}
+                    icon={<File {...uiIconProps('small')} />}
+                  >
+                    {t('media.uploadFile')}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    onClick={() => folderInputRef.current?.click()}
+                    icon={<FolderUp {...uiIconProps('small')} />}
+                  >
+                    {t('media.uploadFolder')}
+                  </DropdownMenuItem>
+                </DropdownMenu>
+              </>
+            )}
 
             <Button
               variant="secondary"
@@ -840,6 +850,22 @@ const MediaPage = () => {
           </div>
         }
       />
+
+      {/* Storage not configured notice (N-4: read from server on page open, never guessed from a failed upload) */}
+      {storageConfigured === false && (
+        <div
+          role="status"
+          data-testid="media-storage-not-configured-banner"
+          className="rounded-[12px] border border-[var(--ws-warn-border)] bg-[var(--ws-warn-bg)] px-4 py-3 text-[14px] text-[var(--ws-ink)] flex items-start gap-2.5"
+        >
+          <AlertTriangle {...uiIconProps('small')} className="mt-0.5 flex-none text-[var(--ws-warn)]" />
+          <span>
+            {isVi
+              ? 'Kho lưu trữ hình ảnh chưa được thiết lập. Bạn chưa thể tải tệp lên cho đến khi kho lưu trữ được bật.'
+              : 'Image storage is not set up yet. Files cannot be uploaded until image storage is enabled.'}
+          </span>
+        </div>
+      )}
 
       {/* Bulk actions bar */}
       {selectedIds.size > 0 && (
@@ -988,27 +1014,37 @@ const MediaPage = () => {
           ) : mediaList.length === 0 ? (
             <div className="text-center py-16 text-[var(--ws-muted)]">
               <Folder size={40} className="mx-auto opacity-50 mb-3" />
-              <p className="text-[14px] mb-5">{t('media.emptyUploadFirst')}</p>
-              {currentFolderId && (
-                <div className="flex flex-wrap items-center justify-center gap-2">
-                  <Button variant="secondary" onClick={() => setShowFolderModal(true)}>
-                    <FolderPlus {...uiIconProps('small')} />
-                    <span>{t('media.newFolder')}</span>
-                  </Button>
-                  <DropdownMenu
-                    align="left"
-                    trigger={
-                      <Button variant="primary" disabled={isUploading}>
-                        <Upload {...uiIconProps('small')} />
-                        <span>{isUploading ? t('media.uploading') : t('media.upload')}</span>
-                        <ChevronDown {...uiIconProps('small')} />
+              {storageConfigured === false ? (
+                <p className="text-[14px] max-w-md mx-auto text-[var(--ws-ink)]" data-testid="media-storage-not-configured">
+                  {isVi
+                    ? 'Kho lưu trữ hình ảnh chưa được thiết lập. Bạn chưa thể tải tệp lên cho đến khi kho lưu trữ được bật.'
+                    : 'Image storage is not set up yet. Files cannot be uploaded until image storage is enabled.'}
+                </p>
+              ) : (
+                <>
+                  <p className="text-[14px] mb-5">{t('media.emptyUploadFirst')}</p>
+                  {currentFolderId && (
+                    <div className="flex flex-wrap items-center justify-center gap-2">
+                      <Button variant="secondary" onClick={() => setShowFolderModal(true)}>
+                        <FolderPlus {...uiIconProps('small')} />
+                        <span>{t('media.newFolder')}</span>
                       </Button>
-                    }
-                  >
-                    <DropdownMenuItem onClick={() => fileInputRef.current?.click()} icon={<File {...uiIconProps('small')} />}>{t('media.uploadFile')}</DropdownMenuItem>
-                    <DropdownMenuItem onClick={() => folderInputRef.current?.click()} icon={<FolderUp {...uiIconProps('small')} />}>{t('media.uploadFolder')}</DropdownMenuItem>
-                  </DropdownMenu>
-                </div>
+                      <DropdownMenu
+                        align="left"
+                        trigger={
+                          <Button variant="primary" disabled={isUploading}>
+                            <Upload {...uiIconProps('small')} />
+                            <span>{isUploading ? t('media.uploading') : t('media.upload')}</span>
+                            <ChevronDown {...uiIconProps('small')} />
+                          </Button>
+                        }
+                      >
+                        <DropdownMenuItem onClick={() => fileInputRef.current?.click()} icon={<File {...uiIconProps('small')} />}>{t('media.uploadFile')}</DropdownMenuItem>
+                        <DropdownMenuItem onClick={() => folderInputRef.current?.click()} icon={<FolderUp {...uiIconProps('small')} />}>{t('media.uploadFolder')}</DropdownMenuItem>
+                      </DropdownMenu>
+                    </div>
+                  )}
+                </>
               )}
             </div>
           ) : viewMode === 'grid' ? (

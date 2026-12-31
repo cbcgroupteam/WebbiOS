@@ -251,6 +251,24 @@ test('[Stage 3A] R1-R4 leftovers and 1.1.0-rc.14 VI/EN release notes', () => {
   assert.ok(viNotes15 && viNotes15.highlights.length >= 4, 'Missing VI 1.1.0-rc.15 release notes');
   assert.ok(enNotes15 && enNotes15.highlights.length >= 4, 'Missing EN 1.1.0-rc.15 release notes');
 
+  const viNotes16 = getTemporaryReleaseNotes('webbios-core', '1.1.0-rc.16', 'vi');
+  const enNotes16 = getTemporaryReleaseNotes('webbios-core', '1.1.0-rc.16', 'en');
+  assert.ok(viNotes16 && viNotes16.highlights.length >= 4, 'Missing VI 1.1.0-rc.16 release notes');
+  assert.ok(enNotes16 && enNotes16.highlights.length >= 4, 'Missing EN 1.1.0-rc.16 release notes');
+
+  const viAi8 = getTemporaryReleaseNotes('ai-content', '1.0.0-rc.8', 'vi');
+  const enAi8 = getTemporaryReleaseNotes('ai-content', '1.0.0-rc.8', 'en');
+  assert.ok(viAi8 && viAi8.highlights.length >= 3, 'Missing VI ai-content 1.0.0-rc.8 release notes');
+  assert.ok(enAi8 && enAi8.highlights.length >= 3, 'Missing EN ai-content 1.0.0-rc.8 release notes');
+
+  // UI-2, N-4, N-5 static checks
+  const recoveryPanelSrc = readFileSync(resolve(DASHBOARD_DIR, 'src/components/lifecycle/RecoveryStatusPanel.tsx'), 'utf8');
+  assert.ok(recoveryPanelSrc.includes("safeSnapshot.view === 'recovery_new'"), 'UI-2: RecoveryStatusPanel must show returnUnavailableReason in recovery_new');
+  const mediaPageSrc = readFileSync(resolve(DASHBOARD_DIR, 'src/pages/media/MediaPage.tsx'), 'utf8');
+  assert.ok(mediaPageSrc.includes('storageConfigured'), 'N-4: MediaPage must read storageConfigured from server');
+  const layoutSrc = readFileSync(resolve(DASHBOARD_DIR, 'src/layouts/DashboardLayout.tsx'), 'utf8');
+  assert.ok(layoutSrc.includes('Chủ sở hữu') && layoutSrc.includes('Quản trị viên'), 'N-5: DashboardLayout must translate default role labels');
+
   // R1: Add user drawer does NOT preselect roles[0] (Owner)
   const usersSrc = fs.readFileSync(path.join(root, 'src/pages/system/UsersPage.tsx'), 'utf8');
   assert.ok(!usersSrc.includes("setRoleId(roles[0]?.id || '')"), 'R1: Add user must not preselect roles[0]');

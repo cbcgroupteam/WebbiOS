@@ -20,6 +20,54 @@ export interface VersionedReleaseNoteEntry {
  * notes for unknown versions and never includes pilot/private/infrastructure details.
  */
 const TEMPORARY_RELEASE_NOTES_INDEX: Readonly<Record<string, VersionedReleaseNoteEntry>> = {
+  'ai-content@1.0.0-rc.8': {
+    productSlug: 'ai-content',
+    version: '1.0.0-rc.8',
+    locales: {
+      vi: {
+        summary: 'Cải thiện hiển thị thông báo giới hạn bản nháp trên màn hình điện thoại và đồng bộ phông chữ với giao diện WebbiOS Core.',
+        highlights: [
+          'Điều chỉnh bố cục thông báo giới hạn 10 bản nháp để dễ đọc hơn trên màn hình nhỏ.',
+          'Đồng bộ phông chữ với giao diện quản trị WebbiOS Core.',
+          'Không thay đổi cơ sở dữ liệu; toàn bộ bài viết, bản nháp và lịch sử duyệt hiện có được giữ nguyên.',
+        ],
+      },
+      en: {
+        summary: 'Improves mobile readability of the draft-limit notice and aligns typography with the WebbiOS Core dashboard font.',
+        highlights: [
+          'Adjusted layout and spacing of the 10-draft limit notice on narrow mobile screens.',
+          'Inherited the WebbiOS Core dashboard font family across the AI Content interface.',
+          'No database migration is added; all existing articles, drafts, and review history remain unchanged.',
+        ],
+      },
+    },
+  },
+  'webbios-core@1.1.0-rc.16': {
+    productSlug: 'webbios-core',
+    version: '1.1.0-rc.16',
+    locales: {
+      vi: {
+        summary: 'Tách biệt lỗi cập nhật giữa từng ứng dụng và hệ thống lõi, bổ sung hỗ trợ quay về phiên bản trước, gọn gàng hơn trong khung trò chuyện AI và sửa hiển thị kho lưu trữ ảnh cùng tên vai trò.',
+        highlights: [
+          'Một ứng dụng cập nhật lỗi không còn chặn cập nhật hệ thống lõi hoặc các ứng dụng khác.',
+          'Bổ sung hỗ trợ quay về phiên bản trước cùng hướng dẫn rõ ràng trên màn hình khôi phục.',
+          'Gộp nút mở bài viết và menu thao tác vào một thanh gọn gàng trong khung trò chuyện AI.',
+          'Thư viện tệp báo rõ ngay khi mở trang nếu kho lưu trữ hình ảnh chưa được thiết lập và ẩn nút tải lên; tên các vai trò mặc định ở thanh bên được dịch đúng theo ngôn ngữ.',
+          'Tối ưu dung lượng gói giao diện quản trị và không thay đổi cơ sở dữ liệu.',
+        ],
+      },
+      en: {
+        summary: 'Isolates failed App updates from Core and other Apps, adds return-to-previous-version support, simplifies the AI Workspace toolbar, and fixes Media storage status and default role labels.',
+        highlights: [
+          'A failed App update no longer blocks Core updates or other Apps while keeping the affected App isolated until recovered.',
+          'Adds support for returning to the previous version with clear recovery guidance.',
+          'Consolidates the saved-article action and overflow menu into a single toolbar slot in AI Workspace.',
+          'Media Library reports immediately when image storage is not set up and hides upload actions; default sidebar role labels are localized while keeping custom owner-written role names.',
+          'Minifies the production Dashboard bundle with no database migration.',
+        ],
+      },
+    },
+  },
   'ai-content@1.0.0-rc.7': {
     productSlug: 'ai-content',
     version: '1.0.0-rc.7',
