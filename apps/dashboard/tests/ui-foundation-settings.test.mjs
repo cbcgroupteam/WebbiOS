@@ -262,11 +262,11 @@ test('[Stage 3A] R1-R4 leftovers and 1.1.0-rc.14 VI/EN release notes', () => {
   assert.ok(enAi8 && enAi8.highlights.length >= 3, 'Missing EN ai-content 1.0.0-rc.8 release notes');
 
   // UI-2, N-4, N-5 static checks
-  const recoveryPanelSrc = fs.readFileSync(path.resolve(DASHBOARD_DIR, 'src/components/lifecycle/RecoveryStatusPanel.tsx'), 'utf8');
+  const recoveryPanelSrc = fs.readFileSync(path.resolve(root, 'src/components/lifecycle/RecoveryStatusPanel.tsx'), 'utf8');
   assert.ok(recoveryPanelSrc.includes("safeSnapshot.view === 'recovery_new'"), 'UI-2: RecoveryStatusPanel must show returnUnavailableReason in recovery_new');
-  const mediaPageSrc = fs.readFileSync(path.resolve(DASHBOARD_DIR, 'src/pages/media/MediaPage.tsx'), 'utf8');
+  const mediaPageSrc = fs.readFileSync(path.resolve(root, 'src/pages/media/MediaPage.tsx'), 'utf8');
   assert.ok(mediaPageSrc.includes('storageConfigured'), 'N-4: MediaPage must read storageConfigured from server');
-  const layoutSrc = fs.readFileSync(path.resolve(DASHBOARD_DIR, 'src/layouts/DashboardLayout.tsx'), 'utf8');
+  const layoutSrc = fs.readFileSync(path.resolve(root, 'src/layouts/DashboardLayout.tsx'), 'utf8');
   assert.ok(layoutSrc.includes('Chủ sở hữu') && layoutSrc.includes('Quản trị viên'), 'N-5: DashboardLayout must translate default role labels');
 
   // R1: Add user drawer does NOT preselect roles[0] (Owner)
