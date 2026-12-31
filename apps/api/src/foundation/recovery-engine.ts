@@ -121,6 +121,13 @@ export interface ServerExecutorObservation {
   readonly uploadedWorkerVersionId?: string | null;
   readonly returnRecord?: ExecutorReturnRecordSummary | null;
   readonly returnEligibility?: ExecutorLiveReturnEligibility | null;
+  readonly addressIntent?: {
+    readonly hostname: string;
+    readonly state: string;
+    readonly conflictKind: string | null;
+    readonly failureCode: string | null;
+    readonly updatedAt: string;
+  } | null;
   readonly live: {
     readonly dashboard: {
       readonly status: 'verified' | 'unknown';
@@ -765,6 +772,22 @@ export async function observeOperationFromExecutor(
               : {}),
           }
         : null,
+    addressIntent:
+      body.addressIntent && typeof body.addressIntent === 'object' && !Array.isArray(body.addressIntent)
+        ? {
+            hostname: String((body.addressIntent as Record<string, unknown>).hostname ?? ''),
+            state: String((body.addressIntent as Record<string, unknown>).state ?? ''),
+            conflictKind:
+              typeof (body.addressIntent as Record<string, unknown>).conflictKind === 'string'
+                ? String((body.addressIntent as Record<string, unknown>).conflictKind)
+                : null,
+            failureCode:
+              typeof (body.addressIntent as Record<string, unknown>).failureCode === 'string'
+                ? String((body.addressIntent as Record<string, unknown>).failureCode)
+                : null,
+            updatedAt: String((body.addressIntent as Record<string, unknown>).updatedAt ?? ''),
+          }
+        : null,
     live: {
       dashboard: {
         status: dashObj.status === 'verified' ? 'verified' : 'unknown',
@@ -805,22 +828,33 @@ export async function selectLatestClaimedCoreOp(db: D1Database): Promise<Operati
     .first()) as OperationJournalRow | null;
 }
 
+function isAttachAddressJournalRow(
+  row: OperationJournalRow | null | undefined,
+  env?: OperationJournalEnvelope | null
+): boolean {
+  if (!row) return false;
+  if (row.operation_subtype === 'attach_address') return true;
+  const parsed = env ?? parseOperationEnvelope(row.steps_json);
+  return parsed?.plan?.operationType === 'attach_address';
+}
+
 async function selectRelevantOperationForRecovery(
   db: D1Database,
   observedCore: ObservedCoreRuntimeRecord,
   nowMs: number
 ): Promise<OperationJournalRow | null> {
   if (observedCore.versionState !== 'aligned') {
-    // 1. When Core is mismatched, first check for a really active operation:
-    //    (a) any claimed active operation (locked_executing / verifying)
+    // 1. When Core is mismatched, first check for a really active Core/App code operation (C-1: exclude attach_address)
     const activeClaimed = (await db
       .prepare(
         `SELECT * FROM wb_operation_journal
          WHERE state IN ('locked_executing', 'verifying')
-         ORDER BY created_at DESC LIMIT 1`
+         ORDER BY created_at DESC LIMIT 5`
       )
-      .first()) as OperationJournalRow | null;
-    if (activeClaimed) return activeClaimed;
+      .all()) as { results?: OperationJournalRow[] };
+    for (const cand of activeClaimed.results ?? []) {
+      if (!isAttachAddressJournalRow(cand)) return cand;
+    }
 
     //    (b) any unexpired repair plan (planned / approved with plan.repair)
     const repairCandidates = (await db
@@ -840,41 +874,46 @@ async function selectRelevantOperationForRecovery(
     }
 
     // 2. Otherwise, the source is ALWAYS the latest Core operation that was claimed.
-    //    Abandoned App plans or expired/cancelled repair plans NEVER hide a mixed Core!
     return selectLatestClaimedCoreOp(db);
   }
 
-  // Core is aligned:
-  // 1. Prefer any recovery_required or active claimed operation
-  const urgentRow = (await db
+  // Core is aligned (C-1: NEVER select attach_address as a general App code recovery op):
+  // 1. Prefer any recovery_required or active claimed Core/App code operation
+  const urgentRows = (await db
     .prepare(
       `SELECT * FROM wb_operation_journal
        WHERE state IN ('recovery_required', 'locked_executing', 'verifying')
-       ORDER BY created_at DESC LIMIT 1`
+       ORDER BY created_at DESC LIMIT 10`
     )
-    .first()) as OperationJournalRow | null;
-  if (urgentRow) return urgentRow;
+    .all()) as { results?: OperationJournalRow[] };
+  for (const cand of urgentRows.results ?? []) {
+    if (!isAttachAddressJournalRow(cand)) return cand;
+  }
 
-  // 2. Next prefer any unexpired planned / approved operation
+  // 2. Next prefer any unexpired planned / approved Core/App code operation
   const openPlans = (await db
     .prepare(
       `SELECT * FROM wb_operation_journal
        WHERE state IN ('approved', 'planned')
-       ORDER BY created_at DESC LIMIT 5`
+       ORDER BY created_at DESC LIMIT 10`
     )
     .all()) as { results?: OperationJournalRow[] };
   for (const cand of openPlans.results ?? []) {
+    if (isAttachAddressJournalRow(cand)) continue;
     const env = parseOperationEnvelope(cand.steps_json);
     if (isPlanUnexpired(env, nowMs)) {
       return cand;
     }
   }
 
-  // 3. Otherwise return the most recent operation (succeeded, failed, expired, cancelled, closed)
-  const latestAny = (await db
-    .prepare(`SELECT * FROM wb_operation_journal ORDER BY created_at DESC LIMIT 1`)
-    .first()) as OperationJournalRow | null;
-  return latestAny;
+  // 3. Otherwise return the most recent Core/App code operation (excluding attach_address)
+  const latestRows = (await db
+    .prepare(`SELECT * FROM wb_operation_journal ORDER BY created_at DESC LIMIT 10`)
+    .all()) as { results?: OperationJournalRow[] };
+  for (const cand of latestRows.results ?? []) {
+    if (!isAttachAddressJournalRow(cand)) return cand;
+  }
+  return null;
 }
 
 async function readStoredReleaseCheck(
@@ -935,16 +974,18 @@ export async function getRecoverySnapshot(
   }
   const observedCore = await getObservedCoreState(db, env);
   const releaseCheck = await readStoredReleaseCheck(db, observedCore);
-  const row = opId
+  const rawRow = opId
     ? ((await db.prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`).bind(opId).first()) as OperationJournalRow | null)
     : await selectRelevantOperationForRecovery(db, observedCore, nowMs);
+  // C-1: Never treat an attach_address operation as a general Core/App code recovery subject!
+  const row = isAttachAddressJournalRow(rawRow) ? null : rawRow;
   const envelope = row ? parseOperationEnvelope(row.steps_json) : null;
   const storedObs = (envelope as (OperationJournalEnvelope & { serverObservation?: ServerExecutorObservation | null }) | null)
     ?.serverObservation ?? null;
   const instanceTimezone =
     envelope?.dispatch?.errorCode === 'DAILY_BUDGET_EXHAUSTED' ? await readInstanceTimezoneSetting(db) : null;
 
-  const snapshot = computeLifecycleView({
+  let snapshot = computeLifecycleView({
     row,
     envelope,
     observedCore,
@@ -954,6 +995,38 @@ export async function getRecoverySnapshot(
     releaseCheck,
     instanceTimezone,
   });
+  // C-1: If an attach_address op is currently holding the active site lock, surface it ONLY as `blockedBy`
+  // so System Updates explains why it is waiting (with a link to the App's address screen) without offering App recovery actions.
+  if (!snapshot.blockedBy) {
+    const activeAddrRows = (await db
+      .prepare(
+        `SELECT * FROM wb_operation_journal
+         WHERE state IN ('locked_executing', 'verifying')
+         ORDER BY created_at DESC LIMIT 5`
+      )
+      .all()) as { results?: OperationJournalRow[] };
+    const activeAddr = (activeAddrRows.results ?? []).find((r) => isAttachAddressJournalRow(r)) ?? null;
+    if (activeAddr) {
+      const addrEnv = parseOperationEnvelope(activeAddr.steps_json);
+      if (addrEnv) {
+        snapshot = {
+          ...snapshot,
+          blockedBy: {
+            subject: {
+              opId: activeAddr.op_id,
+              operationType: 'attach_address',
+              artifactType: 'app',
+              targetSlug: activeAddr.target_slug,
+              fromVersion: addrEnv.plan.expectedObservedVersion ?? null,
+              toVersion: addrEnv.plan.targetVersion,
+              planHash: activeAddr.plan_hash,
+            },
+            view: 'running',
+          },
+        };
+      }
+    }
+  }
   return activeExecutorLock ? { ...snapshot, executorCheckInProgress: activeExecutorLock } : snapshot;
 }
 
@@ -975,6 +1048,15 @@ export async function checkRecoveryOperation(
   const envelope = parseOperationEnvelope(row.steps_json);
   if (!envelope || envelope.plan.instanceId !== params.instanceId) {
     return { ok: false, status: 409, code: 'INSTANCE_MISMATCH', error: 'Operation does not belong to this instance.' };
+  }
+  // C-1: attach_address has its own dedicated recovery path and must NEVER run through general App recovery!
+  if (isAttachAddressJournalRow(row, envelope)) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'ATTACH_ADDRESS_USE_DEDICATED_RECOVERY',
+      error: 'Public address operations use the App public address recovery screen and never modify App installation status.',
+    };
   }
 
   const rootSourceOpId = await resolveRootSourceOpId(db, row.op_id, envelope);
@@ -1113,6 +1195,15 @@ export async function resolveRecoveryOperation(
   const envelope = parseOperationEnvelope(row.steps_json);
   if (!envelope || envelope.plan.instanceId !== params.instanceId) {
     return { ok: false, status: 409, code: 'INSTANCE_MISMATCH', error: 'Operation does not belong to this instance.' };
+  }
+  // C-1: attach_address has its own dedicated recovery path and must NEVER run through general App recovery!
+  if (isAttachAddressJournalRow(row, envelope)) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'ATTACH_ADDRESS_USE_DEDICATED_RECOVERY',
+      error: 'Public address operations use the App public address recovery screen and never modify App installation status.',
+    };
   }
   if (row.plan_hash !== params.expectedPlanHash.trim().toLowerCase()) {
     return { ok: false, status: 409, code: 'PLAN_HASH_MISMATCH', error: 'expectedPlanHash does not match operation.' };

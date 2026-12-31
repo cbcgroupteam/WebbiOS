@@ -106,6 +106,8 @@ export const wbAppPublicAddresses = sqliteTable('wb_app_public_addresses', {
   attachedAt: text('attached_at'),
   lastCheckedAt: text('last_checked_at'),
   reachableAt: text('reachable_at'),
+  consecutiveFailures: integer('consecutive_failures').notNull().default(0),
+  firstFailedAt: text('first_failed_at'),
   lastOpId: text('last_op_id'),
   lastErrorCode: text('last_error_code'),
   lastErrorDetail: text('last_error_detail'),

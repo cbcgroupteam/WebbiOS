@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Globe, CheckCircle2, Clock, AlertTriangle, RefreshCw, X, ShieldAlert } from 'lucide-react';
 import { webbios } from '../api';
@@ -46,6 +46,9 @@ export interface AppPublicAddressModalProps {
   onNavigateUpdates?: () => void;
 }
 
+/** C-5: Growing auto-check intervals (ms) while state is `being_created` or `being_prepared`. */
+const AUTO_POLL_DELAYS_MS = [2_000, 4_000, 8_000, 15_000, 30_000] as const;
+
 function toBridgeStatus(payload: PublicAddressApiPayload | null): MfeAppPublicAddressStatus | null {
   if (!payload) return null;
   return {
@@ -64,6 +67,106 @@ function toBridgeStatus(payload: PublicAddressApiPayload | null): MfeAppPublicAd
   };
 }
 
+/** C-6: Translate every Core/Executor error code into plain Vietnamese or English — never show raw English errorDetail on vi! */
+export function translatePublicAddressErrorCode(code: string | null | undefined, isVi: boolean): string {
+  switch (code) {
+    case 'OPERATION_STILL_RUNNING':
+      return isVi
+        ? 'Thao tác vẫn đang chạy trên bộ triển khai. Vui lòng chờ hoàn tất trước khi đóng.'
+        : 'The operation is still running in the Executor. Please wait for it to finish before closing.';
+    case 'EXECUTOR_STATUS_UNCONFIRMED':
+      return isVi
+        ? 'Chưa thể xác nhận bộ triển khai đã dừng. Vui lòng bấm Kiểm tra lại sau giây lát.'
+        : 'Could not confirm whether the Executor has stopped yet. Please press Check again in a moment.';
+    case 'DISPATCH_REFUSED':
+    case 'DISPATCH_NOT_SENT':
+      return isVi
+        ? 'Bộ triển khai tạm thời chưa nhận được yêu cầu. Bạn có thể bấm Bắt đầu lại.'
+        : 'The Executor could not accept the request right now. You can press Start again.';
+    case 'PLAN_EXPIRED':
+    case 'APPROVAL_EXPIRED':
+      return isVi
+        ? 'Yêu cầu gắn địa chỉ đã hết hạn trước khi chạy. Hãy bấm Bắt đầu lại.'
+        : 'The address setup request expired before running. Press Start again.';
+    case 'PLAN_NOT_APPROVED':
+      return isVi
+        ? 'Yêu cầu gắn địa chỉ chưa được xác nhận. Hãy bấm Bắt đầu lại.'
+        : 'The address setup request was not confirmed. Press Start again.';
+    case 'OPERATION_LOCK_ACTIVE':
+      return isVi
+        ? 'Hệ thống đang thực hiện một thao tác cập nhật khác. Hãy đợi xong rồi thử lại.'
+        : 'Another update operation is currently running on this site. Wait for it to finish and try again.';
+    case 'APP_PUBLIC_ADDRESS_ALREADY_CONFIGURED':
+      return isVi
+        ? 'Ứng dụng này đã có địa chỉ công khai được gắn. Phiên bản này hỗ trợ một địa chỉ cho mỗi ứng dụng.'
+        : 'This App already has a public address attached. Only one address per App is supported in this version.';
+    case 'PUBLIC_ADDRESS_RESERVED_LABEL':
+    case 'PUBLIC_ADDRESS_HOST_RESERVED':
+      return isVi
+        ? 'Nhãn này đã được hệ thống hoặc ứng dụng khác giữ chỗ. Hãy chọn một nhãn khác.'
+        : 'This label is reserved by WebbiOS or another App. Please choose another label.';
+    case 'PUBLIC_ADDRESS_INVALID_LABEL':
+    case 'PUBLIC_ADDRESS_LABEL_REQUIRED':
+    case 'PUBLIC_ADDRESS_NESTED_SUBDOMAIN_FORBIDDEN':
+    case 'PUBLIC_ADDRESS_WILDCARD_FORBIDDEN':
+    case 'PUBLIC_ADDRESS_APEX_FORBIDDEN':
+      return isVi
+        ? 'Nhãn chỉ gồm một phần tên miền phụ dùng chữ thường (a-z), số (0-9) và gạch ngang (-).'
+        : 'Enter a single subdomain label using lowercase letters (a-z), digits (0-9), and hyphens (-).';
+    case 'CUSTOM_DOMAIN_REQUIRED':
+      return isVi
+        ? 'Cần kết nối tên miền riêng đã xác minh trước khi gắn địa chỉ công khai.'
+        : 'A verified custom domain is required before setting up a public address.';
+    case 'ADDRESS_IN_USE':
+      return isVi
+        ? 'Tên địa chỉ này đang được sử dụng. Hãy chọn một nhãn khác.'
+        : 'This address name is already in use. Please choose another label.';
+    case 'PUBLIC_ADDRESS_UNREACHABLE_TIMEOUT':
+      return isVi
+        ? 'Địa chỉ vẫn chưa truy cập được qua HTTPS sau 30 phút. Hãy bấm Kiểm tra lại hoặc kiểm tra tên miền của bạn.'
+        : 'The address is still not reachable over HTTPS after 30 minutes. Press Check again or check your domain.';
+    case 'PUBLIC_ADDRESS_TEMPORARILY_UNREACHABLE':
+      return isVi
+        ? 'Địa chỉ tạm thời không truy cập được qua các lần kiểm tra gần đây. Địa chỉ vẫn được giữ nguyên; hãy bấm Kiểm tra lại.'
+        : 'This address is not reachable at the moment after repeated checks. Your address remains attached; press Check again.';
+    case 'CF_DNS_READ_FORBIDDEN':
+      return isVi
+        ? 'Không có quyền đọc bản ghi DNS trên Cloudflare nên WebbiOS đã dừng an toàn trước khi thay đổi.'
+        : 'Cloudflare refused reading DNS records, so WebbiOS stopped safely without making any changes.';
+    case 'ATTACH_ADDRESS_OUTCOME_UNCERTAIN':
+    case 'ATTACH_ADDRESS_RECOVERY_REQUIRED':
+      return isVi
+        ? 'Cloudflare chưa xác nhận xong việc gắn địa chỉ. Hãy bấm Kiểm tra lại sau giây lát.'
+        : 'Cloudflare has not confirmed the attachment yet. Press Check again in a moment.';
+    default:
+      return isVi
+        ? 'Thao tác gắn địa chỉ chưa hoàn tất. Hãy bấm Kiểm tra lại hoặc đóng để bắt đầu lại.'
+        : 'The address setup did not complete. Press Check again or Close to start again.';
+  }
+}
+
+function extractErrorCodeFromThrown(err: unknown): string | null {
+  if (err && typeof err === 'object') {
+    const e = err as Record<string, unknown>;
+    if (typeof e.errorCode === 'string' && e.errorCode) return e.errorCode;
+    if (typeof e.error_code === 'string' && e.error_code) return e.error_code;
+    if (typeof e.code === 'string' && e.code) return e.code;
+    const nested = (
+      e.data && typeof e.data === 'object'
+        ? e.data
+        : e.body && typeof e.body === 'object'
+          ? e.body
+          : null
+    ) as Record<string, unknown> | null;
+    if (nested) {
+      if (typeof nested.error_code === 'string' && nested.error_code) return nested.error_code;
+      if (typeof nested.errorCode === 'string' && nested.errorCode) return nested.errorCode;
+      if (typeof nested.code === 'string' && nested.code) return nested.code;
+    }
+  }
+  return null;
+}
+
 export default function AppPublicAddressModal({
   open,
   appSlug,
@@ -75,47 +178,118 @@ export default function AppPublicAddressModal({
   const isVi = !(i18n.language || 'vi').toLowerCase().startsWith('en');
 
   const [loading, setLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [notSupported, setNotSupported] = useState(false);
   const [busy, setBusy] = useState(false);
   const [payload, setPayload] = useState<PublicAddressApiPayload | null>(null);
   const [labelInput, setLabelInput] = useState('');
   const [localError, setLocalError] = useState<string | null>(null);
   const [localConflictKind, setLocalConflictKind] = useState<'another_app' | 'another_worker' | 'dns_record' | null>(null);
   const [confirmed, setConfirmed] = useState(false);
+  const pollAttemptRef = useRef(0);
+  const initialAutoCheckedRef = useRef(false);
 
-  const loadStatus = useCallback(async () => {
-    setLoading(true);
-    setLocalError(null);
-    try {
-      const res = (await webbios.client.get(`/apps/${encodeURIComponent(appSlug)}/public-address`)) as {
-        success?: boolean;
-        supported?: boolean;
-        data?: PublicAddressApiPayload | null;
-      };
-      if (res?.supported && res.data) {
-        setPayload(res.data);
-        setLabelInput((prev) => prev || res.data!.label || res.data!.suggestedLabel || '');
-        setLocalConflictKind(res.data.conflictKind ?? null);
-      } else {
-        setPayload(null);
+  const loadStatus = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      if (!opts?.silent) {
+        setLoading(true);
+        setLoadFailed(false);
+        setNotSupported(false);
+        setLocalError(null);
       }
-    } catch (err: unknown) {
-      setLocalError(
-        err instanceof Error
-          ? err.message
-          : isVi
-            ? 'Không thể tải trạng thái địa chỉ công khai.'
-            : 'Unable to load public address status.'
-      );
-    } finally {
-      setLoading(false);
-    }
-  }, [appSlug, isVi]);
+      try {
+        const res = (await webbios.client.get(`/apps/${encodeURIComponent(appSlug)}/public-address`)) as {
+          success?: boolean;
+          supported?: boolean;
+          data?: PublicAddressApiPayload | null;
+        };
+        if (res?.supported === false) {
+          setPayload(null);
+          setNotSupported(true);
+          setLoadFailed(false);
+        } else if (res?.supported && res.data) {
+          setPayload(res.data);
+          setNotSupported(false);
+          setLoadFailed(false);
+          setLabelInput((prev) => prev || res.data!.label || res.data!.suggestedLabel || '');
+          setLocalConflictKind(res.data.conflictKind ?? null);
+        } else {
+          setLoadFailed(true);
+          setLocalError(
+            isVi ? 'Không thể tải trạng thái địa chỉ công khai lúc này.' : 'Unable to load public address status right now.'
+          );
+        }
+      } catch (err: unknown) {
+        const code = extractErrorCodeFromThrown(err);
+        setLoadFailed(true);
+        setNotSupported(false);
+        setLocalError(
+          code
+            ? translatePublicAddressErrorCode(code, isVi)
+            : isVi
+              ? 'Không thể tải trạng thái địa chỉ công khai. Vui lòng thử lại.'
+              : 'Could not load public address status. Please try again.'
+        );
+      } finally {
+        if (!opts?.silent) setLoading(false);
+      }
+    },
+    [appSlug, isVi]
+  );
 
+  // C-5: Load status on open
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      pollAttemptRef.current = 0;
+      initialAutoCheckedRef.current = false;
+      return;
+    }
     setConfirmed(false);
+    pollAttemptRef.current = 0;
+    initialAutoCheckedRef.current = false;
     void loadStatus();
   }, [open, loadStatus]);
+
+  // C-5: Auto-check once on open + at growing intervals while `being_created` or `being_prepared`
+  useEffect(() => {
+    if (!open || !payload || busy) return;
+    if (payload.state !== 'being_created' && payload.state !== 'being_prepared') {
+      pollAttemptRef.current = 0;
+      return;
+    }
+    let cancelled = false;
+    const runOneCheck = async () => {
+      try {
+        if (payload.state === 'being_prepared') {
+          await webbios.client.post(`/apps/${encodeURIComponent(appSlug)}/public-address/check`, {});
+        } else if (payload.state === 'being_created' && payload.latestOperation?.opId) {
+          await webbios.client.post(`/apps/${encodeURIComponent(appSlug)}/public-address/recover`, {
+            opId: payload.latestOperation.opId,
+            action: 'check',
+          });
+        }
+      } catch {
+        // Ignore transient poll errors; loadStatus will refresh state
+      }
+      if (!cancelled) {
+        await loadStatus({ silent: true });
+      }
+    };
+
+    const delayMs = !initialAutoCheckedRef.current
+      ? 150
+      : AUTO_POLL_DELAYS_MS[Math.min(pollAttemptRef.current, AUTO_POLL_DELAYS_MS.length - 1)];
+    const timer = setTimeout(() => {
+      initialAutoCheckedRef.current = true;
+      pollAttemptRef.current += 1;
+      void runOneCheck();
+    }, delayMs);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [open, payload?.state, payload?.latestOperation?.opId, appSlug, busy, loadStatus]);
 
   if (!open) return null;
 
@@ -160,15 +334,11 @@ export default function AppPublicAddressModal({
         success?: boolean;
         data?: { opId: string; planHash: string };
         error_code?: string;
-        error?: string;
         conflictKind?: 'another_app' | 'another_worker' | 'dns_record';
       };
       if (!planRes?.success || !planRes.data?.opId || !planRes.data?.planHash) {
         if (planRes?.conflictKind) setLocalConflictKind(planRes.conflictKind);
-        setLocalError(
-          planRes?.error ||
-            (isVi ? 'Không thể lập kế hoạch gắn địa chỉ.' : 'Could not create public address plan.')
-        );
+        setLocalError(translatePublicAddressErrorCode(planRes?.error_code, isVi));
         return;
       }
 
@@ -177,7 +347,8 @@ export default function AppPublicAddressModal({
         expectedPlanHash: planRes.data.planHash,
       });
       setConfirmed(false);
-      await loadStatus();
+      pollAttemptRef.current = 0;
+      await loadStatus({ silent: true });
     } catch (err: unknown) {
       const body =
         err && typeof err === 'object' && 'body' in err && (err as { body?: unknown }).body
@@ -187,16 +358,8 @@ export default function AppPublicAddressModal({
       if (ck === 'another_app' || ck === 'another_worker' || ck === 'dns_record') {
         setLocalConflictKind(ck);
       }
-      setLocalError(
-        typeof body?.error === 'string'
-          ? body.error
-          : err instanceof Error
-            ? err.message
-            : isVi
-              ? 'Không thể thực hiện gắn địa chỉ.'
-              : 'Unable to attach public address.'
-      );
-      await loadStatus();
+      setLocalError(translatePublicAddressErrorCode(extractErrorCodeFromThrown(err), isVi));
+      await loadStatus({ silent: true });
     } finally {
       setBusy(false);
     }
@@ -208,15 +371,9 @@ export default function AppPublicAddressModal({
     setLocalError(null);
     try {
       await webbios.client.post(`/apps/${encodeURIComponent(appSlug)}/public-address/check`, {});
-      await loadStatus();
+      await loadStatus({ silent: true });
     } catch (err: unknown) {
-      setLocalError(
-        err instanceof Error
-          ? err.message
-          : isVi
-            ? 'Không thể kiểm tra địa chỉ lúc này.'
-            : 'Unable to check reachability right now.'
-      );
+      setLocalError(translatePublicAddressErrorCode(extractErrorCodeFromThrown(err), isVi));
     } finally {
       setBusy(false);
     }
@@ -232,15 +389,9 @@ export default function AppPublicAddressModal({
         opId,
         action,
       });
-      await loadStatus();
+      await loadStatus({ silent: true });
     } catch (err: unknown) {
-      setLocalError(
-        err instanceof Error
-          ? err.message
-          : isVi
-            ? 'Thao tác khôi phục chưa thành công.'
-            : 'Recovery action failed.'
-      );
+      setLocalError(translatePublicAddressErrorCode(extractErrorCodeFromThrown(err), isVi));
     } finally {
       setBusy(false);
     }
@@ -254,7 +405,8 @@ export default function AppPublicAddressModal({
       aria-labelledby="wb-public-address-modal-title"
       data-testid="core-public-address-modal"
     >
-      <div className="w-full max-w-lg rounded-2xl border border-gray-200 bg-white p-5 shadow-xl dark:border-neutral-700 dark:bg-neutral-900 sm:p-6">
+      {/* C-6: Constrain height and allow vertical scroll on 360x640 phone viewports so nothing is clipped */}
+      <div className="max-h-[90dvh] w-full max-w-lg overflow-y-auto rounded-2xl border border-gray-200 bg-white p-5 shadow-xl dark:border-neutral-700 dark:bg-neutral-900 sm:p-6">
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-2.5">
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-blue-50 text-blue-600 dark:bg-blue-950/60 dark:text-blue-400">
@@ -280,12 +432,54 @@ export default function AppPublicAddressModal({
           </button>
         </div>
 
-        {loading && !payload ? (
+        {/* C-5: Always show errors in EVERY state (not hidden inside setup form) */}
+        {localError && !loadFailed && (
+          <div
+            className="mt-4 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300"
+            role="alert"
+            data-testid="public-address-error-banner"
+          >
+            {localError}
+          </div>
+        )}
+
+        {loading && !payload && !loadFailed ? (
           <div className="py-8 text-center text-sm text-gray-500">
             {isVi ? 'Đang kiểm tra trạng thái...' : 'Checking status...'}
           </div>
-        ) : !payload ? (
-          <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
+        ) : loadFailed && !payload ? (
+          /* C-5: Distinct failed-load state with Try again button (never misreports "not supported") */
+          <div
+            className="mt-4 rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-900 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200"
+            role="alert"
+            data-testid="public-address-state-load-failed"
+          >
+            <p className="font-medium">
+              {isVi ? 'Không thể tải trạng thái địa chỉ' : 'Unable to load address status'}
+            </p>
+            <p className="mt-1 text-xs leading-relaxed">
+              {localError ||
+                (isVi
+                  ? 'Hệ thống tạm thời chưa phản hồi. Vui lòng thử lại.'
+                  : 'The server did not respond in time. Please try again.')}
+            </p>
+            <div className="mt-3">
+              <button
+                type="button"
+                onClick={() => void loadStatus()}
+                data-testid="public-address-retry-load-btn"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-red-700"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                {isVi ? 'Thử lại' : 'Try again'}
+              </button>
+            </div>
+          </div>
+        ) : notSupported || !payload ? (
+          <div
+            className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200"
+            data-testid="public-address-state-not-supported"
+          >
             {isVi
               ? 'Ứng dụng này chưa khai báo hỗ trợ gắn địa chỉ công khai.'
               : 'This App does not declare public address support.'}
@@ -353,9 +547,7 @@ export default function AppPublicAddressModal({
                   <RefreshCw className="h-4 w-4 animate-spin" />
                   <span>{isVi ? 'Đang tạo địa chỉ...' : 'Creating address...'}</span>
                 </div>
-                {payload.hostname && (
-                  <p className="mt-1 font-mono text-xs">{payload.hostname}</p>
-                )}
+                {payload.hostname && <p className="mt-1 font-mono text-xs">{payload.hostname}</p>}
                 <p className="mt-1.5 text-xs leading-relaxed">
                   {isVi
                     ? 'WebbiOS đang gắn địa chỉ vào ứng dụng. Bạn có thể rời khỏi trang này và quay lại sau.'
@@ -366,6 +558,7 @@ export default function AppPublicAddressModal({
                     type="button"
                     disabled={busy}
                     onClick={() => void handleRecoverAction('check')}
+                    data-testid="public-address-check-btn"
                     className="rounded-lg border border-blue-300 bg-white px-3 py-1.5 text-xs font-medium text-blue-700 hover:bg-blue-50 dark:border-blue-800 dark:bg-neutral-900 dark:text-blue-300"
                   >
                     {isVi ? 'Kiểm tra lại' : 'Check again'}
@@ -374,6 +567,7 @@ export default function AppPublicAddressModal({
                     type="button"
                     disabled={busy}
                     onClick={() => void handleRecoverAction('close')}
+                    data-testid="public-address-close-op-btn"
                     className="rounded-lg border border-gray-300 bg-white px-3 py-1.5 text-xs font-medium text-gray-700 hover:bg-gray-50 dark:border-neutral-700 dark:bg-neutral-900 dark:text-gray-300"
                   >
                     {isVi ? 'Đóng thao tác' : 'Close'}
@@ -392,9 +586,7 @@ export default function AppPublicAddressModal({
                   <Clock className="h-4 w-4" />
                   <span>{isVi ? 'Đang chuẩn bị địa chỉ' : 'Being prepared'}</span>
                 </div>
-                {payload.hostname && (
-                  <p className="mt-1 font-mono text-xs">{payload.hostname}</p>
-                )}
+                {payload.hostname && <p className="mt-1 font-mono text-xs">{payload.hostname}</p>}
                 <p className="mt-1.5 text-xs leading-relaxed">
                   {isVi
                     ? 'Địa chỉ đã được gắn xong. DNS và chứng chỉ bảo mật HTTPS có thể mất vài phút để sẵn sàng. Bạn có thể rời khỏi trang này và quay lại kiểm tra sau.'
@@ -405,6 +597,7 @@ export default function AppPublicAddressModal({
                     type="button"
                     disabled={busy}
                     onClick={() => void handleCheckReachability()}
+                    data-testid="public-address-check-btn"
                     className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-700 disabled:opacity-50"
                   >
                     <RefreshCw className={`h-3.5 w-3.5 ${busy ? 'animate-spin' : ''}`} />
@@ -435,7 +628,7 @@ export default function AppPublicAddressModal({
               </div>
             )}
 
-            {/* State: needs_attention */}
+            {/* State: needs_attention (C-6: localized by errorCode, never raw English errorDetail on vi!) */}
             {!needsExecutorUpdate && state === 'needs_attention' && (
               <div
                 className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200"
@@ -445,18 +638,13 @@ export default function AppPublicAddressModal({
                   <AlertTriangle className="h-4 w-4" />
                   <span>{isVi ? 'Cần chú ý' : 'Needs attention'}</span>
                 </div>
-                {payload.hostname && (
-                  <p className="mt-1 font-mono text-xs">{payload.hostname}</p>
-                )}
+                {payload.hostname && <p className="mt-1 font-mono text-xs">{payload.hostname}</p>}
                 <p className="mt-1.5 text-xs leading-relaxed">
-                  {payload.attachedAt
-                    ? isVi
-                      ? 'Địa chỉ vẫn chưa truy cập được qua HTTPS sau 30 phút. Hãy bấm Kiểm tra lại hoặc kiểm tra trạng thái tên miền của bạn.'
-                      : 'The address is still not reachable over HTTPS after 30 minutes. Press Check again or verify your domain status.'
-                    : payload.errorDetail ||
-                      (isVi
-                        ? 'Thao tác gắn địa chỉ chưa hoàn tất. Hãy bấm Kiểm tra lại hoặc Đóng để bắt đầu lại.'
-                        : 'The address setup did not complete. Press Check again or Close to start again.')}
+                  {translatePublicAddressErrorCode(
+                    payload.errorCode ||
+                      (payload.attachedAt ? 'PUBLIC_ADDRESS_UNREACHABLE_TIMEOUT' : 'ATTACH_ADDRESS_RECOVERY_REQUIRED'),
+                    isVi
+                  )}
                 </p>
                 <div className="mt-3 flex flex-wrap gap-2">
                   <button
@@ -467,20 +655,25 @@ export default function AppPublicAddressModal({
                         ? void handleCheckReachability()
                         : void handleRecoverAction('check')
                     }
+                    data-testid="public-address-check-btn"
                     className="rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-700 disabled:opacity-50"
                   >
                     {isVi ? 'Kiểm tra lại' : 'Check again'}
                   </button>
-                  {!payload.attachedAt && payload.latestOperation && payload.latestOperation.state !== 'compensated' && (
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => void handleRecoverAction('close')}
-                      className="rounded-lg border border-amber-400 bg-white px-3 py-1.5 text-xs font-medium text-amber-900 hover:bg-amber-100 dark:border-amber-700 dark:bg-neutral-900 dark:text-amber-200"
-                    >
-                      {isVi ? 'Đóng' : 'Close'}
-                    </button>
-                  )}
+                  {!payload.attachedAt &&
+                    payload.latestOperation &&
+                    payload.latestOperation.state !== 'compensated' &&
+                    payload.latestOperation.state !== 'failed' && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleRecoverAction('close')}
+                        data-testid="public-address-close-op-btn"
+                        className="rounded-lg border border-amber-400 bg-white px-3 py-1.5 text-xs font-medium text-amber-900 hover:bg-amber-100 dark:border-amber-700 dark:bg-neutral-900 dark:text-amber-200"
+                      >
+                        {isVi ? 'Đóng' : 'Close'}
+                      </button>
+                    )}
                 </div>
               </div>
             )}
@@ -499,7 +692,7 @@ export default function AppPublicAddressModal({
               </div>
             )}
 
-            {/* Setup / Start again form (for not_set_up, already_in_use, or closed/failed needs_attention without attached address) */}
+            {/* Setup / Start again form */}
             {!needsExecutorUpdate &&
               siteDomain &&
               !payload.attachedAt &&
@@ -560,12 +753,6 @@ export default function AppPublicAddressModal({
                         : 'I understand this address is open to the public and approve creating it on my domain.'}
                     </span>
                   </label>
-
-                  {localError && (
-                    <p className="text-xs text-red-600 dark:text-red-400" role="alert">
-                      {localError}
-                    </p>
-                  )}
 
                   <div className="flex flex-wrap justify-end gap-2 pt-1">
                     <button

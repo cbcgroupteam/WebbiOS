@@ -357,12 +357,23 @@ test('Core attach_address lifecycle: plan, approve, claim, receipt, lock exclusi
   assert.equal(concurrentPlan.ok, false);
   if (!concurrentPlan.ok) assert.equal(concurrentPlan.code, 'OPERATION_LOCK_ACTIVE');
 
-  // 3. Owner closes stuck operation -> late receipt MUST be rejected (Test 4), and App remains active!
+  // 3. C-2: Closing while Executor is running or unconfirmed with live lease MUST be refused;
+  // once Executor confirms stopped, close succeeds and late receipt MUST be rejected, while App remains active!
+  const refusedRunning = await closeAttachAddressOperation(db, {
+    opId: planRes.row.op_id,
+    slug: 'sample-links',
+    actorSub: 'owner_1',
+    actorSid: 'sid_1',
+    executorObservation: { execution: 'running' },
+  });
+  assert.equal(refusedRunning.ok, false);
+
   const closedRes = await closeAttachAddressOperation(db, {
     opId: planRes.row.op_id,
     slug: 'sample-links',
     actorSub: 'owner_1',
     actorSid: 'sid_1',
+    executorObservation: { execution: 'stopped' },
   });
   assert.equal(closedRes.ok, true);
 

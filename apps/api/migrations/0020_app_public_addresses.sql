@@ -16,6 +16,8 @@ CREATE TABLE IF NOT EXISTS `wb_app_public_addresses` (
   `attached_at` text,
   `last_checked_at` text,
   `reachable_at` text,
+  `consecutive_failures` integer NOT NULL DEFAULT 0 CHECK (`consecutive_failures` >= 0),
+  `first_failed_at` text,
   `last_op_id` text,
   `last_error_code` text,
   `last_error_detail` text,
