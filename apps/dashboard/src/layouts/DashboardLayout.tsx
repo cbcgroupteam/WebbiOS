@@ -353,10 +353,23 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
   }, [user]);
 
   const roleLabel = useMemo(() => {
-    if (user?.roleName) return user.roleName;
-    if (user?.role === 'owner') return 'Owner';
+    const slug = (user?.role || '').trim().toLowerCase();
+    const rawName = (user?.roleName || '').trim();
+    const isViLang = (i18n.resolvedLanguage || i18n.language || 'en').toLowerCase().startsWith('vi');
+    const defaultRoles: Record<string, { en: string; vi: string; seedNames: readonly string[] }> = {
+      owner: { en: 'Owner', vi: 'Chủ sở hữu', seedNames: ['owner'] },
+      admin: { en: 'Administrator', vi: 'Quản trị viên', seedNames: ['administrator', 'admin'] },
+      editor: { en: 'Editor', vi: 'Biên tập viên', seedNames: ['editor'] },
+      staff: { en: 'Staff', vi: 'Nhân viên', seedNames: ['staff'] },
+      viewer: { en: 'Viewer', vi: 'Người xem', seedNames: ['viewer'] },
+    };
+    const def = slug ? defaultRoles[slug] : undefined;
+    if (def && (!rawName || def.seedNames.includes(rawName.toLowerCase()))) {
+      return isViLang ? def.vi : def.en;
+    }
+    if (rawName) return rawName;
     return user?.role || '';
-  }, [user]);
+  }, [user, i18n.resolvedLanguage, i18n.language]);
 
   const initials = useMemo(() => {
     const parts = displayName.trim().split(/\s+/);

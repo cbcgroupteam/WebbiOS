@@ -102,6 +102,7 @@ export interface ExecutorLiveReturnEligibility {
   readonly reserveRemainingOk: boolean;
   readonly liveDriftDetected: boolean;
   readonly imageStorageBlocked: boolean;
+  readonly liveCheckUnavailable?: boolean;
 }
 
 export interface ServerExecutorObservation {
@@ -348,15 +349,18 @@ export function computeLifecycleView(input: ComputeViewInput): LifecycleRecovery
     if (!rec || !rec.hasNewWorkerVersionId) {
       return { furtherActions: [], returnUnavailableReason: 'record_missing' };
     }
-    // R-8: Decide availability strictly from LIVE current facts (live reserve, live Cloudflare state,
+    // R-8 & F-2: Decide availability strictly from LIVE current facts (live reserve, live Cloudflare state,
     // live R2 binding check), NEVER by searching saved free-text reason strings.
+    // When liveCheckUnavailable is true, do not treat saved failureCode as a permanent fact.
     const elig = obs.returnEligibility ?? null;
     if (elig) {
-      if (elig.imageStorageBlocked) {
-        return { furtherActions: [], returnUnavailableReason: 'image_storage' };
-      }
-      if (elig.liveDriftDetected) {
-        return { furtherActions: [], returnUnavailableReason: 'changed_outside' };
+      if (!elig.liveCheckUnavailable) {
+        if (elig.imageStorageBlocked) {
+          return { furtherActions: [], returnUnavailableReason: 'image_storage' };
+        }
+        if (elig.liveDriftDetected) {
+          return { furtherActions: [], returnUnavailableReason: 'changed_outside' };
+        }
       }
       if (!elig.reserveRemainingOk) {
         return { furtherActions: [], returnUnavailableReason: 'limit_used_up' };
@@ -562,6 +566,11 @@ export function computeLifecycleView(input: ComputeViewInput): LifecycleRecovery
     if (plan.artifactType === 'core' && input.observedCore.versionState !== 'aligned') {
       return build(classifyCoreRecovery(), true);
     }
+    // F-1: App op superseded by an unclaimed return plan -> keep showing App recovery so owner can retry return_previous
+    const failedRec = env.reconciliation as { resolution?: string } | null | undefined;
+    if (plan.artifactType === 'app' && failedRec?.resolution === 'superseded_by_return' && !isReturnedToPrevious) {
+      return build(classifyAppRecovery(), true);
+    }
     // P3 (C1 daily budget): Executor refused dispatch with 429 DAILY_BUDGET_EXHAUSTED before any change ->
     // close as failed_unchanged with explicit budgetExhausted + resetAtUtc (never 'cancelled' and never 'waiting').
     if (!env.claim && !env.receipt && !env.reconciliation && env.dispatch?.errorCode === 'DAILY_BUDGET_EXHAUSTED') {
@@ -751,6 +760,9 @@ export async function observeOperationFromExecutor(
             reserveRemainingOk: (body.returnEligibility as Record<string, unknown>).reserveRemainingOk === true,
             liveDriftDetected: (body.returnEligibility as Record<string, unknown>).liveDriftDetected === true,
             imageStorageBlocked: (body.returnEligibility as Record<string, unknown>).imageStorageBlocked === true,
+            ...(typeof (body.returnEligibility as Record<string, unknown>).liveCheckUnavailable === 'boolean'
+              ? { liveCheckUnavailable: (body.returnEligibility as Record<string, unknown>).liveCheckUnavailable === true }
+              : {}),
           }
         : null,
     live: {
@@ -1608,20 +1620,33 @@ export async function resolveRecoveryOperation(
       liveSnapshot.view === 'recovery_app') &&
     params.action === 'return_previous'
   ) {
-    // Idempotency guard for duplicate "Return to the previous version" presses:
-    // if this source op was already superseded by a return plan, reuse that planned/approved plan instead of creating a second one.
+    // F-1: Idempotency guard for duplicate "Return to the previous version" presses & lost-claim recovery:
+    // - Reuse existing return plan ONLY if it is `planned`, unclaimed, and unexpired.
+    // - If it was never claimed (`claim` is null — e.g. `approved` with lost claim, or expired `planned`),
+    //   close it atomically (guarded on `claim IS NULL` and unchanged state/updated_at) and create a fresh return plan.
+    // - If it WAS claimed (`claim` is non-null), keep 409 `RETURN_ALREADY_SUPERSEDED`.
     const existingRec = envelope.reconciliation as { resolution?: string; supersededByOpId?: string } | null | undefined;
+    let priorUnclaimedReturnRow: { op_id: string; state: string; updated_at: string } | null = null;
     if (
       existingRec?.resolution === 'superseded_by_return' &&
       typeof existingRec?.supersededByOpId === 'string' &&
       existingRec.supersededByOpId
     ) {
       const existingRet = (await db
-        .prepare(`SELECT op_id, plan_hash, state, steps_json FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
+        .prepare(`SELECT op_id, plan_hash, state, steps_json, updated_at FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
         .bind(existingRec.supersededByOpId)
-        .first()) as { op_id: string; plan_hash: string; state: string; steps_json: string } | null;
-      if (existingRet && (existingRet.state === 'planned' || existingRet.state === 'approved')) {
-        const existingEnv = parseOperationEnvelope(existingRet.steps_json);
+        .first()) as { op_id: string; plan_hash: string; state: string; steps_json: string; updated_at: string } | null;
+      const existingEnv = existingRet ? parseOperationEnvelope(existingRet.steps_json) : null;
+      if (existingRet && existingEnv?.claim) {
+        return {
+          ok: false,
+          status: 409,
+          code: 'RETURN_ALREADY_SUPERSEDED',
+          error: 'This operation was already superseded by a claimed return plan.',
+          view: liveSnapshot.view,
+        };
+      }
+      if (existingRet && existingRet.state === 'planned' && existingEnv && isPlanUnexpired(existingEnv, nowMs)) {
         return {
           ok: true,
           snapshot: liveSnapshot,
@@ -1631,17 +1656,17 @@ export async function resolveRecoveryOperation(
             sourceOpId: row.op_id,
             sourcePlanHash: row.plan_hash,
             targetSlug: plan.targetSlug,
-            targetVersion: existingEnv?.plan.targetVersion ?? plan.targetVersion,
+            targetVersion: existingEnv.plan.targetVersion ?? plan.targetVersion,
           },
         };
       }
-      return {
-        ok: false,
-        status: 409,
-        code: 'RETURN_ALREADY_SUPERSEDED',
-        error: 'This operation was already superseded by a return plan.',
-        view: liveSnapshot.view,
-      };
+      if (existingRet && (existingRet.state === 'planned' || existingRet.state === 'approved')) {
+        priorUnclaimedReturnRow = {
+          op_id: existingRet.op_id,
+          state: existingRet.state,
+          updated_at: existingRet.updated_at,
+        };
+      }
     }
     if (!liveSnapshot.furtherActions?.includes('return_previous')) {
       return {
@@ -1708,7 +1733,43 @@ export async function resolveRecoveryOperation(
       ],
     };
 
-    const batchOut = await db.batch([
+    const batchStmts: D1PreparedStatement[] = [];
+    if (priorUnclaimedReturnRow) {
+      batchStmts.push(
+        db
+          .prepare(
+            `UPDATE wb_operation_journal
+             SET state = 'failed', updated_at = ?1
+             WHERE op_id = ?2
+               AND state = ?3
+               AND updated_at = ?4
+               AND json_extract(steps_json, '$.claim') IS NULL`
+          )
+          .bind(
+            createdAtIso,
+            priorUnclaimedReturnRow.op_id,
+            priorUnclaimedReturnRow.state,
+            priorUnclaimedReturnRow.updated_at
+          )
+      );
+    }
+    const priorCloseGuardSql = priorUnclaimedReturnRow
+      ? ` AND EXISTS (SELECT 1 FROM wb_operation_journal WHERE op_id = ?9 AND state = 'failed' AND updated_at = ?7 AND json_extract(steps_json, '$.claim') IS NULL)`
+      : '';
+    const insertArgs: unknown[] = [
+      returnOpId,
+      plan.instanceLockKey,
+      plan.operationType,
+      plan.targetSlug,
+      returnPlanHash,
+      JSON.stringify(returnEnvelope),
+      createdAtIso,
+      row.op_id,
+    ];
+    if (priorUnclaimedReturnRow) {
+      insertArgs.push(priorUnclaimedReturnRow.op_id);
+    }
+    batchStmts.push(
       db
         .prepare(
           `UPDATE wb_operation_journal
@@ -1725,18 +1786,9 @@ export async function resolveRecoveryOperation(
              SELECT 1 FROM wb_operation_journal
              WHERE op_id = ?8 AND state = 'failed' AND updated_at = ?7
                AND json_extract(steps_json, '$.reconciliation.resolution') = 'superseded_by_return'
-           )`
+           )${priorCloseGuardSql}`
         )
-        .bind(
-          returnOpId,
-          plan.instanceLockKey,
-          plan.operationType,
-          plan.targetSlug,
-          returnPlanHash,
-          JSON.stringify(returnEnvelope),
-          createdAtIso,
-          row.op_id
-        ),
+        .bind(...insertArgs),
       db
         .prepare(
           `INSERT INTO wb_audit_logs (id, user_id, action, resource_type, resource_id, resource_title, changes, route, created_at)
@@ -1758,12 +1810,17 @@ export async function resolveRecoveryOperation(
             returnOpId,
           }),
           createdAtIso
-        ),
-    ]);
+        )
+    );
 
-    const sourceChanges = Number((batchOut[0] as { meta?: { changes?: number } })?.meta?.changes ?? 0);
-    const insertChanges = Number((batchOut[1] as { meta?: { changes?: number } })?.meta?.changes ?? 0);
-    if (sourceChanges !== 1 || insertChanges !== 1) {
+    const batchOut = await db.batch(batchStmts);
+    const offset = priorUnclaimedReturnRow ? 1 : 0;
+    const priorCloseChanges = priorUnclaimedReturnRow
+      ? Number((batchOut[0] as { meta?: { changes?: number } })?.meta?.changes ?? 0)
+      : 1;
+    const sourceChanges = Number((batchOut[offset] as { meta?: { changes?: number } })?.meta?.changes ?? 0);
+    const insertChanges = Number((batchOut[offset + 1] as { meta?: { changes?: number } })?.meta?.changes ?? 0);
+    if (priorCloseChanges !== 1 || sourceChanges !== 1 || insertChanges !== 1) {
       return {
         ok: false,
         status: 409,
