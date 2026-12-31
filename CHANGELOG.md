@@ -10,8 +10,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added & Improved
 - **Per-Target Recovery Isolation:** A failed App update no longer blocks WebbiOS Core updates or other Apps while keeping the affected App isolated until recovered.
-- **Return to Previous Version Support:** Added Core receipt handling (`RETURNED_TO_PREVIOUS`), owner-initiated return planning and claim validation for Core (`recovery_mixed`, `recovery_new`) and Apps (`recovery_app`), live eligibility checks, and clear unavailable-reason guidance on the recovery panel.
-- **Cleaner AI Workspace Toolbar:** Replaced the separate linked-article card with a single-slot action toolbar ("View article" plus overflow menu).
+- **Return to Previous Version (Prepared, Not Switched On for This Release):** Prepared Core receipt handling (`RETURNED_TO_PREVIOUS`), owner-initiated return planning and claim validation, live eligibility checks, and unavailable-reason guidance on the recovery panel; this release does not switch on return-to-previous-version (`rollbackCompatibleFrom` is not declared for `1.1.0-rc.16`).
+- **Article Box Under the AI Answer:** Displays a compact article box under the AI Workspace answer showing the article title, status, updated time, and a button to open it.
 - **Media Storage Status Notice:** Media Library reads storage configuration directly from the server when opened, displays a clear notice when image storage is not set up, and hides upload actions until storage is enabled.
 - **Localized Default Role Labels:** Default sidebar role labels (Owner, Administrator, Editor, Staff, Viewer) are translated in Vietnamese and English while preserving custom role names written by the owner.
 - **Minified Dashboard Bundle:** Enabled production minification in the Dashboard build to reduce transfer size.
