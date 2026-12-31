@@ -74,8 +74,35 @@ export type RecoveryAction =
   | 'close_old'
   | 'confirm_new'
   | 'finish_update'
+  | 'return_previous'
   | 'close_failed_app'
   | null;
+
+export type ReturnUnavailableReason =
+  | 'no_declaration'
+  | 'image_storage'
+  | 'changed_outside'
+  | 'record_missing'
+  | 'limit_used_up'
+  | 'running'
+  | null;
+
+export interface ExecutorReturnRecordSummary {
+  readonly state: string;
+  readonly previousVersion: string;
+  readonly previousDigest: string;
+  readonly previousHasR2Binding: boolean;
+  readonly hasNewWorkerVersionId: boolean;
+  readonly failureCode?: string | null;
+  readonly reason: string | null;
+  readonly requestedBy: 'automatic' | 'owner' | null;
+}
+
+export interface ExecutorLiveReturnEligibility {
+  readonly reserveRemainingOk: boolean;
+  readonly liveDriftDetected: boolean;
+  readonly imageStorageBlocked: boolean;
+}
 
 export interface ServerExecutorObservation {
   readonly schemaVersion: '1.0.0';
@@ -91,6 +118,8 @@ export interface ServerExecutorObservation {
   readonly totalSteps?: number | null;
   readonly ledgerRunMatched?: boolean;
   readonly uploadedWorkerVersionId?: string | null;
+  readonly returnRecord?: ExecutorReturnRecordSummary | null;
+  readonly returnEligibility?: ExecutorLiveReturnEligibility | null;
   readonly live: {
     readonly dashboard: {
       readonly status: 'verified' | 'unknown';
@@ -143,6 +172,12 @@ export interface LifecycleRecoverySnapshot {
   readonly blockedBy: { readonly subject: LifecycleSubject; readonly view: LifecycleView } | null;
   readonly liveDashboard: { readonly version: string | null; readonly digest: string | null } | null;
   readonly action: RecoveryAction;
+  /** 5.6.1: Additional recovery actions available alongside the primary action (e.g. `return_previous`). */
+  readonly furtherActions?: readonly Exclude<RecoveryAction, null>[];
+  /** 5.6.1: Plain reason code when `return_previous` is not available on a failed update. */
+  readonly returnUnavailableReason?: ReturnUnavailableReason;
+  /** 5.7: True when the latest failed update automatically returned to the previous version. */
+  readonly returnedToPrevious?: boolean;
   readonly observation: ServerExecutorObservation | null;
 }
 
@@ -276,17 +311,87 @@ export function computeLifecycleView(input: ComputeViewInput): LifecycleRecovery
     return { version, digest: dashDig };
   })();
 
-  const build = (view: LifecycleView, isBlocking = false): LifecycleRecoverySnapshot => ({
-    schemaVersion: '1.0.0',
-    view,
-    subject,
-    progress,
-    releaseCheck,
-    blockedBy: isBlocking ? { subject, view } : null,
-    liveDashboard: resolvedLiveDashboard,
-    action: actionForView(view),
-    observation: input.observation,
-  });
+  const decodeDescriptorRollbackList = (jwt: string | null | undefined): string[] => {
+    if (typeof jwt !== 'string' || !jwt.includes('.')) return [];
+    try {
+      const seg = jwt.split('.')[1] ?? '';
+      const padded = seg.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (seg.length % 4)) % 4);
+      const bin = atob(padded);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+      const payload = JSON.parse(new TextDecoder().decode(bytes)) as { rollbackCompatibleFrom?: unknown };
+      if (!Array.isArray(payload.rollbackCompatibleFrom)) return [];
+      return payload.rollbackCompatibleFrom.filter((v): v is string => typeof v === 'string' && v.trim().length > 0).map((v) => v.trim());
+    } catch {
+      return [];
+    }
+  };
+
+  const evaluateReturnAction = (view: LifecycleView): {
+    furtherActions: Exclude<RecoveryAction, null>[];
+    returnUnavailableReason: ReturnUnavailableReason;
+  } => {
+    // Section 4 PO decision: offer return in recovery_mixed, recovery_new, and recovery_app under the same conditions.
+    if (view !== 'recovery_mixed' && view !== 'recovery_new' && view !== 'recovery_app') {
+      return { furtherActions: [], returnUnavailableReason: null };
+    }
+    const compatList = decodeDescriptorRollbackList(plan.descriptorJwt);
+    const oldVer = subject.fromVersion?.trim() || '';
+    if (!oldVer || compatList.length === 0 || !compatList.includes(oldVer)) {
+      return { furtherActions: [], returnUnavailableReason: 'no_declaration' };
+    }
+    const obs = input.observation;
+    if (!obs || obs.execution !== 'stopped') {
+      return { furtherActions: [], returnUnavailableReason: 'running' };
+    }
+    const rec = obs.returnRecord ?? null;
+    if (!rec || !rec.hasNewWorkerVersionId) {
+      return { furtherActions: [], returnUnavailableReason: 'record_missing' };
+    }
+    // R-8: Decide availability strictly from LIVE current facts (live reserve, live Cloudflare state,
+    // live R2 binding check), NEVER by searching saved free-text reason strings.
+    const elig = obs.returnEligibility ?? null;
+    if (elig) {
+      if (elig.imageStorageBlocked) {
+        return { furtherActions: [], returnUnavailableReason: 'image_storage' };
+      }
+      if (elig.liveDriftDetected) {
+        return { furtherActions: [], returnUnavailableReason: 'changed_outside' };
+      }
+      if (!elig.reserveRemainingOk) {
+        return { furtherActions: [], returnUnavailableReason: 'limit_used_up' };
+      }
+      return { furtherActions: ['return_previous'], returnUnavailableReason: null };
+    }
+    // Fallback if an older Executor omits returnEligibility: check fixed failureCode column only (never free-text reason)
+    if (rec.failureCode === 'RETURN_R2_BINDING_INCOMPATIBLE') {
+      return { furtherActions: [], returnUnavailableReason: 'image_storage' };
+    }
+    return { furtherActions: ['return_previous'], returnUnavailableReason: null };
+  };
+
+  const isReturnedToPrevious =
+    row.state === 'failed' &&
+    Array.isArray(env.steps) &&
+    env.steps.some((s) => s && typeof s.event === 'string' && s.event === 'RETURNED_TO_PREVIOUS');
+
+  const build = (view: LifecycleView, isBlocking = false): LifecycleRecoverySnapshot => {
+    const retEval = evaluateReturnAction(view);
+    return {
+      schemaVersion: '1.0.0',
+      view,
+      subject,
+      progress,
+      releaseCheck,
+      blockedBy: isBlocking ? { subject, view } : null,
+      liveDashboard: resolvedLiveDashboard,
+      action: actionForView(view),
+      ...(retEval.furtherActions.length > 0 ? { furtherActions: retEval.furtherActions } : {}),
+      ...(retEval.returnUnavailableReason ? { returnUnavailableReason: retEval.returnUnavailableReason } : {}),
+      ...(isReturnedToPrevious && view === 'closed' ? { returnedToPrevious: true } : {}),
+      observation: input.observation,
+    };
+  };
 
   // Helper: resolve effective execution state including Finding 4 (expired workflow record with ledger proof + expired lease/fence)
   const resolveEffectiveExecution = (obs: ServerExecutorObservation): 'running' | 'stopped' | 'unknown' => {
@@ -501,9 +606,39 @@ function resolveExecutorObserveUrl(env: Env): string | null {
   }
 }
 
+/**
+ * R-5: Walk `returnToPrevious.sourceOpId` / `repair.sourceOpId` back to the original operation
+ * that holds the durable pre-change `wb_exec_returns` record.
+ */
+async function resolveRootSourceOpId(
+  db: D1Database,
+  startOpId: string,
+  startEnvelope: OperationJournalEnvelope
+): Promise<string> {
+  let currentOpId = startOpId;
+  let currentEnv: OperationJournalEnvelope | null = startEnvelope;
+  const visited = new Set<string>([startOpId]);
+  for (let hop = 0; hop < 8; hop += 1) {
+    const parentOpId = currentEnv?.plan?.returnToPrevious?.sourceOpId ?? currentEnv?.plan?.repair?.sourceOpId ?? null;
+    if (!parentOpId || visited.has(parentOpId)) break;
+    visited.add(parentOpId);
+    const parentRow = (await db
+      .prepare(`SELECT steps_json FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
+      .bind(parentOpId)
+      .first()) as { steps_json?: string } | null;
+    if (!parentRow?.steps_json) {
+      currentOpId = parentOpId;
+      break;
+    }
+    currentOpId = parentOpId;
+    currentEnv = parseOperationEnvelope(parentRow.steps_json);
+  }
+  return currentOpId;
+}
+
 export async function observeOperationFromExecutor(
   env: Env,
-  params: { instanceId: string; opId: string; planHash: string }
+  params: { instanceId: string; opId: string; planHash: string; rootSourceOpId?: string | null }
 ): Promise<
   | { ok: true; observation: ServerExecutorObservation }
   | { ok: false; status: 502 | 503; code: string; error: string }
@@ -531,6 +666,9 @@ export async function observeOperationFromExecutor(
         instanceId: params.instanceId,
         opId: params.opId,
         planHash: params.planHash,
+        ...(params.rootSourceOpId && params.rootSourceOpId !== params.opId
+          ? { rootSourceOpId: params.rootSourceOpId }
+          : {}),
       }),
     });
   } catch (err) {
@@ -584,6 +722,37 @@ export async function observeOperationFromExecutor(
     totalSteps: typeof body.totalSteps === 'number' ? body.totalSteps : null,
     ledgerRunMatched: body.ledgerRunMatched === true,
     uploadedWorkerVersionId: typeof body.uploadedWorkerVersionId === 'string' ? body.uploadedWorkerVersionId : null,
+    returnRecord:
+      body.returnRecord && typeof body.returnRecord === 'object' && !Array.isArray(body.returnRecord)
+        ? {
+            state: String((body.returnRecord as Record<string, unknown>).state ?? ''),
+            previousVersion: String((body.returnRecord as Record<string, unknown>).previousVersion ?? ''),
+            previousDigest: String((body.returnRecord as Record<string, unknown>).previousDigest ?? ''),
+            previousHasR2Binding: (body.returnRecord as Record<string, unknown>).previousHasR2Binding === true,
+            hasNewWorkerVersionId: (body.returnRecord as Record<string, unknown>).hasNewWorkerVersionId === true,
+            failureCode:
+              typeof (body.returnRecord as Record<string, unknown>).failureCode === 'string'
+                ? String((body.returnRecord as Record<string, unknown>).failureCode)
+                : null,
+            reason:
+              typeof (body.returnRecord as Record<string, unknown>).reason === 'string'
+                ? String((body.returnRecord as Record<string, unknown>).reason)
+                : null,
+            requestedBy:
+              (body.returnRecord as Record<string, unknown>).requestedBy === 'automatic' ||
+              (body.returnRecord as Record<string, unknown>).requestedBy === 'owner'
+                ? ((body.returnRecord as Record<string, unknown>).requestedBy as 'automatic' | 'owner')
+                : null,
+          }
+        : null,
+    returnEligibility:
+      body.returnEligibility && typeof body.returnEligibility === 'object' && !Array.isArray(body.returnEligibility)
+        ? {
+            reserveRemainingOk: (body.returnEligibility as Record<string, unknown>).reserveRemainingOk === true,
+            liveDriftDetected: (body.returnEligibility as Record<string, unknown>).liveDriftDetected === true,
+            imageStorageBlocked: (body.returnEligibility as Record<string, unknown>).imageStorageBlocked === true,
+          }
+        : null,
     live: {
       dashboard: {
         status: dashObj.status === 'verified' ? 'verified' : 'unknown',
@@ -796,10 +965,12 @@ export async function checkRecoveryOperation(
     return { ok: false, status: 409, code: 'INSTANCE_MISMATCH', error: 'Operation does not belong to this instance.' };
   }
 
+  const rootSourceOpId = await resolveRootSourceOpId(db, row.op_id, envelope);
   const obsRes = await observeOperationFromExecutor(env, {
     instanceId: params.instanceId,
     opId: row.op_id,
     planHash: row.plan_hash,
+    rootSourceOpId,
   });
   if (!obsRes.ok) {
     const err = obsRes as { ok: false; status: 502 | 503; code: string; error: string };
@@ -909,6 +1080,14 @@ export async function resolveRecoveryOperation(
         expectedOverlayConfigVersion: number;
         alreadyApproved?: boolean;
       };
+      returnPlan?: {
+        opId: string;
+        planHash: string;
+        sourceOpId: string;
+        sourcePlanHash: string;
+        targetSlug: string;
+        targetVersion: string;
+      };
     }
   | { ok: false; status: 400 | 404 | 409 | 502 | 503; code: string; error: string; view?: LifecycleView }
 > {
@@ -937,10 +1116,12 @@ export async function resolveRecoveryOperation(
   // For a pending unclaimed repair plan (C2), observe its claimed source op instead of the unclaimed repair opId.
   const obsTargetOpId = isPendingUnclaimedRepair ? envelope.plan.repair!.sourceOpId : row.op_id;
   const obsTargetPlanHash = isPendingUnclaimedRepair ? envelope.plan.repair!.sourcePlanHash : row.plan_hash;
+  const rootSourceOpId = await resolveRootSourceOpId(db, row.op_id, envelope);
   const obsRes = await observeOperationFromExecutor(env, {
     instanceId: params.instanceId,
     opId: obsTargetOpId,
     planHash: obsTargetPlanHash,
+    rootSourceOpId,
   });
   if (!obsRes.ok) {
     const err = obsRes as { ok: false; status: 502 | 503; code: string; error: string };
@@ -981,7 +1162,8 @@ export async function resolveRecoveryOperation(
     };
   }
   const expectedAction = actionForView(liveSnapshot.view);
-  if (!expectedAction || params.action !== expectedAction) {
+  const allowedFurther = Array.isArray(liveSnapshot.furtherActions) && liveSnapshot.furtherActions.includes(params.action as Exclude<RecoveryAction, null>);
+  if ((!expectedAction || params.action !== expectedAction) && !allowedFurther) {
     return {
       ok: false,
       status: 400,
@@ -1035,7 +1217,13 @@ export async function resolveRecoveryOperation(
 
   // Findings 1, 2, 8: For ALL Core recovery resolutions, verify row is the latest CLAIMED Core op
   // and no other active claimed operation exists.
-  if (plan.artifactType === 'core' && (params.action === 'close_old' || params.action === 'confirm_new' || params.action === 'finish_update')) {
+  if (
+    plan.artifactType === 'core' &&
+    (params.action === 'close_old' ||
+      params.action === 'confirm_new' ||
+      params.action === 'finish_update' ||
+      params.action === 'return_previous')
+  ) {
     const latestClaimedCore = await selectLatestClaimedCoreOp(db);
     if (!latestClaimedCore || latestClaimedCore.op_id !== row.op_id) {
       return {
@@ -1281,6 +1469,9 @@ export async function resolveRecoveryOperation(
     const createdAtIso = new Date(createdAtMs).toISOString();
     const expiresAtIso = new Date(createdAtMs + 15 * 60 * 1000).toISOString();
 
+    // R-5: Explicitly strip `returnToPrevious` when building a `repair` ("Finish the update") plan
+    // so a failed owner return can always proceed cleanly to Finish the update.
+    const { returnToPrevious: _omitReturn, ...basePlanWithoutReturn } = plan;
     const repairPlanPayload: ImmutableOperationPlanPayload & {
       repair: {
         sourceOpId: string;
@@ -1289,7 +1480,7 @@ export async function resolveRecoveryOperation(
         observedDashboardDigest: string;
       };
     } = {
-      ...plan,
+      ...basePlanWithoutReturn,
       opId: repairOpId,
       expectedOverlayConfigVersion: nextOverlayConfigVersion,
       expectedStatus: 'intermediate_mismatch',
@@ -1405,6 +1596,193 @@ export async function resolveRecoveryOperation(
         planHash: repairPlanHash,
         targetVersion: plan.targetVersion,
         expectedOverlayConfigVersion: nextOverlayConfigVersion,
+      },
+    };
+  }
+
+  // Case 5 (5.6.2 & Section 4): Owner-initiated `return_previous` for `recovery_mixed`, `recovery_new` (Core), or `recovery_app` (App).
+  // Creates a signed `returnToPrevious` plan (never accepting version IDs from the browser) and writes an audit log.
+  if (
+    (liveSnapshot.view === 'recovery_mixed' ||
+      liveSnapshot.view === 'recovery_new' ||
+      liveSnapshot.view === 'recovery_app') &&
+    params.action === 'return_previous'
+  ) {
+    // Idempotency guard for duplicate "Return to the previous version" presses:
+    // if this source op was already superseded by a return plan, reuse that planned/approved plan instead of creating a second one.
+    const existingRec = envelope.reconciliation as { resolution?: string; supersededByOpId?: string } | null | undefined;
+    if (
+      existingRec?.resolution === 'superseded_by_return' &&
+      typeof existingRec?.supersededByOpId === 'string' &&
+      existingRec.supersededByOpId
+    ) {
+      const existingRet = (await db
+        .prepare(`SELECT op_id, plan_hash, state, steps_json FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
+        .bind(existingRec.supersededByOpId)
+        .first()) as { op_id: string; plan_hash: string; state: string; steps_json: string } | null;
+      if (existingRet && (existingRet.state === 'planned' || existingRet.state === 'approved')) {
+        const existingEnv = parseOperationEnvelope(existingRet.steps_json);
+        return {
+          ok: true,
+          snapshot: liveSnapshot,
+          returnPlan: {
+            opId: existingRet.op_id,
+            planHash: existingRet.plan_hash,
+            sourceOpId: row.op_id,
+            sourcePlanHash: row.plan_hash,
+            targetSlug: plan.targetSlug,
+            targetVersion: existingEnv?.plan.targetVersion ?? plan.targetVersion,
+          },
+        };
+      }
+      return {
+        ok: false,
+        status: 409,
+        code: 'RETURN_ALREADY_SUPERSEDED',
+        error: 'This operation was already superseded by a return plan.',
+        view: liveSnapshot.view,
+      };
+    }
+    if (!liveSnapshot.furtherActions?.includes('return_previous')) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'RETURN_PREVIOUS_NOT_AVAILABLE',
+        error: `Return to previous version is not available (${liveSnapshot.returnUnavailableReason ?? 'ineligible'}).`,
+        view: liveSnapshot.view,
+      };
+    }
+    const descVerify = await verifyDescriptorWithEnv(plan.descriptorJwt, env);
+    if (!descVerify.ok) {
+      return { ok: false, status: 409, code: 'DESCRIPTOR_VERIFICATION_FAILED', error: descVerify.error };
+    }
+
+    const returnOpId = newRecoveryOpId();
+    const createdAtMs = Date.now();
+    const createdAtIso = new Date(createdAtMs).toISOString();
+    const expiresAtIso = new Date(createdAtMs + 15 * 60 * 1000).toISOString();
+
+    const { repair: _omitRepair, ...basePlanWithoutRepair } = plan;
+    const returnPlanPayload: ImmutableOperationPlanPayload = {
+      ...basePlanWithoutRepair,
+      opId: returnOpId,
+      createdBySub: params.actorSub,
+      createdBySid: params.actorSid,
+      nonce: crypto.randomUUID().replace(/-/g, ''),
+      createdAt: createdAtIso,
+      expiresAt: expiresAtIso,
+      returnToPrevious: {
+        sourceOpId: row.op_id,
+        sourcePlanHash: row.plan_hash,
+      },
+    };
+    const returnPlanHash = await sha256HexString(canonicalJsonSerialize(returnPlanPayload));
+
+    const returnEnvelope: OperationJournalEnvelope = {
+      envelopeVersion: '1.0.0',
+      plan: returnPlanPayload,
+      approval: null,
+      approvalHash: null,
+      dispatch: null,
+      claim: null,
+      receiptReservation: null,
+      receipt: null,
+      reconciliation: null,
+      steps: [{ at: createdAtIso, state: 'planned', event: 'RETURN_PLAN_CREATED', detail: `source=${row.op_id}` }],
+    };
+
+    const supersededEnv = {
+      ...envelopeWithObs,
+      reconciliation: {
+        ...(envelope.reconciliation ?? {}),
+        reconciledAt: createdAtIso,
+        reconciledBySub: params.actorSub,
+        reconciledBySid: params.actorSid,
+        resolutionNote: `Superseded by owner return-to-previous plan ${returnOpId}`,
+        resolution: 'superseded_by_return',
+        supersededByOpId: returnOpId,
+      },
+      steps: [
+        ...envelope.steps,
+        { at: createdAtIso, state: 'failed' as const, event: 'SUPERSEDED_BY_RETURN', detail: returnOpId },
+      ],
+    };
+
+    const batchOut = await db.batch([
+      db
+        .prepare(
+          `UPDATE wb_operation_journal
+           SET state = 'failed', steps_json = ?1, updated_at = ?2
+           WHERE op_id = ?3 AND updated_at = ?4`
+        )
+        .bind(JSON.stringify(supersededEnv), createdAtIso, row.op_id, row.updated_at),
+      db
+        .prepare(
+          `INSERT INTO wb_operation_journal
+            (op_id, instance_lock_key, operation_type, target_slug, plan_hash, state, steps_json, created_at, updated_at)
+           SELECT ?1, ?2, ?3, ?4, ?5, 'planned', ?6, ?7, ?7
+           WHERE EXISTS (
+             SELECT 1 FROM wb_operation_journal
+             WHERE op_id = ?8 AND state = 'failed' AND updated_at = ?7
+               AND json_extract(steps_json, '$.reconciliation.resolution') = 'superseded_by_return'
+           )`
+        )
+        .bind(
+          returnOpId,
+          plan.instanceLockKey,
+          plan.operationType,
+          plan.targetSlug,
+          returnPlanHash,
+          JSON.stringify(returnEnvelope),
+          createdAtIso,
+          row.op_id
+        ),
+      db
+        .prepare(
+          `INSERT INTO wb_audit_logs (id, user_id, action, resource_type, resource_id, resource_title, changes, route, created_at)
+           VALUES (?1, ?2, 'return_to_previous_requested', ?3, ?4, ?5, ?6, '/v1/admin/updates/recovery/resolve', ?7)`
+        )
+        .bind(
+          `aud_retreq_${returnOpId.slice(-16)}`,
+          params.actorSub,
+          plan.artifactType === 'core' ? 'core_update' : 'app_installation',
+          plan.targetSlug,
+          `${plan.targetSlug} -> ${liveSnapshot.subject?.fromVersion ?? 'previous'}`,
+          JSON.stringify({
+            who: params.actorSub,
+            when: createdAtIso,
+            from: plan.targetVersion,
+            to: liveSnapshot.subject?.fromVersion ?? null,
+            why: 'owner_requested_return_previous',
+            sourceOpId: row.op_id,
+            returnOpId,
+          }),
+          createdAtIso
+        ),
+    ]);
+
+    const sourceChanges = Number((batchOut[0] as { meta?: { changes?: number } })?.meta?.changes ?? 0);
+    const insertChanges = Number((batchOut[1] as { meta?: { changes?: number } })?.meta?.changes ?? 0);
+    if (sourceChanges !== 1 || insertChanges !== 1) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'RETURN_PLAN_ATOMIC_CONFLICT',
+        error: 'Could not atomically supersede source operation and create return plan (concurrent modification).',
+      };
+    }
+
+    const afterSnap = await getRecoverySnapshot(db, env, returnOpId);
+    return {
+      ok: true,
+      snapshot: afterSnap,
+      returnPlan: {
+        opId: returnOpId,
+        planHash: returnPlanHash,
+        sourceOpId: row.op_id,
+        sourcePlanHash: row.plan_hash,
+        targetSlug: plan.targetSlug,
+        targetVersion: plan.targetVersion,
       },
     };
   }

@@ -33,6 +33,7 @@ export type RecoveryAction =
   | 'close_old'
   | 'confirm_new'
   | 'finish_update'
+  | 'return_previous'
   | 'close_failed_app'
   | null;
 
@@ -45,6 +46,14 @@ export interface LifecycleSubject {
   readonly toVersion: string;
   readonly planHash: string;
 }
+
+export type ReturnUnavailableReason =
+  | 'no_declaration'
+  | 'image_storage'
+  | 'changed_outside'
+  | 'record_missing'
+  | 'limit_used_up'
+  | 'running';
 
 export interface LifecycleRecoverySnapshot {
   readonly schemaVersion: '1.0.0';
@@ -82,6 +91,9 @@ export interface LifecycleRecoverySnapshot {
     readonly digest: string | null;
   } | null;
   readonly action: RecoveryAction;
+  readonly furtherActions?: readonly NonNullable<RecoveryAction>[];
+  readonly returnUnavailableReason?: ReturnUnavailableReason | null;
+  readonly returnedToPrevious?: boolean;
   readonly observation: {
     readonly execution: 'running' | 'stopped' | 'unknown';
     readonly chainStatus: string;
@@ -125,7 +137,17 @@ const VALID_RECOVERY_ACTIONS: ReadonlySet<NonNullable<RecoveryAction>> = new Set
   'close_old',
   'confirm_new',
   'finish_update',
+  'return_previous',
   'close_failed_app',
+]);
+
+const VALID_RETURN_UNAVAILABLE_REASONS: ReadonlySet<ReturnUnavailableReason> = new Set<ReturnUnavailableReason>([
+  'no_declaration',
+  'image_storage',
+  'changed_outside',
+  'record_missing',
+  'limit_used_up',
+  'running',
 ]);
 
 export function normalizeLifecycleView(raw: unknown): LifecycleView {
@@ -287,6 +309,19 @@ export function normalizeLifecycleSnapshot(raw: unknown): LifecycleRecoverySnaps
         }
       : null;
 
+  const furtherActions: NonNullable<RecoveryAction>[] = Array.isArray(obj.furtherActions)
+    ? obj.furtherActions.filter(
+        (a): a is NonNullable<RecoveryAction> =>
+          typeof a === 'string' && VALID_RECOVERY_ACTIONS.has(a as NonNullable<RecoveryAction>)
+      )
+    : [];
+  const returnUnavailableReason: ReturnUnavailableReason | null =
+    typeof obj.returnUnavailableReason === 'string' &&
+    VALID_RETURN_UNAVAILABLE_REASONS.has(obj.returnUnavailableReason as ReturnUnavailableReason)
+      ? (obj.returnUnavailableReason as ReturnUnavailableReason)
+      : null;
+  const returnedToPrevious = obj.returnedToPrevious === true;
+
   return {
     schemaVersion: '1.0.0',
     view,
@@ -298,8 +333,40 @@ export function normalizeLifecycleSnapshot(raw: unknown): LifecycleRecoverySnaps
     blockedBy,
     liveDashboard,
     action,
+    ...(furtherActions.length > 0 ? { furtherActions } : {}),
+    ...(returnUnavailableReason ? { returnUnavailableReason } : {}),
+    ...(returnedToPrevious ? { returnedToPrevious: true } : {}),
     observation,
   };
+}
+
+export function getReturnUnavailableReasonText(reason: ReturnUnavailableReason, lang: 'en' | 'vi'): string {
+  switch (reason) {
+    case 'no_declaration':
+      return lang === 'vi'
+        ? 'Bản cập nhật này không hỗ trợ quay về phiên bản trước.'
+        : 'This update does not support returning to the previous version.';
+    case 'image_storage':
+      return lang === 'vi'
+        ? 'Không thể quay về vì phiên bản trước không hỗ trợ bộ lưu trữ hình ảnh hiện tại.'
+        : 'Cannot return because the previous version does not support the current image storage.';
+    case 'changed_outside':
+      return lang === 'vi'
+        ? 'Không thể quay về vì trang đã được thay đổi bên ngoài WebbiOS.'
+        : 'Cannot return because the site was changed outside WebbiOS.';
+    case 'record_missing':
+      return lang === 'vi'
+        ? 'Không thể quay về vì không có bản ghi của phiên bản trước.'
+        : 'Cannot return because the record of the previous version is missing.';
+    case 'limit_used_up':
+      return lang === 'vi'
+        ? 'Hiện không thể quay về vì đã hết hạn mức an toàn hôm nay.'
+        : "Cannot return right now because today's safety limit has been used up.";
+    case 'running':
+      return lang === 'vi'
+        ? 'Hãy chờ bước cập nhật hiện tại dừng hẳn trước khi quay về.'
+        : 'Wait for the current update step to finish before returning.';
+  }
 }
 
 export interface LocalizedText {
@@ -808,6 +875,20 @@ export function getLifecycleViewCopy(
       };
     }
     case 'closed':
+      if (snapshot.returnedToPrevious) {
+        return {
+          badge: { en: 'Previous version active', vi: 'Đang chạy phiên bản trước' },
+          variant: 'info',
+          title: {
+            en: 'The update did not finish. The previous version is running again.',
+            vi: 'Bản cập nhật chưa hoàn tất. Phiên bản trước đang chạy lại.',
+          },
+          description: {
+            en: 'Your data stayed safe and the site is running on the previous version again.',
+            vi: 'Dữ liệu của bạn được giữ nguyên và trang đang chạy lại phiên bản trước.',
+          },
+        };
+      }
       return {
         badge: { en: 'Closed', vi: 'Đã đóng' },
         variant: 'outline',
@@ -876,6 +957,7 @@ export function getLifecycleActionLabel(action: NonNullable<RecoveryAction>, lan
     close_old: { en: 'Close the update', vi: 'Đóng bản cập nhật' },
     confirm_new: { en: 'Confirm the update', vi: 'Xác nhận bản cập nhật' },
     finish_update: { en: 'Finish the update', vi: 'Hoàn tất cập nhật' },
+    return_previous: { en: 'Return to the previous version', vi: 'Quay về phiên bản trước' },
     close_failed_app: { en: 'Close the failed operation', vi: 'Đóng thao tác lỗi' },
   };
   return labels[action][lang];
@@ -1044,6 +1126,7 @@ export async function executeLifecycleRecoveryAction(
     const json = (await res.json().catch(() => null)) as {
       data?: {
         repairPlan?: { opId: string; planHash: string; alreadyApproved?: boolean };
+        returnPlan?: { opId: string; planHash: string; targetSlug?: string };
       };
       view?: unknown;
       error_code?: string;
@@ -1115,6 +1198,43 @@ export async function executeLifecycleRecoveryAction(
         };
       }
       return { ok: true, kind: 'ok', snapshot: refreshed, nextOpId: repOpId };
+    }
+
+    if (action === 'return_previous' && json?.data?.returnPlan) {
+      const { opId: retOpId, planHash: retPlanHash } = json.data.returnPlan;
+      const prefix = planEndpointPrefix(snapshot.subject?.artifactType === 'app' ? 'app' : 'core');
+      const startRes = await fetch(`${apiBaseUrl}${prefix}/${encodeURIComponent(retOpId)}/approve`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ expectedPlanHash: retPlanHash }),
+      });
+      if (startRes.status === 401) {
+        onUnauthorized?.();
+        return { ok: false, kind: 'unauthorized' };
+      }
+      const startJson = (await startRes.json().catch(() => null)) as {
+        dispatch?: { accepted?: boolean; note?: string | null };
+        error_code?: string;
+        error?: string;
+      } | null;
+      const refreshed = await refreshSnapshot().catch(() => null);
+      if (!startRes.ok || startJson?.dispatch?.accepted !== true) {
+        return {
+          ok: false,
+          kind: 'second_step_failed',
+          snapshot: refreshed,
+          nextOpId: retOpId,
+          technicalError: {
+            code: startJson?.error_code ?? (startRes.ok ? 'DISPATCH_NOT_ACCEPTED' : `HTTP_${startRes.status}`),
+            detail: startJson?.error ?? startJson?.dispatch?.note ?? null,
+          },
+          statusMessage:
+            lang === 'vi'
+              ? 'Không thể bắt đầu quay về phiên bản trước lúc này. Trạng thái mới nhất đã được cập nhật.'
+              : 'Could not start returning to the previous version right now. The latest status has been refreshed.',
+        };
+      }
+      return { ok: true, kind: 'ok', snapshot: refreshed, nextOpId: retOpId };
     }
 
     const refreshed = await refreshSnapshot().catch(() => null);

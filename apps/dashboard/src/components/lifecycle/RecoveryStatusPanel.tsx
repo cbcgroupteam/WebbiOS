@@ -3,6 +3,7 @@ import { Badge, Button, Card } from '@webbios/ui';
 import {
   getLifecycleActionLabel,
   getLifecycleViewCopy,
+  getReturnUnavailableReasonText,
   normalizeLifecycleSnapshot,
   type LifecycleRecoverySnapshot,
   type LifecycleView,
@@ -53,11 +54,23 @@ export function RecoveryStatusPanel({
   onCheckAgain,
 }: RecoveryStatusPanelProps) {
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const [confirmReturnOpen, setConfirmReturnOpen] = useState(false);
   const safeSnapshot = normalizeLifecycleSnapshot(snapshot);
   const copy = getLifecycleViewCopy(safeSnapshot, { dispatchRefused, subjectDisplayName });
   const rawAction = safeSnapshot.action;
   const primaryAction =
     readOnly || !rawAction || hideActions?.includes(rawAction) ? null : rawAction;
+  const canReturnPrevious =
+    !readOnly &&
+    Boolean(onAction) &&
+    !hideActions?.includes('return_previous') &&
+    Boolean(safeSnapshot.furtherActions?.includes('return_previous'));
+  const returnReasonText =
+    !canReturnPrevious &&
+    (safeSnapshot.view === 'recovery_mixed' || safeSnapshot.view === 'recovery_app') &&
+    safeSnapshot.returnUnavailableReason
+      ? getReturnUnavailableReasonText(safeSnapshot.returnUnavailableReason, lang)
+      : null;
 
   const handlePrimaryClick = () => {
     if (!primaryAction || busy || readOnly) return;
@@ -192,6 +205,7 @@ export function RecoveryStatusPanel({
       )}
 
       {((primaryAction && (onAction || (primaryAction === 'check_again' && onCheckAgain))) ||
+        canReturnPrevious ||
         (secondaryAction && !readOnly)) && (
         <div className="pt-1 flex flex-wrap items-center gap-2.5">
           {primaryAction && (onAction || (primaryAction === 'check_again' && onCheckAgain)) && (
@@ -210,6 +224,18 @@ export function RecoveryStatusPanel({
                 : getLifecycleActionLabel(primaryAction, lang)}
             </Button>
           )}
+          {canReturnPrevious && !confirmReturnOpen && (
+            <Button
+              type="button"
+              variant="secondary"
+              disabled={busy}
+              onClick={() => setConfirmReturnOpen(true)}
+              data-testid="recovery-return-previous-action"
+              data-recovery-action="return_previous"
+            >
+              {getLifecycleActionLabel('return_previous', lang)}
+            </Button>
+          )}
           {secondaryAction && !readOnly && (
             <Button
               type="button"
@@ -222,6 +248,53 @@ export function RecoveryStatusPanel({
             </Button>
           )}
         </div>
+      )}
+
+      {canReturnPrevious && confirmReturnOpen && (
+        <div
+          className="rounded-[10px] border border-[var(--ws-line)] bg-[var(--ws-fill)] p-3 space-y-2.5 text-[13px]"
+          data-testid="recovery-return-confirm"
+        >
+          <p className="text-[var(--ws-ink)]">
+            {lang === 'vi'
+              ? 'Dữ liệu được giữ nguyên. Trang sẽ chạy lại phiên bản trước.'
+              : 'Data stays safe. The site will run the previous version again.'}
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              size="sm"
+              variant="primary"
+              disabled={busy}
+              onClick={() => {
+                setConfirmReturnOpen(false);
+                void onAction?.('return_previous', safeSnapshot);
+              }}
+              data-testid="recovery-return-confirm-btn"
+            >
+              {lang === 'vi' ? 'Xác nhận quay về' : 'Confirm return'}
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="secondary"
+              disabled={busy}
+              onClick={() => setConfirmReturnOpen(false)}
+              data-testid="recovery-return-cancel-btn"
+            >
+              {lang === 'vi' ? 'Hủy' : 'Cancel'}
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {returnReasonText && (
+        <p
+          className="text-[13px] text-[var(--ws-muted)]"
+          data-testid="recovery-return-unavailable-reason"
+        >
+          {returnReasonText}
+        </p>
       )}
 
       <details

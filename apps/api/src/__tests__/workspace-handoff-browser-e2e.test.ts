@@ -267,22 +267,23 @@ test('WP-69-04A Real-Browser E2E: pane runtime, mount stability, all unsaved gua
   const INITIAL_REPLY_MD = [
     '## Overview Section',
     '',
-    'This is an **important** summary with a [reference link](https://example.com/docs).',
+    'This is an **important** summary with a [reference link](https://example.com/docs) that outlines the full editorial workflow, verification checkpoints, and release readiness criteria for the team.',
     '',
     '- **bold** one',
     '- two',
     '- three',
     '  - nested child',
     '',
-    '1. Step one',
-    '2. Step two',
-    '3. Step three',
+    '1. Step one: gather verified technical specifications and customer requirements before drafting.',
+    '2. Step two: review structure, terminology, and safety notes across both desktop and mobile layouts.',
+    '3. Step three: confirm that every heading, list item, and reference link remains accurate before publishing.',
   ].join('\n');
 
-  const LONG_REPLY_MD = 'A'.repeat(1250);
+  const LONG_REPLY_MD = '# Long Reference Draft\n\n' + 'A'.repeat(1250);
 
   let runtimeMode: 'active_v1' | 'stopped' | 'invalid_digest' | 'active_v2' = 'active_v1';
-  let capabilitiesMode: 'authorized' | 'no_permission' | 'no_declaration' = 'authorized';
+  let capabilitiesMode: 'authorized' | 'multi_app' | 'no_permission' | 'no_declaration' = 'authorized';
+  let authRoleMode: 'owner' | 'readonly' = 'owner';
   let currentConvMessages: Record<string, Array<Record<string, unknown>>> = {
     conv_1: [
       {
@@ -389,9 +390,15 @@ test('WP-69-04A Real-Browser E2E: pane runtime, mount stability, all unsaved gua
       }
 
       if (pathname === '/v1/admin/auth/me') {
+        if (authRoleMode === 'readonly') {
+          return sendJson(200, {
+            user: { id: 'usr_viewer_1', email: 'viewer@example.test', name: 'Viewer', role: 'viewer' },
+            permissions: ['apps:view'],
+          });
+        }
         return sendJson(200, {
           user: { id: 'usr_owner_1', email: 'owner@example.test', name: 'Owner', role: 'owner' },
-          permissions: ['*', 'notes-pad.write', 'apps:view', 'settings:view'],
+          permissions: ['*', 'notes-pad.write', 'second-pad.write', 'apps:view', 'settings:view'],
         });
       }
 
@@ -409,7 +416,17 @@ test('WP-69-04A Real-Browser E2E: pane runtime, mount stability, all unsaved gua
 
       if (pathname === '/v1/admin/workspace/capabilities') {
         const apps =
-          capabilitiesMode === 'authorized'
+          authRoleMode === 'readonly'
+            ? [
+                {
+                  slug: 'notes-pad',
+                  name: 'Notes Pad',
+                  observedVersion: '1.0.0',
+                  experienceMode: 'workspace_first',
+                  entryRoute: '/apps/notes-pad',
+                },
+              ]
+            : capabilitiesMode === 'authorized'
             ? [
                 {
                   slug: 'notes-pad',
@@ -425,6 +442,35 @@ test('WP-69-04A Real-Browser E2E: pane runtime, mount stability, all unsaved gua
                   },
                 },
               ]
+            : capabilitiesMode === 'multi_app'
+              ? [
+                  {
+                    slug: 'notes-pad',
+                    name: 'Notes Pad',
+                    observedVersion: '1.0.0',
+                    experienceMode: 'workspace_first',
+                    entryRoute: '/apps/notes-pad',
+                    textHandoff: {
+                      enabled: true,
+                      subPath: '/items/new',
+                      requiredPermission: 'notes-pad.write',
+                      maxChars: 1000,
+                    },
+                  },
+                  {
+                    slug: 'second-pad',
+                    name: 'Second Pad',
+                    observedVersion: '1.0.0',
+                    experienceMode: 'workspace_first',
+                    entryRoute: '/apps/second-pad',
+                    textHandoff: {
+                      enabled: true,
+                      subPath: '/items/new',
+                      requiredPermission: 'second-pad.write',
+                      maxChars: 1000,
+                    },
+                  },
+                ]
             : capabilitiesMode === 'no_declaration'
               ? [
                   {
@@ -975,7 +1021,13 @@ test('WP-69-04A Real-Browser E2E: pane runtime, mount stability, all unsaved gua
     // 3i. Send another reply
     await verifyCancelKeepsEdits(
       'Send another reply',
-      `document.querySelectorAll('[data-testid="btn-send-to-app-notes-pad"]')[2].click()`
+      `(() => {
+        const menus = document.querySelectorAll('[data-testid="btn-toolbar-more-handoff"]');
+        menus[menus.length - 1].click();
+        setTimeout(() => {
+          document.querySelector('[data-testid="menu-send-to-app-notes-pad"]')?.click();
+        }, 60);
+      })()`
     );
     // 3j. Browser Back
     await verifyCancelKeepsEdits('Browser Back', `window.history.back()`);
@@ -1434,7 +1486,88 @@ test('WP-69-04A Real-Browser E2E: pane runtime, mount stability, all unsaved gua
       'Invalid release must NOT mount'
     );
 
-    // 9. Button absent without permission or without manifest declaration
+    // 9. Button absent without permission, for read-only user, or without manifest declaration;
+    //    plus W1 multi-app chooser and selected-part send from pre-send box!
+    // 9a. W1: Selected part sent from the box BEFORE the first article
+    capabilitiesMode = 'authorized';
+    runtimeMode = 'active_v1';
+    await cdp.send('Page.navigate', { url: `${adminBase}/c/conv_1` });
+    await waitUntil(
+      async () => Boolean(await cdp!.evalJs(`Boolean(document.querySelector('[data-testid="btn-send-to-app-notes-pad"]'))`)),
+      6000,
+      'W1: pre-send box ready for selection handoff'
+    );
+    await cdp.evalJs(`(() => {
+      const strong = document.querySelector('strong');
+      const range = document.createRange();
+      range.selectNodeContents(strong);
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+      const btn = document.querySelector('[data-testid="btn-send-to-app-notes-pad"]');
+      btn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+      btn.click();
+    })()`);
+    await waitUntil(
+      async () => Boolean(await cdp!.evalJs(`Boolean(document.querySelector('[data-testid="synth-editor-textarea"]'))`)),
+      6000,
+      'W1: selected part opened in pane before first article'
+    );
+    const selBeforeFirstVal = await cdp.evalJs<string>(
+      `document.querySelector('[data-testid="synth-editor-textarea"]').value`
+    );
+    assert.ok(
+      selBeforeFirstVal.length > 0 && selBeforeFirstVal.length < INITIAL_REPLY_MD.length && selBeforeFirstVal.includes('important'),
+      `W1: expected selected portion only, got: ${selBeforeFirstVal.slice(0, 120)}`
+    );
+    await cdp.evalJs(`document.querySelector('[data-testid="workspace-pane-close"]').click()`);
+    await waitUntil(
+      async () => !(await cdp!.evalJs<boolean>(`Boolean(document.querySelector('[data-testid="workspace-app-pane"]'))`)),
+      4000,
+      'Closed pane after W1 selection test'
+    );
+
+    // 9b. W1: Several Apps that can receive text -> "Send to App" chooser dropdown
+    capabilitiesMode = 'multi_app';
+    await cdp.send('Page.navigate', { url: `${adminBase}/c/conv_1` });
+    await waitUntil(
+      async () => Boolean(await cdp!.evalJs(`Boolean(document.querySelector('[data-testid="btn-send-to-app-chooser"]'))`)),
+      6000,
+      'W1: multi-app chooser button rendered'
+    );
+    await cdp.evalJs(`document.querySelector('[data-testid="btn-send-to-app-chooser"]').click()`);
+    await waitUntil(
+      async () =>
+        Boolean(
+          await cdp!.evalJs(
+            `Boolean(document.querySelector('[data-testid="menu-send-to-app-notes-pad"]') && document.querySelector('[data-testid="menu-send-to-app-second-pad"]'))`
+          )
+        ),
+      4000,
+      'W1: multi-app chooser menu shows both Apps'
+    );
+
+    // 9c. W1: Read-only user (capabilities returned, but user lacks notes-pad.write permission) -> no box & no send menu
+    capabilitiesMode = 'authorized';
+    authRoleMode = 'readonly';
+    await cdp.send('Page.navigate', { url: `${adminBase}/c/conv_1` });
+    await waitUntil(
+      async () => (await cdp!.evalJs<string>(`(document.body?.innerText || '')`)).includes('Overview Section'),
+      8000,
+      'W1: Reloaded thread as read-only user'
+    );
+    assert.equal(
+      await cdp.evalJs<boolean>(`Boolean(document.querySelector('[data-testid="workspace-app-box-send"]'))`),
+      false,
+      'W1: Pre-send box must be absent for read-only user'
+    );
+    assert.equal(
+      await cdp.evalJs<boolean>(`Boolean(document.querySelector('[data-testid="btn-send-to-app-notes-pad"]'))`),
+      false,
+      'W1: Send button must be absent for read-only user'
+    );
+    authRoleMode = 'owner';
+
     capabilitiesMode = 'no_permission';
     await cdp.send('Page.navigate', { url: `${adminBase}/c/conv_1` });
     await waitUntil(

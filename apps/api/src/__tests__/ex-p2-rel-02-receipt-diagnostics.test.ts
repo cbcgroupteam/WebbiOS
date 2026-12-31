@@ -356,7 +356,30 @@ test('Lifecycle Dependency & Recovery Integrity: Core update is blocked while an
     )
     .run(appPlanHash, JSON.stringify(appEnvelope), claimedAt, verifiedAt);
 
-  // 1. Core Update plan creation MUST be blocked while App operation is in recovery_required
+  // 1. Per-target recovery isolation: failed App stays blocked for its own target, while Core Update plan is allowed
+  const blockedSameAppPlan = await createOperationPlan(db, {
+    opId: 'op_same_app_blocked_01',
+    instanceId: 'inst_rec_test',
+    instanceLockKey: 'inst_rec_test:global',
+    operationType: 'update',
+    artifactType: 'app',
+    targetSlug: 'sample-content',
+    targetReleaseId: 'rel_sample-content_1.0.0-rc.2',
+    targetVersion: '1.0.0-rc.2',
+    targetDigest: 'f'.repeat(64),
+    expectedOverlayConfigVersion: 3,
+    createdBySub: 'u_owner',
+    createdBySid: 'sid_owner',
+    createdAt: '2026-12-26T06:45:00.000Z',
+    expiresAt: '2026-12-26T07:45:00.000Z',
+    nowIso: '2026-12-26T06:45:00.000Z',
+  });
+  assert.equal(blockedSameAppPlan.ok, false);
+  if (!blockedSameAppPlan.ok) {
+    assert.equal(blockedSameAppPlan.status, 409, `got ${JSON.stringify(blockedSameAppPlan)}`);
+    assert.equal(blockedSameAppPlan.code, 'INSTANCE_RECOVERY_REQUIRED');
+  }
+
   const corePlanBase = {
     opId: 'op_core_rc10_01',
     instanceId: 'inst_rec_test',
@@ -377,15 +400,13 @@ test('Lifecycle Dependency & Recovery Integrity: Core update is blocked while an
     createdAt: '2026-12-26T06:45:00.000Z',
     expiresAt: '2026-12-26T07:45:00.000Z',
   };
-  const blockedCorePlan = await createOperationPlan(db, {
+  const allowedCorePlan = await createOperationPlan(db, {
     ...corePlanBase,
     nowIso: '2026-12-26T06:45:00.000Z',
   });
-  assert.equal(blockedCorePlan.ok, false);
-  if (!blockedCorePlan.ok) {
-    assert.equal(blockedCorePlan.status, 409, `got ${JSON.stringify(blockedCorePlan)}`);
-    assert.equal(blockedCorePlan.code, 'INSTANCE_RECOVERY_REQUIRED');
-  }
+  assert.equal(allowedCorePlan.ok, true, 'Failed App in recovery_required must NOT block Core update plan');
+  // Remove the test Core plan so subsequent reconciliation checks run cleanly against op_app_rec_01
+  raw.prepare(`DELETE FROM wb_operation_journal WHERE op_id = 'op_core_rc10_01'`).run();
 
   // 2. Server-side negative checks on reconcileOperationRecovery
   const noConfirm = await reconcileOperationRecovery(db, {
