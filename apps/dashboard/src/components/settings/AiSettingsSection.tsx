@@ -539,7 +539,6 @@ export function AiSettingsSection({ onDirtyChange, highlightedRow }: AiSettingsS
   if (
     availability === 'not_installed' ||
     availability === 'disabled_or_unavailable' ||
-    availability === 'binding_unavailable' ||
     !settings
   ) {
     return (
