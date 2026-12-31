@@ -158,7 +158,7 @@ function classifySystemCategoryZone(row: RawMenuRecord): 'storefront' | 'system'
   if (row.id === 'sys_menu_cat_system') return 'system';
   if (row.id === 'sys_menu_cat_webbios') return 'webbios';
 
-  if (Boolean(row.isCategory)) {
+  if (row.isCategory) {
     const t = parseTranslations(row.translations);
     const labelUpper = (t.en || row.label || '').trim().toUpperCase();
     if (labelUpper === 'STOREFRONT') return 'storefront';
