@@ -144,12 +144,23 @@ export interface AiPurposeAssignmentView {
   primaryStatusMessage?: string;
 }
 
+export interface AiAuditRelayStatus {
+  journal_id?: string;
+  local_committed?: boolean;
+  core_sync_status?: 'pending' | 'delivered' | 'uncertain' | 'failed_terminal';
+  core_event_id?: string | null;
+  core_error_code?: string | null;
+}
+
 export interface AiPricingRateView {
   providerType: string;
   modelId: string;
   inputUsdPer1M: number;
   outputUsdPer1M: number;
   imageUsdPerImage: number;
+  longPromptThresholdTokens?: number;
+  longPromptInputUsdPer1M?: number;
+  longPromptOutputUsdPer1M?: number;
   sourceUrl: string;
   checkedDate: string;
   isCustom: boolean;
@@ -296,6 +307,14 @@ export const aiWorkspaceService = {
     return res.data as { providers: AiProviderView[]; supportedProviderTypes: string[] };
   },
 
+  lastAuditResult: null as AiAuditRelayStatus | null,
+
+  _captureAudit(res: unknown): AiAuditRelayStatus | null {
+    const audit = (res as { audit?: AiAuditRelayStatus } | null)?.audit ?? null;
+    aiWorkspaceService.lastAuditResult = audit;
+    return audit;
+  },
+
   async createProvider(params: {
     providerType: string;
     displayName?: string;
@@ -306,6 +325,7 @@ export const aiWorkspaceService = {
       method: 'POST',
       body: JSON.stringify(params),
     });
+    aiWorkspaceService._captureAudit(res);
     return res.data as AiProviderView;
   },
 
@@ -318,13 +338,15 @@ export const aiWorkspaceService = {
       `/v1/providers/${encodeURIComponent(providerId)}`,
       { method: 'PATCH', body: JSON.stringify(patch) }
     );
+    aiWorkspaceService._captureAudit(res);
     return res.data as AiProviderView;
   },
 
   async deleteProvider(providerId: string): Promise<void> {
-    await webbios.client.requestAppGateway('ai-services', `/v1/providers/${encodeURIComponent(providerId)}`, {
+    const res = await webbios.client.requestAppGateway('ai-services', `/v1/providers/${encodeURIComponent(providerId)}`, {
       method: 'DELETE',
     });
+    aiWorkspaceService._captureAudit(res);
   },
 
   async testProvider(providerId: string): Promise<{
@@ -340,6 +362,7 @@ export const aiWorkspaceService = {
       `/v1/providers/${encodeURIComponent(providerId)}/test`,
       { method: 'POST' }
     );
+    aiWorkspaceService._captureAudit(res);
     return res.data as {
       ok: boolean;
       providerId: string;
@@ -417,15 +440,18 @@ export const aiWorkspaceService = {
   async updatePricing(params: {
     providerType: string;
     modelId: string;
-    inputUsdPer1M: number;
-    outputUsdPer1M: number;
-    imageUsdPerImage: number;
+    inputUsdPer1M?: number | null;
+    outputUsdPer1M?: number | null;
+    imageUsdPerImage?: number | null;
+    confirmFree?: boolean;
+    capabilities?: Array<'text' | 'image'>;
     sourceUrl?: string;
   }): Promise<AiPricingRateView> {
     const res = await webbios.client.requestAppGateway('ai-services', '/v1/pricing', {
       method: 'PUT',
       body: JSON.stringify(params),
     });
+    aiWorkspaceService._captureAudit(res);
     return res.data as AiPricingRateView;
   },
 
@@ -459,31 +485,65 @@ export const aiWorkspaceService = {
 
   async startTextTrial(params: {
     prompt: string;
+    purpose?: string;
     providerId?: string;
     modelId?: string;
-  }): Promise<AiAsyncJobView<{ text: string; estimatedCostUsd: number; durationMs: number; truncated?: boolean }>> {
+  }): Promise<
+    AiAsyncJobView<{
+      text: string;
+      modelId?: string;
+      providerId?: string;
+      estimatedCostUsd: number;
+      durationMs: number;
+      truncated?: boolean;
+    }>
+  > {
     const res = await webbios.client.requestAppGateway('ai-services', '/v1/trial/text', {
       method: 'POST',
       headers: { 'Idempotency-Key': createIdempotencyKey('trtxt') },
       body: JSON.stringify(params),
     });
-    return res.data as AiAsyncJobView<{ text: string; estimatedCostUsd: number; durationMs: number; truncated?: boolean }>;
+    return res.data as AiAsyncJobView<{
+      text: string;
+      modelId?: string;
+      providerId?: string;
+      estimatedCostUsd: number;
+      durationMs: number;
+      truncated?: boolean;
+    }>;
   },
 
   async getTextTrial(
     jobId: string
-  ): Promise<AiAsyncJobView<{ text: string; estimatedCostUsd: number; durationMs: number; truncated?: boolean }>> {
+  ): Promise<
+    AiAsyncJobView<{
+      text: string;
+      modelId?: string;
+      providerId?: string;
+      estimatedCostUsd: number;
+      durationMs: number;
+      truncated?: boolean;
+    }>
+  > {
     const res = await webbios.client.requestAppGateway(
       'ai-services',
       `/v1/trial/text/${encodeURIComponent(jobId)}`,
       { method: 'GET' }
     );
-    return res.data as AiAsyncJobView<{ text: string; estimatedCostUsd: number; durationMs: number; truncated?: boolean }>;
+    return res.data as AiAsyncJobView<{
+      text: string;
+      modelId?: string;
+      providerId?: string;
+      estimatedCostUsd: number;
+      durationMs: number;
+      truncated?: boolean;
+    }>;
   },
 
   async startImageTrial(params: {
     prompt: string;
     aspectRatio: string;
+    purpose?: string;
     providerId?: string;
     modelId?: string;
   }): Promise<AiImageJobView> {

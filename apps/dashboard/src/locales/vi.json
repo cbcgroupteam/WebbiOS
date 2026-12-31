@@ -1352,6 +1352,7 @@
       "previewNote": "Bản xem trước · Chưa hỗ trợ đính kèm",
       "previewDialogBody": "Tùy chọn này là bản xem trước giao diện và chưa được kích hoạt trong giai đoạn thử nghiệm trò chuyện văn bản. Không có tệp nào được tải lên hoặc kết nối dịch vụ ngoài.",
       "modelLabel": "Mô hình",
+      "modelFooter": "Cấu hình trong Cài đặt > AI",
       "send": "Gửi tin nhắn",
       "stop": "Dừng tạo phản hồi"
     },
@@ -1613,7 +1614,58 @@
         "pricingTitle": "Bảng giá mô hình (ước tính có thể sửa)",
         "pricingSource": "Nguồn",
         "editPrice": "Sửa",
-        "savePrice": "Lưu giá"
+        "savePrice": "Lưu giá",
+        "enterPrice": "Nhập giá",
+        "inputPer1M": "Đầu vào USD / 1 triệu token",
+        "outputPer1M": "Đầu ra USD / 1 triệu token",
+        "imagePerImg": "Giá ảnh USD / ảnh",
+        "confirmFree": "Xác nhận mô hình này miễn phí ($0)"
+      },
+      "capabilities": {
+        "text": "Văn bản",
+        "image": "Hình ảnh"
+      },
+      "ratios": {
+        "9:16": "9:16 (Dọc)",
+        "1:1": "1:1 (Vuông)",
+        "16:9": "16:9 (Ngang)",
+        "4:5": "4:5 (Chân dung)"
+      },
+      "trial": {
+        "modelLabel": "Mô hình chạy thử",
+        "usingPurpose": "Mô hình đang chọn ({{purpose}})",
+        "answeredBy": "Mô hình: {{model}}"
+      },
+      "deleteProvider": {
+        "title": "Xóa nhà cung cấp",
+        "description": "Xóa \"{{name}}\" và xóa vĩnh viễn khóa API đã mã hóa?",
+        "usedBy": "Đang được dùng cho: {{purposes}}. Các mục này sẽ ngừng hoạt động cho đến khi bạn chọn mô hình khác.",
+        "confirm": "Xóa nhà cung cấp"
+      },
+      "notices": {
+        "loadPartialError": "Không tải được đầy đủ cài đặt AI. Hãy bấm Làm mới để thử lại.",
+        "auditNotDelivered": "Đã lưu thay đổi, nhưng nhật ký kiểm toán chưa gửi được về hệ thống chính."
+      },
+      "errors": {
+        "WRONG_KEY": "Nhà cung cấp từ chối khóa API này. Hãy kiểm tra hoặc đổi khóa rồi thử lại.",
+        "KEY_UNREADABLE": "Vui lòng nhập lại khóa. Khóa đã lưu không thể giải mã.",
+        "NO_PERMISSION": "Khóa API không có quyền dùng mô hình này. Hãy kiểm tra quyền khóa ở trang nhà cung cấp.",
+        "NO_CREDIT": "Tài khoản nhà cung cấp đã hết hạn mức hoặc tín dụng. Hãy nạp thêm hoặc chuyển về mô hình miễn phí.",
+        "TOO_MANY_REQUESTS": "Gửi quá nhiều yêu cầu tới nhà cung cấp. Hãy đợi một lát rồi thử lại.",
+        "REFUSED_CONTENT": "Nhà cung cấp từ chối nội dung theo chính sách an toàn. Hãy diễn đạt lại yêu cầu.",
+        "MODEL_NOT_FOUND": "Mô hình này không còn tồn tại. Hãy tải lại danh sách mô hình hoặc chọn mô hình khác.",
+        "TIMEOUT": "Nhà cung cấp phản hồi quá lâu. Hãy thử lại hoặc chọn mô hình nhanh hơn.",
+        "LENGTH_LIMIT": "Câu trả lời đã chạm giới hạn độ dài trước khi hoàn tất. Hãy rút gọn yêu cầu hoặc chọn mô hình có giới hạn đầu ra cao hơn.",
+        "PROVIDER_DOWN": "Nhà cung cấp tạm thời không khả dụng. Hãy đợi một lát rồi thử lại.",
+        "SPEND_LIMIT_EXCEEDED": "Đã chạm hạn mức chi tiêu bạn đặt. Hãy tăng hạn mức ở mục Chi tiêu hoặc chuyển về Ưu tiên miễn phí.",
+        "BUDGET_EXCEEDED": "Đã hết hạn mức Neuron miễn phí trong ngày. Hãy đợi sang ngày mới hoặc bật khóa nhà cung cấp riêng.",
+        "MODEL_REQUIRES_PAID_PLAN": "Mô hình trả phí đang bị chặn ở chế độ Ưu tiên miễn phí. Hãy đặt hạn mức rồi chuyển sang Dùng khóa nhà cung cấp của tôi.",
+        "LIMIT_CHOICE_REQUIRED": "Hãy đặt hạn mức ngày/tháng hoặc chọn rõ Không giới hạn trước khi bật khóa nhà cung cấp riêng.",
+        "PRICE_UNKNOWN": "Mô hình này chưa có giá. Hãy bấm Nhập giá ngay trên dòng mô hình trước khi thử hoặc chọn.",
+        "MISSING_PRICE_VALUE": "Hãy nhập đầy đủ các mức giá bắt buộc trước khi lưu.",
+        "FREE_PRICE_CONFIRMATION_REQUIRED": "Hãy đánh dấu xác nhận mô hình miễn phí ($0) hoặc nhập mức giá lớn hơn 0.",
+        "ASPECT_RATIO_UNSUPPORTED": "Mô hình ảnh này chỉ hỗ trợ tỉ lệ vuông 1:1. Hãy chọn 1:1 hoặc chọn mô hình ảnh Gemini.",
+        "GENERIC": "Không thể thực hiện thao tác. Vui lòng thử lại."
       }
     },
     "aiUsage": {

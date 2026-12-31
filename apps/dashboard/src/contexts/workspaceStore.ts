@@ -21,6 +21,8 @@ import type {
   AiMessage,
   AiModelItem,
   AiProviderHealth,
+  AiPurposeAssignmentView,
+  AiRegisteredModelView,
   AiSettingsData,
   AiUsageSummary,
   WorkspaceCapabilitiesPayload,
@@ -40,7 +42,12 @@ function createIdempotencyKey(prefix = 'ai'): string {
 export interface WorkspaceServiceAdapter {
   getCapabilities(): Promise<WorkspaceCapabilitiesPayload>;
   getProviderHealth(): Promise<AiProviderHealth>;
-  getModels(): Promise<{ defaultModel: string; models: AiModelItem[] }>;
+  getModels(): Promise<{
+    defaultModel: string;
+    models: AiModelItem[];
+    registeredModels?: AiRegisteredModelView[];
+  }>;
+  listPurposes?(): Promise<AiPurposeAssignmentView[]>;
   getSettings(): Promise<AiSettingsData>;
   updateSettings(patch: Partial<AiSettingsData>): Promise<AiSettingsData>;
   getUsage(): Promise<AiUsageSummary>;
@@ -160,6 +167,8 @@ export class WorkspaceStore {
   private pendingSelectionEpoch: number | null = null;
   private activeGenerationToken: number | null = null;
   private activeAbortController: AbortController | null = null;
+  /** R2-1: Only set when the owner explicitly selects a model in the chat composer menu. */
+  private explicitUserModel: string | null = null;
 
   constructor(service: WorkspaceServiceAdapter) {
     this.service = service;
@@ -231,6 +240,7 @@ export class WorkspaceStore {
   }
 
   setSelectedModel(modelId: string): void {
+    this.explicitUserModel = modelId;
     this.setState((prev) => ({ ...prev, selectedModel: modelId }));
   }
 
@@ -312,6 +322,38 @@ export class WorkspaceStore {
         ]);
         if (isStale()) return;
 
+        const builtInTextModels = (modelCatalog.models.length > 0 ? modelCatalog.models : FALLBACK_MODELS).filter(
+          (m) => !(m as unknown as { capabilities?: string[] }).capabilities || (m as unknown as { capabilities?: string[] }).capabilities!.includes('text')
+        );
+        const verifiedExternalTextModels: AiModelItem[] = (modelCatalog.registeredModels ?? [])
+          .filter(
+            (rm) =>
+              rm.providerId !== 'cloudflare-workers-ai' &&
+              rm.verifiedForSelection &&
+              rm.verifiedCapabilities.includes('text') &&
+              rm.priceKnown
+          )
+          .map((rm) => ({
+            id: rm.modelId,
+            providerId: rm.providerId,
+            displayName: rm.displayName,
+            isDefault: false,
+            contextWindow: 128_000,
+            maxOutputTokens: 16_384,
+            inputNeuronsPerMillion: 0,
+            outputNeuronsPerMillion: 0,
+            supportsStreaming: true,
+            supportsVietnamese: true,
+            notes: rm.providerType,
+          }));
+
+        const mergedModels: AiModelItem[] = [...builtInTextModels];
+        for (const ext of verifiedExternalTextModels) {
+          if (!mergedModels.some((m) => m.id === ext.id)) {
+            mergedModels.push(ext);
+          }
+        }
+
         const nextAvailability: AiAvailabilityState = !health.bindingAvailable
           ? 'binding_unavailable'
           : health.status === 'ready'
@@ -321,20 +363,40 @@ export class WorkspaceStore {
         this.setState((prev) => ({
           ...prev,
           providerHealth: health,
-          models: modelCatalog.models.length > 0 ? modelCatalog.models : prev.models,
-          selectedModel: prev.selectedModel || modelCatalog.defaultModel || DEFAULT_AI_MODEL_ID,
+          models: mergedModels,
+          selectedModel: this.explicitUserModel ?? (modelCatalog.defaultModel || prev.selectedModel || DEFAULT_AI_MODEL_ID),
           conversations: convList,
           usage: usageData,
           availability: nextAvailability,
         }));
 
         try {
-          const settingsData = await this.service.getSettings();
+          const [settingsData, purposesData] = await Promise.all([
+            this.service.getSettings(),
+            this.service.listPurposes ? this.service.listPurposes().catch(() => []) : Promise.resolve([]),
+          ]);
           if (isStale()) return;
+
+          // R2-1: Determine the model that will really answer for `workspace_chat`
+          const chatPurpose = purposesData.find((p) => p.purpose === 'workspace_chat');
+          const effectiveChatModel =
+            settingsData.providerPolicy === 'owner_keys' &&
+            chatPurpose?.mode === 'explicit' &&
+            chatPurpose.primaryModelId &&
+            chatPurpose.primaryStatus === 'ok'
+              ? chatPurpose.primaryModelId
+              : settingsData.defaultModel || modelCatalog.defaultModel || DEFAULT_AI_MODEL_ID;
+
+          const effectiveAvailability: AiAvailabilityState =
+            settingsData.providerPolicy === 'owner_keys' && nextAvailability === 'binding_unavailable'
+              ? 'ready'
+              : nextAvailability;
+
           this.setState((prev) => ({
             ...prev,
             settings: settingsData,
-            selectedModel: settingsData.defaultModel || prev.selectedModel,
+            availability: effectiveAvailability,
+            selectedModel: this.explicitUserModel ?? effectiveChatModel,
           }));
         } catch {
           // Settings endpoint optional if caller lacks settings.manage
@@ -482,6 +544,8 @@ export class WorkspaceStore {
 
     const previousDraft = contentOverride === undefined ? this.state.draft : null;
     const modelForTurn = this.state.selectedModel;
+    // R2-1: Only pass `modelId` to AI Services when the owner explicitly chose a model in the chat menu!
+    const explicitModelOverride = this.explicitUserModel ?? undefined;
     let conv = this.state.activeConversation;
     let streamStarted = false;
 
@@ -496,7 +560,7 @@ export class WorkspaceStore {
       if (!conv) {
         const created = await this.service.createConversation({
           title: text.slice(0, 60),
-          modelId: modelForTurn,
+          ...(explicitModelOverride ? { modelId: explicitModelOverride } : {}),
         });
         if (!isSameSession()) return;
         this.setState((prev) => ({
@@ -559,7 +623,7 @@ export class WorkspaceStore {
       const result = await this.service.streamMessage({
         conversationId: conv.id,
         content: text,
-        modelId: modelForTurn,
+        ...(explicitModelOverride ? { modelId: explicitModelOverride } : {}),
         idempotencyKey: idempKey,
         signal: controller.signal,
         onEvent: (ev) => {
@@ -769,7 +833,7 @@ export class WorkspaceStore {
       const result = await this.service.regenerateMessage({
         conversationId: conv.id,
         userMessageId,
-        modelId: modelForTurn,
+        ...(this.explicitUserModel ? { modelId: this.explicitUserModel } : {}),
         idempotencyKey: createIdempotencyKey('regen'),
         signal: controller.signal,
         onEvent: (ev) => {

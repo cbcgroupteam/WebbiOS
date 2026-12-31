@@ -255,7 +255,7 @@ export function WorkspaceComposer({
                   );
                 })}
                 <div className="px-[10px] pt-[6px] pb-[4px] text-[11px] text-[var(--ws-muted)] border-t border-[var(--ws-line)] mt-1">
-                  Cloudflare Workers AI · Free-first
+                  {t('workspace.composer.modelFooter', 'Configured in Settings > AI')}
                 </div>
               </div>
             )}

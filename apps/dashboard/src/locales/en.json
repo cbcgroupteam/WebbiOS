@@ -1333,6 +1333,7 @@
       "previewNote": "Preview · Attachments not yet enabled",
       "previewDialogBody": "This source option is a UI preview and is not enabled yet in the Owner text-chat pilot. No files are uploaded and no external connections are made.",
       "modelLabel": "Model",
+      "modelFooter": "Configured in Settings > AI",
       "send": "Send message",
       "stop": "Stop generation"
     },
@@ -1594,7 +1595,58 @@
         "pricingTitle": "Model prices (editable estimates)",
         "pricingSource": "Source",
         "editPrice": "Edit",
-        "savePrice": "Save price"
+        "savePrice": "Save price",
+        "enterPrice": "Enter price",
+        "inputPer1M": "Input USD / 1M tokens",
+        "outputPer1M": "Output USD / 1M tokens",
+        "imagePerImg": "Image USD / picture",
+        "confirmFree": "Confirm this model is free ($0)"
+      },
+      "capabilities": {
+        "text": "Text",
+        "image": "Picture"
+      },
+      "ratios": {
+        "9:16": "9:16 (Vertical)",
+        "1:1": "1:1 (Square)",
+        "16:9": "16:9 (Landscape)",
+        "4:5": "4:5 (Portrait)"
+      },
+      "trial": {
+        "modelLabel": "Model to test",
+        "usingPurpose": "Assigned model ({{purpose}})",
+        "answeredBy": "Model: {{model}}"
+      },
+      "deleteProvider": {
+        "title": "Delete provider",
+        "description": "Delete \"{{name}}\" and permanently remove its encrypted API key?",
+        "usedBy": "Currently used by: {{purposes}}. Those tasks will stop working until you choose another model.",
+        "confirm": "Delete provider"
+      },
+      "notices": {
+        "loadPartialError": "Some AI settings blocks could not be loaded. Refresh to try again.",
+        "auditNotDelivered": "Change was saved, but the audit record could not be delivered to Core yet."
+      },
+      "errors": {
+        "WRONG_KEY": "The provider rejected this API key. Check or replace the key, then test again.",
+        "KEY_UNREADABLE": "Please enter the key again. The saved key could not be decrypted.",
+        "NO_PERMISSION": "This API key does not have permission for this model. Check key permissions in the provider console.",
+        "NO_CREDIT": "Your provider account has no remaining credit or quota. Top up billing or choose a free model.",
+        "TOO_MANY_REQUESTS": "Too many requests were sent to the provider. Wait a moment and try again.",
+        "REFUSED_CONTENT": "The provider refused this content under its safety rules. Rephrase the prompt and try again.",
+        "MODEL_NOT_FOUND": "This model is no longer available. Load models again or pick another model.",
+        "TIMEOUT": "The provider took too long to answer. Try again or use a faster model.",
+        "LENGTH_LIMIT": "The answer reached the maximum length limit before finishing. Try a shorter prompt or a model with a higher output limit.",
+        "PROVIDER_DOWN": "The provider is temporarily unavailable. Wait a moment and try again.",
+        "SPEND_LIMIT_EXCEEDED": "Your spending limit has been reached. Raise the limit in Spending and usage or switch to Free-first.",
+        "BUDGET_EXCEEDED": "Your daily free Neuron cap has been reached. Wait for the daily reset or enable your own provider key.",
+        "MODEL_REQUIRES_PAID_PLAN": "Paid provider models are blocked while Spending mode is set to Free-first. Switch to Use my provider keys after setting a limit.",
+        "LIMIT_CHOICE_REQUIRED": "Set a daily or monthly spending limit, or explicitly choose No limit, before enabling your own provider keys.",
+        "PRICE_UNKNOWN": "Price is unknown for this model. Click Enter price on the model before testing or selecting it.",
+        "MISSING_PRICE_VALUE": "Enter all required prices before saving.",
+        "FREE_PRICE_CONFIRMATION_REQUIRED": "Tick the box to confirm this model is free ($0), or enter a positive price.",
+        "ASPECT_RATIO_UNSUPPORTED": "This picture model supports only 1:1 square pictures. Choose 1:1 or select a Gemini picture model.",
+        "GENERIC": "Action could not be completed. Please try again."
       }
     },
     "aiUsage": {
