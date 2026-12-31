@@ -370,6 +370,7 @@ export function AiSettingsSection({ onDirtyChange, highlightedRow }: AiSettingsS
     setSavingPolicy(true);
     try {
       await saveSettings({ providerPolicy: nextPolicy });
+      checkLastAudit();
       showToast('success', t('workspace.settings.saved', 'AI settings saved'));
       await refreshWorkspace();
       await loadStage1Data();
@@ -481,6 +482,7 @@ export function AiSettingsSection({ onDirtyChange, highlightedRow }: AiSettingsS
         modelId: manualModelId.trim(),
         capabilities: [manualCap],
       });
+      checkLastAudit();
       setManualModelId('');
       await loadStage1Data();
     } catch (err: unknown) {
@@ -519,6 +521,7 @@ export function AiSettingsSection({ onDirtyChange, highlightedRow }: AiSettingsS
   ) => {
     try {
       await aiWorkspaceService.updatePurpose(purpose, patch);
+      checkLastAudit();
       showToast('success', t('workspace.settings.saved', 'AI settings saved'));
       await loadStage1Data();
       await refreshWorkspace();
@@ -1237,36 +1240,54 @@ export function AiSettingsSection({ onDirtyChange, highlightedRow }: AiSettingsS
 
                     {isEditingThis && (
                       <div className="pt-2 border-t border-[var(--ws-line-soft)] space-y-2">
-                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                           {m.capabilities.includes('text') && (
                             <>
-                              <Input
-                                type="number"
-                                step="0.01"
-                                min={0}
-                                placeholder={t('settingsModal.ai.spending.inputPer1M', 'Input USD / 1M tokens')}
-                                value={editInPrice}
-                                onChange={(e) => setEditInPrice(e.target.value)}
-                              />
-                              <Input
-                                type="number"
-                                step="0.01"
-                                min={0}
-                                placeholder={t('settingsModal.ai.spending.outputPer1M', 'Output USD / 1M tokens')}
-                                value={editOutPrice}
-                                onChange={(e) => setEditOutPrice(e.target.value)}
-                              />
+                              <label className="block space-y-1">
+                                <span className="block text-[11px] font-medium text-[var(--ws-muted)]">
+                                  {t('settingsModal.ai.spending.inputLabel', 'Input ($ / 1M tokens)')}
+                                </span>
+                                <Input
+                                  type="number"
+                                  step="0.01"
+                                  min={0}
+                                  className="bg-[var(--ws-bg)] border border-[var(--ws-line)]"
+                                  placeholder={t('settingsModal.ai.spending.inputPer1M', 'Input USD / 1M tokens')}
+                                  value={editInPrice}
+                                  onChange={(e) => setEditInPrice(e.target.value)}
+                                />
+                              </label>
+                              <label className="block space-y-1">
+                                <span className="block text-[11px] font-medium text-[var(--ws-muted)]">
+                                  {t('settingsModal.ai.spending.outputLabel', 'Output ($ / 1M tokens)')}
+                                </span>
+                                <Input
+                                  type="number"
+                                  step="0.01"
+                                  min={0}
+                                  className="bg-[var(--ws-bg)] border border-[var(--ws-line)]"
+                                  placeholder={t('settingsModal.ai.spending.outputPer1M', 'Output USD / 1M tokens')}
+                                  value={editOutPrice}
+                                  onChange={(e) => setEditOutPrice(e.target.value)}
+                                />
+                              </label>
                             </>
                           )}
                           {m.capabilities.includes('image') && (
-                            <Input
-                              type="number"
-                              step="0.001"
-                              min={0}
-                              placeholder={t('settingsModal.ai.spending.imagePerImg', 'Image USD / picture')}
-                              value={editImgPrice}
-                              onChange={(e) => setEditImgPrice(e.target.value)}
-                            />
+                            <label className="block space-y-1">
+                              <span className="block text-[11px] font-medium text-[var(--ws-muted)]">
+                                {t('settingsModal.ai.spending.imageLabel', 'Per picture ($)')}
+                              </span>
+                              <Input
+                                type="number"
+                                step="0.001"
+                                min={0}
+                                className="bg-[var(--ws-bg)] border border-[var(--ws-line)]"
+                                placeholder={t('settingsModal.ai.spending.imagePerImg', 'Image USD / picture')}
+                                value={editImgPrice}
+                                onChange={(e) => setEditImgPrice(e.target.value)}
+                              />
+                            </label>
                           )}
                         </div>
                         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1627,7 +1648,9 @@ export function AiSettingsSection({ onDirtyChange, highlightedRow }: AiSettingsS
                 ) : (
                   spending.byPurpose.map((r) => (
                     <div key={r.purpose} className="flex justify-between gap-2 text-[var(--ws-muted)]">
-                      <span className="truncate">{r.purpose}</span>
+                      <span className="truncate">
+                        {t(`settingsModal.ai.purposeLabels.${r.purpose}`, r.purpose)}
+                      </span>
                       <span>${formatUsd(r.estimatedUsd)} ({r.requests})</span>
                     </div>
                   ))
@@ -1677,8 +1700,15 @@ export function AiSettingsSection({ onDirtyChange, highlightedRow }: AiSettingsS
                         <div className="min-w-0">
                           <span className="font-medium text-[var(--ws-ink)]">{r.modelId}</span>
                           <span className="text-[var(--ws-muted)] ml-2">
-                            ${r.inputUsdPer1M} / ${r.outputUsdPer1M}
-                            {r.imageUsdPerImage > 0 ? ` · $${r.imageUsdPerImage}` : ''}
+                            {t('settingsModal.ai.spending.priceSummaryInputOutput', 'Input ${{input}} / Output ${{output}} per 1M', {
+                              input: r.inputUsdPer1M,
+                              output: r.outputUsdPer1M,
+                            })}
+                            {r.imageUsdPerImage > 0
+                              ? ` · ${t('settingsModal.ai.spending.pricePerImageShort', '${{image}} / picture', {
+                                  image: r.imageUsdPerImage,
+                                })}`
+                              : ''}
                           </span>
                         </div>
                         <div className="flex items-center gap-2">
@@ -1715,33 +1745,51 @@ export function AiSettingsSection({ onDirtyChange, highlightedRow }: AiSettingsS
                         </div>
                       </div>
                       {isEditing && (
-                        <div className="space-y-1.5 pt-1">
-                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
-                            <Input
-                              type="number"
-                              step="0.01"
-                              min={0}
-                              placeholder={t('settingsModal.ai.spending.inputPer1M', 'Input USD / 1M tokens')}
-                              value={editInPrice}
-                              onChange={(e) => setEditInPrice(e.target.value)}
-                            />
-                            <Input
-                              type="number"
-                              step="0.01"
-                              min={0}
-                              placeholder={t('settingsModal.ai.spending.outputPer1M', 'Output USD / 1M tokens')}
-                              value={editOutPrice}
-                              onChange={(e) => setEditOutPrice(e.target.value)}
-                            />
-                            {inferredCaps.includes('image') && (
+                        <div className="space-y-2 pt-1.5">
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                            <label className="block space-y-1">
+                              <span className="block text-[11px] font-medium text-[var(--ws-muted)]">
+                                {t('settingsModal.ai.spending.inputLabel', 'Input ($ / 1M tokens)')}
+                              </span>
                               <Input
                                 type="number"
-                                step="0.001"
+                                step="0.01"
                                 min={0}
-                                placeholder={t('settingsModal.ai.spending.imagePerImg', 'Image USD / picture')}
-                                value={editImgPrice}
-                                onChange={(e) => setEditImgPrice(e.target.value)}
+                                className="bg-[var(--ws-bg)] border border-[var(--ws-line)]"
+                                placeholder={t('settingsModal.ai.spending.inputPer1M', 'Input USD / 1M tokens')}
+                                value={editInPrice}
+                                onChange={(e) => setEditInPrice(e.target.value)}
                               />
+                            </label>
+                            <label className="block space-y-1">
+                              <span className="block text-[11px] font-medium text-[var(--ws-muted)]">
+                                {t('settingsModal.ai.spending.outputLabel', 'Output ($ / 1M tokens)')}
+                              </span>
+                              <Input
+                                type="number"
+                                step="0.01"
+                                min={0}
+                                className="bg-[var(--ws-bg)] border border-[var(--ws-line)]"
+                                placeholder={t('settingsModal.ai.spending.outputPer1M', 'Output USD / 1M tokens')}
+                                value={editOutPrice}
+                                onChange={(e) => setEditOutPrice(e.target.value)}
+                              />
+                            </label>
+                            {inferredCaps.includes('image') && (
+                              <label className="block space-y-1">
+                                <span className="block text-[11px] font-medium text-[var(--ws-muted)]">
+                                  {t('settingsModal.ai.spending.imageLabel', 'Per picture ($)')}
+                                </span>
+                                <Input
+                                  type="number"
+                                  step="0.001"
+                                  min={0}
+                                  className="bg-[var(--ws-bg)] border border-[var(--ws-line)]"
+                                  placeholder={t('settingsModal.ai.spending.imagePerImg', 'Image USD / picture')}
+                                  value={editImgPrice}
+                                  onChange={(e) => setEditImgPrice(e.target.value)}
+                                />
+                              </label>
                             )}
                           </div>
                           <div className="flex flex-wrap items-center justify-between gap-2">

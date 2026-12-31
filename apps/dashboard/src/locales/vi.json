@@ -1353,6 +1353,7 @@
       "previewDialogBody": "Tùy chọn này là bản xem trước giao diện và chưa được kích hoạt trong giai đoạn thử nghiệm trò chuyện văn bản. Không có tệp nào được tải lên hoặc kết nối dịch vụ ngoài.",
       "modelLabel": "Mô hình",
       "modelFooter": "Cấu hình trong Cài đặt > AI",
+      "followSettings": "Theo Cài đặt ({{model}})",
       "send": "Gửi tin nhắn",
       "stop": "Dừng tạo phản hồi"
     },
@@ -1376,6 +1377,8 @@
       "failedBadge": "Tạo phản hồi thất bại",
       "tokenUnit": "token",
       "usageTooltip": "Token là lượng văn bản đầu vào/đầu ra đã xử lý. Neurons là đơn vị tính hạn mức miễn phí hằng ngày của Cloudflare Workers AI (ước tính cục bộ).",
+      "costTooltip": "Token là lượng văn bản đầu vào/đầu ra đã xử lý. Chi phí chỉ là ước tính theo bảng giá bạn đã lưu; hóa đơn từ nhà cung cấp mới là con số chính thức.",
+      "goToAiSettings": "Mở Cài đặt > AI",
       "deleted": "Đã xóa cuộc trò chuyện",
       "deleteConfirmTitle": "Xóa cuộc trò chuyện?",
       "deleteConfirmDesc": "“{{title}}” sẽ bị xóa vĩnh viễn."
@@ -1570,7 +1573,7 @@
         "verifyButton": "Thử mô hình",
         "verified": "Đã xác nhận",
         "unverified": "Cần thử",
-        "priceUnknown": "Chưa có giá — hãy nhập giá ở mục Chi tiêu trước khi chọn",
+        "priceUnknown": "Chưa có giá — nhấn Nhập giá ngay trên dòng này trước khi kiểm tra hoặc chọn",
         "purposeTitle": "Mô hình cho từng mục đích",
         "useSuggested": "Dùng mô hình gợi ý (Ưu tiên miễn phí)",
         "useExplicit": "Chọn mô hình cụ thể",
@@ -1619,6 +1622,11 @@
         "inputPer1M": "Đầu vào USD / 1 triệu token",
         "outputPer1M": "Đầu ra USD / 1 triệu token",
         "imagePerImg": "Giá ảnh USD / ảnh",
+        "inputLabel": "Đầu vào ($ / 1M token)",
+        "outputLabel": "Đầu ra ($ / 1M token)",
+        "imageLabel": "Mỗi ảnh ($)",
+        "priceSummaryInputOutput": "Đầu vào ${{input}} / Đầu ra ${{output}} mỗi 1M",
+        "pricePerImageShort": "${{image}} / ảnh",
         "confirmFree": "Xác nhận mô hình này miễn phí ($0)"
       },
       "capabilities": {
@@ -1665,7 +1673,22 @@
         "MISSING_PRICE_VALUE": "Hãy nhập đầy đủ các mức giá bắt buộc trước khi lưu.",
         "FREE_PRICE_CONFIRMATION_REQUIRED": "Hãy đánh dấu xác nhận mô hình miễn phí ($0) hoặc nhập mức giá lớn hơn 0.",
         "ASPECT_RATIO_UNSUPPORTED": "Mô hình ảnh này chỉ hỗ trợ tỉ lệ vuông 1:1. Hãy chọn 1:1 hoặc chọn mô hình ảnh Gemini.",
+        "SPEND_LIMIT_TOO_SMALL_FOR_MODEL": "Hạn mức chi tiêu còn lại quá nhỏ cho mô hình này. Hãy tăng hạn mức hoặc chọn mô hình có chi phí thấp hơn trong Cài đặt > AI.",
+        "MODEL_UNAVAILABLE": "Mô hình đang chọn hiện không khả dụng. Hãy chọn mô hình khác trong menu trò chuyện hoặc kiểm tra trong Cài đặt > AI.",
+        "BINDING_UNAVAILABLE": "Cloudflare Workers AI miễn phí hiện không khả dụng trên máy chủ này. Hãy bật khóa nhà cung cấp trong Cài đặt > AI.",
+        "FREE_QUOTA_EXHAUSTED": "Đã hết hạn mức miễn phí Cloudflare Workers AI hôm nay. Hãy chờ sang ngày mới hoặc bật khóa nhà cung cấp trong Cài đặt > AI.",
+        "REFERENCE_LOAD_FAILED": "Không thể tải một trong các ảnh tham chiếu. Hãy tải lại ảnh và thử lại.",
+        "IDEMPOTENCY_KEY_CONFLICT": "Yêu cầu này đã được dùng cho thao tác khác. Hãy thử lại.",
+        "GENERATION_INTERRUPTED": "Phản hồi bị gián đoạn trước khi hoàn tất. Vui lòng thử lại.",
         "GENERIC": "Không thể thực hiện thao tác. Vui lòng thử lại."
+      },
+      "purposeLabels": {
+        "workspace_chat": "Trò chuyện Workspace",
+        "video_script": "Kịch bản AI Video",
+        "video_image": "Hình ảnh AI Video",
+        "model_check": "Kiểm tra mô hình",
+        "text_trial": "Thử văn bản",
+        "image_trial": "Thử hình ảnh"
       }
     },
     "aiUsage": {

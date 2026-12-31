@@ -240,6 +240,9 @@ export interface AiConversation {
   user_id: string;
   title: string;
   model_id: string;
+  model_selection_mode?: 'follow_settings' | 'fixed';
+  effective_model_id?: string;
+  effective_model_status?: 'ok' | 'requires_paid_plan' | 'unavailable';
   status: string;
   total_input_tokens: number;
   total_output_tokens: number;
@@ -259,6 +262,7 @@ export interface AiMessage {
   input_tokens: number;
   output_tokens: number;
   neurons_est: number;
+  estimated_cost_usd_micros?: number;
   usage_source: string;
   error_code?: string | null;
   parent_message_id?: string | null;
@@ -391,6 +395,7 @@ export const aiWorkspaceService = {
       `/v1/providers/${encodeURIComponent(providerId)}/models`,
       { method: 'POST', body: JSON.stringify(params) }
     );
+    aiWorkspaceService._captureAudit(res);
     return res.data as AiRegisteredModelView;
   },
 
@@ -429,6 +434,7 @@ export const aiWorkspaceService = {
       method: 'PUT',
       body: JSON.stringify(body),
     });
+    aiWorkspaceService._captureAudit(res);
     return res.data as AiPurposeAssignmentView;
   },
 
@@ -480,6 +486,7 @@ export const aiWorkspaceService = {
       method: 'PUT',
       body: JSON.stringify(params),
     });
+    aiWorkspaceService._captureAudit(res);
     return res.data as AiSpendLimitView;
   },
 
@@ -616,6 +623,7 @@ export const aiWorkspaceService = {
       method: 'PATCH',
       body: JSON.stringify(patch),
     });
+    aiWorkspaceService._captureAudit(res);
     return res.data as AiSettingsData;
   },
 
@@ -626,7 +634,11 @@ export const aiWorkspaceService = {
     return (res.data ?? []) as AiConversation[];
   },
 
-  async createConversation(params: { title?: string; modelId?: string }): Promise<AiConversation> {
+  async createConversation(params: {
+    title?: string;
+    modelId?: string;
+    modelSelectionMode?: 'follow_settings' | 'fixed';
+  }): Promise<AiConversation> {
     const res = await webbios.client.requestAppGateway('ai-services', '/v1/conversations', {
       method: 'POST',
       body: JSON.stringify(params),
@@ -641,7 +653,10 @@ export const aiWorkspaceService = {
     return res.data as { conversation: AiConversation; messages: AiMessage[] };
   },
 
-  async updateConversation(id: string, patch: { title?: string; modelId?: string }): Promise<AiConversation> {
+  async updateConversation(
+    id: string,
+    patch: { title?: string; modelId?: string; modelSelectionMode?: 'follow_settings' | 'fixed' }
+  ): Promise<AiConversation> {
     const res = await webbios.client.requestAppGateway('ai-services', `/v1/conversations/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: JSON.stringify(patch),

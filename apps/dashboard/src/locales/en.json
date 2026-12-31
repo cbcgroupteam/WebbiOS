@@ -1334,6 +1334,7 @@
       "previewDialogBody": "This source option is a UI preview and is not enabled yet in the Owner text-chat pilot. No files are uploaded and no external connections are made.",
       "modelLabel": "Model",
       "modelFooter": "Configured in Settings > AI",
+      "followSettings": "Follow Settings ({{model}})",
       "send": "Send message",
       "stop": "Stop generation"
     },
@@ -1357,6 +1358,8 @@
       "failedBadge": "Generation failed",
       "tokenUnit": "tokens",
       "usageTooltip": "Tokens measure processed input and output text. Neurons are Cloudflare Workers AI daily free-tier usage units (local estimate).",
+      "costTooltip": "Tokens measure processed input and output text. Cost is an estimate based on your saved model prices; your provider's bill is what counts.",
+      "goToAiSettings": "Open Settings > AI",
       "deleted": "Conversation deleted",
       "deleteConfirmTitle": "Delete conversation?",
       "deleteConfirmDesc": "\"{{title}}\" will be permanently deleted."
@@ -1551,7 +1554,7 @@
         "verifyButton": "Test model",
         "verified": "Verified",
         "unverified": "Needs test",
-        "priceUnknown": "Price unknown — enter price in Spending before selecting",
+        "priceUnknown": "Price unknown — click Enter price on this row before testing or selecting",
         "purposeTitle": "Model per purpose",
         "useSuggested": "Use the suggested model (Free-first)",
         "useExplicit": "Choose a specific model",
@@ -1600,6 +1603,11 @@
         "inputPer1M": "Input USD / 1M tokens",
         "outputPer1M": "Output USD / 1M tokens",
         "imagePerImg": "Image USD / picture",
+        "inputLabel": "Input ($ / 1M tokens)",
+        "outputLabel": "Output ($ / 1M tokens)",
+        "imageLabel": "Per picture ($)",
+        "priceSummaryInputOutput": "Input ${{input}} / Output ${{output}} per 1M",
+        "pricePerImageShort": "${{image}} / picture",
         "confirmFree": "Confirm this model is free ($0)"
       },
       "capabilities": {
@@ -1646,7 +1654,22 @@
         "MISSING_PRICE_VALUE": "Enter all required prices before saving.",
         "FREE_PRICE_CONFIRMATION_REQUIRED": "Tick the box to confirm this model is free ($0), or enter a positive price.",
         "ASPECT_RATIO_UNSUPPORTED": "This picture model supports only 1:1 square pictures. Choose 1:1 or select a Gemini picture model.",
+        "SPEND_LIMIT_TOO_SMALL_FOR_MODEL": "Your remaining spending limit is too small for this model. Increase the limit or choose a lower-cost model in Settings > AI.",
+        "MODEL_UNAVAILABLE": "The selected model is currently unavailable. Pick another model in the chat menu or check Settings > AI.",
+        "BINDING_UNAVAILABLE": "Free-first Cloudflare Workers AI is not available on this server. Enable your provider keys in Settings > AI.",
+        "FREE_QUOTA_EXHAUSTED": "Today's free Cloudflare Workers AI allowance has been reached. Wait for reset or enable your provider keys in Settings > AI.",
+        "REFERENCE_LOAD_FAILED": "One of the reference images could not be loaded. Re-upload the image and try again.",
+        "IDEMPOTENCY_KEY_CONFLICT": "This request was already used for another operation. Please retry.",
+        "GENERATION_INTERRUPTED": "The response was interrupted before completing. Please try again.",
         "GENERIC": "Action could not be completed. Please try again."
+      },
+      "purposeLabels": {
+        "workspace_chat": "Workspace Chat",
+        "video_script": "AI Video script",
+        "video_image": "AI Video pictures",
+        "model_check": "Model verification",
+        "text_trial": "Text trial",
+        "image_trial": "Picture trial"
       }
     },
     "aiUsage": {

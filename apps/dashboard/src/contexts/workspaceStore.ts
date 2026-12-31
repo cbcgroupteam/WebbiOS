@@ -52,9 +52,16 @@ export interface WorkspaceServiceAdapter {
   updateSettings(patch: Partial<AiSettingsData>): Promise<AiSettingsData>;
   getUsage(): Promise<AiUsageSummary>;
   listConversations(query?: string): Promise<AiConversation[]>;
-  createConversation(input: { title?: string; modelId?: string }): Promise<AiConversation>;
+  createConversation(input: {
+    title?: string;
+    modelId?: string;
+    modelSelectionMode?: 'follow_settings' | 'fixed';
+  }): Promise<AiConversation>;
   getConversation(conversationId: string): Promise<{ conversation: AiConversation; messages: AiMessage[] }>;
-  updateConversation(conversationId: string, patch: { title: string }): Promise<AiConversation>;
+  updateConversation(
+    conversationId: string,
+    patch: { title?: string; modelId?: string; modelSelectionMode?: 'follow_settings' | 'fixed' }
+  ): Promise<AiConversation>;
   deleteConversation(conversationId: string): Promise<void | { deleted: boolean; id: string }>;
   streamMessage(params: {
     conversationId: string;
@@ -167,8 +174,12 @@ export class WorkspaceStore {
   private pendingSelectionEpoch: number | null = null;
   private activeGenerationToken: number | null = null;
   private activeAbortController: AbortController | null = null;
-  /** R2-1: Only set when the owner explicitly selects a model in the chat composer menu. */
-  private explicitUserModel: string | null = null;
+  /** R3-1: Per-new-chat explicit choice (NEVER bleeds into other conversations or reloads). */
+  private pendingNewChatModel: string | null = null;
+  /** R3-1: Fallback per-conversation override only if a unit-test mock omits `updateConversation`. */
+  private unsavedConvModelOverride: { convId: string; modelId: string } | null = null;
+  /** R3-1: Server-derived Settings model used when starting a brand-new conversation. */
+  private settingsEffectiveChatModel: string = DEFAULT_AI_MODEL_ID;
 
   constructor(service: WorkspaceServiceAdapter) {
     this.service = service;
@@ -223,6 +234,8 @@ export class WorkspaceStore {
     this.refreshSeq += 1;
     this.generationSeq += 1;
     this.pendingSelectionEpoch = null;
+    this.pendingNewChatModel = null;
+    this.unsavedConvModelOverride = null;
     this.abortActiveGeneration();
     this.state = createInitialWorkspaceState();
     for (const listener of this.listeners) {
@@ -240,8 +253,54 @@ export class WorkspaceStore {
   }
 
   setSelectedModel(modelId: string): void {
-    this.explicitUserModel = modelId;
-    this.setState((prev) => ({ ...prev, selectedModel: modelId }));
+    const activeConv = this.state.activeConversation;
+    if (!activeConv) {
+      // Brand-new unsaved conversation: pin only this new chat
+      this.pendingNewChatModel = modelId;
+      this.setState((prev) => ({ ...prev, selectedModel: modelId }));
+      return;
+    }
+
+    // Existing saved conversation: persist explicit fixed model to server for THIS conversation only
+    this.pendingNewChatModel = null;
+    const mySessionEpoch = this.sessionEpoch;
+    const targetConvId = activeConv.id;
+    this.setState((prev) => ({
+      ...prev,
+      selectedModel: modelId,
+      activeConversation:
+        prev.activeConversation?.id === targetConvId
+          ? {
+              ...prev.activeConversation,
+              model_id: modelId,
+              model_selection_mode: 'fixed',
+              effective_model_id: modelId,
+            }
+          : prev.activeConversation,
+    }));
+
+    if (typeof this.service.updateConversation === 'function') {
+      void this.service
+        .updateConversation(targetConvId, { modelId, modelSelectionMode: 'fixed' })
+        .then((updated) => {
+          if (!this.enabled || mySessionEpoch !== this.sessionEpoch) return;
+          if (this.unsavedConvModelOverride?.convId === targetConvId) {
+            this.unsavedConvModelOverride = null;
+          }
+          const serverEffective = updated.effective_model_id || updated.model_id || modelId;
+          this.setState((prev) => ({
+            ...prev,
+            conversations: prev.conversations.map((c) => (c.id === targetConvId ? updated : c)),
+            activeConversation: prev.activeConversation?.id === targetConvId ? updated : prev.activeConversation,
+            selectedModel: prev.activeConversation?.id === targetConvId ? serverEffective : prev.selectedModel,
+          }));
+        })
+        .catch(() => {
+          this.unsavedConvModelOverride = { convId: targetConvId, modelId };
+        });
+    } else {
+      this.unsavedConvModelOverride = { convId: targetConvId, modelId };
+    }
   }
 
   setDraft(value: string): void {
@@ -360,15 +419,25 @@ export class WorkspaceStore {
             ? 'ready'
             : 'ready_unverified_live';
 
-        this.setState((prev) => ({
-          ...prev,
-          providerHealth: health,
-          models: mergedModels,
-          selectedModel: this.explicitUserModel ?? (modelCatalog.defaultModel || prev.selectedModel || DEFAULT_AI_MODEL_ID),
-          conversations: convList,
-          usage: usageData,
-          availability: nextAvailability,
-        }));
+        this.setState((prev) => {
+          const activeId = prev.activeConversation?.id;
+          const refreshedActive = activeId ? convList.find((c) => c.id === activeId) ?? prev.activeConversation : null;
+          const activeEffective =
+            refreshedActive?.effective_model_id || refreshedActive?.model_id || null;
+          return {
+            ...prev,
+            providerHealth: health,
+            models: mergedModels,
+            activeConversation: refreshedActive,
+            selectedModel:
+              activeEffective ??
+              this.pendingNewChatModel ??
+              (modelCatalog.defaultModel || prev.selectedModel || DEFAULT_AI_MODEL_ID),
+            conversations: convList,
+            usage: usageData,
+            availability: nextAvailability,
+          };
+        });
 
         try {
           const [settingsData, purposesData] = await Promise.all([
@@ -377,7 +446,7 @@ export class WorkspaceStore {
           ]);
           if (isStale()) return;
 
-          // R2-1: Determine the model that will really answer for `workspace_chat`
+          // R3-1: Track server Settings model for new chats; open conversations ALWAYS show server `effective_model_id`
           const chatPurpose = purposesData.find((p) => p.purpose === 'workspace_chat');
           const effectiveChatModel =
             settingsData.providerPolicy === 'owner_keys' &&
@@ -386,18 +455,26 @@ export class WorkspaceStore {
             chatPurpose.primaryStatus === 'ok'
               ? chatPurpose.primaryModelId
               : settingsData.defaultModel || modelCatalog.defaultModel || DEFAULT_AI_MODEL_ID;
+          this.settingsEffectiveChatModel = effectiveChatModel;
 
           const effectiveAvailability: AiAvailabilityState =
             settingsData.providerPolicy === 'owner_keys' && nextAvailability === 'binding_unavailable'
               ? 'ready'
               : nextAvailability;
 
-          this.setState((prev) => ({
-            ...prev,
-            settings: settingsData,
-            availability: effectiveAvailability,
-            selectedModel: this.explicitUserModel ?? effectiveChatModel,
-          }));
+          this.setState((prev) => {
+            const openConv = prev.activeConversation;
+            const openEffective = openConv
+              ? openConv.effective_model_id ||
+                (openConv.model_selection_mode === 'follow_settings' ? effectiveChatModel : openConv.model_id)
+              : null;
+            return {
+              ...prev,
+              settings: settingsData,
+              availability: effectiveAvailability,
+              selectedModel: openEffective ?? this.pendingNewChatModel ?? effectiveChatModel,
+            };
+          });
         } catch {
           // Settings endpoint optional if caller lacks settings.manage
         }
@@ -446,12 +523,15 @@ export class WorkspaceStore {
     this.threadEpoch += 1;
     this.generationSeq += 1;
     this.pendingSelectionEpoch = null;
+    this.pendingNewChatModel = null;
+    this.unsavedConvModelOverride = null;
     this.abortActiveGeneration();
     this.setState((prev) => ({
       ...prev,
       isGenerating: false,
       activeConversation: null,
       messages: [],
+      selectedModel: this.settingsEffectiveChatModel,
       lastStreamError: null,
     }));
   }
@@ -463,6 +543,8 @@ export class WorkspaceStore {
     this.generationSeq += 1;
     const myThreadEpoch = this.threadEpoch;
     this.pendingSelectionEpoch = myThreadEpoch;
+    this.pendingNewChatModel = null;
+    this.unsavedConvModelOverride = null;
 
     this.abortActiveGeneration();
     // Immediately clear previous activeConversation/messages so no send/regenerate can
@@ -481,11 +563,17 @@ export class WorkspaceStore {
         return;
       }
 
+      // R3-1: Always display the server-computed effective_model_id for the opened conversation
+      const displayModel =
+        data.conversation.effective_model_id ||
+        data.conversation.model_id ||
+        this.settingsEffectiveChatModel;
+
       this.setState((prev) => ({
         ...prev,
         activeConversation: data.conversation,
         messages: data.messages,
-        selectedModel: data.conversation.model_id || prev.selectedModel,
+        selectedModel: displayModel,
       }));
     } catch (err) {
       if (!this.enabled || mySessionEpoch !== this.sessionEpoch || myThreadEpoch !== this.threadEpoch) {
@@ -544,8 +632,9 @@ export class WorkspaceStore {
 
     const previousDraft = contentOverride === undefined ? this.state.draft : null;
     const modelForTurn = this.state.selectedModel;
-    // R2-1: Only pass `modelId` to AI Services when the owner explicitly chose a model in the chat menu!
-    const explicitModelOverride = this.explicitUserModel ?? undefined;
+    // R3-1: New conversation uses `pendingNewChatModel` ONLY if picked on THIS new chat;
+    // existing conversations use server-persisted `model_selection_mode` + `model_id` (zero cross-conversation bleed).
+    const newChatExplicitModel = !this.state.activeConversation ? this.pendingNewChatModel ?? undefined : undefined;
     let conv = this.state.activeConversation;
     let streamStarted = false;
 
@@ -560,8 +649,9 @@ export class WorkspaceStore {
       if (!conv) {
         const created = await this.service.createConversation({
           title: text.slice(0, 60),
-          ...(explicitModelOverride ? { modelId: explicitModelOverride } : {}),
+          ...(newChatExplicitModel ? { modelId: newChatExplicitModel, modelSelectionMode: 'fixed' as const } : {}),
         });
+        this.pendingNewChatModel = null;
         if (!isSameSession()) return;
         this.setState((prev) => ({
           ...prev,
@@ -571,9 +661,11 @@ export class WorkspaceStore {
           return;
         }
         conv = created;
+        const createdEffective = created.effective_model_id || created.model_id || modelForTurn;
         this.setState((prev) => ({
           ...prev,
           activeConversation: created,
+          selectedModel: createdEffective,
         }));
       }
 
@@ -620,10 +712,15 @@ export class WorkspaceStore {
 
       const idempKey = createIdempotencyKey('msg');
 
+      const fallbackTurnModel =
+        this.unsavedConvModelOverride && this.unsavedConvModelOverride.convId === conv.id
+          ? this.unsavedConvModelOverride.modelId
+          : undefined;
+
       const result = await this.service.streamMessage({
         conversationId: conv.id,
         content: text,
-        ...(explicitModelOverride ? { modelId: explicitModelOverride } : {}),
+        ...(fallbackTurnModel ? { modelId: fallbackTurnModel } : {}),
         idempotencyKey: idempKey,
         signal: controller.signal,
         onEvent: (ev) => {
@@ -652,10 +749,13 @@ export class WorkspaceStore {
             try {
               const payload = JSON.parse(ev.data) as {
                 messageId?: string;
+                modelId?: string;
+                providerId?: string;
                 usage?: {
                   inputTokens?: number;
                   outputTokens?: number;
                   neuronsEst?: number;
+                  estimatedCostUsdMicros?: number;
                   usageAccuracy?: string;
                 };
               };
@@ -667,10 +767,14 @@ export class WorkspaceStore {
                     ? {
                         ...m,
                         id: payload.messageId ?? m.id,
+                        model_id: payload.modelId ?? m.model_id,
+                        provider_id: payload.providerId ?? m.provider_id,
                         status: 'completed',
                         input_tokens: payload.usage?.inputTokens ?? m.input_tokens,
                         output_tokens: payload.usage?.outputTokens ?? m.output_tokens,
                         neurons_est: payload.usage?.neuronsEst ?? m.neurons_est,
+                        estimated_cost_usd_micros:
+                          payload.usage?.estimatedCostUsdMicros ?? m.estimated_cost_usd_micros,
                         usage_source: payload.usage?.usageAccuracy ?? m.usage_source,
                       }
                     : m
@@ -830,10 +934,14 @@ export class WorkspaceStore {
     }));
 
     try {
+      const fallbackRegenModel =
+        this.unsavedConvModelOverride && this.unsavedConvModelOverride.convId === conv.id
+          ? this.unsavedConvModelOverride.modelId
+          : undefined;
       const result = await this.service.regenerateMessage({
         conversationId: conv.id,
         userMessageId,
-        ...(this.explicitUserModel ? { modelId: this.explicitUserModel } : {}),
+        ...(fallbackRegenModel ? { modelId: fallbackRegenModel } : {}),
         idempotencyKey: createIdempotencyKey('regen'),
         signal: controller.signal,
         onEvent: (ev) => {
@@ -974,8 +1082,9 @@ export class WorkspaceStore {
       this.setState((prev) => ({
         ...prev,
         settings: updated,
-        selectedModel: updated.defaultModel || prev.selectedModel,
       }));
+      // R3-1 #5 & #6: Refresh so open follow_settings conversation immediately reflects the new effective_model_id
+      await this.refreshWorkspace();
     }
     return updated;
   }
