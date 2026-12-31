@@ -1287,6 +1287,7 @@
     "home": {
       "greeting": "Hôm nay anh muốn làm gì?",
       "footerReady": "Cloudflare Workers AI · Thử nghiệm hội thoại dành cho Chủ sở hữu · Chỉ ước tính cục bộ",
+      "footerByProvider": "{{provider}} · Số liệu sử dụng chỉ mang tính ước tính",
       "footerUnavailable": "Quản trị hệ thống và các Ứng dụng kinh doanh vẫn hoạt động đầy đủ không cần Dịch vụ AI."
     },
     "nav": {
@@ -1354,6 +1355,10 @@
       "modelLabel": "Mô hình",
       "modelFooter": "Cấu hình trong Cài đặt > AI",
       "followSettings": "Theo Cài đặt ({{model}})",
+      "tierFree": "Miễn phí",
+      "tierPaid": "Trả phí",
+      "modelUnavailable": "Không khả dụng",
+      "addNewModel": "Thêm mô hình AI mới",
       "send": "Gửi tin nhắn",
       "stop": "Dừng tạo phản hồi"
     },
@@ -1680,6 +1685,7 @@
         "REFERENCE_LOAD_FAILED": "Không thể tải một trong các ảnh tham chiếu. Hãy tải lại ảnh và thử lại.",
         "IDEMPOTENCY_KEY_CONFLICT": "Yêu cầu này đã được dùng cho thao tác khác. Hãy thử lại.",
         "GENERATION_INTERRUPTED": "Phản hồi bị gián đoạn trước khi hoàn tất. Vui lòng thử lại.",
+        "MODEL_SAVE_FAILED": "Không thể chuyển mô hình cho hội thoại này. Hãy thử chọn lại mô hình.",
         "GENERIC": "Không thể thực hiện thao tác. Vui lòng thử lại."
       },
       "purposeLabels": {

@@ -29,6 +29,7 @@ const KNOWN_AI_ERROR_DEFAULTS: Record<string, string> = {
   FREE_QUOTA_EXHAUSTED: 'Today’s free Cloudflare Workers AI allowance has been reached. Wait for reset or enable your provider keys in Settings > AI.',
   BUDGET_EXCEEDED: 'Today’s local Neuron limit has been reached. Adjust your limit or enable your provider keys in Settings > AI.',
   GENERATION_INTERRUPTED: 'The response was interrupted before completing. Please try again.',
+  MODEL_SAVE_FAILED: 'Could not switch the conversation model. Please try choosing the model again.',
 };
 
 const SETTINGS_LINK_CODES = new Set<string>([
@@ -53,8 +54,9 @@ export function aiErrorNeedsSettingsLink(code?: string | null): boolean {
 }
 
 export function translateAiError(t: TFunc, code?: string | null, fallback?: string): string {
-  if (code && code in KNOWN_AI_ERROR_DEFAULTS) {
-    return t(`settingsModal.ai.errors.${code}`, KNOWN_AI_ERROR_DEFAULTS[code]);
+  const normalizedCode = code === 'TRUNCATED_EMPTY_OUTPUT' ? 'LENGTH_LIMIT' : code;
+  if (normalizedCode && normalizedCode in KNOWN_AI_ERROR_DEFAULTS) {
+    return t(`settingsModal.ai.errors.${normalizedCode}`, KNOWN_AI_ERROR_DEFAULTS[normalizedCode]);
   }
   if (fallback && fallback.trim().length > 0) {
     // Strip leading raw error code prefix if present (e.g. "SPEND_LIMIT_EXCEEDED: ...")

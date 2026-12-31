@@ -1,7 +1,18 @@
 import { UI_ICON_STROKE } from '@webbios/ui';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ArrowUp, Check, ChevronDown, Cloud, Image as ImageIcon, Link2, Paperclip, Plus, Square } from 'lucide-react';
+import {
+  AlertCircle,
+  ArrowUp,
+  Check,
+  ChevronDown,
+  Cloud,
+  Image as ImageIcon,
+  Link2,
+  Paperclip,
+  Plus,
+  Square,
+} from 'lucide-react';
 import type { AiModelItem } from '../../services/aiWorkspaceService';
 
 interface WorkspaceComposerProps {
@@ -9,7 +20,13 @@ interface WorkspaceComposerProps {
   onDraftChange: (value: string) => void;
   models: AiModelItem[];
   selectedModel: string;
+  settingsDefaultChatModel?: string;
+  isFollowingSettings?: boolean;
+  activeModelUnavailable?: boolean;
+  canManageAiSettings?: boolean;
   onSelectModel: (modelId: string) => void;
+  onFollowSettings?: () => void;
+  onAddAiModel?: () => void;
   isGenerating: boolean;
   disabled?: boolean;
   onSend: () => void;
@@ -32,7 +49,13 @@ export function WorkspaceComposer({
   onDraftChange,
   models,
   selectedModel,
+  settingsDefaultChatModel,
+  isFollowingSettings = true,
+  activeModelUnavailable = false,
+  canManageAiSettings = false,
   onSelectModel,
+  onFollowSettings,
+  onAddAiModel,
   isGenerating,
   disabled,
   onSend,
@@ -111,6 +134,49 @@ export function WorkspaceComposer({
     };
   }, [isSourcesOpen, isModelOpen]);
 
+  // Focus active/first menu item when the model menu opens (S4-6 keyboard accessibility)
+  useEffect(() => {
+    if (!isModelOpen) return;
+    const menu = modelMenuRef.current;
+    if (!menu) return;
+    const items = Array.from(menu.querySelectorAll<HTMLButtonElement>('button[data-model-menu-item="true"]'));
+    if (items.length === 0) return;
+    const activeItem = items.find((b) => b.getAttribute('aria-checked') === 'true') ?? items[0];
+    activeItem.focus();
+  }, [isModelOpen]);
+
+  const handleModelMenuKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const menu = modelMenuRef.current;
+    if (!menu) return;
+    const items = Array.from(menu.querySelectorAll<HTMLButtonElement>('button[data-model-menu-item="true"]'));
+    if (items.length === 0) return;
+    const currentIdx = items.indexOf(document.activeElement as HTMLButtonElement);
+
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      items[(currentIdx + 1 + items.length) % items.length].focus();
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      items[(currentIdx - 1 + items.length) % items.length].focus();
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      items[0].focus();
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      items[items.length - 1].focus();
+    } else if (e.key === 'Tab') {
+      setIsModelOpen(false);
+    }
+  };
+
+  const handleModelTriggerKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>) => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      setIsSourcesOpen(false);
+      setIsModelOpen(true);
+    }
+  };
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
@@ -155,8 +221,13 @@ export function WorkspaceComposer({
     },
   ];
 
-  const activeModelLabel =
-    models.find((m) => m.id === selectedModel)?.displayName || selectedModel;
+  const activeModelMatch = models.find((m) => m.id === selectedModel);
+  const activeModelLabel = activeModelMatch?.displayName || selectedModel;
+  const settingsModelId = settingsDefaultChatModel || models[0]?.id || selectedModel;
+  const settingsModelLabel = models.find((m) => m.id === settingsModelId)?.displayName || settingsModelId;
+
+  // S4-6 #5: Mark fixed conversation model as unavailable if it cannot answer right now
+  const isFixedUnavailable = !isFollowingSettings && (activeModelUnavailable || !activeModelMatch);
 
   return (
     <div className="relative w-full max-w-[760px] mx-auto">
@@ -212,51 +283,117 @@ export function WorkspaceComposer({
                 setIsSourcesOpen(false);
                 setIsModelOpen((prev) => !prev);
               }}
+              onKeyDown={handleModelTriggerKeyDown}
               aria-label={t('workspace.composer.modelLabel', 'Model')}
-              aria-haspopup="listbox"
+              aria-haspopup="menu"
               aria-expanded={isModelOpen}
-              className={`inline-flex items-center gap-1 px-[10px] py-[6px] rounded-full text-[13px] text-[var(--ws-muted)] hover:text-[var(--ws-ink)] hover:bg-[var(--ws-hover)] disabled:opacity-50 transition-colors ${
-                isModelOpen ? 'bg-[var(--ws-hover)] text-[var(--ws-ink)]' : ''
-              }`}
+              className={`inline-flex items-center gap-1 px-[10px] py-[6px] rounded-full text-[13px] hover:bg-[var(--ws-hover)] disabled:opacity-50 transition-colors ${
+                isFixedUnavailable
+                  ? 'text-amber-700 dark:text-amber-400'
+                  : 'text-[var(--ws-muted)] hover:text-[var(--ws-ink)]'
+              } ${isModelOpen ? 'bg-[var(--ws-hover)] text-[var(--ws-ink)]' : ''}`}
             >
-              <span className="truncate max-w-[165px] max-[480px]:max-w-[110px]">{activeModelLabel}</span>
+              {isFixedUnavailable && <AlertCircle className="w-3.5 h-3.5 shrink-0" strokeWidth={UI_ICON_STROKE} />}
+              <span className="truncate max-w-[165px] max-[480px]:max-w-[115px]">
+                {activeModelLabel}
+                {isFixedUnavailable ? ` · ${t('workspace.composer.modelUnavailable', 'Not available')}` : ''}
+              </span>
               <ChevronDown className="w-3.5 h-3.5 text-[var(--ws-muted)] shrink-0" strokeWidth={UI_ICON_STROKE} />
             </button>
 
             {isModelOpen && (
               <div
                 ref={modelMenuRef}
-                role="listbox"
+                role="menu"
                 aria-label={t('workspace.composer.modelLabel', 'Model')}
+                onKeyDown={handleModelMenuKeyDown}
                 className="absolute bottom-[calc(100%+10px)] right-0 z-30 w-[min(300px,calc(100vw-24px))] p-[6px] bg-[var(--ws-surface)] text-[var(--ws-ink)] border border-[var(--ws-line)] rounded-[14px] shadow-[0_8px_30px_rgba(0,0,0,0.12)]"
               >
+                {/* S4-3 & S4-6 #4: First row is always "Follow Settings (model name)" */}
+                <button
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={isFollowingSettings}
+                  data-model-menu-item="true"
+                  onClick={() => {
+                    onFollowSettings?.();
+                    setIsModelOpen(false);
+                    modelBtnRef.current?.focus();
+                  }}
+                  className={`w-full flex items-center justify-between gap-2 px-[10px] py-[8px] rounded-[9px] text-left transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ws-brand)] ${
+                    isFollowingSettings ? 'bg-[var(--ws-hover)] font-medium' : 'hover:bg-[var(--ws-hover)]'
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <div className="text-[13.5px] truncate">
+                      {t('workspace.composer.followSettings', 'Follow Settings ({{model}})', {
+                        model: settingsModelLabel,
+                      })}
+                    </div>
+                  </div>
+                  {isFollowingSettings && (
+                    <Check className="w-4 h-4 text-[var(--ws-brand)] shrink-0" strokeWidth={UI_ICON_STROKE} />
+                  )}
+                </button>
+
+                {models.length > 0 && <hr className="my-[5px] mx-[6px] border-t border-[var(--ws-line)]" />}
+
+                {/* S4-6 #2 & #4: Only models that can answer now; show Free / Paid instead of technical model ID */}
                 {models.map((m) => {
-                  const active = m.id === selectedModel;
+                  const active = !isFollowingSettings && m.id === selectedModel;
+                  const isPaid =
+                    m.pricingTier === 'paid' ||
+                    (m.pricingTier !== 'free' && m.providerId !== 'cloudflare-workers-ai');
                   return (
                     <button
                       key={m.id}
                       type="button"
-                      role="option"
-                      aria-selected={active}
+                      role="menuitemradio"
+                      aria-checked={active}
+                      data-model-menu-item="true"
                       onClick={() => {
                         onSelectModel(m.id);
                         setIsModelOpen(false);
+                        modelBtnRef.current?.focus();
                       }}
-                      className={`w-full flex items-center justify-between gap-2 px-[10px] py-[8px] rounded-[9px] text-left transition-colors ${
+                      className={`w-full flex items-center justify-between gap-2 px-[10px] py-[8px] rounded-[9px] text-left transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ws-brand)] ${
                         active ? 'bg-[var(--ws-hover)] font-medium' : 'hover:bg-[var(--ws-hover)]'
                       }`}
                     >
                       <div className="min-w-0">
                         <div className="text-[13.5px] truncate">{m.displayName}</div>
-                        <div className="text-[11px] font-mono text-[var(--ws-muted)] truncate">{m.id}</div>
+                        <div className="text-[11px] text-[var(--ws-muted)] truncate">
+                          {isPaid
+                            ? t('workspace.composer.tierPaid', 'Paid')
+                            : t('workspace.composer.tierFree', 'Free')}
+                        </div>
                       </div>
-                      {active && <Check className="w-4 h-4 text-[var(--ws-brand)] shrink-0" strokeWidth={UI_ICON_STROKE} />}
+                      {active && (
+                        <Check className="w-4 h-4 text-[var(--ws-brand)] shrink-0" strokeWidth={UI_ICON_STROKE} />
+                      )}
                     </button>
                   );
                 })}
-                <div className="px-[10px] pt-[6px] pb-[4px] text-[11px] text-[var(--ws-muted)] border-t border-[var(--ws-line)] mt-1">
-                  {t('workspace.composer.modelFooter', 'Configured in Settings > AI')}
-                </div>
+
+                {/* S4-6 #1: Real button "Add a new AI model" linking to Settings > AI (hidden if user cannot manage AI settings) */}
+                {canManageAiSettings && onAddAiModel && (
+                  <>
+                    <hr className="my-[5px] mx-[6px] border-t border-[var(--ws-line)]" />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      data-model-menu-item="true"
+                      onClick={() => {
+                        setIsModelOpen(false);
+                        onAddAiModel();
+                      }}
+                      className="w-full flex items-center gap-2 px-[10px] py-[8px] rounded-[9px] text-left text-[13px] font-medium text-[var(--ws-brand)] hover:bg-[var(--ws-hover)] transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ws-brand)]"
+                    >
+                      <Plus className="w-4 h-4 shrink-0" strokeWidth={UI_ICON_STROKE} />
+                      <span className="truncate">{t('workspace.composer.addNewModel', 'Add a new AI model')}</span>
+                    </button>
+                  </>
+                )}
               </div>
             )}
           </div>

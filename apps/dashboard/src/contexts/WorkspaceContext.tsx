@@ -20,7 +20,11 @@ export interface WorkspaceContextValue {
   providerHealth: AiProviderHealth | null;
   models: AiModelItem[];
   selectedModel: string;
+  settingsDefaultChatModel: string;
+  isFollowingSettings: boolean;
+  hasExternalProvider: boolean;
   setSelectedModel: (modelId: string) => void;
+  resetModelToSettings: () => void;
   settings: AiSettingsData | null;
   usage: AiUsageSummary | null;
   conversations: AiConversation[];
@@ -106,6 +110,7 @@ export function WorkspaceProvider({
     () => ({
       ...state,
       setSelectedModel: (modelId) => store.setSelectedModel(modelId),
+      resetModelToSettings: () => store.resetModelToSettings(),
       setDraft: (val) => store.setDraft(val),
       refreshWorkspace,
       refreshCapabilitiesOnly,

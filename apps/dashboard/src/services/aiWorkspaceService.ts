@@ -13,7 +13,6 @@ import { webbios } from '../api';
 import type { AppGatewaySseEvent, AppGatewaySseResult } from '@webbios/sdk';
 
 export const DEFAULT_AI_MODEL_ID = '@cf/google/gemma-4-26b-a4b-it';
-export const ALT_AI_MODEL_ID = '@cf/aisingapore/gemma-sea-lion-v4-27b-it';
 
 export type AiAvailabilityState =
   | 'loading'
@@ -58,7 +57,9 @@ export interface WorkspaceCapabilitiesPayload {
 export interface AiModelItem {
   id: string;
   providerId: string;
+  providerType?: string;
   displayName: string;
+  pricingTier?: 'free' | 'paid';
   isDefault: boolean;
   contextWindow: number;
   maxOutputTokens: number;
@@ -67,6 +68,15 @@ export interface AiModelItem {
   supportsStreaming: boolean;
   supportsVietnamese: boolean;
   notes: string;
+}
+
+export interface AiChatEligibleModel {
+  id: string;
+  providerId: string;
+  providerType: string;
+  displayName: string;
+  pricingTier: 'free' | 'paid';
+  isDefault: boolean;
 }
 
 export interface AiProviderHealth {
@@ -293,6 +303,10 @@ export const aiWorkspaceService = {
 
   async getModels(): Promise<{
     defaultModel: string;
+    providerPolicy?: 'free_only' | 'owner_keys';
+    hasExternalProvider?: boolean;
+    settingsEffectiveModelId?: string;
+    chatEligibleModels?: AiChatEligibleModel[];
     models: AiModelItem[];
     registeredModels?: AiRegisteredModelView[];
   }> {
@@ -301,6 +315,10 @@ export const aiWorkspaceService = {
     });
     return res.data as {
       defaultModel: string;
+      providerPolicy?: 'free_only' | 'owner_keys';
+      hasExternalProvider?: boolean;
+      settingsEffectiveModelId?: string;
+      chatEligibleModels?: AiChatEligibleModel[];
       models: AiModelItem[];
       registeredModels?: AiRegisteredModelView[];
     };

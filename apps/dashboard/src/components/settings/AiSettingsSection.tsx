@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -109,6 +109,7 @@ export function AiSettingsSection({ onDirtyChange, highlightedRow }: AiSettingsS
   const { t, i18n } = useTranslation();
   const isVi = (i18n.resolvedLanguage || i18n.language || 'en').toLowerCase().startsWith('vi');
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const { showToast } = useToast();
   const {
     availability,
@@ -279,6 +280,16 @@ export function AiSettingsSection({ onDirtyChange, highlightedRow }: AiSettingsS
   useEffect(() => {
     void loadStage1Data();
   }, [loadStage1Data]);
+
+  // S4-6 #1: Scroll directly to the provider key block or model list when opened from the chat menu
+  useEffect(() => {
+    const focus = searchParams.get('focus');
+    if (focus !== 'providers' && focus !== 'models') return;
+    const el = document.getElementById(focus === 'providers' ? 'ai-settings-providers' : 'ai-settings-models');
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  }, [searchParams, providers.length]);
 
   useEffect(() => {
     if (settings) {
@@ -832,7 +843,10 @@ export function AiSettingsSection({ onDirtyChange, highlightedRow }: AiSettingsS
       {/* =================================================================== */}
       {/* BLOCK 1: Providers and keys                                         */}
       {/* =================================================================== */}
-      <section className="rounded-[10px] border border-[var(--ws-line)] bg-[var(--ws-bg)] p-4 max-[420px]:p-3 space-y-4">
+      <section
+        id="ai-settings-providers"
+        className="rounded-[10px] border border-[var(--ws-line)] bg-[var(--ws-bg)] p-4 max-[420px]:p-3 space-y-4"
+      >
         <div className="flex items-center gap-2">
           <KeyRound className="w-4 h-4 text-[var(--ws-muted)] flex-none" strokeWidth={UI_ICON_STROKE} />
           <h3 className="text-[14px] font-semibold text-[var(--ws-ink)]">
@@ -1024,7 +1038,10 @@ export function AiSettingsSection({ onDirtyChange, highlightedRow }: AiSettingsS
       {/* =================================================================== */}
       {/* BLOCK 2: Models per purpose + Try it                                */}
       {/* =================================================================== */}
-      <section className="rounded-[10px] border border-[var(--ws-line)] bg-[var(--ws-bg)] p-4 max-[420px]:p-3 space-y-4">
+      <section
+        id="ai-settings-models"
+        className="rounded-[10px] border border-[var(--ws-line)] bg-[var(--ws-bg)] p-4 max-[420px]:p-3 space-y-4"
+      >
         <div className="flex items-center gap-2">
           <Sparkles className="w-4 h-4 text-[var(--ws-muted)] flex-none" strokeWidth={UI_ICON_STROKE} />
           <h3 className="text-[14px] font-semibold text-[var(--ws-ink)]">

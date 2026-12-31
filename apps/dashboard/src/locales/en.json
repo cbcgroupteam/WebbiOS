@@ -1268,6 +1268,7 @@
     "home": {
       "greeting": "How can I help today?",
       "footerReady": "Cloudflare Workers AI · Owner-only Chitchat Pilot · Local usage estimates only",
+      "footerByProvider": "{{provider}} · Local usage estimates only",
       "footerUnavailable": "Direct administration and Business Apps remain available without AI Services."
     },
     "nav": {
@@ -1335,6 +1336,10 @@
       "modelLabel": "Model",
       "modelFooter": "Configured in Settings > AI",
       "followSettings": "Follow Settings ({{model}})",
+      "tierFree": "Free",
+      "tierPaid": "Paid",
+      "modelUnavailable": "Not available",
+      "addNewModel": "Add a new AI model",
       "send": "Send message",
       "stop": "Stop generation"
     },
@@ -1661,6 +1666,7 @@
         "REFERENCE_LOAD_FAILED": "One of the reference images could not be loaded. Re-upload the image and try again.",
         "IDEMPOTENCY_KEY_CONFLICT": "This request was already used for another operation. Please retry.",
         "GENERATION_INTERRUPTED": "The response was interrupted before completing. Please try again.",
+        "MODEL_SAVE_FAILED": "Could not switch the conversation model. Please try choosing the model again.",
         "GENERIC": "Action could not be completed. Please try again."
       },
       "purposeLabels": {

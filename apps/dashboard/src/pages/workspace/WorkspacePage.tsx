@@ -38,7 +38,12 @@ export function WorkspacePage() {
     availabilityError,
     models,
     selectedModel,
+    settingsDefaultChatModel,
+    isFollowingSettings,
+    hasExternalProvider,
+    settings,
     setSelectedModel,
+    resetModelToSettings,
     activeConversation,
     messages,
     draft,
@@ -1198,7 +1203,24 @@ export function WorkspacePage() {
                 onDraftChange={setDraft}
                 models={models}
                 selectedModel={selectedModel}
+                settingsDefaultChatModel={settingsDefaultChatModel}
+                isFollowingSettings={isFollowingSettings}
+                activeModelUnavailable={
+                  activeConversation?.effective_model_status === 'requires_paid_plan' ||
+                  activeConversation?.effective_model_status === 'unavailable'
+                }
+                canManageAiSettings={settings !== null}
                 onSelectModel={setSelectedModel}
+                onFollowSettings={resetModelToSettings}
+                onAddAiModel={() =>
+                  guardUnsavedPane(
+                    t(
+                      'workspace.handoff.unsavedNavigate',
+                      'You have unsaved edits in the open application pane. Leaving this page will discard them.'
+                    ),
+                    () => navigate(`/settings/ai?focus=${hasExternalProvider ? 'models' : 'providers'}`)
+                  )
+                }
                 isGenerating={isGenerating}
                 disabled={isChatDisabled}
                 onSend={() => void sendMessage()}
@@ -1272,7 +1294,24 @@ export function WorkspacePage() {
                 onDraftChange={setDraft}
                 models={models}
                 selectedModel={selectedModel}
+                settingsDefaultChatModel={settingsDefaultChatModel}
+                isFollowingSettings={isFollowingSettings}
+                activeModelUnavailable={
+                  activeConversation?.effective_model_status === 'requires_paid_plan' ||
+                  activeConversation?.effective_model_status === 'unavailable'
+                }
+                canManageAiSettings={settings !== null}
                 onSelectModel={setSelectedModel}
+                onFollowSettings={resetModelToSettings}
+                onAddAiModel={() =>
+                  guardUnsavedPane(
+                    t(
+                      'workspace.handoff.unsavedNavigate',
+                      'You have unsaved edits in the open application pane. Leaving this page will discard them.'
+                    ),
+                    () => navigate(`/settings/ai?focus=${hasExternalProvider ? 'models' : 'providers'}`)
+                  )
+                }
                 isGenerating={isGenerating}
                 disabled={isChatDisabled}
                 onSend={() => void sendMessage()}
@@ -1281,15 +1320,24 @@ export function WorkspacePage() {
               />
 
               <p className="mt-3.5 text-[11.5px] text-[var(--ws-muted)]/85">
-                {availability === 'ready' || availability === 'ready_unverified_live'
-                  ? t(
-                      'workspace.home.footerReady',
-                      'Cloudflare Workers AI · Owner-only Chitchat Pilot · Local usage estimates only'
-                    )
-                  : t(
+                {(() => {
+                  if (availability !== 'ready' && availability !== 'ready_unverified_live') {
+                    return t(
                       'workspace.home.footerUnavailable',
                       'Direct administration and Business Apps remain available without AI Services.'
-                    )}
+                    );
+                  }
+                  const activeItem = models.find((m) => m.id === selectedModel);
+                  const providerLabel =
+                    activeItem?.providerType === 'google-gemini' || selectedModel.startsWith('gemini-')
+                      ? 'Google Gemini'
+                      : activeItem?.providerType === 'anthropic' || selectedModel.startsWith('claude-')
+                        ? 'Anthropic Claude'
+                        : 'Cloudflare Workers AI';
+                  return t('workspace.home.footerByProvider', '{{provider}} · Local usage estimates only', {
+                    provider: providerLabel,
+                  });
+                })()}
               </p>
             </section>
           </div>

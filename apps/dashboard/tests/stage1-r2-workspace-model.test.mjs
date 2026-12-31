@@ -163,11 +163,153 @@ test('[R2-1 & R3-1] WorkspaceStore reflects server effective_model_id, isolates 
   assert.equal(store.getState().selectedModel, 'gemini-3.5-flash');
 });
 
-test('[R3-2] translateAiError returns clean messages without raw error codes and links to Settings > AI when needed', () => {
+test('[R3-2 & S4-1] translateAiError returns clean messages without raw error codes, maps TRUNCATED_EMPTY_OUTPUT -> LENGTH_LIMIT, and links to Settings > AI when needed', () => {
   const fakeT = (_key, def) => def || '';
   const msg = translateAiError(fakeT, 'SPEND_LIMIT_EXCEEDED', 'SPEND_LIMIT_EXCEEDED: raw english');
   assert.ok(!msg.includes('SPEND_LIMIT_EXCEEDED'), 'Must never show raw error code in user message');
+  const truncMsg = translateAiError(fakeT, 'TRUNCATED_EMPTY_OUTPUT', 'raw');
+  assert.ok(truncMsg.toLowerCase().includes('length limit'), 'TRUNCATED_EMPTY_OUTPUT must map to LENGTH_LIMIT message');
   assert.equal(aiErrorNeedsSettingsLink('SPEND_LIMIT_EXCEEDED'), true);
   assert.equal(aiErrorNeedsSettingsLink('SPEND_LIMIT_TOO_SMALL_FOR_MODEL'), true);
   assert.equal(aiErrorNeedsSettingsLink('LENGTH_LIMIT'), false);
+});
+
+test('[S4-2 & S4-3] Send and Regenerate wait for slow 800ms model PATCH, fail closed when PATCH fails, and resetModelToSettings returns to follow_settings', async () => {
+  let activeModelOnServer = 'gemini-3.5-flash';
+  let activeModeOnServer = 'follow_settings';
+  let shouldFailSave = false;
+  const streamedModelsObserved = [];
+  const regenModelsObserved = [];
+
+  const mockService = {
+    async getCapabilities() {
+      return { instanceId: 'inst-1', advisoryOnly: true, executionAuthRecheckRequired: true, aiServicesAvailable: true, apps: [] };
+    },
+    async getProviderHealth() {
+      return { providerId: 'cloudflare-workers-ai', bindingAvailable: true, status: 'ready', liveVerified: true };
+    },
+    async getModels() {
+      return {
+        defaultModel: '@cf/google/gemma-4-26b-a4b-it',
+        providerPolicy: 'owner_keys',
+        hasExternalProvider: true,
+        settingsEffectiveModelId: 'gemini-3.5-flash',
+        chatEligibleModels: [
+          { id: '@cf/google/gemma-4-26b-a4b-it', providerId: 'cloudflare-workers-ai', providerType: 'cloudflare-workers-ai', displayName: 'Gemma 4 26B A4B (Workers AI)', pricingTier: 'free', isDefault: true },
+          { id: 'gemini-3.5-flash', providerId: 'prov_gem', providerType: 'google-gemini', displayName: 'Gemini 3.5 Flash', pricingTier: 'paid', isDefault: false },
+        ],
+        models: [],
+      };
+    },
+    async getSettings() {
+      return { providerPolicy: 'owner_keys', defaultModel: '@cf/google/gemma-4-26b-a4b-it' };
+    },
+    async listPurposes() {
+      return [{ purpose: 'workspace_chat', mode: 'explicit', primaryProviderId: 'prov_gem', primaryModelId: 'gemini-3.5-flash', primaryStatus: 'ok' }];
+    },
+    async listConversations() {
+      return [
+        {
+          id: 'conv_race_1',
+          instance_id: 'inst-1',
+          user_id: 'u1',
+          title: 'Race test',
+          model_id: activeModelOnServer,
+          model_selection_mode: activeModeOnServer,
+          effective_model_id: activeModelOnServer,
+          status: 'active',
+          total_input_tokens: 0,
+          total_output_tokens: 0,
+          total_neurons_est: 0,
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        },
+      ];
+    },
+    async getConversation(id) {
+      return {
+        conversation: (await this.listConversations())[0],
+        messages: [
+          { id: 'u_prev', conversation_id: id, role: 'user', content: 'Hi', status: 'completed', input_tokens: 2, output_tokens: 0, neurons_est: 0, usage_source: 'estimated', created_at: new Date().toISOString() },
+        ],
+      };
+    },
+    async getUsage() {
+      return { dailyLimitNeurons: 10000, usedNeuronsToday: 0, remainingNeurons: 10000, usageResetWindowNote: '' };
+    },
+    async updateConversation(id, patch) {
+      // Simulate 800ms network latency as in S4-2
+      await new Promise((r) => setTimeout(r, 800));
+      if (shouldFailSave) {
+        throw new Error('Network timeout saving model');
+      }
+      if (patch.modelSelectionMode === 'follow_settings') {
+        activeModeOnServer = 'follow_settings';
+        activeModelOnServer = 'gemini-3.5-flash';
+      } else if (patch.modelId) {
+        activeModeOnServer = 'fixed';
+        activeModelOnServer = patch.modelId;
+      }
+      return {
+        id,
+        instance_id: 'inst-1',
+        user_id: 'u1',
+        title: 'Race test',
+        model_id: activeModelOnServer,
+        model_selection_mode: activeModeOnServer,
+        effective_model_id: activeModelOnServer,
+        status: 'active',
+        total_input_tokens: 0,
+        total_output_tokens: 0,
+        total_neurons_est: 0,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      };
+    },
+    async streamMessage(params) {
+      streamedModelsObserved.push(activeModelOnServer);
+      params.onEvent({ event: 'delta', data: JSON.stringify({ text: 'Reply' }) });
+      params.onEvent({ event: 'done', data: JSON.stringify({ messageId: 'a_1', modelId: activeModelOnServer, usage: { inputTokens: 5, outputTokens: 5, neuronsEst: 1 } }) });
+      return { ok: true };
+    },
+    async regenerateMessage(params) {
+      regenModelsObserved.push(activeModelOnServer);
+      params.onEvent({ event: 'delta', data: JSON.stringify({ text: 'Regen reply' }) });
+      params.onEvent({ event: 'done', data: JSON.stringify({ messageId: 'a_2', modelId: activeModelOnServer, usage: { inputTokens: 5, outputTokens: 5, neuronsEst: 1 } }) });
+      return { ok: true };
+    },
+  };
+
+  const store = new WorkspaceStore(mockService);
+  store.setSession(true, 'inst-1:u1:1');
+  await store.refreshWorkspace();
+  await store.selectConversation('conv_race_1');
+  assert.equal(store.getState().selectedModel, 'gemini-3.5-flash');
+  assert.equal(store.getState().isFollowingSettings, true);
+
+  // S4-2: Choose Gemma (free) and send IMMEDIATELY while 800ms PATCH is in flight
+  store.setSelectedModel('@cf/google/gemma-4-26b-a4b-it');
+  store.setDraft('Immediate send');
+  await store.sendMessage();
+  assert.deepEqual(streamedModelsObserved, ['@cf/google/gemma-4-26b-a4b-it'], 'Send must wait for 800ms PATCH and call Gemma, never Gemini');
+
+  // S4-3: Reset back to Follow Settings and regenerate IMMEDIATELY while 800ms PATCH is in flight
+  store.resetModelToSettings();
+  await store.regenerateResponse('u_prev');
+  assert.deepEqual(regenModelsObserved, ['gemini-3.5-flash'], 'Regenerate must wait for 800ms Follow Settings PATCH');
+  assert.equal(store.getState().isFollowingSettings, true);
+
+  // S4-2 fail-closed: If PATCH fails, neither sendMessage nor regenerateResponse may call the old model
+  shouldFailSave = true;
+  store.setSelectedModel('@cf/google/gemma-4-26b-a4b-it');
+  store.setDraft('Must not send on failed save');
+  await store.sendMessage();
+  assert.equal(streamedModelsObserved.length, 1, 'Failed model save must block sendMessage');
+  assert.equal(store.getState().lastStreamError?.code, 'MODEL_SAVE_FAILED');
+  assert.equal(store.getState().draft, 'Must not send on failed save', 'Draft must be preserved on failed model save');
+
+  store.setSelectedModel('@cf/google/gemma-4-26b-a4b-it');
+  await store.regenerateResponse('u_prev');
+  assert.equal(regenModelsObserved.length, 1, 'Failed model save must block regenerateResponse');
+  assert.equal(store.getState().lastStreamError?.code, 'MODEL_SAVE_FAILED');
 });
