@@ -67,7 +67,9 @@ export function RecoveryStatusPanel({
     Boolean(safeSnapshot.furtherActions?.includes('return_previous'));
   const returnReasonText =
     !canReturnPrevious &&
-    (safeSnapshot.view === 'recovery_mixed' || safeSnapshot.view === 'recovery_app') &&
+    (safeSnapshot.view === 'recovery_mixed' ||
+      safeSnapshot.view === 'recovery_new' ||
+      safeSnapshot.view === 'recovery_app') &&
     safeSnapshot.returnUnavailableReason
       ? getReturnUnavailableReasonText(safeSnapshot.returnUnavailableReason, lang)
       : null;

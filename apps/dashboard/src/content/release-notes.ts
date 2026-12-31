@@ -20,6 +20,54 @@ export interface VersionedReleaseNoteEntry {
  * notes for unknown versions and never includes pilot/private/infrastructure details.
  */
 const TEMPORARY_RELEASE_NOTES_INDEX: Readonly<Record<string, VersionedReleaseNoteEntry>> = {
+  'ai-content@1.0.0-rc.8': {
+    productSlug: 'ai-content',
+    version: '1.0.0-rc.8',
+    locales: {
+      vi: {
+        summary: 'Cải thiện hiển thị thông báo giới hạn bản nháp trên màn hình điện thoại và đồng bộ phông chữ với giao diện WebbiOS Core.',
+        highlights: [
+          'Điều chỉnh bố cục thông báo giới hạn 10 bản nháp để dễ đọc hơn trên màn hình nhỏ.',
+          'Đồng bộ phông chữ với giao diện quản trị WebbiOS Core.',
+          'Không thay đổi cơ sở dữ liệu; toàn bộ bài viết, bản nháp và lịch sử duyệt hiện có được giữ nguyên.',
+        ],
+      },
+      en: {
+        summary: 'Improves mobile readability of the draft-limit notice and aligns typography with the WebbiOS Core dashboard font.',
+        highlights: [
+          'Adjusted layout and spacing of the 10-draft limit notice on narrow mobile screens.',
+          'Inherited the WebbiOS Core dashboard font family across the AI Content interface.',
+          'No database migration is added; all existing articles, drafts, and review history remain unchanged.',
+        ],
+      },
+    },
+  },
+  'webbios-core@1.1.0-rc.16': {
+    productSlug: 'webbios-core',
+    version: '1.1.0-rc.16',
+    locales: {
+      vi: {
+        summary: 'Một ứng dụng lỗi không còn chặn các phần khác, bài viết hiện ngay trong hội thoại, trang quản trị tải nhẹ hơn.',
+        highlights: [
+          'Khi một ứng dụng cập nhật lỗi, bạn vẫn cập nhật được WebbiOS và các ứng dụng khác.',
+          'Dưới câu trả lời của AI có hộp bài viết: tên bài, trạng thái, thời gian và nút mở bài.',
+          'Trang Media báo ngay khi chưa có nơi lưu ảnh.',
+          'Tên vai trò ở thanh bên hiển thị đúng ngôn ngữ.',
+          'Trang quản trị nhẹ hơn. Dữ liệu của bạn không thay đổi.',
+        ],
+      },
+      en: {
+        summary: 'A failed App no longer blocks the rest, articles appear right in the chat, and the Dashboard loads lighter.',
+        highlights: [
+          'When an App update fails, you can still update WebbiOS and other Apps.',
+          'An article box under the AI answer shows the title, status, time and a button to open it.',
+          'Media says right away when image storage is not set up.',
+          'Role names in the sidebar follow your language.',
+          'The Dashboard is smaller. Your data does not change.',
+        ],
+      },
+    },
+  },
   'ai-content@1.0.0-rc.7': {
     productSlug: 'ai-content',
     version: '1.0.0-rc.7',

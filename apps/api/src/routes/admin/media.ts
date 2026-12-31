@@ -549,6 +549,7 @@ mediaApp.get('/', checkPermission('media:view'), async (c) => {
 
     return c.json({
       success: true,
+      storageConfigured: Boolean(c.env.STORAGE),
       data: items,
       pagination: {
         page: pageNum,
