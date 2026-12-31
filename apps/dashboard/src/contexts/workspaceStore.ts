@@ -175,11 +175,13 @@ export class WorkspaceStore {
   private activeAbortController: AbortController | null = null;
   /** R3-1: Per-new-chat explicit choice (NEVER bleeds into other conversations or reloads). */
   private pendingNewChatModel: string | null = null;
-  /** S4-2: Track in-flight per-conversation model PATCH so Send & Regenerate await it and fail closed if it fails. */
+  /** S4-2 & S5-1: Track in-flight per-conversation model PATCH so Send & Regenerate await it and failures revert immediately. */
   private pendingModelSave: {
     convId: string;
+    seq: number;
     promise: Promise<{ ok: boolean; errorCode?: string; errorMessage?: string }>;
   } | null = null;
+  private modelSaveSeq = 0;
   /** R3-1: Server-derived Settings model used when starting a brand-new conversation. */
   private settingsEffectiveChatModel: string = DEFAULT_AI_MODEL_ID;
 
@@ -267,10 +269,19 @@ export class WorkspaceStore {
     this.pendingNewChatModel = null;
     const mySessionEpoch = this.sessionEpoch;
     const targetConvId = activeConv.id;
+    const mySaveSeq = ++this.modelSaveSeq;
+    // S5-1: Snapshot last server-confirmed state from conversations list (or current activeConv) so a failed save reverts cleanly
+    const serverConvSnapshot =
+      this.state.conversations.find((c) => c.id === targetConvId) ?? activeConv;
+    const serverModelSnapshot =
+      serverConvSnapshot.effective_model_id || serverConvSnapshot.model_id || this.settingsEffectiveChatModel;
+    const serverFollowingSnapshot = serverConvSnapshot.model_selection_mode !== 'fixed';
+
     this.setState((prev) => ({
       ...prev,
       selectedModel: modelId,
       isFollowingSettings: false,
+      lastStreamError: prev.lastStreamError?.code === 'MODEL_SAVE_FAILED' ? null : prev.lastStreamError,
       activeConversation:
         prev.activeConversation?.id === targetConvId
           ? {
@@ -286,7 +297,7 @@ export class WorkspaceStore {
       const savePromise = this.service
         .updateConversation(targetConvId, { modelId, modelSelectionMode: 'fixed' })
         .then((updated) => {
-          if (!this.enabled || mySessionEpoch !== this.sessionEpoch) {
+          if (!this.enabled || mySessionEpoch !== this.sessionEpoch || mySaveSeq !== this.modelSaveSeq) {
             return { ok: false, errorCode: 'MODEL_SAVE_FAILED', errorMessage: 'Session changed.' };
           }
           const serverEffective = updated.effective_model_id || updated.model_id || modelId;
@@ -304,14 +315,31 @@ export class WorkspaceStore {
         })
         .catch((err) => {
           const parsed = extractApiError(err);
+          const errMessage = parsed.message || 'Could not switch the conversation model.';
+          // S5-1: Immediately revert UI back to the server's model & mode and show MODEL_SAVE_FAILED at once
+          if (this.enabled && mySessionEpoch === this.sessionEpoch && mySaveSeq === this.modelSaveSeq) {
+            this.setState((prev) => {
+              if (prev.activeConversation?.id !== targetConvId) return prev;
+              return {
+                ...prev,
+                activeConversation: serverConvSnapshot,
+                selectedModel: serverModelSnapshot,
+                isFollowingSettings: serverFollowingSnapshot,
+                lastStreamError: {
+                  code: 'MODEL_SAVE_FAILED',
+                  message: errMessage,
+                },
+              };
+            });
+          }
           return {
             ok: false,
-            errorCode: parsed.errorCode ?? 'MODEL_SAVE_FAILED',
-            errorMessage: parsed.message || 'Could not switch the conversation model.',
+            errorCode: 'MODEL_SAVE_FAILED',
+            errorMessage: errMessage,
           };
         });
 
-      const entry = { convId: targetConvId, promise: savePromise };
+      const entry = { convId: targetConvId, seq: mySaveSeq, promise: savePromise };
       this.pendingModelSave = entry;
       void savePromise.finally(() => {
         if (this.pendingModelSave === entry) {
@@ -321,7 +349,7 @@ export class WorkspaceStore {
     }
   }
 
-  /** S4-3: Return the active conversation (or brand-new chat) to following Settings > AI. */
+  /** S4-3 & S5-1: Return the active conversation (or brand-new chat) to following Settings > AI. */
   resetModelToSettings(): void {
     const activeConv = this.state.activeConversation;
     if (!activeConv) {
@@ -337,10 +365,18 @@ export class WorkspaceStore {
     this.pendingNewChatModel = null;
     const mySessionEpoch = this.sessionEpoch;
     const targetConvId = activeConv.id;
+    const mySaveSeq = ++this.modelSaveSeq;
+    const serverConvSnapshot =
+      this.state.conversations.find((c) => c.id === targetConvId) ?? activeConv;
+    const serverModelSnapshot =
+      serverConvSnapshot.effective_model_id || serverConvSnapshot.model_id || this.settingsEffectiveChatModel;
+    const serverFollowingSnapshot = serverConvSnapshot.model_selection_mode !== 'fixed';
+
     this.setState((prev) => ({
       ...prev,
       selectedModel: this.settingsEffectiveChatModel,
       isFollowingSettings: true,
+      lastStreamError: prev.lastStreamError?.code === 'MODEL_SAVE_FAILED' ? null : prev.lastStreamError,
       activeConversation:
         prev.activeConversation?.id === targetConvId
           ? {
@@ -356,7 +392,7 @@ export class WorkspaceStore {
       const savePromise = this.service
         .updateConversation(targetConvId, { modelSelectionMode: 'follow_settings' })
         .then((updated) => {
-          if (!this.enabled || mySessionEpoch !== this.sessionEpoch) {
+          if (!this.enabled || mySessionEpoch !== this.sessionEpoch || mySaveSeq !== this.modelSaveSeq) {
             return { ok: false, errorCode: 'MODEL_SAVE_FAILED', errorMessage: 'Session changed.' };
           }
           const serverEffective = updated.effective_model_id || this.settingsEffectiveChatModel;
@@ -374,14 +410,31 @@ export class WorkspaceStore {
         })
         .catch((err) => {
           const parsed = extractApiError(err);
+          const errMessage = parsed.message || 'Could not switch the conversation model.';
+          // S5-1: Immediately revert UI back to the server's fixed model & mode and show MODEL_SAVE_FAILED at once
+          if (this.enabled && mySessionEpoch === this.sessionEpoch && mySaveSeq === this.modelSaveSeq) {
+            this.setState((prev) => {
+              if (prev.activeConversation?.id !== targetConvId) return prev;
+              return {
+                ...prev,
+                activeConversation: serverConvSnapshot,
+                selectedModel: serverModelSnapshot,
+                isFollowingSettings: serverFollowingSnapshot,
+                lastStreamError: {
+                  code: 'MODEL_SAVE_FAILED',
+                  message: errMessage,
+                },
+              };
+            });
+          }
           return {
             ok: false,
-            errorCode: parsed.errorCode ?? 'MODEL_SAVE_FAILED',
-            errorMessage: parsed.message || 'Could not switch the conversation model.',
+            errorCode: 'MODEL_SAVE_FAILED',
+            errorMessage: errMessage,
           };
         });
 
-      const entry = { convId: targetConvId, promise: savePromise };
+      const entry = { convId: targetConvId, seq: mySaveSeq, promise: savePromise };
       this.pendingModelSave = entry;
       void savePromise.finally(() => {
         if (this.pendingModelSave === entry) {

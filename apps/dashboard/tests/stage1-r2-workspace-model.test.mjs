@@ -312,4 +312,55 @@ test('[S4-2 & S4-3] Send and Regenerate wait for slow 800ms model PATCH, fail cl
   await store.regenerateResponse('u_prev');
   assert.equal(regenModelsObserved.length, 1, 'Failed model save must block regenerateResponse');
   assert.equal(store.getState().lastStreamError?.code, 'MODEL_SAVE_FAILED');
+
+  // S5-1: Failed save AFTER waiting (pendingModelSave already cleared) MUST have reverted shown model & mode
+  // back to the server state AND shown MODEL_SAVE_FAILED immediately — never leaving Gemma shown while Gemini is called!
+  store.setSelectedModel('@cf/google/gemma-4-26b-a4b-it');
+  await new Promise((r) => setTimeout(r, 900)); // wait until after the 800ms HTTP 500 failure finishes
+  assert.equal(
+    store.getState().selectedModel,
+    'gemini-3.5-flash',
+    'S5-1: after failed setSelectedModel, shown model must revert to server model (gemini-3.5-flash)'
+  );
+  assert.equal(
+    store.getState().isFollowingSettings,
+    true,
+    'S5-1: after failed setSelectedModel, mode must revert to server follow_settings'
+  );
+  assert.equal(
+    store.getState().lastStreamError?.code,
+    'MODEL_SAVE_FAILED',
+    'S5-1: MODEL_SAVE_FAILED must be shown immediately on failure'
+  );
+
+  // If user now sends AFTER seeing the reverted model (gemini-3.5-flash), shown model matches called model!
+  store.setDraft('Send after failure reverted UI');
+  await store.sendMessage();
+  assert.equal(
+    streamedModelsObserved[streamedModelsObserved.length - 1],
+    store.getState().selectedModel,
+    'S5-1: model called after failed switch must match the reverted model shown in the UI'
+  );
+
+  // S5-1 same rule for "Theo Cài đặt" (resetModelToSettings): switch to Gemma (succeed), then fail resetModelToSettings
+  shouldFailSave = false;
+  store.setSelectedModel('@cf/google/gemma-4-26b-a4b-it');
+  await new Promise((r) => setTimeout(r, 900));
+  assert.equal(store.getState().selectedModel, '@cf/google/gemma-4-26b-a4b-it');
+  assert.equal(store.getState().isFollowingSettings, false);
+
+  shouldFailSave = true;
+  store.resetModelToSettings();
+  await new Promise((r) => setTimeout(r, 900));
+  assert.equal(
+    store.getState().selectedModel,
+    '@cf/google/gemma-4-26b-a4b-it',
+    'S5-1: after failed resetModelToSettings, shown model must revert to fixed Gemma 4'
+  );
+  assert.equal(
+    store.getState().isFollowingSettings,
+    false,
+    'S5-1: after failed resetModelToSettings, mode must remain fixed'
+  );
+  assert.equal(store.getState().lastStreamError?.code, 'MODEL_SAVE_FAILED');
 });
