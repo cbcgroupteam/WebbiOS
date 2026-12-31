@@ -44,6 +44,8 @@ export interface AppPublicAddressModalProps {
   appName?: string;
   onClose: (latest: MfeAppPublicAddressStatus | null) => void;
   onNavigateUpdates?: () => void;
+  /** Optional override for growing auto-poll delays (defaults to [2s, 4s, 8s, 15s, 30s]). */
+  pollDelaysMs?: readonly number[];
 }
 
 /** C-5: Growing auto-check intervals (ms) while state is `being_created` or `being_prepared`. */
@@ -138,6 +140,26 @@ export function translatePublicAddressErrorCode(code: string | null | undefined,
       return isVi
         ? 'Cloudflare chưa xác nhận xong việc gắn địa chỉ. Hãy bấm Kiểm tra lại sau giây lát.'
         : 'Cloudflare has not confirmed the attachment yet. Press Check again in a moment.';
+    case 'APPROVAL_CONFLICT':
+      return isVi
+        ? 'Một thao tác trước đó vẫn chưa kết thúc nên chưa thể bắt đầu yêu cầu mới. Hãy bấm Kiểm tra lại hoặc Đóng rồi thử lại.'
+        : 'A previous operation has not finished yet, so a new request cannot be approved. Press Check again or Close, then try again.';
+    case 'APP_NOT_ACTIVE':
+      return isVi
+        ? 'Ứng dụng hiện chưa ở trạng thái hoạt động nên chưa thể gắn địa chỉ công khai. Hãy mở lại hoặc hoàn tất cài đặt ứng dụng trước.'
+        : 'This App is not active yet, so a public address cannot be attached. Activate or finish installing the App first.';
+    case 'APP_WORKER_NOT_FOUND':
+      return isVi
+        ? 'Không tìm thấy dịch vụ Worker của ứng dụng trên Cloudflare. Hãy kiểm tra lại ứng dụng trong mục Ứng dụng hoặc cài lại.'
+        : 'The App Worker could not be found in Cloudflare. Check the App status in Apps or reinstall it before setting up a public address.';
+    case 'APP_WORKER_OWNERSHIP_UNVERIFIED':
+      return isVi
+        ? 'WebbiOS chưa xác minh được quyền sở hữu Worker của ứng dụng trên Cloudflare nên đã dừng an toàn. Hãy cập nhật hoặc cài lại ứng dụng rồi thử lại.'
+        : 'WebbiOS could not verify ownership of the App Worker in Cloudflare and stopped safely. Update or reinstall the App, then try again.';
+    case 'CF_PAGINATION_LIMIT_EXCEEDED':
+      return isVi
+        ? 'Tên miền trên Cloudflare có quá nhiều bản ghi nên WebbiOS chưa đọc hết danh sách để kiểm tra an toàn. Hãy kiểm tra bớt bản ghi DNS trên Cloudflare rồi thử lại.'
+        : 'Your Cloudflare zone has too many records to inspect completely, so WebbiOS stopped safely. Review or reduce DNS records in Cloudflare, then try again.';
     default:
       return isVi
         ? 'Thao tác gắn địa chỉ chưa hoàn tất. Hãy bấm Kiểm tra lại hoặc đóng để bắt đầu lại.'
@@ -173,6 +195,7 @@ export default function AppPublicAddressModal({
   appName,
   onClose,
   onNavigateUpdates,
+  pollDelaysMs,
 }: AppPublicAddressModalProps) {
   const { i18n } = useTranslation();
   const isVi = !(i18n.language || 'vi').toLowerCase().startsWith('en');
@@ -188,6 +211,9 @@ export default function AppPublicAddressModal({
   const [confirmed, setConfirmed] = useState(false);
   const pollAttemptRef = useRef(0);
   const initialAutoCheckedRef = useRef(false);
+  const payloadRef = useRef<PublicAddressApiPayload | null>(null);
+  payloadRef.current = payload;
+  const effectivePollDelays = pollDelaysMs && pollDelaysMs.length > 0 ? pollDelaysMs : AUTO_POLL_DELAYS_MS;
 
   const loadStatus = useCallback(
     async (opts?: { silent?: boolean }) => {
@@ -250,46 +276,72 @@ export default function AppPublicAddressModal({
     void loadStatus();
   }, [open, loadStatus]);
 
-  // C-5: Auto-check once on open + at growing intervals while `being_created` or `being_prepared`
+  // C-5: Auto-check once on open + continuously at growing intervals while `being_created` or `being_prepared`.
+  // Always schedules the next timer after EVERY response — including same state and transient errors!
+  const shouldAutoPoll = Boolean(
+    open && !busy && payload && (payload.state === 'being_created' || payload.state === 'being_prepared')
+  );
   useEffect(() => {
-    if (!open || !payload || busy) return;
-    if (payload.state !== 'being_created' && payload.state !== 'being_prepared') {
-      pollAttemptRef.current = 0;
+    if (!shouldAutoPoll) {
+      if (!open || (payload && payload.state !== 'being_created' && payload.state !== 'being_prepared')) {
+        pollAttemptRef.current = 0;
+      }
       return;
     }
     let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const scheduleNext = () => {
+      if (cancelled) return;
+      const cur = payloadRef.current;
+      if (!cur || (cur.state !== 'being_created' && cur.state !== 'being_prepared')) {
+        pollAttemptRef.current = 0;
+        return;
+      }
+      const delayMs = !initialAutoCheckedRef.current
+        ? Math.min(150, effectivePollDelays[0] ?? 150)
+        : effectivePollDelays[Math.min(pollAttemptRef.current, effectivePollDelays.length - 1)];
+      timer = setTimeout(() => {
+        if (cancelled) return;
+        initialAutoCheckedRef.current = true;
+        pollAttemptRef.current += 1;
+        void runOneCheck();
+      }, delayMs);
+    };
+
     const runOneCheck = async () => {
       try {
-        if (payload.state === 'being_prepared') {
+        const cur = payloadRef.current;
+        if (cur?.state === 'being_prepared') {
           await webbios.client.post(`/apps/${encodeURIComponent(appSlug)}/public-address/check`, {});
-        } else if (payload.state === 'being_created' && payload.latestOperation?.opId) {
+        } else if (cur?.state === 'being_created' && cur.latestOperation?.opId) {
           await webbios.client.post(`/apps/${encodeURIComponent(appSlug)}/public-address/recover`, {
-            opId: payload.latestOperation.opId,
+            opId: cur.latestOperation.opId,
             action: 'check',
           });
         }
       } catch {
-        // Ignore transient poll errors; loadStatus will refresh state
+        // Ignore transient poll errors; loadStatus refreshes state and scheduleNext keeps polling
       }
       if (!cancelled) {
-        await loadStatus({ silent: true });
+        try {
+          await loadStatus({ silent: true });
+        } catch {
+          // Keep polling even after a transient status fetch error
+        }
+      }
+      if (!cancelled) {
+        scheduleNext();
       }
     };
 
-    const delayMs = !initialAutoCheckedRef.current
-      ? 150
-      : AUTO_POLL_DELAYS_MS[Math.min(pollAttemptRef.current, AUTO_POLL_DELAYS_MS.length - 1)];
-    const timer = setTimeout(() => {
-      initialAutoCheckedRef.current = true;
-      pollAttemptRef.current += 1;
-      void runOneCheck();
-    }, delayMs);
+    scheduleNext();
 
     return () => {
       cancelled = true;
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
     };
-  }, [open, payload?.state, payload?.latestOperation?.opId, appSlug, busy, loadStatus]);
+  }, [shouldAutoPoll, open, appSlug, loadStatus, effectivePollDelays]);
 
   if (!open) return null;
 
@@ -328,6 +380,25 @@ export default function AppPublicAddressModal({
     setLocalError(null);
     setLocalConflictKind(null);
     try {
+      // C-7: If there is an unfinished/stopped previous operation, close it first using the exact same rules as "Close"
+      // before creating a new plan (refuses cleanly if Executor is still running).
+      const prevOp = payload.latestOperation;
+      if (prevOp?.opId && prevOp.state !== 'succeeded' && prevOp.state !== 'compensated') {
+        try {
+          await webbios.client.post(`/apps/${encodeURIComponent(appSlug)}/public-address/recover`, {
+            opId: prevOp.opId,
+            action: 'close',
+          });
+        } catch (closeErr: unknown) {
+          const closeCode = extractErrorCodeFromThrown(closeErr);
+          if (closeCode !== 'OPERATION_ALREADY_FINALIZED') {
+            setLocalError(translatePublicAddressErrorCode(closeCode, isVi));
+            await loadStatus({ silent: true });
+            return;
+          }
+        }
+      }
+
       const planRes = (await webbios.client.post(`/apps/${encodeURIComponent(appSlug)}/public-address/plan`, {
         label: cleanLabel,
       })) as {
@@ -350,11 +421,14 @@ export default function AppPublicAddressModal({
       pollAttemptRef.current = 0;
       await loadStatus({ silent: true });
     } catch (err: unknown) {
-      const body =
-        err && typeof err === 'object' && 'body' in err && (err as { body?: unknown }).body
-          ? ((err as { body: Record<string, unknown> }).body)
-          : null;
-      const ck = body?.conflictKind;
+      const errObj = err && typeof err === 'object' ? (err as Record<string, unknown>) : null;
+      const nested =
+        errObj?.data && typeof errObj.data === 'object'
+          ? (errObj.data as Record<string, unknown>)
+          : errObj?.body && typeof errObj.body === 'object'
+            ? (errObj.body as Record<string, unknown>)
+            : null;
+      const ck = nested?.conflictKind;
       if (ck === 'another_app' || ck === 'another_worker' || ck === 'dns_record') {
         setLocalConflictKind(ck);
       }

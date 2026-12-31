@@ -9764,7 +9764,57 @@ export async function createAttachAddressPlan(
     ],
   };
 
-  // Atomic insert guarded against active locks (Core update, App update, or another attach_address)
+  // C-7: Refuse to store a plan that cannot be approved (active lock, recovery_required, or live approved op).
+  const blockingRows = (await db
+    .prepare(
+      `SELECT op_id, operation_type, operation_subtype, target_slug, state, steps_json
+       FROM wb_operation_journal
+       WHERE instance_lock_key = ?1
+         AND state IN ('locked_executing', 'verifying', 'recovery_required', 'approved')
+       ORDER BY created_at DESC LIMIT 20`
+    )
+    .bind(params.instanceLockKey)
+    .all()) as { results?: OperationJournalRow[] };
+  const nowMsCheck = Date.parse(nowIso);
+  for (const bRow of blockingRows.results ?? []) {
+    if (bRow.state === 'locked_executing' || bRow.state === 'verifying') {
+      return {
+        ok: false,
+        status: 409,
+        code: 'OPERATION_LOCK_ACTIVE',
+        error: 'Another operation is currently running on this site. Wait for it to finish before setting up a public address.',
+      };
+    }
+    if (bRow.state === 'recovery_required' && (bRow.target_slug === 'webbios-core' || bRow.target_slug === slug)) {
+      const isAddrRecovery = bRow.operation_subtype === 'attach_address';
+      return {
+        ok: false,
+        status: 409,
+        code: isAddrRecovery ? 'ATTACH_ADDRESS_RECOVERY_REQUIRED' : 'APPROVAL_CONFLICT',
+        error: isAddrRecovery
+          ? 'A previous public address setup needs attention. Check again or Close it before starting a new request.'
+          : 'A previous operation requires recovery before a new public address plan can be created.',
+      };
+    }
+    if (bRow.state === 'approved') {
+      const bEnv = parseOperationEnvelope(bRow.steps_json);
+      const bPlanExp = bEnv?.plan?.expiresAt ? Date.parse(bEnv.plan.expiresAt) : NaN;
+      const bAppExp = bEnv?.approval?.approvalExpiresAt ? Date.parse(bEnv.approval.approvalExpiresAt) : NaN;
+      const bExpired =
+        (Number.isFinite(bPlanExp) && nowMsCheck >= bPlanExp) ||
+        (Number.isFinite(bAppExp) && nowMsCheck >= bAppExp);
+      if (!bExpired && bEnv?.dispatch?.accepted === true) {
+        return {
+          ok: false,
+          status: 409,
+          code: 'OPERATION_LOCK_ACTIVE',
+          error: 'An approved operation is already awaiting execution on this site.',
+        };
+      }
+    }
+  }
+
+  // Atomic insert guarded against active locks or unresolved recovery_required (Core, App, or another attach_address)
   const insertRes = await db
     .prepare(
       `INSERT INTO wb_operation_journal
@@ -9773,7 +9823,10 @@ export async function createAttachAddressPlan(
        WHERE NOT EXISTS (
          SELECT 1 FROM wb_operation_journal
          WHERE instance_lock_key = ?2
-           AND state IN ('locked_executing', 'verifying')
+           AND (
+             state IN ('locked_executing', 'verifying')
+             OR (state = 'recovery_required' AND (target_slug = 'webbios-core' OR target_slug = ?3))
+           )
        )`
     )
     .bind(opId, params.instanceLockKey, slug, planHash, JSON.stringify(envelope), nowIso)

@@ -570,6 +570,47 @@ export default function RemoteAppLoader({
                 return null;
               }
             },
+            checkAppPublicAddressStatusImpl: async (reqSignal) => {
+              if (reqSignal.aborted || isUnmountedRef.current) return null;
+              const slugEnc = encodeURIComponent(validated.descriptor.slug);
+              const readStatus = async () => {
+                const res = (await webbios.client.get(`/apps/${slugEnc}/public-address`)) as {
+                  success?: boolean;
+                  supported?: boolean;
+                  data?: (MfeAppPublicAddressStatus & { latestOperation?: { opId?: string } | null }) | null;
+                };
+                if (!res?.supported || !res.data) return null;
+                return { ...res.data, supported: true };
+              };
+              try {
+                const cur = await readStatus();
+                if (!cur || reqSignal.aborted || isUnmountedRef.current) return cur;
+                if (cur.state === 'being_prepared') {
+                  try {
+                    await webbios.client.post(`/apps/${slugEnc}/public-address/check`, {});
+                  } catch {
+                    // Best-effort reachability probe; re-read status below
+                  }
+                  if (reqSignal.aborted || isUnmountedRef.current) return null;
+                  return await readStatus();
+                }
+                if (cur.state === 'being_created' && cur.latestOperation?.opId) {
+                  try {
+                    await webbios.client.post(`/apps/${slugEnc}/public-address/recover`, {
+                      opId: cur.latestOperation.opId,
+                      action: 'check',
+                    });
+                  } catch {
+                    // Best-effort check; re-read status below
+                  }
+                  if (reqSignal.aborted || isUnmountedRef.current) return null;
+                  return await readStatus();
+                }
+                return cur;
+              } catch {
+                return null;
+              }
+            },
             openAppPublicAddressSetupImpl: (setupSignal) =>
               new Promise<MfeAppPublicAddressSetupResult>((resolve) => {
                 if (setupSignal.aborted || isUnmountedRef.current) {

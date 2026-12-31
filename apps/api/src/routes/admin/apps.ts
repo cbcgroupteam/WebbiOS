@@ -2405,10 +2405,20 @@ app.get('/:slug/public-address', checkPermission('apps:view'), async (c) => {
 
   const siteDomain = resolveVerifiedSiteCustomDomain(c.env);
   const addressRecord = await getAppPublicAddressRecord(c.env.DB, slug);
+  // C-7: Prioritize any unfinished operation (locked_executing, verifying, recovery_required) over newer planned/failed rows
+  // so an unfinished operation can NEVER be hidden or orphaned behind a newer unapproved plan.
   let latestOpRow = (await c.env.DB.prepare(
     `SELECT * FROM wb_operation_journal
      WHERE target_slug = ?1 AND operation_subtype = 'attach_address'
-     ORDER BY created_at DESC LIMIT 1`
+     ORDER BY
+       CASE state
+         WHEN 'locked_executing' THEN 0
+         WHEN 'verifying' THEN 1
+         WHEN 'recovery_required' THEN 2
+         ELSE 3
+       END ASC,
+       created_at DESC
+     LIMIT 1`
   )
     .bind(slug)
     .first()) as OperationJournalRow | null;
@@ -2855,14 +2865,36 @@ app.post(
       );
     }
 
-    const opRow = (await c.env.DB.prepare(
-      `SELECT * FROM wb_operation_journal WHERE op_id = ?1 AND target_slug = ?2 AND operation_subtype = 'attach_address' LIMIT 1`
+    // C-7: Always prioritize an unfinished operation (locked_executing, verifying, recovery_required) for this App
+    // so "Check again" and "Close" can never be stuck targeting a newer unapproved plan while an older op is unfinished.
+    const unfinishedOpRow = (await c.env.DB.prepare(
+      `SELECT * FROM wb_operation_journal
+       WHERE target_slug = ?1 AND operation_subtype = 'attach_address'
+         AND state IN ('locked_executing', 'verifying', 'recovery_required')
+       ORDER BY
+         CASE state
+           WHEN 'locked_executing' THEN 0
+           WHEN 'verifying' THEN 1
+           WHEN 'recovery_required' THEN 2
+           ELSE 3
+         END ASC,
+         created_at DESC
+       LIMIT 1`
     )
-      .bind(opId, slug)
+      .bind(slug)
       .first()) as OperationJournalRow | null;
+    const requestedOpRow = opId
+      ? ((await c.env.DB.prepare(
+          `SELECT * FROM wb_operation_journal WHERE op_id = ?1 AND target_slug = ?2 AND operation_subtype = 'attach_address' LIMIT 1`
+        )
+          .bind(opId, slug)
+          .first()) as OperationJournalRow | null)
+      : null;
+    const opRow = unfinishedOpRow ?? requestedOpRow;
     if (!opRow) {
       return c.json({ success: false, error_code: 'OPERATION_NOT_FOUND', error: 'Public address operation not found.' }, 404, SECURITY_HEADERS);
     }
+    const targetOpId = opRow.op_id;
 
     if (action === 'close') {
       // C-2: Always observe Executor before closing an active/approved operation; refuse if still running or unconfirmed!
@@ -2890,7 +2922,7 @@ app.post(
         }
       }
       const closed = await closeAttachAddressOperation(c.env.DB, {
-        opId,
+        opId: targetOpId,
         slug,
         actorSub,
         actorSid,
@@ -2930,7 +2962,7 @@ app.post(
       }
     }
     const refreshed = (await c.env.DB.prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
-      .bind(opId)
+      .bind(targetOpId)
       .first()) as OperationJournalRow | null;
     return c.json(
       {

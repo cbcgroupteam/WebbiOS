@@ -118,6 +118,7 @@ export interface MfeHostBridgeV1 {
   request<T = unknown>(relativePath: string, options?: MfeHostRequestOptions): Promise<T>;
   openMediaPicker?(options?: MfeMediaPickerOptions): Promise<MfeMediaPickerResult>;
   getAppPublicAddressStatus?(): Promise<MfeAppPublicAddressStatus | null>;
+  checkAppPublicAddressStatus?(): Promise<MfeAppPublicAddressStatus | null>;
   openAppPublicAddressSetup?(): Promise<MfeAppPublicAddressSetupResult>;
   consumeInitialTextHandoff?(): MfeInitialTextHandoffV1 | null;
   reportUnsavedChanges?(dirty: boolean): void;
@@ -268,6 +269,7 @@ export interface CreateMfeHostBridgeParams {
     signal: AbortSignal
   ) => Promise<MfeMediaPickerResult>;
   getAppPublicAddressStatusImpl?: (signal: AbortSignal) => Promise<MfeAppPublicAddressStatus | null>;
+  checkAppPublicAddressStatusImpl?: (signal: AbortSignal) => Promise<MfeAppPublicAddressStatus | null>;
   openAppPublicAddressSetupImpl?: (signal: AbortSignal) => Promise<MfeAppPublicAddressSetupResult>;
   initialTextHandoff?: {
     readonly handoffId?: string;
@@ -333,6 +335,7 @@ export function createMfeHostBridge(params: CreateMfeHostBridgeParams): MfeHostB
     requestAppGatewayImpl,
     openMediaPickerImpl,
     getAppPublicAddressStatusImpl,
+    checkAppPublicAddressStatusImpl,
     openAppPublicAddressSetupImpl,
     initialTextHandoff,
     onUnsavedChangesChange,
@@ -590,6 +593,14 @@ export function createMfeHostBridge(params: CreateMfeHostBridgeParams): MfeHostB
           async getAppPublicAddressStatus(): Promise<MfeAppPublicAddressStatus | null> {
             if (signal.aborted) return null;
             return getAppPublicAddressStatusImpl(signal);
+          },
+        }
+      : {}),
+    ...(checkAppPublicAddressStatusImpl
+      ? {
+          async checkAppPublicAddressStatus(): Promise<MfeAppPublicAddressStatus | null> {
+            if (signal.aborted) return null;
+            return checkAppPublicAddressStatusImpl(signal);
           },
         }
       : {}),

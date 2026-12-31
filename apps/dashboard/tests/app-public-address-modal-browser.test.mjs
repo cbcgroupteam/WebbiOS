@@ -220,6 +220,8 @@ test('Real AppPublicAddressModal in headless Chrome (1280x800 & 360x640, VI & EN
 
   let activeScenario = 'not_set_up';
   let statusGetCount = 0;
+  let checkPostCount = 0;
+  let fifthCheckMode = false;
 
   // 1. Local mock API server implementing the exact Core admin public-address endpoints
   const apiServer = http.createServer(async (req, res) => {
@@ -260,6 +262,18 @@ test('Real AppPublicAddressModal in headless Chrome (1280x800 & 360x640, VI & EN
     }
 
     if (req.method === 'POST' && url.pathname === '/v1/admin/apps/sample-app/public-address/check') {
+      checkPostCount += 1;
+      if (fifthCheckMode) {
+        // C-5: Checks 1-3 stay being_prepared, check 4 fails with HTTP 503, check 5 becomes working!
+        if (checkPostCount === 4) {
+          res.writeHead(503, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ success: false, error_code: 'TEMPORARY_NETWORK_ERROR', error: 'Transient 503' }));
+          return;
+        }
+        if (checkPostCount >= 5) {
+          activeScenario = 'working';
+        }
+      }
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ success: true, supported: true, data: buildScenarioPayload(activeScenario) }));
       return;
@@ -331,7 +345,8 @@ import i18n from 'i18next';
 import { initReactI18next } from 'react-i18next';
 import '/src/index.css';
 import { initializeRuntimeConfig } from '/src/api/index.ts';
-import AppPublicAddressModal from '/src/components/AppPublicAddressModal.tsx';
+import AppPublicAddressModal, { translatePublicAddressErrorCode } from '/src/components/AppPublicAddressModal.tsx';
+window.__translateCode = translatePublicAddressErrorCode;
 
 await i18n.use(initReactI18next).init({
   lng: 'vi',
@@ -349,8 +364,10 @@ if (!cfgRes.ok) throw new Error('Runtime config init failed: ' + cfgRes.code + '
 
 function Harness() {
   const [mountKey, setMountKey] = useState(1);
-  window.__remountModal = async (lang) => {
+  const [pollDelays, setPollDelays] = useState(undefined);
+  window.__remountModal = async (lang, customDelays) => {
     await i18n.changeLanguage(lang);
+    setPollDelays(customDelays);
     setMountKey((k) => k + 1);
   };
   return React.createElement(AppPublicAddressModal, {
@@ -358,6 +375,7 @@ function Harness() {
     open: true,
     appSlug: 'sample-app',
     appName: 'Sample App',
+    pollDelaysMs: pollDelays,
     onClose: () => {},
   });
 }
@@ -549,16 +567,38 @@ window.__harnessReady = true;
       }
     }
 
-    // C-5: Verify auto-polling triggers automatically on `being_created` without user clicking!
-    activeScenario = 'being_created';
-    const beforePollCount = statusGetCount;
-    await cdp.eval(`window.__remountModal('en')`);
-    await waitForSelector(cdp, '[data-testid="public-address-state-creating"]');
-    await new Promise((r) => setTimeout(r, 2500));
+    // C-5 (Round 3): Address becomes ready ONLY after the 5th automatic /check (with a 503 error on check #4),
+    // with ZERO clicks while the modal is open!
+    activeScenario = 'being_prepared';
+    checkPostCount = 0;
+    fifthCheckMode = true;
+    await cdp.eval(`window.__remountModal('vi', [100, 120, 140, 160, 180])`);
+    await waitForSelector(cdp, '[data-testid="public-address-state-preparing"]');
+    await waitForSelector(cdp, '[data-testid="public-address-state-working"]', 10000);
+    fifthCheckMode = false;
     assert.ok(
-      statusGetCount >= beforePollCount + 2,
-      `C-5 auto-poll must trigger automatically on being_created (before=${beforePollCount}, after=${statusGetCount})`
+      checkPostCount >= 5,
+      `C-5: modal must keep polling past same state and check #4 error until check #5 becomes working (checkPostCount=${checkPostCount})`
     );
+
+    // C-9: Verify all 5 previously missing error codes have distinct VI & EN messages (not generic fallback)
+    const c9Codes = [
+      'APPROVAL_CONFLICT',
+      'APP_NOT_ACTIVE',
+      'APP_WORKER_NOT_FOUND',
+      'APP_WORKER_OWNERSHIP_UNVERIFIED',
+      'CF_PAGINATION_LIMIT_EXCEEDED',
+    ];
+    for (const code of c9Codes) {
+      const msgs = await cdp.eval(`({
+        vi: window.__translateCode(${JSON.stringify(code)}, true),
+        en: window.__translateCode(${JSON.stringify(code)}, false),
+        viDef: window.__translateCode('UNKNOWN_FALLBACK_CODE', true),
+        enDef: window.__translateCode('UNKNOWN_FALLBACK_CODE', false),
+      })`);
+      assert.notEqual(msgs.vi, msgs.viDef, `C-9: ${code} must have its own Vietnamese sentence`);
+      assert.notEqual(msgs.en, msgs.enDef, `C-9: ${code} must have its own English sentence`);
+    }
 
     assert.equal(cdp.pageErrors.length, 0, `Uncaught page errors: ${cdp.pageErrors.join('; ')}`);
   } finally {
