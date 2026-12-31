@@ -256,6 +256,13 @@ test('[Stage 3A] R1-R4 leftovers and 1.1.0-rc.14 VI/EN release notes', () => {
   assert.ok(viNotes16 && viNotes16.highlights.length >= 4, 'Missing VI 1.1.0-rc.16 release notes');
   assert.ok(enNotes16 && enNotes16.highlights.length >= 4, 'Missing EN 1.1.0-rc.16 release notes');
 
+  const viNotes17 = getTemporaryReleaseNotes('webbios-core', '1.1.0-rc.17', 'vi');
+  const enNotes17 = getTemporaryReleaseNotes('webbios-core', '1.1.0-rc.17', 'en');
+  assert.ok(viNotes17 && viNotes17.highlights.length >= 4, 'Missing VI 1.1.0-rc.17 release notes');
+  assert.ok(enNotes17 && enNotes17.highlights.length >= 4, 'Missing EN 1.1.0-rc.17 release notes');
+  assert.ok(viNotes17.summary.includes('0.1.0-rc.5'), 'VI 1.1.0-rc.17 notes must mention AI Services 0.1.0-rc.5');
+  assert.ok(enNotes17.summary.includes('0.1.0-rc.5'), 'EN 1.1.0-rc.17 notes must mention AI Services 0.1.0-rc.5');
+
   const viAi8 = getTemporaryReleaseNotes('ai-content', '1.0.0-rc.8', 'vi');
   const enAi8 = getTemporaryReleaseNotes('ai-content', '1.0.0-rc.8', 'en');
   assert.ok(viAi8 && viAi8.highlights.length >= 3, 'Missing VI ai-content 1.0.0-rc.8 release notes');

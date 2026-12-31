@@ -6,6 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [1.1.0-rc.17] — 2026-12-31 (Release Candidate Preparation — Preview Channel)
+
+### Added & Improved
+- **AI Providers with Owner's Own Keys:** Manage Google Gemini and Anthropic Claude provider connections directly in Settings > AI using the site owner's own API keys.
+- **Model per Purpose with Trial:** Assign a specific AI model to each purpose and test the selected model before saving.
+- **Spending Limits and Usage:** Configure AI spending limits and inspect usage totals directly from Settings > AI.
+- **New Model Menu in Chat:** Switch between configured AI models directly from the new model menu in the AI Workspace chat.
+- **AI Services Requirement:** These AI management and chat model features require **AI Services `0.1.0-rc.5`** (or newer).
+- **Database Migrations:** No database migration is added in this release; existing schemas and data remain unchanged.
+
+### Verification
+- Verified `@webbios/api` typecheck, lint, build, and tests, plus `@webbios/dashboard` build and tests.
+
+---
+
 ## [1.1.0-rc.16] — 2026-12-31 (Release Candidate Preparation — Preview Channel)
 
 ### Added & Improved
