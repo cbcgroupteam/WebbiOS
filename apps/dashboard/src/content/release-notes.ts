@@ -20,6 +20,32 @@ export interface VersionedReleaseNoteEntry {
  * notes for unknown versions and never includes pilot/private/infrastructure details.
  */
 const TEMPORARY_RELEASE_NOTES_INDEX: Readonly<Record<string, VersionedReleaseNoteEntry>> = {
+  'webbios-core@1.1.0-rc.17': {
+    productSlug: 'webbios-core',
+    version: '1.1.0-rc.17',
+    locales: {
+      vi: {
+        summary: 'Quản lý nhà cung cấp AI bằng khóa riêng của chủ trang, chọn mô hình theo từng mục đích có dùng thử, theo dõi hạn mức chi tiêu và đổi mô hình ngay trong khung trò chuyện. Các tính năng này cần AI Services 0.1.0-rc.5.',
+        highlights: [
+          'Kết nối các nhà cung cấp AI như Google Gemini và Anthropic Claude bằng khóa API riêng của chủ trang trong Cài đặt > AI.',
+          'Chọn mô hình AI cho từng mục đích sử dụng và chạy thử ngay trước khi áp dụng.',
+          'Thiết lập hạn mức chi tiêu và theo dõi mức sử dụng AI trực tiếp trong Cài đặt > AI.',
+          'Menu chọn mô hình mới ngay trong khung trò chuyện AI Workspace.',
+          'Lưu ý: Các tính năng này cần ứng dụng AI Services phiên bản 0.1.0-rc.5 trở lên. Dữ liệu hiện có của bạn không thay đổi.',
+        ],
+      },
+      en: {
+        summary: 'Connect AI providers with your own API keys, pick a model per purpose with a trial, track spending limits and usage, and switch models from the new chat menu. These features require AI Services 0.1.0-rc.5.',
+        highlights: [
+          'Connect AI providers including Google Gemini and Anthropic Claude using your own API keys in Settings > AI.',
+          'Choose a dedicated model for each purpose and run a quick trial before saving.',
+          'Set spending limits and review AI usage directly in Settings > AI.',
+          'Switch models directly from the new model menu in the AI Workspace chat.',
+          'Note: These features require AI Services 0.1.0-rc.5 or newer. Your existing data does not change.',
+        ],
+      },
+    },
+  },
   'ai-content@1.0.0-rc.8': {
     productSlug: 'ai-content',
     version: '1.0.0-rc.8',

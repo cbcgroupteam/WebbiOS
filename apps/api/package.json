@@ -1,6 +1,6 @@
 {
   "name": "@webbios/api",
-  "version": "1.1.0-rc.16",
+  "version": "1.1.0-rc.17",
   "private": true,
   "scripts": {
     "build": "node --input-type=module -e \"import { createRequire } from 'node:module'; import path from 'node:path'; const req = createRequire(path.resolve('../dashboard/package.json')); const esbuild = req(req.resolve('esbuild', { paths: [path.dirname(req.resolve('vite'))] })); await esbuild.build({ entryPoints: ['src/index.ts'], bundle: true, minify: true, format: 'esm', target: 'es2022', platform: 'browser', conditions: ['workerd', 'worker', 'browser'], external: ['cloudflare:*', 'node:*'], outfile: 'dist/index.js' }); console.log('Built minified dist/index.js');\"",
