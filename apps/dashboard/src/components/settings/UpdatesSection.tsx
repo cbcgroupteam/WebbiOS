@@ -286,6 +286,11 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
       blockedBy.subject.targetSlug,
       blockedBy.subject.artifactType
     );
+    if (blockedBy.subject.operationType === 'attach_address') {
+      return lang === 'vi'
+        ? `Tạm khóa vì đang thiết lập địa chỉ công khai cho ${subjectLabel}.`
+        : `Unavailable while the public address for ${subjectLabel} is being set up.`;
+    }
     const viewCopy = getLifecycleViewCopy(
       {
         schemaVersion: '1.0.0',
@@ -450,6 +455,30 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
         </div>
 
         {renderConnectionBanner()}
+
+      {/* C-10: While an App public address operation holds the site lock, explain clearly and link to the App */}
+      {blockedBy?.subject.operationType === 'attach_address' && (
+        <div
+          role="status"
+          data-testid="updates-attach-address-blocked-banner"
+          className="rounded-[10px] border border-[var(--ws-brand-border)] bg-[var(--ws-tint)] px-3.5 py-2.5 text-[13.5px] text-[var(--ws-ink)] flex flex-wrap items-center justify-between gap-2.5"
+        >
+          <span>
+            {lang === 'vi'
+              ? `Đang thiết lập địa chỉ công khai cho ${getProductDisplayName(blockedBy.subject.targetSlug, 'app')}. Các thao tác cập nhật tạm chờ bước này hoàn tất.`
+              : `Setting up the public address for ${getProductDisplayName(blockedBy.subject.targetSlug, 'app')}. Updates will resume once this finishes.`}
+          </span>
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            data-testid="updates-attach-address-open-app-btn"
+            onClick={() => navigate(`/apps/${encodeURIComponent(blockedBy.subject.targetSlug)}`)}
+          >
+            {lang === 'vi' ? 'Mở ứng dụng' : 'Open App'}
+          </Button>
+        </div>
+      )}
 
         {!canEditUpdates && (
           <div className="rounded-[10px] border border-[var(--ws-line)] bg-[var(--ws-fill)] px-3.5 py-2.5 text-[13px] text-[var(--ws-muted)]">
@@ -904,6 +933,30 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
         </div>
 
         {renderConnectionBanner()}
+
+      {/* C-10: While an App public address operation holds the site lock, explain clearly and link to the App */}
+      {blockedBy?.subject.operationType === 'attach_address' && (
+        <div
+          role="status"
+          data-testid="updates-attach-address-blocked-banner"
+          className="rounded-[10px] border border-[var(--ws-brand-border)] bg-[var(--ws-tint)] px-3.5 py-2.5 text-[13.5px] text-[var(--ws-ink)] flex flex-wrap items-center justify-between gap-2.5"
+        >
+          <span>
+            {lang === 'vi'
+              ? `Đang thiết lập địa chỉ công khai cho ${getProductDisplayName(blockedBy.subject.targetSlug, 'app')}. Các thao tác cập nhật tạm chờ bước này hoàn tất.`
+              : `Setting up the public address for ${getProductDisplayName(blockedBy.subject.targetSlug, 'app')}. Updates will resume once this finishes.`}
+          </span>
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            data-testid="updates-attach-address-open-app-btn"
+            onClick={() => navigate(`/apps/${encodeURIComponent(blockedBy.subject.targetSlug)}`)}
+          >
+            {lang === 'vi' ? 'Mở ứng dụng' : 'Open App'}
+          </Button>
+        </div>
+      )}
 
         {/* Case A0: D4 Unapproved Plan (`waiting` + `op.state === 'planned'`) */}
         {unapprovedPlan && opSnap.subject ? (
@@ -1856,6 +1909,30 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
       )}
 
       {renderConnectionBanner()}
+
+      {/* C-10: While an App public address operation holds the site lock, explain clearly and link to the App */}
+      {blockedBy?.subject.operationType === 'attach_address' && (
+        <div
+          role="status"
+          data-testid="updates-attach-address-blocked-banner"
+          className="rounded-[10px] border border-[var(--ws-brand-border)] bg-[var(--ws-tint)] px-3.5 py-2.5 text-[13.5px] text-[var(--ws-ink)] flex flex-wrap items-center justify-between gap-2.5"
+        >
+          <span>
+            {lang === 'vi'
+              ? `Đang thiết lập địa chỉ công khai cho ${getProductDisplayName(blockedBy.subject.targetSlug, 'app')}. Các thao tác cập nhật tạm chờ bước này hoàn tất.`
+              : `Setting up the public address for ${getProductDisplayName(blockedBy.subject.targetSlug, 'app')}. Updates will resume once this finishes.`}
+          </span>
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            data-testid="updates-attach-address-open-app-btn"
+            onClick={() => navigate(`/apps/${encodeURIComponent(blockedBy.subject.targetSlug)}`)}
+          >
+            {lang === 'vi' ? 'Mở ứng dụng' : 'Open App'}
+          </Button>
+        </div>
+      )}
 
       {/* Section 3.1 + R4: Executor upgrade shown honestly as preparing update system, with remaining time if interrupted */}
       {executorUpgradeActive && (

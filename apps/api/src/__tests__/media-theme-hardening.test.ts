@@ -4651,7 +4651,7 @@ test('DH4 (Drizzle ORM 0.45.4): applies all 21 Core SQL migrations cleanly on is
     .readdirSync(migrationsDir)
     .filter((f) => f.endsWith('.sql'))
     .sort();
-  assert.equal(migrationFiles.length, 21, 'Expected all 21 Core SQL migration files (0000..0019)');
+  assert.equal(migrationFiles.length, 22, 'Expected all 22 Core SQL migration files (0000..0020)');
 
   const raw = new DatabaseSync(':memory:');
   for (const file of migrationFiles) {
