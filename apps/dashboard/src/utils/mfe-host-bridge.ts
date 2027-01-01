@@ -76,6 +76,35 @@ export type MfeMediaPickerResult =
   | { readonly status: 'denied'; readonly code: 'MEDIA_PERMISSION_DENIED' | 'MEDIA_PRIVATE_ASSET_BLOCKED' }
   | { readonly status: 'unavailable'; readonly code: 'MEDIA_PICKER_UNAVAILABLE' | 'MFE_SESSION_ABORTED' };
 
+export type MfeAppPublicAddressState =
+  | 'not_set_up'
+  | 'being_created'
+  | 'being_prepared'
+  | 'working'
+  | 'needs_attention'
+  | 'already_in_use'
+  | 'workers_dev_unavailable';
+
+export interface MfeAppPublicAddressStatus {
+  readonly supported: boolean;
+  readonly state: MfeAppPublicAddressState;
+  readonly siteDomain: string | null;
+  readonly suggestedLabel: string | null;
+  readonly suggestedHostname: string | null;
+  readonly hostname: string | null;
+  readonly label: string | null;
+  readonly purpose: { readonly vi: string; readonly en: string } | null;
+  readonly conflictKind: 'another_app' | 'another_worker' | 'dns_record' | null;
+  readonly errorCode: string | null;
+  readonly attachedAt: string | null;
+  readonly reachableAt: string | null;
+}
+
+export type MfeAppPublicAddressSetupResult =
+  | { readonly status: 'updated'; readonly data: MfeAppPublicAddressStatus }
+  | { readonly status: 'closed'; readonly data: MfeAppPublicAddressStatus | null }
+  | { readonly status: 'unavailable'; readonly code: string };
+
 export interface MfeHostBridgeV1 {
   readonly contractVersion: typeof MFE_HOST_CONTRACT_VERSION;
   readonly appSlug: string;
@@ -88,6 +117,9 @@ export interface MfeHostBridgeV1 {
   navigate(to: string): void;
   request<T = unknown>(relativePath: string, options?: MfeHostRequestOptions): Promise<T>;
   openMediaPicker?(options?: MfeMediaPickerOptions): Promise<MfeMediaPickerResult>;
+  getAppPublicAddressStatus?(): Promise<MfeAppPublicAddressStatus | null>;
+  checkAppPublicAddressStatus?(): Promise<MfeAppPublicAddressStatus | null>;
+  openAppPublicAddressSetup?(): Promise<MfeAppPublicAddressSetupResult>;
   consumeInitialTextHandoff?(): MfeInitialTextHandoffV1 | null;
   reportUnsavedChanges?(dirty: boolean): void;
   /** Optional content-free notice from App to Core that an item was saved, triggering link refresh (B3). */
@@ -236,6 +268,9 @@ export interface CreateMfeHostBridgeParams {
     options: MfeMediaPickerOptions,
     signal: AbortSignal
   ) => Promise<MfeMediaPickerResult>;
+  getAppPublicAddressStatusImpl?: (signal: AbortSignal) => Promise<MfeAppPublicAddressStatus | null>;
+  checkAppPublicAddressStatusImpl?: (signal: AbortSignal) => Promise<MfeAppPublicAddressStatus | null>;
+  openAppPublicAddressSetupImpl?: (signal: AbortSignal) => Promise<MfeAppPublicAddressSetupResult>;
   initialTextHandoff?: {
     readonly handoffId?: string;
     readonly text: string;
@@ -299,6 +334,9 @@ export function createMfeHostBridge(params: CreateMfeHostBridgeParams): MfeHostB
     navigateImpl,
     requestAppGatewayImpl,
     openMediaPickerImpl,
+    getAppPublicAddressStatusImpl,
+    checkAppPublicAddressStatusImpl,
+    openAppPublicAddressSetupImpl,
     initialTextHandoff,
     onUnsavedChangesChange,
     onContentSaved,
@@ -550,6 +588,32 @@ export function createMfeHostBridge(params: CreateMfeHostBridgeParams): MfeHostB
       }
       return value;
     },
+    ...(getAppPublicAddressStatusImpl
+      ? {
+          async getAppPublicAddressStatus(): Promise<MfeAppPublicAddressStatus | null> {
+            if (signal.aborted) return null;
+            return getAppPublicAddressStatusImpl(signal);
+          },
+        }
+      : {}),
+    ...(checkAppPublicAddressStatusImpl
+      ? {
+          async checkAppPublicAddressStatus(): Promise<MfeAppPublicAddressStatus | null> {
+            if (signal.aborted) return null;
+            return checkAppPublicAddressStatusImpl(signal);
+          },
+        }
+      : {}),
+    ...(openAppPublicAddressSetupImpl
+      ? {
+          async openAppPublicAddressSetup(): Promise<MfeAppPublicAddressSetupResult> {
+            if (signal.aborted) {
+              return { status: 'unavailable', code: 'MFE_SESSION_ABORTED' };
+            }
+            return openAppPublicAddressSetupImpl(signal);
+          },
+        }
+      : {}),
     ...(onUnsavedChangesChange
       ? {
           reportUnsavedChanges(dirty: boolean) {

@@ -14,11 +14,17 @@ import {
   verifySignedReleaseDescriptor,
 } from '../../foundation/manifest-validator';
 import {
+  MIN_EXECUTOR_VERSION_FOR_PUBLIC_ADDRESS,
   deriveMinExecutorVersion,
   evaluateExecutorPrerequisite,
   probeExecutorHealth,
   type ExecutorPrerequisiteEvaluation,
 } from '../../foundation/executor-prerequisite';
+import {
+  probePublicAddressReachability,
+  resolveVerifiedSiteCustomDomain,
+} from '../../foundation/public-address';
+import { observeOperationFromExecutor } from '../../foundation/recovery-engine';
 import {
   LocalInstallationRecord,
   MaterialCompatibilityItem,
@@ -33,12 +39,15 @@ import {
   captureDependencySnapshot,
   checkLocalResourceOwnershipConflicts,
   checkRequiredDependencies,
+  closeAttachAddressOperation,
+  createAttachAddressPlan,
   createOperationPlan,
   disableLocalInstallationGuarded,
   dispatchApprovedOperation,
   enableLocalInstallationGuarded,
   expireUnclaimedApprovedOperationIfNeeded,
   fetchBoundedControlPlaneJson,
+  getAppPublicAddressRecord,
   getObservedCoreState,
   isAppTransportReady,
   isValidProvisionedOriginHost,
@@ -47,12 +56,14 @@ import {
   parseOperationEnvelope,
   parseTrustedJwksJson,
   readInstanceTimezoneSetting,
+  reconcileAttachAddressFromExecutorObservation,
   reconcileStuckExecutorUpgradeLocks,
   recordOperationDispatch,
   resolveAppProvisioningPolicyEntry,
   resolveNormalizedHttpsBaseUrl,
   sanitizeOperationForAdmin,
   uninstallLocalInstallationGuarded,
+  updateAppPublicAddressProbeResult,
   validateAppResourceRefsAgainstManifest,
   validateRetainedResourcesForReinstall,
   verifyAdminMutationOrigin,
@@ -909,7 +920,11 @@ app.get('/operations', checkPermission('apps:view'), async (c) => {
     `SELECT * FROM wb_operation_journal WHERE operation_type != 'core_update' ORDER BY created_at DESC LIMIT 50`
   ).all();
   const nowIso = new Date().toISOString();
-  const rawRows = (rows.results ?? []) as unknown as OperationJournalRow[];
+  const rawRows = ((rows.results ?? []) as unknown as OperationJournalRow[]).filter(
+    (r) =>
+      r.operation_subtype !== 'attach_address' &&
+      parseOperationEnvelope(r.steps_json)?.plan?.operationType !== 'attach_address'
+  );
   const resolved: OperationJournalRow[] = [];
   for (const r of rawRows) {
     if (r.state === 'approved') {
@@ -930,7 +945,11 @@ app.get('/operations/:opId', checkPermission('apps:view'), async (c) => {
   )
     .bind(opId)
     .first()) as OperationJournalRow | null;
-  if (!row) {
+  if (
+    !row ||
+    row.operation_subtype === 'attach_address' ||
+    parseOperationEnvelope(row.steps_json)?.plan?.operationType === 'attach_address'
+  ) {
     return c.json({ success: false, error_code: 'OPERATION_NOT_FOUND', error: 'Operation not found' }, 404, SECURITY_HEADERS);
   }
   const resolved = row.state === 'approved'
@@ -1760,6 +1779,26 @@ app.post(
     const requireOriginalCreator = p.requireOriginalCreator === true;
 
     const opId = c.req.param('opId');
+    const preApproveRow = (await c.env.DB.prepare(
+      `SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`
+    )
+      .bind(opId)
+      .first()) as OperationJournalRow | null;
+    if (
+      preApproveRow &&
+      (preApproveRow.operation_subtype === 'attach_address' ||
+        parseOperationEnvelope(preApproveRow.steps_json)?.plan?.operationType === 'attach_address')
+    ) {
+      return c.json(
+        {
+          success: false,
+          error_code: 'ATTACH_ADDRESS_USE_DEDICATED_ROUTE',
+          error: 'Public address plans must be approved through the App public address route.',
+        },
+        409,
+        SECURITY_HEADERS
+      );
+    }
     if (requireOriginalCreator) {
       const existingRow = (await c.env.DB.prepare(
         `SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`
@@ -1869,7 +1908,7 @@ app.post('/plans/:opId/redispatch', checkPermission('apps:manage'), async (c) =>
   )
     .bind(opId)
     .first()) as OperationJournalRow | null;
-  if (!row) {
+  if (!row || row.operation_subtype === 'attach_address' || parseOperationEnvelope(row.steps_json)?.plan?.operationType === 'attach_address') {
     return c.json({ success: false, error_code: 'OPERATION_NOT_FOUND', error: 'App lifecycle operation not found.' }, 404, SECURITY_HEADERS);
   }
   if (row.state !== 'approved') {
@@ -2190,7 +2229,7 @@ app.post('/plans/:opId/cancel', checkPermission('apps:manage'), async (c) => {
   )
     .bind(opId)
     .first()) as OperationJournalRow | null;
-  if (!row) {
+  if (!row || row.operation_subtype === 'attach_address' || parseOperationEnvelope(row.steps_json)?.plan?.operationType === 'attach_address') {
     return c.json({ success: false, error_code: 'OPERATION_NOT_FOUND', error: 'App lifecycle operation not found.' }, 404, SECURITY_HEADERS);
   }
   const cancelled = await cancelUnclaimedOperationPlan(c.env.DB, row, actor.sub, new Date().toISOString());
@@ -2225,7 +2264,7 @@ app.post('/operations/:opId/reconcile-readiness', checkPermission('apps:manage')
   )
     .bind(opId)
     .first()) as OperationJournalRow | null;
-  if (!row) {
+  if (!row || row.operation_subtype === 'attach_address' || parseOperationEnvelope(row.steps_json)?.plan?.operationType === 'attach_address') {
     return c.json({ success: false, error_code: 'OPERATION_NOT_FOUND', error: 'App lifecycle operation not found.' }, 404, SECURITY_HEADERS);
   }
   if (row.state !== 'recovery_required') {
@@ -2316,5 +2355,625 @@ app.post('/operations/:opId/reconcile-readiness', checkPermission('apps:manage')
     SECURITY_HEADERS
   );
 });
+
+// ============================================================================
+// Generic App Public Address Setup (`attach_address`)
+// ============================================================================
+
+app.get('/:slug/public-address', checkPermission('apps:view'), async (c) => {
+  const slug = (c.req.param('slug') || '').trim().toLowerCase();
+  const inst = (await c.env.DB.prepare(`SELECT * FROM wb_local_installations WHERE slug = ?1 LIMIT 1`)
+    .bind(slug)
+    .first()) as LocalInstallationRecord | null;
+  if (!inst || inst.status === 'uninstalled') {
+    return c.json({ success: false, error_code: 'APP_NOT_FOUND', error: 'App is not installed.' }, 404, SECURITY_HEADERS);
+  }
+
+  let publicAddressDecl: { suggestedLabel: string; purpose: { vi: string; en: string } } | null = null;
+  try {
+    const parsed = JSON.parse(inst.manifest_json) as { publicAddress?: { suggestedLabel?: string; purpose?: { vi?: string; en?: string } } };
+    if (
+      parsed?.publicAddress &&
+      typeof parsed.publicAddress.suggestedLabel === 'string' &&
+      typeof parsed.publicAddress.purpose?.vi === 'string' &&
+      typeof parsed.publicAddress.purpose?.en === 'string'
+    ) {
+      publicAddressDecl = {
+        suggestedLabel: parsed.publicAddress.suggestedLabel.trim().toLowerCase(),
+        purpose: {
+          vi: parsed.publicAddress.purpose.vi.trim(),
+          en: parsed.publicAddress.purpose.en.trim(),
+        },
+      };
+    }
+  } catch {
+    publicAddressDecl = null;
+  }
+
+  if (!publicAddressDecl) {
+    return c.json(
+      {
+        success: true,
+        supported: false,
+        reasonCode: 'APP_PUBLIC_ADDRESS_NOT_DECLARED',
+        data: null,
+      },
+      200,
+      SECURITY_HEADERS
+    );
+  }
+
+  const siteDomain = resolveVerifiedSiteCustomDomain(c.env);
+  const addressRecord = await getAppPublicAddressRecord(c.env.DB, slug);
+  // C-7: Prioritize any unfinished operation (locked_executing, verifying, recovery_required) over newer planned/failed rows
+  // so an unfinished operation can NEVER be hidden or orphaned behind a newer unapproved plan.
+  let latestOpRow = (await c.env.DB.prepare(
+    `SELECT * FROM wb_operation_journal
+     WHERE target_slug = ?1 AND operation_subtype = 'attach_address'
+     ORDER BY
+       CASE state
+         WHEN 'locked_executing' THEN 0
+         WHEN 'verifying' THEN 1
+         WHEN 'recovery_required' THEN 2
+         ELSE 3
+       END ASC,
+       created_at DESC
+     LIMIT 1`
+  )
+    .bind(slug)
+    .first()) as OperationJournalRow | null;
+
+  // C-3: Apply expiry on unclaimed approved/planned operations so expired requests never stay "being created"
+  const nowIso = new Date().toISOString();
+  const nowMs = Date.parse(nowIso);
+  if (latestOpRow && latestOpRow.state === 'approved') {
+    const expCheck = await expireUnclaimedApprovedOperationIfNeeded(c.env.DB, latestOpRow, nowIso);
+    latestOpRow = expCheck.row;
+  }
+
+  const latestOp = latestOpRow ? sanitizeOperationForAdmin(latestOpRow) : null;
+  const latestEnv = latestOpRow ? parseOperationEnvelope(latestOpRow.steps_json) : null;
+  const planExpMs = latestEnv?.plan?.expiresAt ? Date.parse(latestEnv.plan.expiresAt) : NaN;
+  const isPlanExpired = Boolean(Number.isFinite(planExpMs) && nowMs >= planExpMs);
+  const isDispatchRefused = Boolean(latestOpRow?.state === 'approved' && latestEnv?.dispatch?.accepted === false);
+  const isUnapprovedPlan = Boolean(latestOpRow?.state === 'planned');
+  const isActiveCreating = Boolean(
+    latestOpRow &&
+      (latestOpRow.state === 'locked_executing' ||
+        latestOpRow.state === 'verifying' ||
+        (latestOpRow.state === 'approved' && !isPlanExpired && !isDispatchRefused && latestEnv?.dispatch?.accepted === true))
+  );
+  const opNeedsRecovery = Boolean(latestOpRow && latestOpRow.state === 'recovery_required');
+  const opFailed = Boolean(latestOpRow && latestOpRow.state === 'failed');
+
+  let state:
+    | 'not_set_up'
+    | 'being_created'
+    | 'being_prepared'
+    | 'working'
+    | 'needs_attention'
+    | 'already_in_use'
+    | 'workers_dev_unavailable';
+  let conflictKind: string | null = null;
+  let errorCode: string | null = null;
+  let errorDetail: string | null = null;
+
+  if (!siteDomain && !addressRecord) {
+    state = 'workers_dev_unavailable';
+  } else if (addressRecord) {
+    state =
+      addressRecord.status === 'working'
+        ? 'working'
+        : addressRecord.status === 'needs_attention'
+          ? 'needs_attention'
+          : 'being_prepared';
+    errorCode = addressRecord.last_error_code;
+    errorDetail = addressRecord.last_error_detail;
+  } else if (isActiveCreating) {
+    state = 'being_created';
+  } else if (isDispatchRefused) {
+    state = 'needs_attention';
+    errorCode = latestEnv?.dispatch?.errorCode || 'DISPATCH_REFUSED';
+    errorDetail = latestEnv?.dispatch?.note || 'Executor refused to start the operation.';
+  } else if (isUnapprovedPlan) {
+    state = 'needs_attention';
+    errorCode = isPlanExpired ? 'PLAN_EXPIRED' : 'PLAN_NOT_APPROVED';
+    errorDetail = isPlanExpired ? 'The address setup plan expired before approval.' : 'The address setup plan was not approved yet.';
+  } else if (latestOpRow?.state === 'approved' && !latestEnv?.dispatch) {
+    state = 'needs_attention';
+    errorCode = isPlanExpired ? 'PLAN_EXPIRED' : 'DISPATCH_NOT_SENT';
+    errorDetail = isPlanExpired ? 'The approval window expired before execution started.' : 'Dispatch to Executor was not confirmed.';
+  } else if (opNeedsRecovery) {
+    state = 'needs_attention';
+    errorCode = latestEnv?.receipt?.failureCode ?? 'ATTACH_ADDRESS_RECOVERY_REQUIRED';
+    errorDetail = latestEnv?.receipt?.failureMessage ?? null;
+  } else if (opFailed && latestEnv?.receipt?.failureCode === 'ADDRESS_IN_USE') {
+    state = 'already_in_use';
+    conflictKind = latestEnv.receipt.publicAddressConflictKind ?? null;
+    errorCode = 'ADDRESS_IN_USE';
+    errorDetail = latestEnv.receipt.failureMessage ?? null;
+  } else if (opFailed) {
+    const expiredStep = latestEnv?.steps?.some((s) => s.event === 'APPROVAL_EXPIRED_UNCLAIMED' || s.event === 'ATTACH_ADDRESS_NEVER_STARTED');
+    state = 'needs_attention';
+    errorCode = latestEnv?.receipt?.failureCode ?? (expiredStep ? 'PLAN_EXPIRED' : 'ATTACH_ADDRESS_FAILED');
+    errorDetail = latestEnv?.receipt?.failureMessage ?? null;
+  } else {
+    state = 'not_set_up';
+  }
+
+  let executorPrerequisite: ExecutorPrerequisiteEvaluation | null = null;
+  const instanceId = (c.env.CORE_INSTANCE_ID || '').trim();
+  if (c.env.EXECUTOR_DISPATCH_URL && instanceId) {
+    const health = await probeExecutorHealth(c.env.EXECUTOR_DISPATCH_URL);
+    executorPrerequisite = evaluateExecutorPrerequisite({
+      instanceId,
+      minRequiredVersion: MIN_EXECUTOR_VERSION_FOR_PUBLIC_ADDRESS,
+      requiredCapability: 'app_public_address',
+      executorHealth: health,
+      platformBootstrapOrigin: (c.env as unknown as Record<string, string | undefined>).PLATFORM_BOOTSTRAP_ORIGIN,
+      adminReturnOrigin: c.env.CORE_ADMIN_ORIGIN,
+      resumeSlug: slug,
+      resumeOperationType: 'attach_address',
+    });
+  }
+
+  return c.json(
+    {
+      success: true,
+      supported: true,
+      data: {
+        slug,
+        siteDomain,
+        domainMode: (c.env.CORE_DOMAIN_MODE || 'free_domain').trim(),
+        suggestedLabel: publicAddressDecl.suggestedLabel,
+        suggestedHostname: siteDomain ? `${publicAddressDecl.suggestedLabel}.${siteDomain}` : null,
+        purpose: publicAddressDecl.purpose,
+        state,
+        hostname: addressRecord?.hostname ?? latestOp?.publicAddressHostname ?? null,
+        label: addressRecord?.label ?? latestOp?.publicAddressLabel ?? null,
+        attachedAt: addressRecord?.attached_at ?? null,
+        lastCheckedAt: addressRecord?.last_checked_at ?? null,
+        reachableAt: addressRecord?.reachable_at ?? null,
+        conflictKind,
+        errorCode,
+        errorDetail,
+        latestOperation: latestOp,
+        executorPrerequisite,
+      },
+    },
+    200,
+    SECURITY_HEADERS
+  );
+});
+
+app.post(
+  '/:slug/public-address/plan',
+  checkPermission('apps:manage'),
+  createBodyLimitMiddleware({ maxBytes: 4096, mode: 'json', maxJsonDepth: 3, requireNonEmptyJson: true }),
+  async (c) => {
+    const originCheck = verifyAdminMutationOrigin(c.req.header('origin'), c.env.CORE_ADMIN_ORIGIN, c.req.url);
+    if (!originCheck.ok) {
+      const err = originCheck as { ok: false; status: 403; code: string; error: string };
+      return c.json({ success: false, error_code: err.code, error: err.error }, 403, SECURITY_HEADERS);
+    }
+    const slug = (c.req.param('slug') || '').trim().toLowerCase();
+    const user = c.get('user') as { sub?: string; id?: string; sid?: string } | undefined;
+    const actorSub = String(user?.sub || user?.id || '').trim();
+    const actorSid = String(user?.sid || 'session').trim();
+    const instanceId = (c.env.CORE_INSTANCE_ID || '').trim();
+    if (!actorSub || !instanceId) {
+      return c.json({ success: false, error_code: 'INSTANCE_UNCONFIGURED', error: 'Instance identity or actor session missing.' }, 503, SECURITY_HEADERS);
+    }
+
+    const siteDomain = resolveVerifiedSiteCustomDomain(c.env);
+    if (!siteDomain) {
+      return c.json(
+        {
+          success: false,
+          error_code: 'CUSTOM_DOMAIN_REQUIRED',
+          error: 'Public addresses require a verified custom domain (workers.dev is not supported).',
+        },
+        409,
+        SECURITY_HEADERS
+      );
+    }
+
+    let body: Record<string, unknown>;
+    try {
+      body = (await c.req.json()) as Record<string, unknown>;
+    } catch {
+      return c.json({ success: false, error_code: 'INVALID_JSON_BODY', error: 'Malformed JSON body.' }, 400, SECURITY_HEADERS);
+    }
+    const label = typeof body.label === 'string' ? body.label.trim().toLowerCase() : '';
+    const descriptorJwtOverride = typeof body.descriptorJwt === 'string' ? body.descriptorJwt.trim() : null;
+
+    const publisherKeys = parseTrustedJwksJson(c.env.RELEASE_PUBLISHER_JWKS_JSON);
+    if (!publisherKeys) {
+      return c.json(
+        { success: false, error_code: 'PUBLISHER_JWKS_UNCONFIGURED', error: 'RELEASE_PUBLISHER_JWKS_JSON is required.' },
+        503,
+        SECURITY_HEADERS
+      );
+    }
+
+    // Check Executor compatibility before creating plan if Executor dispatch is configured
+    if (c.env.EXECUTOR_DISPATCH_URL) {
+      const health = await probeExecutorHealth(c.env.EXECUTOR_DISPATCH_URL);
+      const prereq = evaluateExecutorPrerequisite({
+        instanceId,
+        minRequiredVersion: MIN_EXECUTOR_VERSION_FOR_PUBLIC_ADDRESS,
+        requiredCapability: 'app_public_address',
+        executorHealth: health,
+        platformBootstrapOrigin: (c.env as unknown as Record<string, string | undefined>).PLATFORM_BOOTSTRAP_ORIGIN,
+        adminReturnOrigin: c.env.CORE_ADMIN_ORIGIN,
+        resumeSlug: slug,
+        resumeOperationType: 'attach_address',
+      });
+      if (prereq.required) {
+        return c.json(
+          {
+            success: false,
+            error_code: prereq.reason || 'EXECUTOR_UPDATE_REQUIRED',
+            error: 'Executor must be updated before setting up an App public address.',
+            executorPrerequisite: prereq,
+          },
+          409,
+          SECURITY_HEADERS
+        );
+      }
+    }
+
+    const forbiddenHosts = [
+      c.env.CORE_API_ORIGIN,
+      c.env.CORE_ADMIN_ORIGIN,
+      c.env.EXECUTOR_DISPATCH_URL,
+    ];
+
+    // C-6: Collect known catalog App slugs (from Control Plane catalog if configured, plus provisioning policy)
+    const extraKnownAppSlugs = new Set<string>();
+    const policyRes = parseAppProvisioningPolicyJson(c.env.APP_PROVISIONING_POLICY_JSON);
+    if (policyRes.ok) {
+      for (const s of policyRes.apps.keys()) extraKnownAppSlugs.add(s.toLowerCase());
+    }
+    const feedBaseUrl = resolveNormalizedHttpsBaseUrl(c.env.PLATFORM_CONTROL_PLANE_URL);
+    const feedReadToken = (c.env.PLATFORM_RELEASE_READ_TOKEN ?? '').trim();
+    if (feedBaseUrl && feedReadToken) {
+      try {
+        const catRes = await fetchBoundedControlPlaneJson({
+          baseUrl: feedBaseUrl,
+          pathWithQuery: `/api/v1/control-plane/catalog?artifactType=app&channel=preview&limit=50`,
+          bearerToken: feedReadToken,
+          maxBytes: 1024 * 1024,
+        });
+        if (catRes.ok && Array.isArray((catRes.data as { items?: unknown[] })?.items)) {
+          for (const entry of (catRes.data as { items: Array<{ slug?: string }> }).items) {
+            if (typeof entry?.slug === 'string' && entry.slug.trim()) {
+              extraKnownAppSlugs.add(entry.slug.trim().toLowerCase());
+            }
+          }
+        }
+      } catch {
+        // Best-effort catalog lookup; Executor and Signer also enforce full catalog slugs
+      }
+    }
+
+    const planRes = await createAttachAddressPlan(c.env.DB, {
+      instanceId,
+      instanceLockKey: instanceId,
+      slug,
+      label,
+      siteDomain,
+      forbiddenHosts,
+      extraKnownAppSlugs: Array.from(extraKnownAppSlugs),
+      actorSub,
+      actorSid,
+      coreEnv: c.env,
+      resolvePublisherKey: async (kid) => publisherKeys.get(kid) ?? null,
+      descriptorJwtOverride,
+    });
+    if (!planRes.ok) {
+      const err = planRes as { ok: false; status: 400 | 403 | 404 | 409 | 500 | 503; code: string; error: string; conflictKind?: string };
+      return c.json(
+        {
+          success: false,
+          error_code: err.code,
+          error: err.error,
+          ...(err.conflictKind ? { conflictKind: err.conflictKind } : {}),
+        },
+        err.status,
+        SECURITY_HEADERS
+      );
+    }
+
+    return c.json(
+      {
+        success: true,
+        data: sanitizeOperationForAdmin(planRes.row),
+        hostname: planRes.hostname,
+        label: planRes.label,
+      },
+      201,
+      SECURITY_HEADERS
+    );
+  }
+);
+
+app.post(
+  '/:slug/public-address/approve',
+  checkPermission('apps:manage'),
+  createBodyLimitMiddleware({ maxBytes: 4096, mode: 'json', maxJsonDepth: 3, requireNonEmptyJson: true }),
+  async (c) => {
+    const originCheck = verifyAdminMutationOrigin(c.req.header('origin'), c.env.CORE_ADMIN_ORIGIN, c.req.url);
+    if (!originCheck.ok) {
+      const err = originCheck as { ok: false; status: 403; code: string; error: string };
+      return c.json({ success: false, error_code: err.code, error: err.error }, 403, SECURITY_HEADERS);
+    }
+    const slug = (c.req.param('slug') || '').trim().toLowerCase();
+    const user = c.get('user') as { sub?: string; id?: string; sid?: string } | undefined;
+    const actorSub = String(user?.sub || user?.id || '').trim();
+    const actorSid = String(user?.sid || 'session').trim();
+    const instanceId = (c.env.CORE_INSTANCE_ID || '').trim();
+    if (!actorSub || !instanceId) {
+      return c.json({ success: false, error_code: 'INSTANCE_UNCONFIGURED', error: 'Instance identity or actor session missing.' }, 503, SECURITY_HEADERS);
+    }
+
+    let body: Record<string, unknown>;
+    try {
+      body = (await c.req.json()) as Record<string, unknown>;
+    } catch {
+      return c.json({ success: false, error_code: 'INVALID_JSON_BODY', error: 'Malformed JSON body.' }, 400, SECURITY_HEADERS);
+    }
+    const opId = typeof body.opId === 'string' ? body.opId.trim() : '';
+    const expectedPlanHash = typeof body.expectedPlanHash === 'string' ? body.expectedPlanHash.trim() : '';
+    if (!opId || !expectedPlanHash) {
+      return c.json({ success: false, error_code: 'INVALID_APPROVAL_INPUT', error: 'opId and expectedPlanHash are required.' }, 400, SECURITY_HEADERS);
+    }
+
+    const opRow = (await c.env.DB.prepare(
+      `SELECT * FROM wb_operation_journal WHERE op_id = ?1 AND target_slug = ?2 AND operation_subtype = 'attach_address' LIMIT 1`
+    )
+      .bind(opId, slug)
+      .first()) as OperationJournalRow | null;
+    if (!opRow) {
+      return c.json({ success: false, error_code: 'OPERATION_NOT_FOUND', error: 'Public address plan not found.' }, 404, SECURITY_HEADERS);
+    }
+
+    const approveRes = await approveOperationPlan(c.env.DB, {
+      opId,
+      expectedPlanHash,
+      expectedInstanceId: instanceId,
+      expectedArtifactType: 'app',
+      approvedBySub: actorSub,
+      approvedBySid: actorSid,
+      approvalNonce: crypto.randomUUID(),
+    });
+    if (!approveRes.ok) {
+      const err = approveRes as { ok: false; status: 400 | 403 | 404 | 409 | 500; code: string; error: string };
+      return c.json(
+        { success: false, error_code: err.code, error: err.error },
+        err.status,
+        SECURITY_HEADERS
+      );
+    }
+
+    let dispatchResult: Record<string, unknown> | null = null;
+    const dispatchUrl = (c.env.EXECUTOR_DISPATCH_URL || '').trim();
+    const dispatchToken = (c.env.EXECUTOR_DISPATCH_TOKEN || '').trim();
+    if (dispatchUrl && dispatchToken) {
+      const dispatched = await dispatchApprovedOperation({
+        enabled: true,
+        dispatchUrl,
+        dispatchToken,
+        instanceId,
+        opId: approveRes.row.op_id,
+        planHash: approveRes.row.plan_hash,
+        nowIso: new Date().toISOString(),
+      });
+      await recordOperationDispatch(c.env.DB, {
+        opId: approveRes.row.op_id,
+        expectedPlanHash: approveRes.row.plan_hash,
+        dispatch: dispatched,
+      });
+      dispatchResult = dispatched as unknown as Record<string, unknown>;
+    }
+
+    const refreshed = (await c.env.DB.prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
+      .bind(approveRes.row.op_id)
+      .first()) as OperationJournalRow | null;
+
+    return c.json(
+      {
+        success: true,
+        data: sanitizeOperationForAdmin(refreshed ?? approveRes.row),
+        dispatch: dispatchResult,
+      },
+      200,
+      SECURITY_HEADERS
+    );
+  }
+);
+
+app.post('/:slug/public-address/check', checkPermission('apps:view'), async (c) => {
+  const slug = (c.req.param('slug') || '').trim().toLowerCase();
+  const rec = await getAppPublicAddressRecord(c.env.DB, slug);
+  if (!rec) {
+    return c.json(
+      { success: false, error_code: 'PUBLIC_ADDRESS_NOT_FOUND', error: 'No attached public address found for this App.' },
+      404,
+      SECURITY_HEADERS
+    );
+  }
+  const probe = await probePublicAddressReachability({ hostname: rec.hostname });
+  const updated = await updateAppPublicAddressProbeResult(c.env.DB, {
+    slug,
+    reachable: probe.reachable,
+    reasonCode: probe.reasonCode,
+    checkedAt: probe.checkedAt,
+  });
+  return c.json(
+    {
+      success: true,
+      data: {
+        slug,
+        hostname: rec.hostname,
+        state: updated?.status ?? rec.status,
+        reachable: probe.reachable,
+        httpStatus: probe.httpStatus,
+        reasonCode: probe.reasonCode,
+        checkedAt: probe.checkedAt,
+        attachedAt: updated?.attached_at ?? rec.attached_at,
+        reachableAt: updated?.reachable_at ?? rec.reachable_at,
+      },
+    },
+    200,
+    SECURITY_HEADERS
+  );
+});
+
+app.post(
+  '/:slug/public-address/recover',
+  checkPermission('apps:manage'),
+  createBodyLimitMiddleware({ maxBytes: 4096, mode: 'json', maxJsonDepth: 3, requireNonEmptyJson: true }),
+  async (c) => {
+    const originCheck = verifyAdminMutationOrigin(c.req.header('origin'), c.env.CORE_ADMIN_ORIGIN, c.req.url);
+    if (!originCheck.ok) {
+      const err = originCheck as { ok: false; status: 403; code: string; error: string };
+      return c.json({ success: false, error_code: err.code, error: err.error }, 403, SECURITY_HEADERS);
+    }
+    const slug = (c.req.param('slug') || '').trim().toLowerCase();
+    const user = c.get('user') as { sub?: string; id?: string; sid?: string } | undefined;
+    const actorSub = String(user?.sub || user?.id || '').trim();
+    const actorSid = String(user?.sid || 'session').trim();
+    const instanceId = (c.env.CORE_INSTANCE_ID || '').trim();
+    if (!actorSub || !instanceId) {
+      return c.json({ success: false, error_code: 'INSTANCE_UNCONFIGURED', error: 'Instance identity or actor session missing.' }, 503, SECURITY_HEADERS);
+    }
+
+    let body: Record<string, unknown>;
+    try {
+      body = (await c.req.json()) as Record<string, unknown>;
+    } catch {
+      return c.json({ success: false, error_code: 'INVALID_JSON_BODY', error: 'Malformed JSON body.' }, 400, SECURITY_HEADERS);
+    }
+    const action = typeof body.action === 'string' ? body.action.trim() : '';
+    const opId = typeof body.opId === 'string' ? body.opId.trim() : '';
+    if (!opId || (action !== 'check' && action !== 'close')) {
+      return c.json(
+        { success: false, error_code: 'INVALID_RECOVERY_INPUT', error: 'opId and action ("check" | "close") are required.' },
+        400,
+        SECURITY_HEADERS
+      );
+    }
+
+    // C-7: Always prioritize an unfinished operation (locked_executing, verifying, recovery_required) for this App
+    // so "Check again" and "Close" can never be stuck targeting a newer unapproved plan while an older op is unfinished.
+    const unfinishedOpRow = (await c.env.DB.prepare(
+      `SELECT * FROM wb_operation_journal
+       WHERE target_slug = ?1 AND operation_subtype = 'attach_address'
+         AND state IN ('locked_executing', 'verifying', 'recovery_required')
+       ORDER BY
+         CASE state
+           WHEN 'locked_executing' THEN 0
+           WHEN 'verifying' THEN 1
+           WHEN 'recovery_required' THEN 2
+           ELSE 3
+         END ASC,
+         created_at DESC
+       LIMIT 1`
+    )
+      .bind(slug)
+      .first()) as OperationJournalRow | null;
+    const requestedOpRow = opId
+      ? ((await c.env.DB.prepare(
+          `SELECT * FROM wb_operation_journal WHERE op_id = ?1 AND target_slug = ?2 AND operation_subtype = 'attach_address' LIMIT 1`
+        )
+          .bind(opId, slug)
+          .first()) as OperationJournalRow | null)
+      : null;
+    const opRow = unfinishedOpRow ?? requestedOpRow;
+    if (!opRow) {
+      return c.json({ success: false, error_code: 'OPERATION_NOT_FOUND', error: 'Public address operation not found.' }, 404, SECURITY_HEADERS);
+    }
+    const targetOpId = opRow.op_id;
+
+    if (action === 'close') {
+      // C-2: Always observe Executor before closing an active/approved operation; refuse if still running or unconfirmed!
+      let executorObservation: { readonly execution: 'running' | 'stopped' | 'unknown'; readonly chainStatus?: string } | null = null;
+      let executorUnreachable = false;
+      if (
+        c.env.EXECUTOR_DISPATCH_URL &&
+        (opRow.state === 'approved' ||
+          opRow.state === 'locked_executing' ||
+          opRow.state === 'verifying' ||
+          opRow.state === 'recovery_required')
+      ) {
+        const obsRes = await observeOperationFromExecutor(c.env, {
+          instanceId,
+          opId: opRow.op_id,
+          planHash: opRow.plan_hash,
+        });
+        if (obsRes.ok) {
+          executorObservation = {
+            execution: obsRes.observation.execution,
+            chainStatus: obsRes.observation.chainStatus,
+          };
+        } else {
+          executorUnreachable = true;
+        }
+      }
+      const closed = await closeAttachAddressOperation(c.env.DB, {
+        opId: targetOpId,
+        slug,
+        actorSub,
+        actorSid,
+        note: typeof body.note === 'string' ? body.note.trim().slice(0, 200) : undefined,
+        executorObservation,
+        executorUnreachable,
+      });
+      if (!closed.ok) {
+        const err = closed as { ok: false; status: 404 | 409; code: string; error: string };
+        return c.json({ success: false, error_code: err.code, error: err.error }, err.status, SECURITY_HEADERS);
+      }
+      return c.json({ success: true, data: sanitizeOperationForAdmin(closed.row) }, 200, SECURITY_HEADERS);
+    }
+
+    // C-2 & C-3: action === 'check' — apply expiry, observe Executor, and reconcile/finish the operation when Executor's record gives the result!
+    let currentRow = opRow;
+    const nowIso = new Date().toISOString();
+    if (currentRow.state === 'approved') {
+      const expCheck = await expireUnclaimedApprovedOperationIfNeeded(c.env.DB, currentRow, nowIso);
+      currentRow = expCheck.row;
+    }
+    let observation: Record<string, unknown> | null = null;
+    if (c.env.EXECUTOR_DISPATCH_URL && currentRow.state !== 'succeeded' && currentRow.state !== 'compensated') {
+      const obsRes = await observeOperationFromExecutor(c.env, {
+        instanceId,
+        opId: currentRow.op_id,
+        planHash: currentRow.plan_hash,
+      });
+      if (obsRes.ok) {
+        observation = obsRes.observation as unknown as Record<string, unknown>;
+        const reconciled = await reconcileAttachAddressFromExecutorObservation(c.env.DB, {
+          row: currentRow,
+          observation: obsRes.observation,
+          nowIso,
+        });
+        currentRow = reconciled.row;
+      }
+    }
+    const refreshed = (await c.env.DB.prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
+      .bind(targetOpId)
+      .first()) as OperationJournalRow | null;
+    return c.json(
+      {
+        success: true,
+        data: sanitizeOperationForAdmin(refreshed ?? currentRow),
+        observation,
+      },
+      200,
+      SECURITY_HEADERS
+    );
+  }
+);
 
 export default app;
