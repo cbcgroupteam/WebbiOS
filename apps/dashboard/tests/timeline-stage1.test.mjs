@@ -207,3 +207,70 @@ test('[TIMELINE-T6] Picking a model on Timeline before first message preserves m
   assert.equal(createdPayload.modelSelectionMode, 'fixed');
   assert.equal(createdPayload.modelId, 'model_chosen');
 });
+
+test('[TIMELINE-V1] mergeRefreshPreservingOlderPages retains truncated older done items on reload without duplicates for Core and App feeds', async () => {
+  const { mergeRefreshPreservingOlderPages } = await import('../src/services/timelineService.ts');
+  const nowMs = Date.parse('2027-01-10T12:00:00.000Z');
+  const freshSinceIso = new Date(nowMs - 7 * 24 * 60 * 60 * 1000).toISOString();
+  const makeItem = (sourceSlug, id, atIso, state = 'done') => ({
+    uid: `${sourceSlug}:${state}:${id}:${atIso}`,
+    id,
+    sourceSlug,
+    sourceName: sourceSlug === 'core' ? 'System' : 'App',
+    category: sourceSlug === 'core' ? 'system' : sourceSlug,
+    entryRoute: null,
+    openSubPathTemplate: null,
+    state,
+    title: `Item ${id}`,
+    titleLocalized: null,
+    kind: { vi: 'mục', en: 'item' },
+    verb: { vi: 'hoàn thành', en: 'completed' },
+    detail: null,
+    reason: null,
+    actorUserId: 'u1',
+    onBehalfOfUserId: null,
+    aiAssisted: false,
+    at: atIso,
+    progress: null,
+    actions: [],
+    previewText: null,
+    steps: [],
+  });
+
+  // 130 events in 6 days: both Core and an App feed
+  for (const sourceSlug of ['core', 'demo-app']) {
+    const all130 = Array.from({ length: 130 }, (_, i) =>
+      makeItem(sourceSlug, `ev_${i}`, new Date(nowMs - (i + 1) * 30 * 60_000).toISOString())
+    );
+    // Truncated reload returns newest 100 items -> all 130 must remain with 0 duplicates
+    const fresh100 = all130.slice(0, 100);
+    const merged = mergeRefreshPreservingOlderPages(all130, fresh100, freshSinceIso, true);
+    assert.equal(merged.length, 130, `${sourceSlug}: all 130 items must remain after truncated reload`);
+    assert.equal(new Set(merged.map((i) => i.uid)).size, 130, `${sourceSlug}: zero duplicates`);
+
+    // Same-day changed/withdrawn item in fresh page must not appear twice
+    const changedAt = new Date(Date.parse(all130[105].at) + 5 * 60_000).toISOString();
+    const freshWithChanged = [makeItem(sourceSlug, 'ev_105', changedAt), ...fresh100.slice(0, 99)];
+    const mergedChanged = mergeRefreshPreservingOlderPages(all130, freshWithChanged, freshSinceIso, true);
+    const ev105Matches = mergedChanged.filter((i) => i.id === 'ev_105');
+    assert.equal(ev105Matches.length, 1, `${sourceSlug}: changed/withdrawn item must not appear twice`);
+    assert.equal(ev105Matches[0].at, changedAt, `${sourceSlug}: fresh version must win`);
+
+    // Non-truncated reload: items >= freshSinceIso absent from freshItems are dropped (withdrawn/removed),
+    // while items < freshSinceIso are still retained
+    const olderThan7d = makeItem(sourceSlug, 'ev_old_10d', new Date(nowMs - 10 * 24 * 60 * 60 * 1000).toISOString());
+    const recentKept = makeItem(sourceSlug, 'ev_recent_1', new Date(nowMs - 60_000).toISOString());
+    const recentRemoved = makeItem(sourceSlug, 'ev_recent_removed', new Date(nowMs - 120_000).toISOString());
+    const mergedNonTrunc = mergeRefreshPreservingOlderPages(
+      [recentKept, recentRemoved, olderThan7d],
+      [recentKept],
+      freshSinceIso,
+      false
+    );
+    assert.deepEqual(
+      mergedNonTrunc.map((i) => i.id),
+      ['ev_recent_1', 'ev_old_10d'],
+      `${sourceSlug}: non-truncated reload drops removed recent item and keeps >7d item`
+    );
+  }
+});

@@ -21,6 +21,8 @@ import { useAuth } from '../../App';
 import { useTimeline } from '../../contexts/TimelineContext';
 import {
   createActionIdempotencyKey,
+  findOldestDoneAt,
+  mergeRefreshPreservingOlderPages,
   timelineService,
   type AppFeedDescriptor,
   type TimelineFeedItem,
@@ -259,28 +261,6 @@ export function TimelinePage() {
   const capabilitiesReady = capabilities !== null;
   const capabilitiesFailed = capabilities === null && availability !== 'loading';
 
-  const mergeRefreshPreservingOlderPages = (
-    prevItems: TimelineFeedItem[],
-    freshItems: TimelineFeedItem[],
-    freshSinceIso: string
-  ): TimelineFeedItem[] => {
-    // U1.3: Keep already-loaded older `done` items (< freshSinceIso) when reloading newest items
-    const freshUids = new Set(freshItems.map((i) => i.uid));
-    const retainedOlder = prevItems.filter(
-      (i) => i.state === 'done' && i.at < freshSinceIso && !freshUids.has(i.uid)
-    );
-    return [...freshItems, ...retainedOlder];
-  };
-
-  const findOldestDoneAt = (items: TimelineFeedItem[]): string | null => {
-    let oldest: string | null = null;
-    for (const item of items) {
-      if (item.state !== 'done') continue;
-      if (!oldest || item.at < oldest) oldest = item.at;
-    }
-    return oldest;
-  };
-
   const fetchCoreSource = useCallback(
     async (opts?: { since?: string; before?: string; append?: boolean }) => {
       const since =
@@ -300,7 +280,7 @@ export function TimelinePage() {
           }
           return {
             ...prev,
-            core: mergeRefreshPreservingOlderPages(existing, res.items, since),
+            core: mergeRefreshPreservingOlderPages(existing, res.items, since, res.truncated),
           };
         });
         const prevCursor = sourceCursorsRef.current.core;
@@ -355,7 +335,7 @@ export function TimelinePage() {
           }
           return {
             ...prev,
-            [app.slug]: mergeRefreshPreservingOlderPages(existing, res.items, since),
+            [app.slug]: mergeRefreshPreservingOlderPages(existing, res.items, since, res.truncated),
           };
         });
         const prevCursor = sourceCursorsRef.current[app.slug];

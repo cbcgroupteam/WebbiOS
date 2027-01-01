@@ -423,3 +423,48 @@ export const timelineService = {
     });
   },
 };
+
+function getItemLocalDayKey(iso: string): string {
+  const d = new Date(iso);
+  if (!Number.isFinite(d.getTime())) return 'unknown';
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+export function findOldestDoneAt(items: TimelineFeedItem[]): string | null {
+  let oldest: string | null = null;
+  let oldestMs = Infinity;
+  for (const item of items) {
+    if (item.state !== 'done') continue;
+    const ms = Date.parse(item.at);
+    if (!Number.isFinite(ms)) continue;
+    if (ms < oldestMs) {
+      oldestMs = ms;
+      oldest = item.at;
+    }
+  }
+  return oldest;
+}
+
+export function mergeRefreshPreservingOlderPages(
+  prevItems: TimelineFeedItem[],
+  freshItems: TimelineFeedItem[],
+  freshSinceIso: string,
+  freshTruncated: boolean
+): TimelineFeedItem[] {
+  const freshUids = new Set(freshItems.map((i) => i.uid));
+  const freshDoneIdDayKeys = new Set(
+    freshItems
+      .filter((i) => i.state === 'done')
+      .map((i) => `${i.sourceSlug}:${i.id}:${getItemLocalDayKey(i.at)}`)
+  );
+  const oldestFreshDoneAt = freshTruncated ? findOldestDoneAt(freshItems) : null;
+  const retainBeforeMs = Date.parse(oldestFreshDoneAt ?? freshSinceIso);
+  const retainedOlder = prevItems.filter((i) => {
+    if (i.state !== 'done') return false;
+    if (freshUids.has(i.uid)) return false;
+    if (freshDoneIdDayKeys.has(`${i.sourceSlug}:${i.id}:${getItemLocalDayKey(i.at)}`)) return false;
+    const itemMs = Date.parse(i.at);
+    return Number.isFinite(itemMs) && Number.isFinite(retainBeforeMs) && itemMs < retainBeforeMs;
+  });
+  return [...freshItems, ...retainedOlder];
+}
