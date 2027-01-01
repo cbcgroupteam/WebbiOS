@@ -131,6 +131,7 @@ export function WorkspaceComposer({
     style: CSSProperties;
     direction: 'up' | 'down';
     scrollWholeMenu: boolean;
+    layoutMeasured: boolean;
   } | null>(null);
   const plusBtnRef = useRef<HTMLButtonElement | null>(null);
   const sourcesRef = useRef<HTMLDivElement | null>(null);
@@ -158,10 +159,13 @@ export function WorkspaceComposer({
       Math.min(vw - menuWidth - MODEL_MENU_EDGE_MARGIN_PX, vw - rect.right)
     );
 
-    const headerH = modelMenuHeaderRef.current?.offsetHeight ?? 76;
-    const footerH = modelMenuFooterRef.current?.offsetHeight ?? (canManageAiSettings && onAddAiModel ? 48 : 0);
+    const headerEl = modelMenuHeaderRef.current;
+    const footerEl = modelMenuFooterRef.current;
+    const headerH = headerEl?.offsetHeight ?? 76;
+    const footerH = footerEl?.offsetHeight ?? (canManageAiSettings && onAddAiModel ? 48 : 0);
     const chromeH = headerH + footerH + 28;
     const scrollWholeMenu = availableHeight - chromeH < MODEL_MENU_MIN_LIST_HEIGHT_PX;
+    const layoutMeasured = Boolean(modelMenuRef.current && headerEl);
 
     const style: CSSProperties = {
       position: 'fixed',
@@ -177,6 +181,7 @@ export function WorkspaceComposer({
       style,
       direction: openUp ? 'up' : 'down',
       scrollWholeMenu,
+      layoutMeasured,
     });
   }, [canManageAiSettings, onAddAiModel]);
 
@@ -257,24 +262,41 @@ export function WorkspaceComposer({
     };
   }, [isSourcesOpen, isModelOpen]);
 
-  // Focus and scroll to the chosen model ONCE after menu layout height is applied (never re-scroll on resize)
+  // B4: Focus and scroll to the chosen model ONCE after the final menu layout (header, footer, whole-menu mode) is measured
   useEffect(() => {
     if (!isModelOpen) {
       hasScrolledActiveOnOpenRef.current = false;
       return;
     }
-    if (!modelMenuLayout || hasScrolledActiveOnOpenRef.current) return;
-    hasScrolledActiveOnOpenRef.current = true;
-    const rafId = window.requestAnimationFrame(() => {
-      const menu = modelMenuRef.current;
-      if (!menu) return;
-      const items = Array.from(menu.querySelectorAll<HTMLButtonElement>('button[data-model-menu-item="true"]'));
-      if (items.length === 0) return;
-      const activeItem = items.find((b) => b.getAttribute('aria-checked') === 'true') ?? items[0];
-      activeItem.scrollIntoView({ block: 'nearest' });
-      activeItem.focus({ preventScroll: true });
+    if (!modelMenuLayout?.layoutMeasured || hasScrolledActiveOnOpenRef.current) return;
+    let raf2 = 0;
+    const raf1 = window.requestAnimationFrame(() => {
+      raf2 = window.requestAnimationFrame(() => {
+        if (hasScrolledActiveOnOpenRef.current) return;
+        const menu = modelMenuRef.current;
+        if (!menu) return;
+        const items = Array.from(menu.querySelectorAll<HTMLButtonElement>('button[data-model-menu-item="true"]'));
+        if (items.length === 0) return;
+        hasScrolledActiveOnOpenRef.current = true;
+        const activeItem = items.find((b) => b.getAttribute('aria-checked') === 'true') ?? items[0];
+        const scrollBox = modelMenuLayout.scrollWholeMenu
+          ? menu
+          : (menu.querySelector<HTMLElement>('[data-model-menu-list="true"]') ?? menu);
+        if (scrollBox.contains(activeItem)) {
+          const boxRect = scrollBox.getBoundingClientRect();
+          const itemRect = activeItem.getBoundingClientRect();
+          if (itemRect.top < boxRect.top || itemRect.bottom > boxRect.bottom) {
+            const targetOffset = itemRect.top - boxRect.top - (boxRect.height - itemRect.height) / 2;
+            scrollBox.scrollTop = Math.max(0, scrollBox.scrollTop + targetOffset);
+          }
+        }
+        activeItem.focus({ preventScroll: true });
+      });
     });
-    return () => window.cancelAnimationFrame(rafId);
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      if (raf2) window.cancelAnimationFrame(raf2);
+    };
   }, [isModelOpen, modelMenuLayout]);
 
   const handleModelMenuKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {

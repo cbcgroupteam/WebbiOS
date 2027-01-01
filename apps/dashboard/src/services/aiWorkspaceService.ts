@@ -986,6 +986,20 @@ export const aiWorkspaceService = {
     return res.data as AiChatImageConfig;
   },
 
+  async draftStandaloneChatImagePrompt(
+    body: { requestText?: string; modelId?: string; language?: 'vi' | 'en' }
+  ): Promise<AiChatImageDraftResult> {
+    const res = await webbios.client.requestAppGateway(
+      'ai-services',
+      '/v1/images/draft',
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }
+    );
+    return res.data as AiChatImageDraftResult;
+  },
+
   async draftChatImagePrompt(
     conversationId: string,
     body: { requestText?: string; modelId?: string; language?: 'vi' | 'en' }

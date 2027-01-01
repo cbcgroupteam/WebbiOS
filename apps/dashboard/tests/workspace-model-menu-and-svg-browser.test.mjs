@@ -81,10 +81,23 @@ class CdpClient {
     this.eventHandlers.get(method).push(fn);
   }
 
-  send(method, params = {}) {
+  send(method, params = {}, timeoutMs = 15_000) {
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`CDP send(${method}) timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      this.pending.set(id, {
+        resolve: (v) => {
+          clearTimeout(timer);
+          resolve(v);
+        },
+        reject: (e) => {
+          clearTimeout(timer);
+          reject(e);
+        },
+      });
       this.ws.send(JSON.stringify({ id, method, params }));
     });
   }
@@ -111,6 +124,7 @@ async function launchChrome() {
     [
       '--headless=new',
       '--disable-gpu',
+      '--disable-dev-shm-usage',
       '--no-sandbox',
       '--remote-debugging-port=0',
       `--user-data-dir=${userDataDir}`,
@@ -155,7 +169,10 @@ async function launchChrome() {
     cdp,
     async close() {
       try { ws.close(); } catch {}
+      try { proc.stdout?.destroy(); } catch {}
+      try { proc.stderr?.destroy(); } catch {}
       try { proc.kill('SIGKILL'); } catch {}
+      try { proc.unref(); } catch {}
       try { fs.rmSync(userDataDir, { recursive: true, force: true }); } catch {}
     },
   };
@@ -172,7 +189,7 @@ function getContentType(filePath) {
   return 'application/octet-stream';
 }
 
-test('[BUILT-DASHBOARD-CSP-E2E] Real built dist/ with production CSP: A1 (60-char phone typing), A2 (data: image), A4 (Timeline -> /c/:id), M1 (scroll-to-selected), M2 (hover color), and SVG sandbox', async () => {
+test('[BUILT-DASHBOARD-CSP-E2E] Real built dist/ with production CSP: A1 (60-char phone typing), A2 (data: image), A4 (Timeline -> /c/:id), B4 (M1 3 sizes + reopen), B6 (standalone draft), M2 (hover color), and SVG sandbox', { timeout: 120_000 }, async () => {
   assert.ok(fs.existsSync(path.join(DIST_DIR, 'index.html')), 'Built dashboard dist/index.html must exist (run pnpm build first)');
 
   // Local probe server to verify SVG external URLs NEVER load
@@ -220,6 +237,7 @@ test('[BUILT-DASHBOARD-CSP-E2E] Real built dist/ with production CSP: A1 (60-cha
   }
 
   let createdConvSeq = 0;
+  let standaloneDraftCalls = 0;
   const conversations = new Map();
   const convMessages = new Map();
 
@@ -459,6 +477,39 @@ test('[BUILT-DASHBOARD-CSP-E2E] Real built dist/ with production CSP: A1 (60-cha
           },
         });
       }
+      if (pathname === '/v1/apps/ai-services/v1/images/draft' && req.method === 'POST') {
+        standaloneDraftCalls += 1;
+        return sendJson(200, {
+          success: true,
+          data: {
+            prompt: `AI drafted: ${jsonBody.requestText || 'hình minh họa hiện đại'}`,
+            noTextDefault: true,
+            isCover: true,
+            modelId: '@cf/google/gemma-4-26b-a4b-it',
+            providerId: 'cloudflare-workers-ai',
+            estimatedCostUsd: 0,
+            suggestedAspectRatio: '1:1',
+            imageConfig: {
+              providerId: 'cloudflare-workers-ai',
+              providerType: 'cloudflare-workers-ai',
+              modelId: '@cf/black-forest-labs/flux-1-schnell',
+              displayName: 'FLUX.1 Schnell (Workers AI)',
+              isFree: true,
+              noPaidImageAiConfigured: true,
+              configuredModelUnavailable: false,
+              supportedAspectRatios: ['1:1'],
+              maxEstimatedCostUsd: 0,
+              priceKnown: true,
+              retentionDays: 30,
+              storageUsedBytes: 68,
+              storageLimitBytes: 52428800,
+              storageFull: false,
+              errorCode: null,
+              errorMessage: null,
+            },
+          },
+        });
+      }
       if (pathname === '/v1/apps/ai-services/v1/conversations' && req.method === 'GET') {
         return sendJson(200, { success: true, data: Array.from(conversations.values()) });
       }
@@ -630,6 +681,7 @@ test('[BUILT-DASHBOARD-CSP-E2E] Real built dist/ with production CSP: A1 (60-cha
           method: params.request.method,
           headers: params.request.headers,
           body: params.request.postData ?? undefined,
+          signal: AbortSignal.timeout(5000),
         });
         const buf = Buffer.from(await localRes.arrayBuffer());
         const responseHeaders = [];
@@ -733,29 +785,48 @@ test('[BUILT-DASHBOARD-CSP-E2E] Real built dist/ with production CSP: A1 (60-cha
     assert.equal(externalSvgHits, 0, 'Hostile SVG external URLs must not load');
     await assertZeroErrors('A2 + SVG sandbox');
 
-    // M1: Open model menu at 1280x420 where chosen model is 12th item (GPT-6.2 Sol) -> must be visible & focused, and resize must NOT scroll again
+    // B4 (M1): Verify chosen model (GPT-6.2 Sol) is fully visible inside the menu on BOTH first opening AND reopening
+    // at all three audited sizes: /workspace 1280x420, /workspace 360x640, and Timeline / 390x844
+    const verifyModelVisibleOnOpenAndReopen = async (label) => {
+      for (const attempt of ['first-open', 'reopen']) {
+        await cdp.eval(`document.querySelector('button[aria-haspopup="menu"]')?.click()`);
+        await waitForSelector('[role="menu"]');
+        await new Promise((r) => setTimeout(r, 250));
+        const m1 = await cdp.eval(`(() => {
+          const menu = document.querySelector('[role="menu"]');
+          const active = menu?.querySelector('button[aria-checked="true"]');
+          const wholeScroll = menu?.getAttribute('data-model-menu-whole-scroll') === 'true';
+          const box = wholeScroll ? menu : (menu?.querySelector('[data-model-menu-list="true"]') || menu);
+          const br = box?.getBoundingClientRect();
+          const ar = active?.getBoundingClientRect();
+          return {
+            activeText: active?.innerText || '',
+            isFocused: document.activeElement === active,
+            boxTop: br?.top ?? 0,
+            boxBottom: br?.bottom ?? 0,
+            activeTop: ar?.top ?? 0,
+            activeBottom: ar?.bottom ?? 0,
+          };
+        })()`);
+        assert.match(m1.activeText, /GPT-6\.2 Sol/, `B4 (${label} ${attempt}): expected GPT-6.2 Sol active, got "${m1.activeText}"`);
+        assert.equal(m1.isFocused, true, `B4 (${label} ${attempt}): chosen model must receive focus`);
+        assert.ok(
+          m1.activeTop >= m1.boxTop - 1 && m1.activeBottom <= m1.boxBottom + 1,
+          `B4 (${label} ${attempt}): chosen row (${Math.round(m1.activeTop)}..${Math.round(m1.activeBottom)}) must be fully inside visible box (${Math.round(m1.boxTop)}..${Math.round(m1.boxBottom)})`
+        );
+        // Close via Escape before reopen check (unless we need menu open for M2 on first check)
+        await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', windowsVirtualKeyCode: 27 });
+        await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', windowsVirtualKeyCode: 27 });
+        await new Promise((r) => setTimeout(r, 120));
+      }
+    };
+
+    await verifyModelVisibleOnOpenAndReopen('/workspace 1280x420');
+
+    // Re-open once for M2 hover check
     await cdp.eval(`document.querySelector('button[aria-haspopup="menu"]')?.click()`);
     await waitForSelector('[role="menu"]');
-    await new Promise((r) => setTimeout(r, 250));
-    const m1 = await cdp.eval(`(() => {
-      const menu = document.querySelector('[role="menu"]');
-      const active = menu?.querySelector('button[aria-checked="true"]');
-      const list = menu?.querySelector('[data-model-menu-list="true"]');
-      const mr = menu?.getBoundingClientRect();
-      const ar = active?.getBoundingClientRect();
-      return {
-        activeText: active?.innerText || '',
-        isFocused: document.activeElement === active,
-        menuTop: mr?.top ?? 0,
-        menuBottom: mr?.bottom ?? 0,
-        activeTop: ar?.top ?? 0,
-        activeBottom: ar?.bottom ?? 0,
-        scrollTopBeforeResize: list?.scrollTop ?? 0,
-      };
-    })()`);
-    assert.match(m1.activeText, /GPT-6\.2 Sol/);
-    assert.equal(m1.isFocused, true, 'M1: Chosen model must receive focus on open');
-    assert.ok(m1.activeTop >= m1.menuTop - 1 && m1.activeBottom <= m1.menuBottom + 1, `M1: Chosen model (${m1.activeTop}..${m1.activeBottom}) must be visible inside menu (${m1.menuTop}..${m1.menuBottom})`);
+    await new Promise((r) => setTimeout(r, 150));
 
     // M2: Check computed hover background color on an unselected model row
     const m2 = await cdp.eval(`(() => {
@@ -768,6 +839,49 @@ test('[BUILT-DASHBOARD-CSP-E2E] Real built dist/ with production CSP: A1 (60-cha
     })()`);
     assert.ok(m2.activeBg && m2.activeBg !== 'rgba(0, 0, 0, 0)', 'Chosen row must have visible background');
     assert.equal(m2.hasExplicitHoverClass, true, 'M2: Unselected row must have valid concrete hover background class');
+
+    // B4 at /workspace 360x640
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 360, height: 640, deviceScaleFactor: 1, mobile: true });
+    await cdp.send('Page.navigate', { url: `${origin}/c/${seedConvId}` });
+    await waitForSelector('button[aria-haspopup="menu"]');
+    await new Promise((r) => setTimeout(r, 200));
+    await verifyModelVisibleOnOpenAndReopen('/workspace 360x640');
+
+    // B4 at Timeline / 390x844 (select GPT-6.2 Sol, then verify open + reopen)
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+    await cdp.send('Page.navigate', { url: `${origin}/` });
+    await waitForSelector('button[aria-haspopup="menu"]');
+    await new Promise((r) => setTimeout(r, 200));
+    await cdp.eval(`document.querySelector('button[aria-haspopup="menu"]')?.click()`);
+    await waitForSelector('[role="menu"]');
+    await cdp.eval(`Array.from(document.querySelectorAll('[role="menu"] button[role="menuitemradio"]')).find((b) => b.innerText.includes('GPT-6.2 Sol'))?.click()`);
+    await new Promise((r) => setTimeout(r, 150));
+    await verifyModelVisibleOnOpenAndReopen('Timeline 390x844');
+
+    // B6: In an empty new chat (/workspace) and on Timeline (/), typing a picture request triggers POST /v1/images/draft,
+    // fills the drafted description, and closing the dialog leaves ZERO new conversations created.
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 844, deviceScaleFactor: 1, mobile: false });
+    for (const b6Route of ['/workspace', '/']) {
+      const convCountBefore = createdConvSeq;
+      const draftCallsBefore = standaloneDraftCalls;
+      await cdp.send('Page.navigate', { url: `${origin}${b6Route}` });
+      await waitForSelector('textarea:not([disabled])');
+      await new Promise((r) => setTimeout(r, 150));
+      await cdp.eval(`document.querySelector('textarea')?.focus()`);
+      await cdp.send('Input.insertText', { text: 'thiết kế ảnh đại diện cho bài viết này' });
+      await waitForSelector('button[type="submit"]:not([disabled])');
+      await cdp.eval(`document.querySelector('button[type="submit"]')?.click()`);
+      await waitForSelector('[data-testid="chat-image-create-btn"]');
+      await new Promise((r) => setTimeout(r, 250));
+      const draftedText = await cdp.eval(`document.querySelector('[role="dialog"] textarea')?.value || ''`);
+      assert.equal(standaloneDraftCalls, draftCallsBefore + 1, `B6 (${b6Route}): expected POST /v1/images/draft call`);
+      assert.match(draftedText, /^AI drafted:/, `B6 (${b6Route}): expected AI-drafted prompt in dialog, got "${draftedText}"`);
+      // Close dialog via Escape -> must leave ZERO new conversations
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', windowsVirtualKeyCode: 27 });
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', windowsVirtualKeyCode: 27 });
+      await new Promise((r) => setTimeout(r, 150));
+      assert.equal(createdConvSeq, convCountBefore, `B6 (${b6Route}): closing dialog must leave zero new conversations`);
+    }
 
     // 3. A4: Creating a picture from Timeline (/) at 1280 and 390 px navigates to /c/<id> and renders the picture
     for (const width of [1280, 390]) {
@@ -794,7 +908,9 @@ test('[BUILT-DASHBOARD-CSP-E2E] Real built dist/ with production CSP: A1 (60-cha
     }
   } finally {
     await browser.close();
+    server.closeAllConnections?.();
     server.close();
+    probeServer.closeAllConnections?.();
     probeServer.close();
   }
 });

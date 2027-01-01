@@ -1354,7 +1354,7 @@
       "previewDialogBody": "Tùy chọn này là bản xem trước giao diện và chưa được kích hoạt trong giai đoạn thử nghiệm trò chuyện văn bản. Không có tệp nào được tải lên hoặc kết nối dịch vụ ngoài.",
       "modelLabel": "Mô hình",
       "modelFooter": "Cấu hình trong Cài đặt > AI",
-      "followSettings": "Theo Cài đặt ({{model}})",
+      "followSettings": "Mặc định ({{model}})",
       "tierFree": "Miễn phí",
       "tierPaid": "Trả phí",
       "modelUnavailable": "Không khả dụng",

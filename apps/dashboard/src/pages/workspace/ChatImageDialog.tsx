@@ -117,15 +117,27 @@ export function ChatImageDialog({
               ? initialAspectRatio
               : pickDefaultRatio(ratios, isCoverHint)
           );
-        } else if (!conversationId) {
-          // A16: Never create an empty conversation just by opening the dialog!
-          // With "+" and no text and no conversation: do not pay for a draft; show empty description.
+        } else if (!conversationId && !trimmedReq) {
+          // A16 & B6: "+" without any text in a new chat skips the draft and leaves no conversation.
           const cfg = await aiWorkspaceService.getGlobalChatImageConfig();
           if (cancelled) return;
           setConfig(cfg);
-          setPrompt(trimmedReq);
+          setPrompt('');
           setAspectRatio(pickDefaultRatio(cfg.supportedAspectRatios, isCoverHint));
-        } else {
+        } else if (!conversationId && trimmedReq) {
+          // B6: In a new chat or Timeline with text, draft with AI via POST /v1/images/draft without creating a conversation.
+          const res = await aiWorkspaceService.draftStandaloneChatImagePrompt({
+            requestText: trimmedReq,
+            modelId: selectedTextModel,
+            language: isVi ? 'vi' : 'en',
+          });
+          if (cancelled) return;
+          setPrompt(res.prompt);
+          setConfig(res.imageConfig);
+          setAspectRatio(
+            res.suggestedAspectRatio || pickDefaultRatio(res.imageConfig.supportedAspectRatios, res.isCover)
+          );
+        } else if (conversationId) {
           // Existing conversation: draft description using the chat's text model (ordinary text call, zero image cost)
           const res = await aiWorkspaceService.draftChatImagePrompt(conversationId, {
             requestText: trimmedReq,

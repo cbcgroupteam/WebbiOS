@@ -36,6 +36,11 @@ test('[A11] chatImageIntent matches all positive VI/EN sentences (NFC & NFD) and
     'write an article about image design best practices',
     'how to design an image for social media',
     'xin chào, bạn khỏe không?',
+    // B9: additional negative sentences from audit round 2
+    'Viết bài: 5 lỗi khi tạo ảnh sản phẩm',
+    'lỗi khi tạo ảnh',
+    'tạo hình ảnh thương hiệu chuyên nghiệp là gì',
+    'make a poster presentation outline',
   ];
 
   for (const s of mustMatch) {
@@ -64,8 +69,45 @@ test('[A15] SafeMarkdown SVG renderer uses isolated data:image/svg+xml img only,
   assert.equal(wideVb.height, 512);
 });
 
-test('[G1] RoleFormPage Select All / Unselect All preserve hidden system & undeclared permission grants', async () => {
+test('[G1 & B2] RoleFormPage filters system permissions, shows localized names/descriptions & owner-only badge, and Select All / Unselect All preserve hidden grants', async () => {
+  const roleFormSrc = fs.readFileSync(path.join(root, 'src/pages/system/RoleFormPage.tsx'), 'utf8');
+  assert.ok(roleFormSrc.includes('isSystemPermission'), 'B2: RoleFormPage must filter out system permissions');
+  assert.ok(roleFormSrc.includes('getPermissionDisplayName'), 'B2: RoleFormPage must use localized permission display names');
+  assert.ok(roleFormSrc.includes('getPermissionDisplayDescription'), 'B2: RoleFormPage must use localized permission descriptions');
+  assert.ok(roleFormSrc.includes('getOwnerOnlyPermissionBadge'), 'B2: RoleFormPage must show owner-only badge');
+  assert.ok(roleFormSrc.includes('selectAllVisiblePermissions'), 'G1: RoleFormPage must use selectAllVisiblePermissions');
+  assert.ok(roleFormSrc.includes('unselectAllVisiblePermissions'), 'G1: RoleFormPage must use unselectAllVisiblePermissions');
+
   const mod = await import('../src/utils/permissionPresentation.ts');
+  const perms = [
+    {
+      id: 'p_vis',
+      slug: 'demo.items.read',
+      name: 'demo.items.read',
+      description: 'demo.items.read',
+      translations: JSON.stringify({
+        audience: 'person',
+        ownerOnly: true,
+        names: { vi: 'Xem mục', en: 'View items' },
+        descriptions: { vi: 'Xem danh sách mục.', en: 'View items list.' },
+      }),
+    },
+    {
+      id: 'p_sys',
+      slug: 'demo.broker.internal',
+      name: 'demo.broker.internal',
+      description: 'Internal',
+      translations: JSON.stringify({ audience: 'system' }),
+    },
+  ];
+  const visiblePerms = perms.filter((p) => !mod.isSystemPermission(p));
+  assert.equal(visiblePerms.length, 1, 'B2: system permission must be filtered out');
+  assert.equal(mod.getPermissionDisplayName(visiblePerms[0], true), 'Xem mục');
+  assert.equal(mod.getPermissionDisplayName(visiblePerms[0], false), 'View items');
+  assert.equal(mod.getPermissionDisplayDescription(visiblePerms[0], true), 'Xem danh sách mục.');
+  assert.equal(mod.isOwnerOnlyPermission(visiblePerms[0]), true);
+  assert.equal(mod.getOwnerOnlyPermissionBadge(false), 'Only the owner can use this');
+
   const initial = ['perm_visible_1', 'perm_system_hidden', 'perm_undeclared_hidden'];
   const visible = ['perm_visible_1', 'perm_visible_2'];
 
@@ -77,6 +119,13 @@ test('[G1] RoleFormPage Select All / Unselect All preserve hidden system & undec
 
   const afterUnselectAll = mod.unselectAllVisiblePermissions(initial, visible);
   assert.deepEqual(afterUnselectAll, ['perm_system_hidden', 'perm_undeclared_hidden']);
+});
+
+test('[B3] Model menu first entry uses "Default ({{model}})" in EN and "Mặc định ({{model}})" in VI', () => {
+  const en = JSON.parse(fs.readFileSync(path.join(root, 'src/locales/en.json'), 'utf8'));
+  const vi = JSON.parse(fs.readFileSync(path.join(root, 'src/locales/vi.json'), 'utf8'));
+  assert.equal(en.workspace.composer.followSettings, 'Default ({{model}})');
+  assert.equal(vi.workspace.composer.followSettings, 'Mặc định ({{model}})');
 });
 
 test('[Timeline #80 P3] Draft saved date, Vietnamese given-name greeting, and shared person initials', async () => {

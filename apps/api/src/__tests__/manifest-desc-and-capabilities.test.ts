@@ -1,9 +1,26 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Hono } from 'hono';
 import workspaceApp, { classifyWorkspaceActionRisk } from '../routes/admin/workspace';
 import permissionsApp from '../routes/admin/permissions';
+import { generateEs256KeyPair } from '../foundation/delegation-jwt';
+import { signReleaseDescriptor } from '../foundation/manifest-validator';
+import {
+  approveOperationPlan,
+  canonicalJsonSerialize,
+  claimOperationPlan,
+  commitOperationReceipt,
+  createOperationPlan,
+  signOperationReceipt,
+  signOperatorAdapterPlan,
+} from '../foundation/registry-repo';
+import { sha256Hex } from '../utils/crypto';
+
+const MIGRATION_0017_PATH = path.resolve(process.cwd(), 'migrations/0017_foundation_registry.sql');
+const MIGRATION_0018_PATH = path.resolve(process.cwd(), 'migrations/0018_keys_and_replay.sql');
 
 function createSqliteD1(): { db: D1Database; sqlite: DatabaseSync } {
   const sqlite = new DatabaseSync(':memory:');
@@ -113,50 +130,322 @@ test('[CAPABILITIES] aiBlocked true or wrong type always fails closed', () => {
   assert.equal(allowedRead.aiExecutionAllowed, true);
 });
 
-test('[G11] Permission upsert keeps id/slug/grants, hides dropped permissions without deleting/revoking, handles invalid legacy JSON translations, and is idempotent on repeat', async () => {
-  const { db, sqlite } = createSqliteD1();
+test('[G11 & B12] Real commitOperationReceipt upserts permissions keeping id/slug/grants, hides dropped permissions without deleting/revoking, handles invalid legacy JSON translations, and is idempotent on repeat', async () => {
+  const sqlite = new DatabaseSync(':memory:');
+  sqlite.exec('PRAGMA foreign_keys = ON;');
+  sqlite.exec(`
+    CREATE TABLE wb_roles (id TEXT PRIMARY KEY, name TEXT NOT NULL, slug TEXT NOT NULL UNIQUE, description TEXT, is_system INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now')));
+    CREATE TABLE wb_users (id TEXT PRIMARY KEY, status TEXT NOT NULL DEFAULT 'active', role_id TEXT NOT NULL REFERENCES wb_roles(id));
+    CREATE TABLE wb_permissions (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      slug TEXT NOT NULL UNIQUE,
+      group_name TEXT NOT NULL,
+      description TEXT,
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      translations TEXT DEFAULT '{}'
+    );
+    CREATE TABLE wb_role_permissions (role_id TEXT NOT NULL, permission_id TEXT NOT NULL, PRIMARY KEY (role_id, permission_id));
+    CREATE TABLE wb_user_permissions (user_id TEXT NOT NULL, permission_id TEXT NOT NULL, PRIMARY KEY (user_id, permission_id));
+    CREATE TABLE wb_menus (
+      id TEXT PRIMARY KEY NOT NULL,
+      parent_id TEXT,
+      label TEXT NOT NULL,
+      icon TEXT,
+      path TEXT,
+      app_slug TEXT,
+      sort_order INTEGER DEFAULT 0,
+      position INTEGER NOT NULL DEFAULT 0,
+      is_visible INTEGER DEFAULT 1,
+      is_system INTEGER NOT NULL DEFAULT 0,
+      is_category INTEGER NOT NULL DEFAULT 0,
+      translations TEXT DEFAULT '{}',
+      permission_slug TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE TABLE wb_audit_logs (id TEXT PRIMARY KEY, user_id TEXT, api_key_id TEXT, action TEXT NOT NULL, resource TEXT NOT NULL, resource_id TEXT, details TEXT, ip_address TEXT, user_agent TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')));
+    CREATE TABLE wb_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL DEFAULT (datetime('now')));
+    CREATE TABLE wb_media (id TEXT PRIMARY KEY);
+  `);
+  const mig0017 = fs.existsSync(MIGRATION_0017_PATH)
+    ? MIGRATION_0017_PATH
+    : path.resolve(process.cwd(), 'apps/api/migrations/0017_foundation_registry.sql');
+  const mig0018 = fs.existsSync(MIGRATION_0018_PATH)
+    ? MIGRATION_0018_PATH
+    : path.resolve(process.cwd(), 'apps/api/migrations/0018_keys_and_replay.sql');
+  sqlite.exec(fs.readFileSync(mig0017, 'utf8'));
+  sqlite.exec(fs.readFileSync(mig0018, 'utf8'));
+
+  const wrap = (sql: string, bound: unknown[] = []) => ({
+    bind(...args: unknown[]) {
+      return wrap(sql, args);
+    },
+    async first<T = Record<string, unknown>>() {
+      const row = sqlite.prepare(sql).get(...(bound as never[]));
+      return (row ?? null) as T | null;
+    },
+    async all<T = Record<string, unknown>>() {
+      const results = sqlite.prepare(sql).all(...(bound as never[])) as T[];
+      return { success: true, results, meta: { changes: 0 } };
+    },
+    async raw() {
+      const results = sqlite.prepare(sql).all(...(bound as never[])) as Array<Record<string, unknown>>;
+      return results.map((r) => Object.values(r));
+    },
+    async run() {
+      const res = sqlite.prepare(sql).run(...(bound as never[]));
+      return { success: true, results: [], meta: { changes: Number(res.changes ?? 0) } };
+    },
+  });
+  const db = {
+    prepare(sql: string) {
+      return wrap(sql);
+    },
+    async batch(stmts: Array<{ run: () => Promise<unknown> }>) {
+      sqlite.exec('BEGIN');
+      try {
+        const out = [];
+        for (const s of stmts) out.push(await s.run());
+        sqlite.exec('COMMIT');
+        return out;
+      } catch (err) {
+        sqlite.exec('ROLLBACK');
+        throw err;
+      }
+    },
+  } as unknown as D1Database;
 
   // Seed existing role + permission + grant + a legacy dropped permission with invalid JSON in `translations`
   sqlite.exec(`
-    INSERT INTO wb_roles (id, name, slug) VALUES ('r_ed', 'Editor', 'editor');
+    INSERT INTO wb_roles (id, name, slug) VALUES ('r_ed', 'Editor', 'editor'), ('r_own', 'Owner', 'owner');
+    INSERT INTO wb_users (id, status, role_id) VALUES ('u_owner', 'active', 'r_own');
     INSERT INTO wb_permissions (id, name, slug, group_name, description, sort_order, translations)
     VALUES ('perm_old_id_keep', 'demo.items.read', 'demo.items.read', 'demo', 'Old desc', 0, '{}'),
            ('perm_legacy_drop', 'demo.legacy.old', 'demo.legacy.old', 'demo', 'Legacy', 0, 'NOT-VALID-JSON');
     INSERT INTO wb_role_permissions (role_id, permission_id) VALUES ('r_ed', 'perm_old_id_keep'), ('r_ed', 'perm_legacy_drop');
   `);
 
-  const runSync = async () => {
-    const translationsJson = JSON.stringify({
-      declared: true,
-      names: { vi: 'Xem mục', en: 'Read items' },
-      descriptions: { vi: 'Xem danh sách mục.', en: 'Read items list.' },
-      audience: 'person',
+  const publisherKp = { ...(await generateEs256KeyPair()), kid: 'pub-g11-1' };
+  const adapterKp = { ...(await generateEs256KeyPair()), kid: 'exec-g11-1' };
+  const nowSec = Math.floor(Date.now() / 1000);
+  const instanceId = 'inst_g11_01';
+  const executorIssuer = 'https://executor.example.org';
+  const bundleSha = 'a'.repeat(64);
+
+  const manifestObj = {
+    schemaVersion: '2.0.0',
+    identity: {
+      slug: 'demo',
+      name: 'Demo App',
+      version: '1.0.0',
+      publisher: 'first-party',
+      license: 'AGPL-3.0-only',
+      developerName: 'WebbiOS Official',
+      descriptions: { vi: 'Ứng dụng thử nghiệm.', en: 'Demo app.' },
+    },
+    compatibility: {
+      core: '>=1.1.0-rc.1 <3.0.0',
+      sdk: '>=2.0.0-rc.1 <3.0.0',
+      ui: '>=2.0.0-rc.1 <3.0.0',
+      minInfraProfile: 'free',
+    },
+    dependencies: { required: [], optional: [] },
+    permissions: [
+      {
+        slug: 'demo.items.read',
+        description: 'Read items list.',
+        names: { vi: 'Xem mục', en: 'Read items' },
+        descriptions: { vi: 'Xem danh sách mục.', en: 'Read items list.' },
+        audience: 'person',
+      },
+    ],
+    backend: {
+      workerEntry: 'dist/index.js',
+      transportCapabilities: ['https-custom-domain'],
+      readinessPath: '/_internal/ready',
+      routes: {
+        public: [],
+        admin: [
+          {
+            method: 'GET',
+            path: '/v1/items',
+            requiredScopes: ['demo.items.read'],
+            risk: 'read_only',
+            aiReadable: true,
+            summary: { vi: 'Xem danh sách mục.', en: 'List items.' },
+          },
+        ],
+      },
+    },
+    capabilities: [],
+    menus: [],
+    resources: { d1: { logicalName: 'primary_db', required: true }, r2: [], kv: [], queues: [] },
+    migrations: { engine: 'd1-sqlite', ordered: [] },
+    lifecycle: {
+      disablePolicy: 'block-traffic',
+      uninstallDataPolicy: 'retain',
+      readinessPath: '/_internal/ready',
+    },
+    exports: [],
+  };
+  const manifestSource = JSON.stringify(manifestObj, null, 2);
+  const manifestSha = await sha256Hex(manifestSource);
+
+  const runRealReceipt = async (opType: 'install' | 'update', version: string, suffix: string) => {
+    const verManifest = manifestSource.replace('"1.0.0"', `"${version}"`);
+    const verSha = await sha256Hex(verManifest);
+    const descJwt = await signReleaseDescriptor(
+      {
+        schemaVersion: '1.0.0',
+        artifactType: 'app',
+        releaseId: `rel_demo_${version}`,
+        slug: 'demo',
+        version,
+        bundleSha256: bundleSha,
+        migrationsDigests: [],
+        assetIntegrityManifest: { 'app.manifest.json': verSha },
+        issuedAt: nowSec,
+        publisher: 'first-party',
+      },
+      publisherKp.kid,
+      publisherKp.privateKey
+    );
+
+    const createdAtIso = new Date(nowSec * 1000).toISOString();
+    const expiresAtIso = new Date((nowSec + 600) * 1000).toISOString();
+    const opId = `op_g11_${suffix}`;
+    const planRes = await createOperationPlan(db, {
+      schemaVersion: '1.0.0',
+      opId,
+      instanceId,
+      instanceLockKey: instanceId,
+      operationType: opType,
+      artifactType: 'app',
+      targetSlug: 'demo',
+      targetReleaseId: `rel_demo_${version}`,
+      targetVersion: version,
+      targetDigest: bundleSha,
+      manifestSha256: verSha,
+      manifestJson: verManifest,
+      routesAllowlistJson: canonicalJsonSerialize(manifestObj.backend.routes),
+      dependenciesJson: canonicalJsonSerialize(manifestObj.dependencies),
+      assetIntegrityJson: JSON.stringify({ 'app.manifest.json': verSha }),
+      descriptorJwt: descJwt,
+      descriptorKid: publisherKp.kid,
+      targetOriginHost: 'demo.example.org',
+      resourceRefs: [{ logicalName: 'primary_db', resourceType: 'd1', physicalRef: 'd1-demo-1' }],
+      coreApiVersion: '1.1.0-rc.21',
+      coreApiReleaseDigest: null,
+      coreDashboardVersion: null,
+      coreDashboardReleaseDigest: null,
+      expectedOverlayConfigVersion: null,
+      expectedStatus: opType === 'install' ? 'not_installed' : 'active',
+      expectedRevocationEpoch: opType === 'install' ? null : 1,
+      expectedObservedVersion: opType === 'install' ? null : '1.0.0',
+      expectedObservedDigest: opType === 'install' ? null : bundleSha,
+      createdBy: 'u_owner',
+      createdAt: createdAtIso,
+      expiresAt: expiresAtIso,
+    } as any);
+    assert.equal(planRes.ok, true, `createOperationPlan (${suffix}) failed: ${JSON.stringify(planRes)}`);
+    if (!planRes.ok) return;
+
+    const appRes = await approveOperationPlan(db, {
+      opId: planRes.opId,
+      expectedInstanceId: instanceId,
+      expectedPlanHash: planRes.planHash,
+      expectedArtifactType: 'app',
+      approvedBySub: 'u_owner',
+      approvedBySid: 'sid_g11',
+      approvalNonce: `an_${suffix}`,
+      nowIso: createdAtIso,
     });
-    await db.batch([
-      db
-        .prepare(
-          `INSERT INTO wb_permissions (id, name, slug, group_name, description, sort_order, translations)
-           SELECT ?, ?, ?, ?, ?, 0, ?
-           ON CONFLICT(slug) DO UPDATE
-           SET name = excluded.name,
-               description = excluded.description,
-               translations = excluded.translations
-           WHERE wb_permissions.group_name = excluded.group_name`
-        )
-        .bind('perm_demo_demo.items.read', 'Read items', 'demo.items.read', 'demo', 'Read items list.', translationsJson),
-      db
-        .prepare(
-          `UPDATE wb_permissions
-           SET translations = json_set(CASE WHEN json_valid(translations) THEN translations ELSE '{}' END, '$.declared', json('false'))
-           WHERE group_name = ? AND slug NOT IN (?)`
-        )
-        .bind('demo', 'demo.items.read'),
-    ]);
+    assert.equal(appRes.ok, true, `approveOperationPlan (${suffix}) failed: ${JSON.stringify(appRes)}`);
+
+    const claimRes = await claimOperationPlan(db, {
+      opId: planRes.opId,
+      expectedInstanceId: instanceId,
+      expectedPlanHash: planRes.planHash,
+      claimId: `cl_${suffix}`,
+      claimedBy: executorIssuer,
+      claimNonce: `n_${suffix}`,
+      resolvePublisherKey: async () => publisherKp.publicJwk,
+      customDomainReady: true,
+      coreEnv: {
+        CORE_RELEASE_VERSION: '1.1.0-rc.21',
+        CORE_API_VERSION: '1.1.0-rc.21',
+        CORE_API_RELEASE_DIGEST: '1'.repeat(64),
+        CORE_DASHBOARD_VERSION: '1.1.0-rc.21',
+        CORE_DASHBOARD_RELEASE_DIGEST: '2'.repeat(64),
+        CORE_OVERLAY_CONFIG_VERSION: '1',
+        CORE_OVERLAY_DIGEST: '3'.repeat(64),
+      },
+      nowIso: createdAtIso,
+    });
+    assert.equal(claimRes.ok, true, `claimOperationPlan (${suffix}) failed: ${JSON.stringify(claimRes)}`);
+
+    const apJwt = await signOperatorAdapterPlan(
+      {
+        schemaVersion: '1.0.0',
+        planId: `ap_${suffix}`,
+        slug: 'demo',
+        instanceId,
+        originHost: 'demo.example.org',
+        workerScriptId: 'wb-app-demo',
+        releaseDigest: bundleSha,
+        installationEpoch: 1,
+        workersDevDisabled: true,
+        previewUrlsDisabled: true,
+        approvedBy: 'u_owner',
+        approvedAt: nowSec,
+      },
+      adapterKp.kid,
+      adapterKp.privateKey
+    );
+
+    const receiptJwt = await signOperationReceipt(
+      {
+        schemaVersion: '1.0.0',
+        iss: executorIssuer,
+        aud: instanceId,
+        opId: planRes.opId,
+        planHash: planRes.planHash,
+        claimId: `cl_${suffix}`,
+        receiptNonce: `rc_${suffix}`,
+        outcome: 'succeeded',
+        sideEffectsStarted: true,
+        readinessVerified: true,
+        readinessCheckedAt: createdAtIso,
+        deploymentId: `dep_${suffix}`,
+        observedAppVersion: version,
+        observedAppDigest: bundleSha,
+        signedAdapterPlanJwt: apJwt,
+        iat: nowSec,
+        exp: nowSec + 600,
+      },
+      adapterKp.kid,
+      adapterKp.privateKey
+    );
+
+    const commitRes = await commitOperationReceipt(db, {
+      opId: planRes.opId,
+      receiptJwt,
+      expectedIssuer: executorIssuer,
+      expectedInstanceId: instanceId,
+      allowedZoneSuffix: '.example.org',
+      resolvePublisherKey: async () => publisherKp.publicJwk,
+      resolveAdapterKey: async () => adapterKp.publicJwk,
+    });
+    assert.equal(commitRes.ok, true, `commitOperationReceipt (${suffix}) failed: ${JSON.stringify(commitRes)}`);
+    if (commitRes.ok) {
+      assert.equal(commitRes.finalState, 'succeeded', `commitOperationReceipt (${suffix}) did not succeed: ${JSON.stringify(commitRes)}`);
+    }
   };
 
-  // Run twice to prove idempotency & zero duplicates
-  await runSync();
-  await runSync();
+  assert.ok(manifestSha.length === 64);
+  // Run real commitOperationReceipt TWICE (install 1.0.0, then update 1.0.1) to prove idempotency & zero duplicates
+  await runRealReceipt('install', '1.0.0', 'r1');
+  await runRealReceipt('update', '1.0.1', 'r2');
 
   const updated = sqlite.prepare(`SELECT id, name, description, translations FROM wb_permissions WHERE slug = 'demo.items.read'`).get() as {
     id: string;
@@ -190,7 +479,6 @@ test('[G11] Permission upsert keeps id/slug/grants, hides dropped permissions wi
   const getHandler = permissionsApp.routes.filter((r) => r.method === 'GET' && r.path === '/').at(-1)?.handler;
   assert.ok(getHandler);
   app.get('/permissions', getHandler as any);
-  sqlite.exec(`INSERT INTO wb_roles (id, name, slug) VALUES ('r_own', 'Owner', 'owner'); INSERT INTO wb_users (id, status, role_id) VALUES ('u_owner', 'active', 'r_own');`);
 
   const res = await app.fetch(new Request('https://api.example.com/permissions'), { DB: db } as any);
   assert.equal(res.status, 200);
