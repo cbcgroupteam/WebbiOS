@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [1.1.0-rc.19] — 2027-01-01 (Release Candidate Preparation — Preview Channel)
+
+### Added & Improved
+- **Redesigned Settings > AI & AI Usage:** Replaces the legacy Settings > AI layout with a streamlined 4-section main screen (Providers, Active AI for chat/writing and image generation with Try dialog, This month's spend with limit dialog, and Advanced sub-page) plus a dedicated Settings > AI usage screen.
+- **4-Provider Guided Setup & Anti-Autofill Protection:** Supports Claude, Google Gemini, OpenAI, and OpenRouter dynamically from AI Services' `providerCatalog`, with client-side key prefix pre-checking before any network call, anti-autofill key inputs, key verification before save/replace, and safe pause/remove/untick dependency notices.
+- **Server-Managed Read-Only Model Pricing:** Displays each model's full server-managed price on its own line directly under the model name (with zero price input fields anywhere in Settings > AI), hides unpriced models with an update notice, and shows read-only pricing in Advanced.
+- **AI Services Requirement & Compatibility:** Requires **AI Services `0.1.0-rc.7`** (or newer); shows a clear update prompt when paired with older AI Services versions.
+- **Database Migrations:** No database migration is added in this release; existing schemas and data remain unchanged.
+
+### Verification
+- Verified `@webbios/api` typecheck, build, and tests, plus `@webbios/dashboard` typecheck, lint on modified files, build, and tests.
+
+---
+
 ## [1.1.0-rc.18] — 2026-12-31 (Release Candidate Preparation — Preview Channel)
 
 ### Added & Improved
