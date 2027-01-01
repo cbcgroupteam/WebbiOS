@@ -4,6 +4,13 @@ import { useNavigate, useParams } from 'react-router-dom';
 import { webbios } from '../../api';
 import { Button, Input, Select, PageHeader, FormField, useToast, Loading, Modal } from '@webbios/ui';
 import { HelpCircle, Copy, CheckCircle } from 'lucide-react';
+import {
+  getOwnerOnlyPermissionBadge,
+  getPermissionDisplayDescription,
+  getPermissionDisplayName,
+  isOwnerOnlyPermission,
+  isSystemPermission,
+} from '../../utils/permissionPresentation';
 
 interface Role {
   id: string;
@@ -15,10 +22,12 @@ interface Permission {
   name: string;
   slug: string;
   description: string | null;
+  translations?: unknown;
 }
 
 const UserFormPage = () => {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const isVi = (i18n.resolvedLanguage || i18n.language || 'vi').toLowerCase().startsWith('vi');
   const { showToast } = useToast();
   const navigate = useNavigate();
   const { id } = useParams<{ id: string }>();
@@ -50,7 +59,9 @@ const UserFormPage = () => {
           webbios.permissions.getPermissions()
         ]);
         setRoles(rolesRes.data);
-        setAllPermissions(permsRes.data as unknown as Permission[]);
+        setAllPermissions(
+          ((permsRes.data as unknown as Permission[]) || []).filter((p) => !isSystemPermission(p))
+        );
         
         if (isEdit && id) {
           const userRes = await webbios.users.get(id);
@@ -240,20 +251,26 @@ const UserFormPage = () => {
                 </div>
               </h4>
               <div className="space-y-2 max-h-96 overflow-y-auto pr-2 thin-scrollbar">
-                {rolePermissions.length > 0 ? allPermissions.filter(p => rolePermissions.includes(p.id)).map(p => (
-                  <label key={p.id} className="flex items-start space-x-3 p-2.5 rounded border bg-gray-50 dark:bg-slate-800/80 border-gray-200 dark:border-slate-700 opacity-70 cursor-not-allowed">
-                    <input 
-                      type="checkbox" 
-                      checked={true}
-                      disabled={true}
-                      className="mt-0.5 w-4 h-4 text-blue-600 rounded border-gray-300 dark:border-slate-600 dark:bg-slate-800" 
-                    />
-                    <div className="flex flex-col">
-                      <span className="text-sm font-medium text-gray-900 dark:text-slate-300">{p.name || p.slug}</span>
-                      {p.description && <span className="text-xs text-gray-500 dark:text-slate-400 mt-0.5">{p.description}</span>}
-                    </div>
-                  </label>
-                )) : (
+                {rolePermissions.length > 0 ? allPermissions.filter(p => rolePermissions.includes(p.id)).map(p => {
+                  const displayName = getPermissionDisplayName(p, isVi);
+                  const displayDesc = getPermissionDisplayDescription(p, isVi);
+                  const ownerOnly = isOwnerOnlyPermission(p);
+                  return (
+                    <label key={p.id} className="flex items-start space-x-3 p-2.5 rounded border bg-gray-50 dark:bg-slate-800/80 border-gray-200 dark:border-slate-700 opacity-70 cursor-not-allowed">
+                      <input 
+                        type="checkbox" 
+                        checked={true}
+                        disabled={true}
+                        className="mt-0.5 w-4 h-4 text-blue-600 rounded border-gray-300 dark:border-slate-600 dark:bg-slate-800" 
+                      />
+                      <div className="flex flex-col min-w-0">
+                        <span className="text-sm font-medium text-gray-900 dark:text-slate-300 break-words">{displayName}</span>
+                        {displayDesc && <span className="text-xs text-gray-500 dark:text-slate-400 mt-0.5 break-words">{displayDesc}</span>}
+                        {ownerOnly && <span className="text-[11px] font-medium text-amber-700 dark:text-amber-400 mt-0.5">{getOwnerOnlyPermissionBadge(isVi)}</span>}
+                      </div>
+                    </label>
+                  );
+                }) : (
                   <div className="text-sm text-gray-500 dark:text-slate-400 p-2 italic bg-gray-50 dark:bg-slate-800/50 rounded border border-dashed border-gray-200 dark:border-slate-700">
                     {t('users.modal.noRoleSelected', 'No role selected or role has no default permissions.')}
                   </div>
@@ -274,20 +291,26 @@ const UserFormPage = () => {
                 </div>
               </h4>
               <div className="space-y-2 max-h-96 overflow-y-auto pr-2 thin-scrollbar">
-                {allPermissions.filter(p => !rolePermissions.includes(p.id)).length > 0 ? allPermissions.filter(p => !rolePermissions.includes(p.id)).map(p => (
-                  <label key={p.id} className="flex items-start space-x-3 p-2.5 rounded border border-transparent hover:border-cf-border dark:hover:border-slate-700 hover:bg-gray-50 dark:hover:bg-slate-800/50 cursor-pointer transition-colors group">
-                    <input 
-                      type="checkbox" 
-                      checked={formData.permissionIds.includes(p.id)}
-                      onChange={() => togglePermission(p.id)}
-                      className="mt-0.5 w-4 h-4 text-blue-600 rounded border-gray-300 dark:border-slate-600 dark:bg-slate-800 group-hover:border-blue-400" 
-                    />
-                    <div className="flex flex-col">
-                      <span className="text-sm font-medium text-gray-900 dark:text-slate-300">{p.name || p.slug}</span>
-                      {p.description && <span className="text-xs text-gray-500 dark:text-slate-400 mt-0.5">{p.description}</span>}
-                    </div>
-                  </label>
-                )) : (
+                {allPermissions.filter(p => !rolePermissions.includes(p.id)).length > 0 ? allPermissions.filter(p => !rolePermissions.includes(p.id)).map(p => {
+                  const displayName = getPermissionDisplayName(p, isVi);
+                  const displayDesc = getPermissionDisplayDescription(p, isVi);
+                  const ownerOnly = isOwnerOnlyPermission(p);
+                  return (
+                    <label key={p.id} className="flex items-start space-x-3 p-2.5 rounded border border-transparent hover:border-cf-border dark:hover:border-slate-700 hover:bg-gray-50 dark:hover:bg-slate-800/50 cursor-pointer transition-colors group">
+                      <input 
+                        type="checkbox" 
+                        checked={formData.permissionIds.includes(p.id)}
+                        onChange={() => togglePermission(p.id)}
+                        className="mt-0.5 w-4 h-4 text-blue-600 rounded border-gray-300 dark:border-slate-600 dark:bg-slate-800 group-hover:border-blue-400" 
+                      />
+                      <div className="flex flex-col min-w-0">
+                        <span className="text-sm font-medium text-gray-900 dark:text-slate-300 break-words">{displayName}</span>
+                        {displayDesc && <span className="text-xs text-gray-500 dark:text-slate-400 mt-0.5 break-words">{displayDesc}</span>}
+                        {ownerOnly && <span className="text-[11px] font-medium text-amber-700 dark:text-amber-400 mt-0.5">{getOwnerOnlyPermissionBadge(isVi)}</span>}
+                      </div>
+                    </label>
+                  );
+                }) : (
                   <div className="text-sm text-gray-500 dark:text-slate-400 p-3 italic bg-gray-50 dark:bg-slate-800/50 rounded border border-gray-100 dark:border-slate-700/50">
                     {t('users.modal.allPermsGranted', 'Vai trò {{role}} đã có đầy đủ quyền hạn, không cần bổ sung thêm quyền nào khác', { role: roles.find(r => r.id === formData.roleId)?.name || '' })}
                   </div>

@@ -3,6 +3,15 @@ import { useTranslation } from 'react-i18next';
 import { useNavigate, useParams } from 'react-router-dom';
 import { Button, Input, PageHeader, FormField, Checkbox, useToast } from '@webbios/ui';
 import { webbios } from '../../api';
+import {
+  getOwnerOnlyPermissionBadge,
+  getPermissionDisplayDescription,
+  getPermissionDisplayName,
+  isOwnerOnlyPermission,
+  isSystemPermission,
+  selectAllVisiblePermissions,
+  unselectAllVisiblePermissions,
+} from '../../utils/permissionPresentation';
 
 interface Permission {
   id: string;
@@ -10,10 +19,12 @@ interface Permission {
   slug: string;
   description: string | null;
   groupName?: string;
+  translations?: unknown;
 }
 
 export default function RoleFormPage() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const isVi = (i18n.resolvedLanguage || i18n.language || 'vi').toLowerCase().startsWith('vi');
   const navigate = useNavigate();
   const { id } = useParams();
   const isEdit = !!id;
@@ -35,7 +46,7 @@ export default function RoleFormPage() {
     const fetchData = async () => {
       try {
         const permsRes = await webbios.permissions.getPermissions();
-        setPermissions(permsRes.data);
+        setPermissions((permsRes.data || []).filter((p: Permission) => !isSystemPermission(p)));
 
         if (isEdit) {
           const rolesRes = await webbios.roles.getRoles();
@@ -91,8 +102,16 @@ export default function RoleFormPage() {
     });
   };
 
-  const selectAll = () => setFormData(prev => ({ ...prev, permissionIds: permissions.map(p => p.id) }));
-  const unselectAll = () => setFormData(prev => ({ ...prev, permissionIds: [] }));
+  const selectAll = () =>
+    setFormData((prev) => ({
+      ...prev,
+      permissionIds: selectAllVisiblePermissions(prev.permissionIds, permissions.map((p) => p.id)),
+    }));
+  const unselectAll = () =>
+    setFormData((prev) => ({
+      ...prev,
+      permissionIds: unselectAllVisiblePermissions(prev.permissionIds, permissions.map((p) => p.id)),
+    }));
 
   const groupedPermissions = permissions.reduce((acc, p) => {
     const group = p.groupName || 'custom';
@@ -204,21 +223,36 @@ export default function RoleFormPage() {
                 </div>
                 <div className="md:w-3/4">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-3">
-                    {perms.map(p => (
-                      <label key={p.id} className="flex items-start space-x-2 cursor-pointer group w-max">
-                        <div className="pt-0.5 flex-shrink-0">
-                          <Checkbox 
-                            checked={formData.permissionIds.includes(p.id)}
-                            onChange={() => togglePermission(p.id)}
-                          />
-                        </div>
-                        <div className="flex flex-col min-w-0">
-                          <span className="text-sm text-gray-800 dark:text-slate-200 group-hover:text-gray-900 dark:group-hover:text-slate-100 transition-colors">
-                            {p.name || p.slug}
-                          </span>
-                        </div>
-                      </label>
-                    ))}
+                    {perms.map(p => {
+                      const displayName = getPermissionDisplayName(p, isVi);
+                      const displayDesc = getPermissionDisplayDescription(p, isVi);
+                      const ownerOnly = isOwnerOnlyPermission(p);
+                      return (
+                        <label key={p.id} className="flex items-start space-x-2 cursor-pointer group w-full min-w-0">
+                          <div className="pt-0.5 flex-shrink-0">
+                            <Checkbox 
+                              checked={formData.permissionIds.includes(p.id)}
+                              onChange={() => togglePermission(p.id)}
+                            />
+                          </div>
+                          <div className="flex flex-col min-w-0 flex-1">
+                            <span className="text-sm font-medium text-gray-800 dark:text-slate-200 group-hover:text-gray-900 dark:group-hover:text-slate-100 transition-colors break-words">
+                              {displayName}
+                            </span>
+                            {displayDesc && (
+                              <span className="text-xs text-gray-500 dark:text-slate-400 mt-0.5 break-words">
+                                {displayDesc}
+                              </span>
+                            )}
+                            {ownerOnly && (
+                              <span className="text-[11px] font-medium text-amber-700 dark:text-amber-400 mt-0.5">
+                                {getOwnerOnlyPermissionBadge(isVi)}
+                              </span>
+                            )}
+                          </div>
+                        </label>
+                      );
+                    })}
                   </div>
                 </div>
               </div>

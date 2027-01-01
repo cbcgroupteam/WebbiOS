@@ -411,13 +411,41 @@ Future business Apps select the lightest experience mode appropriate to their wo
 - **`shared-component`:** Exposes APIs plus lightweight view/schema hints rendered by the Workspace's approved shared component set (lists, forms, diffs, approval cards) without bundling a custom full-page MFE.
 - **`specialist-editor`:** Declares an explicit dedicated editor route/MFE (e.g., rich long-form article editor) for high-density workflows where generic views are insufficient.
 
-### 9.2. Optional Admin Capability & Action Risk Metadata (`Target`)
-To reuse existing OpenAPI 3.1 + JSON Schema contracts without inventing a parallel schema format:
-1. **Admin Contract Pointer (`backend.adminSchemaRef` — Optional):** Points to an archive-packaged OpenAPI 3.1 JSON file (`contracts/*.admin.openapi.json`) describing admin routes alongside existing `exports[].schemaRef` broker contracts.
-2. **Action Risk Classification (`x-webbios-risk` on OpenAPI operations — Optional):**
-   - `read_only`: Side-effect-free query.
-   - `write_low`: Routine bounded mutation with `Idempotency-Key`.
-   - `write_consequential`: High-impact or externally visible mutation (e.g., publishing, withdrawing, financial or PII-export actions) requiring **explicit human confirmation** before execution.
+### 9.2. Admin Capability, Action Risk, AI Guardrails & Permission Metadata (`As-Built` on `schemaVersion: "2.0.0"`)
+All metadata below lives directly in `app.manifest.json` (single source of truth; schema version stays `2.0.0`). Older Apps omitting these optional fields remain fully supported on install, update, and rollback.
+
+1. **Admin Route Declarations (`backend.routes.admin[]`):**
+   - `summary` (`{ vi: string, en: string }`, optional): One plain-text sentence describing what this route does. Returned by `GET /v1/admin/workspace/capabilities` after control-character stripping and length bounding.
+   - `risk` (`"read_only" | "write_low" | "write_consequential"`, declared directly on manifest routes — not via OpenAPI `x-webbios-risk`):
+     - `read_only`: Side-effect-free query (`GET`/`HEAD`).
+     - `write_low`: Private, free, reversible mutation (e.g., saving a draft).
+     - `write_consequential`: High-impact mutation — spends money, is visible to the public, deletes, overwrites irreversibly, changes permissions/settings, or speaks in a person's name. Requires explicit human confirmation before AI execution.
+   - `aiReadable` (`boolean`, explicit `true` or `false` on `read_only` routes): Whether the AI Workspace may read this route. Private conversations and customer data must declare `aiReadable: false`.
+   - `aiBlocked` (`boolean`, optional on any admin route): When `true` (or any non-boolean value, fail-closed), the AI may **never** invoke this route even with human approval (e.g., API keys, spending limits, pricing tables, user autosaved drafts, and AI self-invocation).
+   - `ownerOnly` (`boolean`, optional): Restricts route execution and capability discovery to the instance Owner. Non-owners never receive `ownerOnly` routes from `GET /v1/admin/workspace/capabilities`.
+   - `responseMode` (`"stream-sse"`, optional): Marks SSE streaming routes handled by the Core Gateway.
+   - `delegatedBrokerGrants` (optional array): Declares explicit inter-App Broker routes the App may call on behalf of the request.
+
+2. **Permission Declarations (`permissions[]`):**
+   - `slug`: Required unique `<slug>.*` scope token (no wildcards).
+   - `description`: Plain-text fallback description.
+   - `names` (`{ vi: string, en: string }`, optional): Localized display name shown in Roles, Users, and API Keys screens.
+   - `descriptions` (`{ vi: string, en: string }`, optional): Localized administrator description.
+   - `audience` (`"person" | "system"`, optional): `"person"` for human-assignable permissions; `"system"` for machine/broker-only permissions hidden from human Roles, Users, and API Keys screens.
+   - `ownerOnly` (`boolean`, optional): Indicates the permission only works for the instance Owner; Dashboard screens display `"Chỉ chủ sở hữu dùng được"` / `"Only the owner can use this"`.
+   - On App install or update, Core updates `name`, `description`, and sanitized `translations` in `wb_permissions` in place while preserving `id` and `slug` so existing role and user grants are never altered. Permissions an App no longer declares are hidden from new-grant lists without being deleted or revoked.
+
+3. **Identity Presentation & Workspace / Infrastructure Extensions (`2.0.0`):**
+   - `identity.developerName` (`string`, optional): Display name of the developer/organization shown in App Store cards (never alters `identity.publisher` trust class).
+   - `identity.descriptions` (`{ vi?: string, en?: string }`, optional): Localized store descriptions shown in App Store and App details.
+   - `workspace.experienceMode` (`As-Built`): `"headless" | "shared-component" | "specialist-editor"`.
+   - `workspace.textHandoff` (`As-Built`): `{ enabled: true, subPath, requiredPermission, maxChars? }` — fail-closed text handoff into a single-bundle SRI MFE pane.
+   - `workspace.sourceLinks` (`As-Built`): `{ enabled: true, listRoute, openSubPathTemplate, requiredPermission }` — fail-closed conversation-to-record linking.
+   - `workspace.activityFeed` (`As-Built`): `{ enabled: true, listRoute, openSubPathTemplate?, requiredPermission, elevatedListRoute?, elevatedPermission?, actions[] }` — fail-closed Timeline feed and bounded actions.
+   - `workspace.imageReceiver` (`Target` — not yet implemented): `{ enabled: true, routeTemplate, requiredPermission, label: { vi, en } }` — planned fail-closed contract allowing a picture in Workspace chat to be sent to a linked App record.
+   - `publicAddress` (`As-Built`): `{ suggestedLabel, purpose: { vi, en } }` — optional custom public hostname hint.
+   - `resources.ai` (`As-Built`): `{ binding: "AI", required: boolean }` — optional Cloudflare Workers AI binding declaration.
+   - `backend.adminSchemaRef` (`Target`, optional): Pointer to archive-packaged OpenAPI 3.1 contract (`contracts/*.admin.openapi.json`).
 
 ### 9.3. Revision-Bound Approval & Optimistic Concurrency Contract (`Target`)
 For content or stateful workflows supporting AI-assisted drafting and human publication approval:

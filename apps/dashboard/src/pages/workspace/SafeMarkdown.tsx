@@ -1,7 +1,20 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
-import { Check, Copy } from 'lucide-react';
+import { Check, Code2, Copy, Download, Image as ImageIcon } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+
+const MAX_SVG_RENDER_BYTES = 200 * 1024; // 200 KB hard cap
+
+export function buildSafeSvgDataUrl(rawSvg: string): string | null {
+  const trimmed = rawSvg.trim();
+  if (!trimmed || !/<svg[\s>]/i.test(trimmed)) return null;
+  const byteLen = new TextEncoder().encode(trimmed).byteLength;
+  if (byteLen > MAX_SVG_RENDER_BYTES) return null;
+  const normalized = /xmlns\s*=/i.test(trimmed)
+    ? trimmed
+    : trimmed.replace(/<svg\b/i, '<svg xmlns="http://www.w3.org/2000/svg"');
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(normalized)}`;
+}
 
 export function isSafeHref(href?: string): boolean {
   if (!href) return false;
@@ -176,11 +189,167 @@ function InlineCellMarkdown({ text }: { text: string }) {
   );
 }
 
+export function computeSvgPngDimensions(
+  rawSvg: string,
+  naturalWidth: number,
+  naturalHeight: number
+): { width: number; height: number } {
+  let srcW = 0;
+  let srcH = 0;
+  const vbMatch = rawSvg.match(/viewBox\s*=\s*["']\s*([+-]?\d*\.?\d+)[\s,]+([+-]?\d*\.?\d+)[\s,]+([+-]?\d*\.?\d+)[\s,]+([+-]?\d*\.?\d+)\s*["']/i);
+  if (vbMatch) {
+    const vbW = Number(vbMatch[3]);
+    const vbH = Number(vbMatch[4]);
+    if (Number.isFinite(vbW) && vbW > 0 && Number.isFinite(vbH) && vbH > 0) {
+      srcW = vbW;
+      srcH = vbH;
+    }
+  }
+  if (!srcW || !srcH) {
+    const openTag = rawSvg.match(/<svg\b[^>]*>/i)?.[0] ?? '';
+    const wAttr = openTag.match(/\bwidth\s*=\s*["']\s*(\d+(?:\.\d+)?)(?:px)?\s*["']/i);
+    const hAttr = openTag.match(/\bheight\s*=\s*["']\s*(\d+(?:\.\d+)?)(?:px)?\s*["']/i);
+    if (wAttr && hAttr) {
+      const wVal = Number(wAttr[1]);
+      const hVal = Number(hAttr[1]);
+      if (Number.isFinite(wVal) && wVal > 0 && Number.isFinite(hVal) && hVal > 0) {
+        srcW = wVal;
+        srcH = hVal;
+      }
+    }
+  }
+  if (!srcW || !srcH) {
+    srcW = naturalWidth > 0 ? naturalWidth : 800;
+    srcH = naturalHeight > 0 ? naturalHeight : 600;
+  }
+
+  const longest = Math.max(srcW, srcH);
+  // A15: Preserve aspect ratio, targeting longest side between 1600 and 2048 px
+  const targetLongest = longest < 1600 ? 1600 : longest > 2048 ? 2048 : longest;
+  const scale = targetLongest / longest;
+  return {
+    width: Math.max(1, Math.round(srcW * scale)),
+    height: Math.max(1, Math.round(srcH * scale)),
+  };
+}
+
+function SvgPreviewBlock({ rawCode }: { rawCode: string }) {
+  const { t } = useTranslation();
+  const [showCode, setShowCode] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const imgRef = useRef<HTMLImageElement | null>(null);
+  const dataUrl = buildSafeSvgDataUrl(rawCode);
+
+  if (!dataUrl || loadFailed) {
+    return <CodeBlock className="language-svg">{rawCode}</CodeBlock>;
+  }
+
+  const handleDownloadPng = () => {
+    const img = imgRef.current;
+    if (!img || !img.complete || img.naturalWidth === 0) return;
+    const { width, height } = computeSvgPngDimensions(rawCode, img.naturalWidth, img.naturalHeight);
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.drawImage(img, 0, 0, width, height);
+    canvas.toBlob((blob) => {
+      if (!blob) return;
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'webbios-diagram.png';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+    }, 'image/png');
+  };
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(rawCode);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    } catch {
+      // Clipboard unavailable
+    }
+  };
+
+  return (
+    <div
+      data-testid="chat-svg-preview"
+      className="my-3 rounded-xl border border-[var(--ws-line)] bg-[var(--ws-surface)] overflow-hidden"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 text-xs border-b border-[var(--ws-line)] bg-[var(--ws-hover)]/60">
+        <span className="inline-flex items-center gap-1.5 font-medium text-[var(--ws-muted)]">
+          <ImageIcon className="w-3.5 h-3.5" />
+          <span>SVG</span>
+        </span>
+        <div className="flex items-center gap-1.5">
+          {!showCode && (
+            <button
+              type="button"
+              onClick={handleDownloadPng}
+              data-testid="chat-svg-download-png"
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-[7px] hover:bg-[var(--ws-hover)] text-[var(--ws-ink)] transition-colors"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>{t('workspace.chatImage.downloadPng', 'Download PNG')}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setShowCode((v) => !v)}
+            data-testid="chat-svg-toggle-code"
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-[7px] hover:bg-[var(--ws-hover)] text-[var(--ws-ink)] transition-colors"
+          >
+            <Code2 className="w-3.5 h-3.5" />
+            <span>
+              {showCode
+                ? t('workspace.chatImage.viewPicture', 'View picture')
+                : t('workspace.chatImage.viewCode', 'View code')}
+            </span>
+          </button>
+          {showCode && (
+            <button
+              type="button"
+              onClick={handleCopy}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-[7px] hover:bg-[var(--ws-hover)] text-[var(--ws-ink)] transition-colors"
+            >
+              {copied ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+              <span>{copied ? t('workspace.chat.copied', 'Copied') : t('workspace.chat.copy', 'Copy')}</span>
+            </button>
+          )}
+        </div>
+      </div>
+      {showCode ? (
+        <pre className="p-3 overflow-x-auto text-[13px] leading-relaxed font-mono bg-slate-900 text-slate-100">
+          <code>{rawCode}</code>
+        </pre>
+      ) : (
+        <div className="p-3 bg-white dark:bg-slate-950 flex items-center justify-center">
+          <img
+            ref={imgRef}
+            src={dataUrl}
+            alt="SVG diagram"
+            onError={() => setLoadFailed(true)}
+            className="max-w-full max-h-[420px] h-auto object-contain block"
+          />
+        </div>
+      )}
+    </div>
+  );
+}
+
 /**
  * XSS-safe Markdown renderer (`skipHtml={true}`, no raw HTML plugins, zero executable HTML/JS,
- * strict URL protocol allowlist for links, and scrollable GFM table support).
+ * strict URL protocol allowlist for links, isolated `<img src="data:image/svg+xml,...">` for finished
+ * SVG blocks <= 200 KB, and scrollable GFM table support).
  */
-export function SafeMarkdown({ content }: { content: string }) {
+export function SafeMarkdown({ content, isStreaming = false }: { content: string; isStreaming?: boolean }) {
   const segments = splitMarkdownWithTables(content);
 
   return (
@@ -256,8 +425,13 @@ export function SafeMarkdown({ content }: { content: string }) {
                   <span>{children}</span>
                 ),
               code: ({ className, children, ...props }) => {
+                const rawCode = String(children ?? '').replace(/\n$/, '');
+                const lang = (className?.replace(/^language-/, '') || '').toLowerCase();
                 const isBlock = Boolean(className) || String(children).includes('\n');
                 if (isBlock) {
+                  if (!isStreaming && lang === 'svg') {
+                    return <SvgPreviewBlock rawCode={rawCode} />;
+                  }
                   return <CodeBlock className={className}>{children}</CodeBlock>;
                 }
                 return (

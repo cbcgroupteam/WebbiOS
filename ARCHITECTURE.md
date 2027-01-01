@@ -6,7 +6,7 @@
 
 - **Minimal Core & Zero Business Logic:** Core provides platform primitives only (identity, RBAC, local registry, generic API gateway, inter-app broker, file storage, dashboard host with Unified App Store & Dynamic App Navigation, SDK, UI kit). Vertical business domains live in independent Apps.
 - **Standalone & Runtime-Autonomous:** Every WebbiOS instance runs independently on customer-owned resources (including its own dedicated per-instance Executor and encrypted OAuth Vault) with **full ownership and control of instance data** and **AGPLv3 open-source access and self-hosting freedom for WebbiOS Core** (independent Apps and Themes remain governed by their respective licenses). Optional out-of-band release distribution services are never on the live business request path.
-- **AI-Native & Open Extension Ecosystem (`Target / Planned`):** Open, versioned contracts for business capabilities, hybrid events, app-owned custom fields, independent AI services/apps/workflows (with human oversight and customer provider choice), and **three-channel open signed distribution** (voluntary Official Marketplace, external registries, and direct installation of independently signed packages — zero unsigned bypasses).
+- **AI-Native & Open Extension Ecosystem (`As-Built` AI Workspace & AI Services / `Target` Agents, MCP & AI App Actions):** AI Workspace (`/workspace`), Timeline (`/`), and the independent **AI Services** App (five providers, chat, pictures, encrypted keys, spending limits) are implemented today while keeping Core minimal. Autonomous agents, MCP adapters, AI calls into Business Apps, hybrid events, app-owned custom fields, and three-channel open signed distribution remain `Target / Planned`.
 - **Cloudflare First, Not Cloudflare Only (`Target / Planned`):** Cloudflare Edge is the preferred, optimized Free-first reference deployment environment today. Long-term target architecture separates portable business logic from provider-specific concerns via capability-based infrastructure contracts and provider adapters to support portable Node.js self-hosting *(not currently supported or verified)*.
 - **Free-First & Cost-Aware:** Engineered to start lean on Cloudflare Free and scale predictably to Workers Paid only when workload demands justify it.
 
@@ -65,27 +65,27 @@ flowchart TB
     CP -.->|"Out-of-Band Signed Releases<br/>(100% Autonomous When Offline)"| Core
 ```
 
-### 1.2. Planned AI-Native Workspace & User Journey (`Target / Planned`)
+### 1.2. AI Workspace & Independent AI Services (`As-Built` Chat & Images / `Target` AI App Actions & MCP)
 
-The planned experience centers on **one workspace for everyday tasks** while keeping **Independent AI Services** optional and decoupled from Core. Business Apps remain the authoritative owners of canonical records, revisions, permissions, and publication rules — a chat transcript is never the authoritative business record. Essential administration, direct record editing, and existing App screens remain usable without AI inference.
+The workspace experience centers on **one workspace for everyday tasks** while keeping **Independent AI Services** optional and decoupled from Core. Business Apps remain the authoritative owners of canonical records, revisions, permissions, and publication rules — a chat transcript is never the authoritative business record. Essential administration, direct record editing, and existing App screens remain usable without AI inference.
 
 ```mermaid
 flowchart TB
     classDef foundation fill:#e3f2fd,stroke:#1565c0,stroke-width:1.5px,color:#0d47a1
     classDef planned fill:#fff8e1,stroke:#ef6c00,stroke-width:1.5px,stroke-dasharray:5 5,color:#e65100
 
-    subgraph Experience["Planned Workspace & Client Layer [Target / Planned]"]
+    subgraph Experience["Workspace & Client Layer"]
         direction LR
-        Workspace["AI Workspace<br/>Conversation · Reusable Views ·<br/>Specialist Editors · Direct Actions<br/>(Works Without AI Inference)"]:::planned
-        ExtAI["External AI / MCP Clients<br/>(Scoped Tools & Resources)"]:::planned
+        Workspace["AI Workspace & Timeline<br/>Conversation · Pictures ·<br/>Specialist Editors · Direct Actions<br/>(Works Without AI Inference)<br/>[As-Built]"]:::foundation
+        ExtAI["External AI / MCP Clients<br/>(Scoped Tools & Resources)<br/>[Target / Planned]"]:::planned
     end
 
     subgraph CoreLayer["WebbiOS Core — Minimal Standalone Kernel [As-Built Foundation]"]
         Gateway["Core API Gateway & Broker<br/>Fail-Closed Auth · RBAC · Local Registry · Audit<br/>(Zero Mandatory Core AI)"]:::foundation
     end
 
-    subgraph OptionalAI["Optional Independent AI Services [Target / Planned]"]
-        AIServices["Model Gateway · Context · Agent Runtime · MCP<br/>Provider Choice (BYOK / Commercial / Self-Hosted)<br/>Cost Limits · Typed Action Suggestions"]:::planned
+    subgraph OptionalAI["Independent AI Services"]
+        AIServices["Independent AI Services<br/>5 Providers · Chat · Images · Spending Limits<br/>(Agent Runtime / MCP: Target / Planned)<br/>[As-Built + Planned]"]:::foundation
     end
 
     subgraph DomainApps["Business Apps (Authoritative Domain Owners)"]
@@ -96,10 +96,10 @@ flowchart TB
         WebSite["Public Websites / Themes<br/>(Reads Published Revisions Only)"]:::foundation
     end
 
-    Workspace -.->|"Planned: Direct API &<br/>Confirmed Actions"| Gateway
+    Workspace -->|"Direct API &<br/>Scoped Actions"| Gateway
     ExtAI -.->|"Planned: MCP / Scoped API"| Gateway
-    Gateway -.->|"Planned: Optional AI<br/>Drafting & Suggestions"| AIServices
-    AIServices -.->|"Planned: Authorized Broker<br/>Queries & Typed Proposals"| Gateway
+    Gateway -->|"Runtime: Chat & Images"| AIServices
+    AIServices -.->|"Planned: Authorized AI<br/>Actions Inside Apps"| Gateway
     Gateway -->|"Runtime: Authenticated HTTPS +<br/>ES256 Delegation JWT"| ContentApp
     WebSite -->|"Published-Only Public API"| Gateway
 ```
@@ -159,7 +159,7 @@ flowchart LR
     end
 
     subgraph OptionalApps["Optional Independent Services & Apps (Target / Planned)"]
-        AI["Independent AI Services<br/>Model Gateway · Knowledge · Agent Runtime<br/>(Zero Mandatory Core AI)"]:::planned
+        AI["Independent AI Services (As-Built)<br/>5 Providers · Chat · Images · Limits<br/>(Agent Runtime: Target / Planned)"]:::foundation
         MCP["MCP Adapter / Server<br/>Projects Authorized Capabilities as Tools<br/>Mandatory HITL Approval for High-Risk Actions"]:::planned
         WF["Workflow & Event Delivery Apps<br/>Durable Workflows · Signed Outbound Webhooks"]:::planned
         Telemetry["Optional Resource & Cost Telemetry<br/>Monitoring · Forecasts · Alerts · Local Budgets"]:::planned
@@ -185,8 +185,8 @@ flowchart LR
 | **Infrastructure Independence (`Cloudflare First, Not Cloudflare Only`)** | `Target / Planned` | Cloudflare remains the preferred Free-first reference deployment. Long-term capability-based infrastructure contracts and provider adapters targeting portable Node.js self-hosting are planned and **not yet supported or verified**. |
 | **3-Layer App Manifest & Isolated Per-App D1** | `As-Built Foundation` / `Target` | Normative specification in [`APP_MANIFEST_AND_CONTRACT_SPEC.md`](architecture/APP_MANIFEST_AND_CONTRACT_SPEC.md); Manifest v2 gateway and broker validation implemented in Core; full multi-app MFE independence verification remains open. |
 | **Hybrid Event Architecture (CloudEvents, AsyncAPI, Transactional Outbox, Signed Webhooks)** | `Target / Planned` | Current Core `webhooks` route is CRUD-only; event envelope, namespace authorization, outbox, and signed delivery are planned target extensions. |
-| **Independent AI Services, Conceptual AI Foundation & MCP Integration** | `Target / Planned` | Current Core still holds legacy `ai` and `chatbot` routes; target direction distinguishes AI Capabilities, Services, Apps, Workflows, and Agents with multi-provider customer choice (BYOK, optional commercial services, compatible self-hosted models), least-privilege RBAC, and mandatory human-in-the-loop approval for consequential actions. |
-| **AI Workspace, Reusable Views & Specialist Editors** | `Target / Planned` | Planned unified workspace for everyday tasks with direct editing without AI inference, review/diff flows, and explicit publication approval. Current verified single-bundle SRI MFE mounts full-page App screens and does not by itself establish embedded workspace component views; voice input and full workspace builders remain planned/deferred. |
+| **Independent AI Services** | `As-Built` *(Chat, Images, 5 Providers, Limits)* / `Target` *(Agents, MCP, AI App Actions)* | Headless independent App (`ai-services`) providing 5 providers (Cloudflare Workers AI, Anthropic Claude, Google Gemini, OpenAI, OpenRouter), encrypted keys, chat, chat pictures, spending limits, and Broker text/image contracts. Autonomous agents, MCP adapters, and AI calling into Business Apps remain `Target / Planned`. |
+| **AI Workspace & Timeline (`/` and `/workspace`)** | `As-Built` *(Chat, Images, Text Handoff, Activity Feed)* / `Target` *(Voice, AI App Actions)* | Implemented in `@webbios/dashboard` with direct editing without AI inference, model menu, chat pictures, SVG preview, text handoff into single-bundle SRI MFE panes, and Timeline activity feed. Voice input and AI-driven App mutations remain `Target / Planned`. |
 | **App-Owned Custom Fields (JSON Schema)** | `Target / Planned` | Planned per-App JSON Schema-validated extension pattern preserving strict per-App D1 isolation (no global Core EAV engine). |
 | **Cost-Aware Resource Disclosure & Usage Monitoring** | `Target / Planned` | Planned Core/App/Theme Manifest resource/cost disclosure contract, pre-install/pre-update transparency, customer consent, and honest separation between technical limits, included allowances, overages, estimates, and locally enforceable controls. |
 | **Global-Ready Architecture (Locale, Currency, Time Zone, Calendars, Units, Regional Rules)** | `Target / Planned` | Planned international standards contracts (`BCP 47`, `ISO 3166`, `ISO 4217`, `ISO 8601`, `IANA TZ`, `ECMA-402 Intl`, `SI`/`UCUM`, `E.164`) with `User > Instance > en` precedence and regional rules isolated in Apps. |

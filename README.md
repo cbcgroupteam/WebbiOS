@@ -32,7 +32,7 @@ WebbiOS Core is organized as a **Monorepo** (`pnpm` + `Turborepo`) separating Co
 
 ### Current Architecture (`As-Built Foundation`)
 
-WebbiOS Core provides the standalone open-core foundation today: fail-closed authentication, RBAC, Local Registry, Single API Entry Point Gateway, Inter-App Broker, isolated per-App D1 databases, and an admin host shell with optional single-bundle SRI micro-frontends.
+WebbiOS Core provides the standalone open-core foundation today: fail-closed authentication, RBAC, Local Registry, Single API Entry Point Gateway, Inter-App Broker, isolated per-App D1 databases, and an admin host shell featuring the Timeline (`/`), **AI Workspace** (`/workspace`, backed by the independent **AI Services** App), and optional single-bundle SRI micro-frontends.
 
 ```mermaid
 flowchart TB
@@ -92,21 +92,21 @@ flowchart LR
     classDef foundation fill:#e3f2fd,stroke:#1565c0,stroke-width:1.5px,color:#0d47a1
     classDef planned fill:#fff8e1,stroke:#ef6c00,stroke-width:1.5px,stroke-dasharray:5 5,color:#e65100
 
-    User["User<br/>(Chat · Direct Edit · Review)<br/>[Target / Planned]"]:::planned
-    Workspace["AI Workspace + Reusable Views<br/>& Specialist Editors<br/>(Direct Actions Without AI)<br/>[Target / Planned]"]:::planned
+    User["User<br/>(Chat · Direct Edit · Review)<br/>[As-Built]"]:::foundation
+    Workspace["AI Workspace + Timeline<br/>& Specialist Editors<br/>(Direct Actions Without AI)<br/>[As-Built]"]:::foundation
     CoreGW["WebbiOS Core Gateway & Broker<br/>Fail-Closed Auth · RBAC · Audit<br/>[As-Built Foundation]"]:::foundation
-    AISvc["Optional Independent AI Services<br/>Provider Choice · Cost Limits · MCP<br/>(Zero Mandatory Core AI)<br/>[Target / Planned]"]:::planned
+    AISvc["Independent AI Services<br/>5 Providers · Chat · Images · Limits<br/>(MCP / Agents: Target / Planned)<br/>[As-Built + Planned]"]:::foundation
     Apps["Business Apps (Source of Truth)<br/>Canonical Records · Revisions · Approval<br/>[As-Built Foundation + Planned]"]:::foundation
     PublicSite["Independent Websites / Themes<br/>(Published Revisions Only)<br/>[As-Built + Planned]"]:::foundation
 
     User --> Workspace
-    Workspace -.->|"Planned: Direct API &<br/>Scoped Actions"| CoreGW
-    CoreGW -.->|"Planned: Optional AI<br/>Interpretation & Suggestions"| AISvc
+    Workspace -->|"Direct API &<br/>Scoped Actions"| CoreGW
+    CoreGW -->|"Chat & Image Generation<br/>(AI App Actions: Planned)"| AISvc
     CoreGW -->|"Authorized HTTPS +<br/>ES256 Delegation JWT"| Apps
     PublicSite -->|"Published-Only Public API"| CoreGW
 ```
 
-> **Diagram Legend:** Green `[As-Built]` = implemented; Blue `[As-Built Foundation]` = verified in code and controlled lifecycle (public self-service onboarding activation and full multi-app MFE independence remain deferred/pending); Amber dashed `[Target / Planned]` = planned architecture, not yet implemented (AI Workspace, Independent AI Services, reusable embedded views, provider choice, voice, MCP, Hybrid Events, Open 3-Channel Distribution, Node.js Portability). Solid arrows (`-->`) = runtime request path; dashed arrows (`-.->`) = out-of-band release distribution or planned future paths.
+> **Diagram Legend:** Green `[As-Built]` = implemented; Blue `[As-Built Foundation]` = implemented and verified in code (including AI Workspace, Timeline, and Independent AI Services); Amber dashed `[Target / Planned]` = planned architecture, not yet implemented (AI actions inside Apps, agents, voice, MCP, Hybrid Events, Open 3-Channel Distribution, Node.js Portability). Solid arrows (`-->`) = runtime request path; dashed arrows (`-.->`) = out-of-band release distribution or planned future paths.
 
 > **Public Architecture & Specifications:**
 > Start with **[`ARCHITECTURE.md`](ARCHITECTURE.md)** for the high-level overview (`As-Built` vs `Target / Planned`). Normative public technical specifications live in [`architecture/`](architecture/CORE_ARCHITECTURE.md) and [`AGENTS.md`](AGENTS.md):
@@ -149,7 +149,7 @@ WebbiOS is structured around four independent pillars:
 
 - **Open Core & Customer Ownership** — *Own your data, infrastructure, and ecosystem.* WebbiOS Core is open source under AGPLv3 and operates 100% standalone; customers retain control of their data and instances, while independent Apps and Themes follow their respective licenses.
 - **Cloudflare First, Not Cloudflare Only & Cost-Aware** — *Optimized for Cloudflare Edge, designed for portability.* Starts lean on Cloudflare Free, scales predictably to Workers Paid, and surfaces transparent resource requirements without surprise billing *(cost disclosure & monitoring: Target; portable Node.js self-hosting via capability adapters: Target / Roadmap — not yet supported or verified)*.
-- **AI-Native & Open Extension Ecosystem (Target)** — Keep Core minimal while enabling independent AI services/apps/workflows (with human oversight and customer provider choice: BYOK, commercial, or self-hosted), hybrid events, app-owned custom fields, and open three-channel signed distribution (voluntary Official Marketplace, external registries, or direct signed packages — zero unsigned bypasses).
+- **AI-Native & Open Extension Ecosystem (`As-Built` AI Workspace & AI Services / `Target` MCP & AI App Actions)** — Keep Core minimal while running the independent AI Services App (five providers, chat, pictures, spending limits) and AI Workspace today; MCP, autonomous agents, AI actions inside Business Apps, hybrid events, app-owned custom fields, and open three-channel signed distribution remain Target / Planned.
 - **Global-Ready by Design (Target)** — International standards (`BCP 47`, `ISO 3166`, `ISO 4217`, `ISO 8601`, `IANA TZ`) with `User > Instance > en` language precedence and regional rules isolated in Apps rather than country-specific Core forks.
 - **Security, Data Isolation & Lifecycle (As-Built Foundation / Target)** — Fail-closed authentication, deny-by-default RBAC, short-lived ES256 delegation tokens, strict per-App D1 isolation, Unified App Store, Dynamic App Navigation, per-instance Dedicated Executor, and SemVer 2.0.0 signed immutable release descriptors ([`architecture/AUTH_RBAC_AND_DATA_ISOLATION.md`](architecture/AUTH_RBAC_AND_DATA_ISOLATION.md), [`architecture/CORE_UPDATE_AND_LIFECYCLE_SPEC.md`](architecture/CORE_UPDATE_AND_LIFECYCLE_SPEC.md)).
 

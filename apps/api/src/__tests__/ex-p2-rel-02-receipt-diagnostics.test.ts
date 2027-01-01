@@ -69,13 +69,13 @@ async function signEs256Jwt(
   return `${signingInput}.${Buffer.from(sig).toString('base64url')}`;
 }
 
-test('Release version metadata across root, api, and dashboard is aligned to 1.1.0-rc.20', async () => {
+test('Release version metadata across root, api, and dashboard is aligned to 1.1.0-rc.21', async () => {
   const rootPkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
   const apiPkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'apps/api/package.json'), 'utf8'));
   const dashPkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'apps/dashboard/package.json'), 'utf8'));
-  assert.equal(rootPkg.version, '1.1.0-rc.20');
-  assert.equal(apiPkg.version, '1.1.0-rc.20');
-  assert.equal(dashPkg.version, '1.1.0-rc.20');
+  assert.equal(rootPkg.version, '1.1.0-rc.21');
+  assert.equal(apiPkg.version, '1.1.0-rc.21');
+  assert.equal(dashPkg.version, '1.1.0-rc.21');
 
   // Verify actual Core SemVer compatibility enforcement for >=1.1.0-rc.9 <2.0.0-0
   const { satisfiesSemVerRange } = await import('../foundation/manifest-validator');
@@ -199,7 +199,7 @@ test('EX-P2-REL-02: applySignedOperationReceipt preserves sanitized errorCode/er
       .run(opId, 'instance:inst_test', planHash, JSON.stringify(envelope), nowIso, nowIso);
   };
 
-  // Case 1: Legacy Executor errorCode + errorDetail (reproducing THODIENTU.VN incident without masking)
+  // Case 1: Legacy Executor errorCode + errorDetail (reproducing production incident without masking)
   seedClaimedOp('op_ex_rel02_legacy', 'cl_ex_rel02_legacy');
   const legacyReceiptJwt = await signEs256Jwt(
     { alg: 'ES256', typ: 'wb-operation-receipt+jwt', kid: 'adapter-k1' },

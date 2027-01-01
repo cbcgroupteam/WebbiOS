@@ -4,7 +4,9 @@ import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AlertTriangle, RefreshCw, X } from 'lucide-react';
 import { useWorkspace } from '../../contexts/WorkspaceContext';
+import { aiWorkspaceService } from '../../services/aiWorkspaceService';
 import { aiErrorNeedsSettingsLink, translateAiError } from '../../utils/aiErrorMessages';
+import { matchesChatImageIntent } from './chatImageIntent';
 
 export interface WorkspaceAvailabilityNoticeProps {
   onNavigateAppStore: () => void;
@@ -222,12 +224,19 @@ export function WorkspacePreviewNoticeDialog({
  * sending, streaming, stopping, model selection, availability, and error handling share
  * a single implementation.
  */
+export interface ChatImageDialogRequest {
+  requestText: string;
+  initialPrompt?: string;
+  initialAspectRatio?: string;
+}
+
 export function useWorkspaceChatComposer(options: {
   onAddAiModel: (focus: 'models' | 'providers') => void;
   onBeforeSend?: () => void;
 }) {
   const ws = useWorkspace();
   const [previewModal, setPreviewModal] = useState<string | null>(null);
+  const [imageDialogRequest, setImageDialogRequest] = useState<ChatImageDialogRequest | null>(null);
 
   const isChatDisabled =
     ws.availability !== 'ready' && ws.availability !== 'ready_unverified_live';
@@ -235,6 +244,31 @@ export function useWorkspaceChatComposer(options: {
   const activeModelUnavailable =
     ws.activeConversation?.effective_model_status === 'requires_paid_plan' ||
     ws.activeConversation?.effective_model_status === 'unavailable';
+
+  const ensureConversationId = async (titleHint?: string): Promise<string | null> => {
+    if (ws.activeConversation?.id) return ws.activeConversation.id;
+    try {
+      const cleanTitle = (titleHint || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+      const created = await aiWorkspaceService.createConversation({
+        title: cleanTitle || undefined,
+        modelId: ws.selectedModel,
+        modelSelectionMode: ws.isFollowingSettings ? 'follow_settings' : 'fixed',
+      });
+      await ws.refreshWorkspace();
+      await ws.selectConversation(created.id);
+      return created.id;
+    } catch {
+      return null;
+    }
+  };
+
+  const openCreateImageDialog = (req?: Partial<ChatImageDialogRequest>) => {
+    setImageDialogRequest({
+      requestText: req?.requestText ?? ws.draft.trim(),
+      initialPrompt: req?.initialPrompt,
+      initialAspectRatio: req?.initialAspectRatio,
+    });
+  };
 
   const composerProps = {
     draft: ws.draft,
@@ -250,7 +284,13 @@ export function useWorkspaceChatComposer(options: {
     onAddAiModel: () => options.onAddAiModel(ws.hasExternalProvider ? 'models' : 'providers'),
     isGenerating: ws.isGenerating,
     disabled: isChatDisabled,
+    onCreateImage: () => openCreateImageDialog({ requestText: ws.draft.trim() }),
     onSend: () => {
+      const text = ws.draft.trim();
+      if (text && matchesChatImageIntent(text)) {
+        openCreateImageDialog({ requestText: text });
+        return;
+      }
       options.onBeforeSend?.();
       void ws.sendMessage();
     },
@@ -264,6 +304,10 @@ export function useWorkspaceChatComposer(options: {
     activeModelUnavailable,
     previewModal,
     setPreviewModal,
+    imageDialogRequest,
+    setImageDialogRequest,
+    openCreateImageDialog,
+    ensureConversationId,
     composerProps,
   };
 }
