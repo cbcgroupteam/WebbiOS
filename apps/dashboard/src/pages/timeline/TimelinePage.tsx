@@ -487,8 +487,7 @@ export function TimelinePage() {
   }, [user, t]);
 
   // Execute an App action (either direct or with message)
-  const runFeedAction = useCallback(
-    async (
+  const runFeedAction = async (
       item: TimelineFeedItem,
       binding: TimelineItemActionBinding,
       messageText?: string
@@ -567,19 +566,7 @@ export function TimelinePage() {
       } finally {
         setBusyActionKey(null);
       }
-    },
-    [
-      actionMessageCtx?.item.uid,
-      busyActionKey,
-      feedAppsBySlug,
-      fetchAppSource,
-      lang,
-      lookbackDays,
-      openItemUid,
-      showToast,
-      t,
-    ]
-  );
+    };
 
   const handleReverseNoticeClick = async () => {
     if (!reverseNotice) return;
