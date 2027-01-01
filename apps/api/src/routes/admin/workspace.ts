@@ -47,6 +47,30 @@ export interface WorkspaceSourceLinksCapability {
   requiredPermission: string;
 }
 
+export interface WorkspaceActivityFeedLocalizedText {
+  vi: string;
+  en: string;
+}
+
+export interface WorkspaceActivityFeedAction {
+  id: string;
+  method: 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+  pathTemplate: string;
+  requiredPermission: string;
+  input: 'none' | 'message';
+  label: WorkspaceActivityFeedLocalizedText;
+  done: WorkspaceActivityFeedLocalizedText;
+  reverseActionId?: string;
+}
+
+export interface WorkspaceActivityFeedCapability {
+  enabled: true;
+  listRoute: string;
+  openSubPathTemplate: string | null;
+  requiredPermission: string;
+  actions: WorkspaceActivityFeedAction[];
+}
+
 export interface WorkspaceDiscoveredApp {
   slug: string;
   name: string;
@@ -55,6 +79,7 @@ export interface WorkspaceDiscoveredApp {
   entryRoute: string | null;
   textHandoff: WorkspaceTextHandoffCapability | null;
   sourceLinks: WorkspaceSourceLinksCapability | null;
+  activityFeed: WorkspaceActivityFeedCapability | null;
   actions: WorkspaceDiscoveredAction[];
 }
 
@@ -328,6 +353,207 @@ export function extractVerifiedWorkspaceSourceLinks(params: {
   };
 }
 
+const ACTIVITY_FEED_ACTION_ID_RE = /^[a-zA-Z0-9_-]{1,40}$/;
+const ACTIVITY_FEED_MAX_ACTIONS = 6;
+const ACTIVITY_FEED_MAX_LABEL_CHARS = 40;
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
+const HTML_ANGLE_RE = /[<>]/;
+
+function parsePlainLocalizedText(raw: unknown): WorkspaceActivityFeedLocalizedText | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const vi = typeof rec.vi === 'string' ? rec.vi.trim() : '';
+  const en = typeof rec.en === 'string' ? rec.en.trim() : '';
+  if (!vi || !en) return null;
+  if (vi.length > ACTIVITY_FEED_MAX_LABEL_CHARS || en.length > ACTIVITY_FEED_MAX_LABEL_CHARS) {
+    return null;
+  }
+  if (
+    CONTROL_CHARS_RE.test(vi) ||
+    CONTROL_CHARS_RE.test(en) ||
+    HTML_ANGLE_RE.test(vi) ||
+    HTML_ANGLE_RE.test(en)
+  ) {
+    return null;
+  }
+  return { vi, en };
+}
+
+/**
+ * Strictly validate an App's optional `workspace.activityFeed` manifest declaration fail-closed.
+ * - At most 6 actions; every action's `(method, pathTemplate)` must match a route in the App's
+ *   own `backend.routes.admin`, and its `requiredPermission` must be declared by this App.
+ * - `listRoute` must also match a declared `GET` route in `backend.routes.admin`.
+ * - Any invalid field or invalid action fails the entire `activityFeed` closed to `null`.
+ * - Only actions the caller holds `requiredPermission` for (or `owner`) are returned.
+ */
+export function extractVerifiedWorkspaceActivityFeed(params: {
+  manifest: Record<string, unknown>;
+  hasSingleBundleMfe: boolean;
+  declaredPermissions: ReadonlySet<string>;
+  declaredAdminRoutes: ReadonlyArray<{ method: string; path: string }>;
+  callerPermissions: ReadonlySet<string>;
+  isOwner: boolean;
+}): WorkspaceActivityFeedCapability | null {
+  const {
+    manifest,
+    hasSingleBundleMfe,
+    declaredPermissions,
+    declaredAdminRoutes,
+    callerPermissions,
+    isOwner,
+  } = params;
+
+  const ws = manifest.workspace;
+  if (!ws || typeof ws !== 'object' || Array.isArray(ws)) return null;
+  const raw = (ws as Record<string, unknown>).activityFeed;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+
+  const rec = raw as Record<string, unknown>;
+  if (rec.enabled !== true) return null;
+
+  const listRoute = typeof rec.listRoute === 'string' ? rec.listRoute.trim() : '';
+  if (
+    !SAFE_HANDOFF_SUBPATH_RE.test(listRoute) ||
+    listRoute.includes('..') ||
+    listRoute.includes('//')
+  ) {
+    return null;
+  }
+
+  const routeSet = new Set<string>(
+    declaredAdminRoutes.map((r) => `${r.method.trim().toUpperCase()} ${r.path.trim()}`)
+  );
+  if (!routeSet.has(`GET ${listRoute}`)) {
+    return null;
+  }
+
+  let openSubPathTemplate: string | null = null;
+  if (rec.openSubPathTemplate !== undefined && rec.openSubPathTemplate !== null) {
+    if (typeof rec.openSubPathTemplate !== 'string') return null;
+    const tpl = rec.openSubPathTemplate.trim();
+    if (
+      !SAFE_SOURCE_LINKS_ROUTE_RE.test(tpl) ||
+      !tpl.includes(':id') ||
+      tpl.includes('..') ||
+      tpl.includes('//')
+    ) {
+      return null;
+    }
+    openSubPathTemplate = hasSingleBundleMfe ? tpl : null;
+  }
+
+  const requiredPermission =
+    typeof rec.requiredPermission === 'string' ? rec.requiredPermission.trim() : '';
+  if (!requiredPermission || !declaredPermissions.has(requiredPermission)) {
+    return null;
+  }
+
+  const rawActions = rec.actions === undefined ? [] : rec.actions;
+  if (!Array.isArray(rawActions) || rawActions.length > ACTIVITY_FEED_MAX_ACTIONS) {
+    return null;
+  }
+
+  const validatedActions: WorkspaceActivityFeedAction[] = [];
+  const seenActionIds = new Set<string>();
+
+  for (const item of rawActions) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+    const a = item as Record<string, unknown>;
+
+    const id = typeof a.id === 'string' ? a.id.trim() : '';
+    if (!ACTIVITY_FEED_ACTION_ID_RE.test(id) || seenActionIds.has(id)) {
+      return null;
+    }
+    seenActionIds.add(id);
+
+    const method = typeof a.method === 'string' ? a.method.trim().toUpperCase() : '';
+    if (!MUTATION_METHODS.has(method)) {
+      return null;
+    }
+
+    const pathTemplate = typeof a.pathTemplate === 'string' ? a.pathTemplate.trim() : '';
+    if (
+      !SAFE_SOURCE_LINKS_ROUTE_RE.test(pathTemplate) ||
+      pathTemplate.includes('..') ||
+      pathTemplate.includes('//')
+    ) {
+      return null;
+    }
+
+    if (!routeSet.has(`${method} ${pathTemplate}`)) {
+      return null;
+    }
+
+    const actionPerm =
+      typeof a.requiredPermission === 'string' ? a.requiredPermission.trim() : '';
+    if (!actionPerm || !declaredPermissions.has(actionPerm)) {
+      return null;
+    }
+
+    const input = a.input === 'none' || a.input === 'message' ? a.input : null;
+    if (!input) return null;
+
+    const label = parsePlainLocalizedText(a.label);
+    const done = parsePlainLocalizedText(a.done);
+    if (!label || !done) return null;
+
+    let reverseActionId: string | undefined;
+    if (a.reverseActionId !== undefined && a.reverseActionId !== null) {
+      if (typeof a.reverseActionId !== 'string') return null;
+      const rev = a.reverseActionId.trim();
+      if (!ACTIVITY_FEED_ACTION_ID_RE.test(rev) || rev === id) return null;
+      reverseActionId = rev;
+    }
+
+    validatedActions.push({
+      id,
+      method: method as WorkspaceActivityFeedAction['method'],
+      pathTemplate,
+      requiredPermission: actionPerm,
+      input,
+      label,
+      done,
+      ...(reverseActionId ? { reverseActionId } : {}),
+    });
+  }
+
+  // Verify every reverseActionId references a declared action in the same manifest
+  for (const action of validatedActions) {
+    if (action.reverseActionId && !seenActionIds.has(action.reverseActionId)) {
+      return null;
+    }
+  }
+
+  // Caller authorization gate (checked after full manifest validation)
+  if (!isOwner && !callerPermissions.has(requiredPermission)) {
+    return null;
+  }
+
+  const permittedActionIds = new Set<string>();
+  const callerActions = validatedActions.filter((action) => {
+    const ok = isOwner || callerPermissions.has(action.requiredPermission);
+    if (ok) permittedActionIds.add(action.id);
+    return ok;
+  });
+
+  const finalActions = callerActions.map((action) => {
+    if (action.reverseActionId && !permittedActionIds.has(action.reverseActionId)) {
+      const { reverseActionId: _omitted, ...rest } = action;
+      return rest;
+    }
+    return action;
+  });
+
+  return {
+    enabled: true,
+    listRoute,
+    openSubPathTemplate,
+    requiredPermission,
+    actions: finalActions,
+  };
+}
+
 const workspaceApp = new Hono<{ Bindings: Env }>();
 
 workspaceApp.use('*', authMiddleware);
@@ -530,6 +756,16 @@ workspaceApp.get('/capabilities', async (c) => {
         aiServicesAvailable = true;
       }
 
+      const declaredAdminRoutes: Array<{ method: string; path: string }> = [];
+      for (const r of adminRoutes) {
+        if (!r || typeof r !== 'object') continue;
+        const m = typeof r.method === 'string' ? r.method.trim().toUpperCase() : '';
+        const p = typeof r.path === 'string' ? r.path.trim() : '';
+        if (m && p.startsWith('/')) {
+          declaredAdminRoutes.push({ method: m, path: p });
+        }
+      }
+
       const presentation = extractVerifiedAppPresentationMetadata(parsed);
       const exp = resolveExperienceMode(parsed);
       const textHandoff = extractVerifiedWorkspaceTextHandoff({
@@ -546,6 +782,14 @@ workspaceApp.get('/capabilities', async (c) => {
         callerPermissions: callerPerms,
         isOwner,
       });
+      const activityFeed = extractVerifiedWorkspaceActivityFeed({
+        manifest: parsed,
+        hasSingleBundleMfe: exp.entryRoute !== null,
+        declaredPermissions,
+        declaredAdminRoutes,
+        callerPermissions: callerPerms,
+        isOwner,
+      });
 
       apps.push({
         slug: row.slug,
@@ -555,6 +799,7 @@ workspaceApp.get('/capabilities', async (c) => {
         entryRoute: exp.entryRoute,
         textHandoff,
         sourceLinks,
+        activityFeed,
         actions: permittedActions,
       });
     }

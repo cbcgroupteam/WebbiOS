@@ -5,6 +5,7 @@ import { eq, desc, like, and, asc, sql, inArray, ne, isNull, gte, lte } from 'dr
 import { authMiddleware } from '../../middlewares/auth'
 import { checkPermission } from '../../middlewares/rbac'
 import { createBodyLimitMiddleware } from '../../middlewares/body-limit'
+import { logAuditAction } from '../../utils/auditLogger'
 import { ulid } from 'ulid'
 
 export const MAX_UPLOAD_BYTES = 10 * 1024 * 1024 // 10 MB
@@ -822,6 +823,13 @@ mediaApp.post('/upload', checkPermission('media:upload'), uploadBodyLimit, async
     }
 
     const newMedia = await db.select().from(wbMedia).where(eq(wbMedia.id, mediaId)).limit(1)
+    // Best-effort audit record (name and ID only); upload still succeeds if audit write fails
+    await logAuditAction(c, {
+      action: 'upload',
+      resourceType: 'media',
+      resourceId: mediaId,
+      resourceTitle: filenameCheck.value,
+    })
     return c.json({ success: true, data: newMedia[0] })
   } catch {
     return c.json({ success: false, error_code: 'MEDIA_UPLOAD_FAILED', error: 'Failed to upload media' }, 500)
@@ -920,6 +928,13 @@ mediaApp.delete('/:id', checkPermission('media:delete'), async (c) => {
     }
 
     await db.delete(wbMedia).where(eq(wbMedia.id, id))
+    // Best-effort audit record (name and ID only)
+    await logAuditAction(c, {
+      action: 'delete',
+      resourceType: 'media',
+      resourceId: media.id,
+      resourceTitle: media.filename,
+    })
     return c.json({ success: true, message: 'Media deleted successfully' })
   } catch {
     return c.json({ success: false, error_code: 'MEDIA_DELETE_FAILED', error: 'Failed to delete media' }, 500)
@@ -992,6 +1007,15 @@ mediaApp.post('/bulk-delete', checkPermission('media:delete'), bulkDeleteBodyLim
 
     if (succeededIds.length > 0) {
       await db.delete(wbMedia).where(inArray(wbMedia.id, succeededIds))
+      const deletedById = new Map(records.map((r) => [r.id, r.filename]))
+      for (const deletedId of succeededIds) {
+        await logAuditAction(c, {
+          action: 'delete',
+          resourceType: 'media',
+          resourceId: deletedId,
+          resourceTitle: deletedById.get(deletedId) || deletedId,
+        })
+      }
     }
 
     if (failed.length > 0) {
