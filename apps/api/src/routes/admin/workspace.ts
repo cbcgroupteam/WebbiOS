@@ -73,6 +73,13 @@ export interface WorkspaceActivityFeedCapability {
   actions: WorkspaceActivityFeedAction[];
 }
 
+export interface WorkspaceImageReceiverCapability {
+  enabled: true;
+  routeTemplate: string;
+  requiredPermission: string;
+  label: WorkspaceActivityFeedLocalizedText;
+}
+
 export interface WorkspaceDiscoveredApp {
   slug: string;
   name: string;
@@ -82,6 +89,7 @@ export interface WorkspaceDiscoveredApp {
   textHandoff: WorkspaceTextHandoffCapability | null;
   sourceLinks: WorkspaceSourceLinksCapability | null;
   activityFeed: WorkspaceActivityFeedCapability | null;
+  imageReceiver: WorkspaceImageReceiverCapability | null;
   actions: WorkspaceDiscoveredAction[];
 }
 
@@ -322,6 +330,65 @@ export function extractVerifiedWorkspaceTextHandoff(params: {
     subPath,
     requiredPermission,
     maxChars,
+  };
+}
+
+const SAFE_IMAGE_RECEIVER_ROUTE_RE = /^\/v1\/[a-zA-Z0-9/_:-]{1,120}$/;
+
+/**
+ * Strictly validate an App's optional `workspace.imageReceiver` manifest declaration fail-closed
+ * (Issue #81 Part D — zero hardcoded App names in Core).
+ */
+export function extractVerifiedWorkspaceImageReceiver(params: {
+  manifest: Record<string, unknown>;
+  declaredPermissions: ReadonlySet<string>;
+  declaredAdminRoutes: readonly { method: string; path: string }[];
+  callerPermissions: ReadonlySet<string>;
+  isOwner: boolean;
+}): WorkspaceImageReceiverCapability | null {
+  const { manifest, declaredPermissions, declaredAdminRoutes, callerPermissions, isOwner } = params;
+  const ws = manifest.workspace;
+  if (!ws || typeof ws !== 'object' || Array.isArray(ws)) return null;
+  const raw = (ws as Record<string, unknown>).imageReceiver;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  if (rec.enabled !== true) return null;
+
+  const routeTemplate = typeof rec.routeTemplate === 'string' ? rec.routeTemplate.trim() : '';
+  if (
+    !SAFE_IMAGE_RECEIVER_ROUTE_RE.test(routeTemplate) ||
+    !routeTemplate.includes(':id') ||
+    routeTemplate.includes('..') ||
+    routeTemplate.includes('//')
+  ) {
+    return null;
+  }
+  const matchesDeclaredRoute = declaredAdminRoutes.some(
+    (r) => r.method === 'POST' && r.path === routeTemplate
+  );
+  if (!matchesDeclaredRoute) return null;
+
+  const requiredPermission =
+    typeof rec.requiredPermission === 'string' ? rec.requiredPermission.trim() : '';
+  if (!requiredPermission || !declaredPermissions.has(requiredPermission)) {
+    return null;
+  }
+  if (!isOwner && !callerPermissions.has(requiredPermission)) {
+    return null;
+  }
+
+  const labelRaw = rec.label;
+  if (!labelRaw || typeof labelRaw !== 'object' || Array.isArray(labelRaw)) return null;
+  const labelRec = labelRaw as Record<string, unknown>;
+  const vi = typeof labelRec.vi === 'string' ? labelRec.vi.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 80) : '';
+  const en = typeof labelRec.en === 'string' ? labelRec.en.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 80) : '';
+  if (!vi || !en) return null;
+
+  return {
+    enabled: true,
+    routeTemplate,
+    requiredPermission,
+    label: { vi, en },
   };
 }
 
@@ -853,6 +920,13 @@ workspaceApp.get('/capabilities', async (c) => {
         callerPermissions: callerPerms,
         isOwner,
       });
+      const imageReceiver = extractVerifiedWorkspaceImageReceiver({
+        manifest: parsed,
+        declaredPermissions,
+        declaredAdminRoutes,
+        callerPermissions: callerPerms,
+        isOwner,
+      });
 
       apps.push({
         slug: row.slug,
@@ -863,6 +937,7 @@ workspaceApp.get('/capabilities', async (c) => {
         textHandoff,
         sourceLinks,
         activityFeed,
+        imageReceiver,
         actions: permittedActions,
       });
     }

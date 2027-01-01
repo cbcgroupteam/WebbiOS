@@ -64,7 +64,7 @@ export const InternalChatWidget = () => {
         >
           {internalBot.avatarUrl ? (
             <img 
-              src={internalBot.avatarUrl.startsWith('/') ? `https://cdn.webbios.dev${internalBot.avatarUrl}` : internalBot.avatarUrl} 
+              src={internalBot.avatarUrl} 
               alt={botName} 
               className="w-full h-full rounded-full object-cover" 
             />
@@ -86,7 +86,7 @@ export const InternalChatWidget = () => {
             <div className="flex items-center gap-3 min-w-0">
               <div className="w-10 h-10 bg-white/20 backdrop-blur-md rounded-full flex items-center justify-center font-bold text-sm overflow-hidden shrink-0">
                 {internalBot.avatarUrl ? (
-                  <img src={internalBot.avatarUrl.startsWith('/') ? `https://cdn.webbios.dev${internalBot.avatarUrl}` : internalBot.avatarUrl} alt="Avatar" className="w-full h-full object-cover" />
+                  <img src={internalBot.avatarUrl} alt="Avatar" className="w-full h-full object-cover" />
                 ) : (
                   botName.charAt(0).toUpperCase()
                 )}

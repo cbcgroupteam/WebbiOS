@@ -165,6 +165,7 @@ export const wbMedia = sqliteTable('wb_media', {
   height: integer('height'), // pixels (images)
   alt: text('alt'), // SEO alt text
   visibility: text('visibility').notNull().default('private'), // 'public' | 'private' (deny-by-default)
+  storageBucket: text('storage_bucket').notNull().default('STORAGE'), // 'STORAGE' | 'PUBLIC_STORAGE'
   fileCount: integer('file_count').default(0), // used for folders
   folderCount: integer('folder_count').default(0), // used for folders
   uploadedBy: text('uploaded_by').references(() => wbUsers.id),
@@ -175,6 +176,7 @@ export const wbMedia = sqliteTable('wb_media', {
     createdIdx: index('idx_wb_media_created').on(table.createdAt),
     parentIdx: index('idx_wb_media_parent').on(table.parentId),
     visibilityIdx: index('idx_wb_media_visibility').on(table.visibility),
+    storageBucketIdx: index('idx_wb_media_storage_bucket').on(table.storageBucket),
   };
 });
 

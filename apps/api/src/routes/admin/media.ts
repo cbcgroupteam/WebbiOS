@@ -1,6 +1,6 @@
 import { Hono } from 'hono'
 import { getDb } from '../../db'
-import { wbMedia, wbStats } from '@webbios/db/src/schema'
+import { wbMedia, wbSettings, wbStats } from '@webbios/db/src/schema'
 import { eq, desc, like, and, asc, sql, inArray, ne, isNull, gte, lte } from 'drizzle-orm'
 import { authMiddleware } from '../../middlewares/auth'
 import { checkPermission } from '../../middlewares/rbac'
@@ -358,8 +358,40 @@ function buildRetainedUploadReconciliation(params: {
 type Bindings = {
   DB: D1Database
   JWT_SECRET: string
-  STORAGE: R2Bucket
+  STORAGE?: R2Bucket
+  PUBLIC_STORAGE?: R2Bucket
 }
+
+async function readConfiguredPublicCdnUrl(db: ReturnType<typeof getDb>): Promise<string | null> {
+  try {
+    const rows = await db
+      .select({ value: wbSettings.value })
+      .from(wbSettings)
+      .where(eq(wbSettings.key, 'system.cdn_url'))
+      .limit(1)
+    const raw = (rows[0]?.value ?? '').trim().replace(/\/+$/, '')
+    if (!raw || !raw.startsWith('https://')) return null
+    try {
+      const parsed = new URL(raw)
+      if (parsed.hostname === 'cdn.webbios.dev') return null
+      return parsed.origin
+    } catch {
+      return null
+    }
+  } catch {
+    return null
+  }
+}
+
+async function sha256Hex(input: string): Promise<string> {
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(input))
+  return Array.from(new Uint8Array(buf))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('')
+}
+
+const PUBLIC_STORAGE_DISALLOWED_MIME_TYPES = new Set(['image/svg+xml', 'text/html', 'application/xhtml+xml'])
+const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9_.:-]{8,128}$/
 
 type MediaAuthUser = {
   sub: string
@@ -547,10 +579,13 @@ mediaApp.get('/', checkPermission('media:view'), async (c) => {
       query = query.where(whereClause) as any
     }
     const items = await query.orderBy(orderBy).limit(limitNum).offset(offset)
+    const publicCdnUrl = await readConfiguredPublicCdnUrl(db)
 
     return c.json({
       success: true,
       storageConfigured: Boolean(c.env.STORAGE),
+      publicStorageConfigured: Boolean(c.env.PUBLIC_STORAGE),
+      publicCdnUrl,
       data: items,
       pagination: {
         page: pageNum,
@@ -582,6 +617,7 @@ mediaApp.get('/:id/content', checkPermission('media:view'), async (c) => {
         r2Key: wbMedia.r2Key,
         mimeType: wbMedia.mimeType,
         visibility: wbMedia.visibility,
+        storageBucket: wbMedia.storageBucket,
       })
       .from(wbMedia)
       .where(and(eq(wbMedia.id, id), ne(wbMedia.mimeType, 'folder')))
@@ -592,7 +628,15 @@ mediaApp.get('/:id/content', checkPermission('media:view'), async (c) => {
     }
 
     const media = rows[0]
-    const object = await c.env.STORAGE.get(media.r2Key)
+    const targetBucket =
+      media.storageBucket === 'PUBLIC_STORAGE' && c.env.PUBLIC_STORAGE ? c.env.PUBLIC_STORAGE : c.env.STORAGE
+    if (!targetBucket) {
+      return c.json(
+        { success: false, error_code: 'MEDIA_STORAGE_NOT_CONFIGURED', error: 'Image storage is not configured on this instance.' },
+        503
+      )
+    }
+    const object = await targetBucket.get(media.r2Key)
     if (object === null) {
       return c.json({ success: false, error_code: 'MEDIA_OBJECT_NOT_FOUND', error: 'Media object not found in storage' }, 404)
     }
@@ -736,12 +780,46 @@ mediaApp.post('/upload', checkPermission('media:upload'), uploadBodyLimit, async
     }
 
     const safeSub = String(userPayload.sub).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32) || 'user'
-    // Preserve existing R2 key layout; generate unique ownership markers per upload attempt (F-R12-02)
-    const r2Key = `${folder}/${safeSub}-${Date.now()}-${ulid().slice(-6)}.${validation.extension}`
+    const db = getDb(c.env.DB)
+    const usePublicBucket = visibility === 'public' && Boolean(c.env.PUBLIC_STORAGE && typeof c.env.PUBLIC_STORAGE.put === 'function')
+    const rawIdemKey = (c.req.header('x-idempotency-key') ?? '').trim()
+    const idemKey = IDEMPOTENCY_KEY_RE.test(rawIdemKey) ? rawIdemKey : null
+
+    if (usePublicBucket && PUBLIC_STORAGE_DISALLOWED_MIME_TYPES.has(validation.mimeType.toLowerCase())) {
+      return c.json(
+        {
+          success: false,
+          error_code: 'PUBLIC_STORAGE_DISALLOWED_TYPE',
+          error: 'SVG and HTML files are not allowed in public image storage.',
+        },
+        400
+      )
+    }
+
+    let r2Key: string
+    if (usePublicBucket) {
+      // Public files use random unguessable names (or deterministic hash when X-Idempotency-Key is supplied for repeatable retries)
+      const tokenPart = idemKey
+        ? (await sha256Hex(`${safeSub}:${idemKey}`)).slice(0, 32)
+        : crypto.randomUUID().replace(/-/g, '')
+      r2Key = `pub/${tokenPart}.${validation.extension}`
+    } else {
+      r2Key = `${folder}/${safeSub}-${Date.now()}-${ulid().slice(-6)}.${validation.extension}`
+    }
+
+    if (idemKey && usePublicBucket) {
+      const existing = await db.select().from(wbMedia).where(eq(wbMedia.r2Key, r2Key)).limit(1)
+      if (existing.length > 0) {
+        return c.json({ success: true, idempotent: true, data: existing[0] }, 200)
+      }
+    }
+
     const mediaId = ulid()
     const uploadToken = ulid()
+    const targetBucket = usePublicBucket ? c.env.PUBLIC_STORAGE : c.env.STORAGE
+    const storageBucketName: 'STORAGE' | 'PUBLIC_STORAGE' = usePublicBucket ? 'PUBLIC_STORAGE' : 'STORAGE'
 
-    if (!c.env.STORAGE || typeof c.env.STORAGE.put !== 'function') {
+    if (!targetBucket || typeof targetBucket.put !== 'function') {
       return c.json(
         {
           success: false,
@@ -752,13 +830,14 @@ mediaApp.post('/upload', checkPermission('media:upload'), uploadBodyLimit, async
       )
     }
 
-    // Single Private Bucket (STORAGE) — atomic conditional create (no HEAD-then-unconditional PUT)
+    // Atomic conditional create (no HEAD-then-unconditional PUT; never overwrite existing public file)
     let createdObject: R2Object | null
     try {
-      createdObject = await c.env.STORAGE.put(r2Key, fileBytes, {
+      createdObject = await targetBucket.put(r2Key, fileBytes, {
         onlyIf: { etagDoesNotMatch: '*' },
         httpMetadata: {
           contentType: validation.mimeType,
+          ...(usePublicBucket ? { cacheControl: 'public, max-age=86400' } : {}),
         },
         customMetadata: {
           uploadId: mediaId,
@@ -779,6 +858,12 @@ mediaApp.post('/upload', checkPermission('media:upload'), uploadBodyLimit, async
     }
 
     if (createdObject === null) {
+      if (idemKey && usePublicBucket) {
+        const existing = await db.select().from(wbMedia).where(eq(wbMedia.r2Key, r2Key)).limit(1)
+        if (existing.length > 0) {
+          return c.json({ success: true, idempotent: true, data: existing[0] }, 200)
+        }
+      }
       // Precondition failed (existing object at r2Key): never overwrite, insert metadata, or delete
       return c.json(
         {
@@ -791,8 +876,8 @@ mediaApp.post('/upload', checkPermission('media:upload'), uploadBodyLimit, async
       )
     }
 
-    const db = getDb(c.env.DB)
-    const url = `/${r2Key}`
+    const publicCdnUrl = usePublicBucket ? await readConfiguredPublicCdnUrl(db) : null
+    const url = usePublicBucket && publicCdnUrl ? `${publicCdnUrl}/${r2Key}` : `/${r2Key}`
 
     const uploadedByUserId = userPayload?.authType === 'jwt' ? userPayload.sub : null
 
@@ -806,6 +891,7 @@ mediaApp.post('/upload', checkPermission('media:upload'), uploadBodyLimit, async
         mimeType: validation.mimeType,
         size: fileBytes.byteLength,
         visibility,
+        storageBucket: storageBucketName,
         uploadedBy: uploadedByUserId,
       })
     } catch {
@@ -908,12 +994,19 @@ mediaApp.delete('/:id', checkPermission('media:delete'), async (c) => {
     const media = mediaRecord[0]
 
     // F-R11-01: Delete R2 object FIRST; if R2 delete fails, preserve D1 metadata so caller can retry
+    let removedFromPublicStorage = false
     if (media.mimeType !== 'folder') {
       if (!media.r2Key || media.r2Key.startsWith('folders/')) {
         return c.json({ success: false, error_code: 'INVALID_STORAGE_KEY', error: 'Invalid media storage key' }, 500)
       }
+      const deleteBucket =
+        media.storageBucket === 'PUBLIC_STORAGE' && c.env.PUBLIC_STORAGE ? c.env.PUBLIC_STORAGE : c.env.STORAGE
+      if (!deleteBucket) {
+        return c.json({ success: false, error_code: 'MEDIA_STORAGE_NOT_CONFIGURED', error: 'Image storage is not configured' }, 503)
+      }
       try {
-        await c.env.STORAGE.delete(media.r2Key)
+        await deleteBucket.delete(media.r2Key)
+        removedFromPublicStorage = media.storageBucket === 'PUBLIC_STORAGE'
       } catch {
         return c.json(
           {
@@ -935,7 +1028,11 @@ mediaApp.delete('/:id', checkPermission('media:delete'), async (c) => {
       resourceId: media.id,
       resourceTitle: media.filename,
     })
-    return c.json({ success: true, message: 'Media deleted successfully' })
+    return c.json({
+      success: true,
+      message: 'Media deleted successfully',
+      ...(removedFromPublicStorage ? { cacheNotice: 'public_cache_24h' } : {}),
+    })
   } catch {
     return c.json({ success: false, error_code: 'MEDIA_DELETE_FAILED', error: 'Failed to delete media' }, 500)
   }
@@ -1215,6 +1312,32 @@ mediaApp.put('/:id', checkPermission('media:upload'), mediaJsonBodyLimit, async 
             },
             409
           )
+        }
+
+        // Issue #81 Part C item 5: Setting a public file back to private removes it from PUBLIC_STORAGE
+        if (requestedVisibility === 'private' && existing.storageBucket === 'PUBLIC_STORAGE' && c.env.PUBLIC_STORAGE) {
+          try {
+            const pubObj = await c.env.PUBLIC_STORAGE.get(existing.r2Key)
+            if (pubObj && c.env.STORAGE) {
+              const bytes = await pubObj.arrayBuffer()
+              await c.env.STORAGE.put(existing.r2Key, bytes, {
+                httpMetadata: { contentType: existing.mimeType || 'application/octet-stream' },
+              })
+            }
+            await c.env.PUBLIC_STORAGE.delete(existing.r2Key)
+            await db
+              .update(wbMedia)
+              .set({ storageBucket: 'STORAGE', url: `/${existing.r2Key}` })
+              .where(eq(wbMedia.id, id))
+          } catch {
+            // Keep metadata private; surface cacheNotice below
+          }
+          const updatedMediaAfterMove = await db.select().from(wbMedia).where(eq(wbMedia.id, id)).limit(1)
+          return c.json({
+            success: true,
+            cacheNotice: 'public_cache_24h',
+            data: updatedMediaAfterMove[0],
+          })
         }
       } else if (nextFilename !== undefined || nextAlt !== undefined) {
         await db

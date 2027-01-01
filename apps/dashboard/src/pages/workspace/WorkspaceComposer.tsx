@@ -580,10 +580,24 @@ export function WorkspaceComposer({
                   })}
                 </div>
 
-                {/* Footer: Add a new AI model (stays pinned unless whole menu scrolls) */}
+                {/* Footer: Picture AI settings hint + Add a new AI model */}
                 {canManageAiSettings && onAddAiModel && (
                   <div ref={modelMenuFooterRef} className={modelMenuLayout?.scrollWholeMenu ? '' : 'shrink-0'}>
                     <hr className="my-[5px] mx-[6px] border-t border-[var(--ws-line)]" />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      data-testid="composer-image-ai-settings-link"
+                      onClick={() => {
+                        setIsModelOpen(false);
+                        onAddAiModel();
+                      }}
+                      className="w-full flex items-center justify-between gap-2 px-[10px] py-[6px] rounded-[9px] text-left text-[12px] text-[var(--ws-muted)] hover:bg-[#f2f4f7] dark:hover:bg-[#222933] transition-colors"
+                    >
+                      <span className="truncate">
+                        {t('workspace.composer.imageAiSettingsHint', 'AI tạo ảnh: chọn trong Cài đặt > AI')}
+                      </span>
+                    </button>
                     <button
                       type="button"
                       role="menuitem"

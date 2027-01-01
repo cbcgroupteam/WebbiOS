@@ -69,7 +69,7 @@ export function GeneralSection({ onDirtyChange, highlightedRow }: GeneralSection
       ]);
       const decoded = decodeSettingsMap(rawSettings || {});
       const rawCdn = decoded['system.cdn_url'];
-      if (typeof rawCdn === 'string' && rawCdn.trim() && rawCdn.trim() !== 'https://cdn.webbios.dev') {
+      if (typeof rawCdn === 'string' && rawCdn.trim()) {
         setCdnUrl(rawCdn.trim());
       }
       const next: Record<string, unknown> = {

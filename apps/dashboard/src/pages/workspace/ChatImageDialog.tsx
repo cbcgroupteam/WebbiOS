@@ -77,6 +77,12 @@ export function ChatImageDialog({
         'The chosen picture AI is currently unavailable. Check or choose another picture AI in Settings > AI.'
       );
     }
+    if (code === 'NOT_FOUND' || code === 'ROUTE_NOT_FOUND' || code === 'APP_ROUTE_NOT_FOUND') {
+      return t(
+        'workspace.chatImage.olderAiServicesUpdateNeeded',
+        'Your installed AI Services version does not support creating pictures in chat yet. Update AI Services in Updates to use this feature.'
+      );
+    }
     return translateAiError(t, code, fallback);
   };
 

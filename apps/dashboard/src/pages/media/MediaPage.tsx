@@ -58,7 +58,7 @@ const MediaPage = () => {
   const { t, i18n } = useTranslation();
   const isVi = (i18n.resolvedLanguage || i18n.language || 'vi').toLowerCase().startsWith('vi');
   const [mediaList, setMediaList] = useState<any[]>([]);
-  const [cdnUrl, setCdnUrl] = useState('https://cdn.webbios.dev');
+  const [cdnUrl, setCdnUrl] = useState('');
   const [search, setSearch] = useState('');
   const [appliedSearch, setAppliedSearch] = useState('');
   const [isUploading, setIsUploading] = useState(false);
@@ -72,7 +72,7 @@ const MediaPage = () => {
   const [showSettingsDrawer, setShowSettingsDrawer] = useState(false);
   const [isSavingSettings, setIsSavingSettings] = useState(false);
   const [mediaSettings, setMediaSettings] = useState<Record<string, any>>({
-    'system.cdn_url': 'https://cdn.webbios.dev',
+    'system.cdn_url': '',
     'system.auto_webp': true
   });
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -1593,10 +1593,18 @@ const MediaPage = () => {
         <div className="space-y-6">
           <FormField
             label={t('settings.general.cdnUrl', 'CDN Domain')}
-            description={t('settings.general.cdnUrlDesc', 'This domain must have a CNAME pointing to your Cloudflare R2 bucket.')}
+            description={
+              storageConfigured
+                ? isVi
+                  ? 'Địa chỉ kho ảnh công khai đang hoạt động (chỉ đọc).'
+                  : 'Active public image storage address (read-only).'
+                : t('settings.general.cdnUrlDesc', 'This domain must have a CNAME pointing to your Cloudflare R2 bucket.')
+            }
           >
             <Input
               value={mediaSettings['system.cdn_url'] || ''}
+              readOnly={Boolean(storageConfigured)}
+              disabled={Boolean(storageConfigured)}
               onChange={e => setMediaSettings(p => ({ ...p, 'system.cdn_url': e.target.value }))}
               placeholder="https://cdn.yourdomain.com"
             />

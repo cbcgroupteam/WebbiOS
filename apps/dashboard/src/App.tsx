@@ -291,13 +291,11 @@ function App() {
             document.title = settingsData['site.name'];
           }
           if (typeof settingsData['site.favicon'] === 'string' && settingsData['site.favicon']) {
-            let cdnUrl =
+            const rawCdn =
               typeof settingsData['system.cdn_url'] === 'string' && settingsData['system.cdn_url']
                 ? settingsData['system.cdn_url']
-                : 'https://cdn.webbios.dev';
-            if (cdnUrl === 'https://cdn.webbios.dev') {
-              cdnUrl = resolveApiUrl().replace('/v1/admin', '/v1/public');
-            }
+                : '';
+            const cdnUrl = rawCdn || resolveApiUrl().replace('/v1/admin', '/v1/public');
             const safeFaviconUrl = resolveSafeMediaUrl(cdnUrl, settingsData['site.favicon']);
             if (safeFaviconUrl) {
               let link = document.querySelector("link[rel~='icon']") as HTMLLinkElement;

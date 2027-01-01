@@ -443,6 +443,31 @@ app.get('/check', authMiddleware, checkPermission('settings:view'), async (c) =>
     }
   }
 
+  // Issue #81 Part C item 2: Cheap read on bound R2 buckets so a deleted bucket stops updates before any change
+  let r2BucketHealth: { ok: boolean; missingBinding?: 'STORAGE' | 'PUBLIC_STORAGE' } = { ok: true };
+  for (const bindingName of ['STORAGE', 'PUBLIC_STORAGE'] as const) {
+    const bucket = c.env[bindingName];
+    if (bucket && typeof bucket.list === 'function') {
+      try {
+        await bucket.list({ limit: 1 });
+      } catch {
+        r2BucketHealth = { ok: false, missingBinding: bindingName };
+        break;
+      }
+    }
+  }
+  if (!r2BucketHealth.ok) {
+    return c.json(
+      {
+        success: false,
+        error_code: 'R2_BUCKET_MISSING',
+        missingBinding: r2BucketHealth.missingBinding,
+        error: `Image storage bucket (${r2BucketHealth.missingBinding}) is missing or inaccessible in Cloudflare. Update stopped before any change.`,
+      },
+      409
+    );
+  }
+
   const appCompatibility = await evaluateInstalledAppsCoreCompatibility(c.env.DB, candidateVersion);
   const allAppsCompatible = appCompatibility.every((a) => a.compatible);
   const primaryMaterialPreview = buildCorePreview(

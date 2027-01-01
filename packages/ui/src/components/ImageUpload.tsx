@@ -25,7 +25,7 @@ export const ImageUpload = ({ client, value, onChange, title, description, chang
         <div className="w-16 h-16 rounded-md border border-gray-200 overflow-hidden bg-gray-50 flex items-center justify-center shrink-0">
           {value ? (
             <img
-              src={value.startsWith('/') ? `https://cdn.webbios.dev${value}` : value}
+              src={value}
               alt="Uploaded logo"
               className="w-full h-full object-cover"
               onError={(e) => { e.currentTarget.style.display = 'none'; }}

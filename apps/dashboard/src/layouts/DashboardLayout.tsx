@@ -100,7 +100,7 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
   const [supportUrl, setSupportUrl] = useState('https://wiki.webbios.dev');
   const [supportDocId, setSupportDocId] = useState<string | undefined>();
   const [installedApps, setInstalledApps] = useState<AccessibleAppMenuEntry[]>([]);
-  const [cdnUrl, setCdnUrl] = useState('https://cdn.webbios.dev');
+  const [cdnUrl, setCdnUrl] = useState('');
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState('');
   const [copiedConvId, setCopiedConvId] = useState<string | null>(null);
@@ -150,10 +150,7 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   const siteName = String(decodeSettingValue(publicSettings?.['site.name']) || 'WebbiOS');
-  const effectiveCdn =
-    cdnUrl === 'https://cdn.webbios.dev'
-      ? resolveApiUrl().replace('/v1/admin', '/v1/public')
-      : cdnUrl;
+  const effectiveCdn = cdnUrl || resolveApiUrl().replace('/v1/admin', '/v1/public');
   const siteLogo =
     (publicSettings?.['site.logo']
       ? resolveSafeMediaUrl(effectiveCdn, String(decodeSettingValue(publicSettings['site.logo']) || ''))
