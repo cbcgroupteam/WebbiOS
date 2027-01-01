@@ -20,6 +20,32 @@ export interface VersionedReleaseNoteEntry {
  * notes for unknown versions and never includes pilot/private/infrastructure details.
  */
 const TEMPORARY_RELEASE_NOTES_INDEX: Readonly<Record<string, VersionedReleaseNoteEntry>> = {
+  'webbios-core@1.1.0-rc.19': {
+    productSlug: 'webbios-core',
+    version: '1.1.0-rc.19',
+    locales: {
+      vi: {
+        summary: 'Thiết kế lại màn hình Cài đặt AI và Mức sử dụng AI gọn gàng hơn, hỗ trợ thêm OpenAI và OpenRouter cùng Claude và Gemini, hiển thị sẵn giá mô hình từ máy chủ và không cần tự nhập giá. Cần AI Services 0.1.0-rc.7 trở lên.',
+        highlights: [
+          'Thêm nhà cung cấp theo 3 bước rõ ràng (chọn nhà cung cấp, dán khóa có kiểm tra sớm trước khi gửi, chọn mô hình và hạn mức chi tiêu).',
+          'Hỗ trợ động cả 4 nhà cung cấp ngoài (Claude, Google Gemini, OpenAI, OpenRouter) cùng Cloudflare miễn phí có sẵn.',
+          'Hiển thị rõ giá ước tính ngay dưới tên từng mô hình; loại bỏ hoàn toàn các ô nhập giá thủ công.',
+          'Tách riêng màn hình Mức sử dụng AI và mục Nâng cao (AI riêng cho ứng dụng, AI dự phòng khi AI chính lỗi, cài đặt AI miễn phí).',
+          'Lưu ý: Cần cập nhật AI Services lên 0.1.0-rc.7 trước khi dùng màn hình mới. Không thêm migration cơ sở dữ liệu; dữ liệu hiện có giữ nguyên.',
+        ],
+      },
+      en: {
+        summary: 'Redesigned Settings > AI and AI usage screens with guided 3-step provider setup for Claude, Google Gemini, OpenAI, and OpenRouter, server-managed model prices under every model name, and zero manual price entry. Requires AI Services 0.1.0-rc.7 or newer.',
+        highlights: [
+          'Streamlined 3-step Add provider flow with local key pre-checking before sending, anti-autofill key fields, and model/limit selection.',
+          'Dynamic support for Claude, Google Gemini, OpenAI, and OpenRouter alongside built-in free Cloudflare Workers AI.',
+          'Displays full server-managed prices directly under each model name with no price input fields anywhere.',
+          'Dedicated AI usage screen and Advanced view for app-specific AI, backup AI on errors, and free AI limits.',
+          'Note: Update AI Services to 0.1.0-rc.7 first to use the new screen. No database migration is added; existing data remains unchanged.',
+        ],
+      },
+    },
+  },
   'webbios-core@1.1.0-rc.18': {
     productSlug: 'webbios-core',
     version: '1.1.0-rc.18',

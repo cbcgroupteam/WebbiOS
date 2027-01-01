@@ -128,8 +128,57 @@ export interface AiProviderDataNotice {
   termsUrl: string;
   summaryEn: string;
   summaryVi: string;
+  shortNoticeEn?: string;
+  shortNoticeVi?: string;
   freeTierNoticeEn?: string;
   freeTierNoticeVi?: string;
+}
+
+export interface AiRecommendedModelEntry {
+  modelId: string;
+  displayName: string;
+  capabilities: Array<'text' | 'image'>;
+  defaultSelected: boolean;
+  descriptionEn: string;
+  descriptionVi: string;
+  pricingModel?: 'per_token' | 'per_image' | 'image_tokens';
+  supportedAspectRatios?: string[];
+}
+
+export interface AiProviderCatalogEntry {
+  type: string;
+  name: string;
+  order: number;
+  capabilities: Array<'text' | 'image'>;
+  cardLine1En: string;
+  cardLine1Vi: string;
+  cardLine2En: string;
+  cardLine2Vi: string;
+  keyPageUrl: string;
+  knownKeyPrefixes: string[];
+  dataNoticeEn: string;
+  dataNoticeVi: string;
+  termsUrl: string;
+  recommendedModels: AiRecommendedModelEntry[];
+}
+
+export interface AiAppUseCatalogEntry {
+  appSlug: string;
+  appNameEn: string;
+  appNameVi: string;
+  purpose: string;
+  kind: 'text' | 'image';
+  labelEn: string;
+  labelVi: string;
+}
+
+export interface AiProviderDependencyItem {
+  type: 'general_text' | 'general_image' | 'app_purpose' | 'backup' | 'conversations';
+  purpose?: string;
+  modelId?: string;
+  labelEn: string;
+  labelVi: string;
+  count?: number;
 }
 
 export interface AiProviderView {
@@ -148,6 +197,8 @@ export interface AiProviderView {
   lastTestErrorCode: string | null;
   isFreeTierKey: boolean;
   dataNotice: AiProviderDataNotice;
+  selectedModelCount?: number;
+  dependencies?: AiProviderDependencyItem[];
 }
 
 export interface AiRegisteredModelView {
@@ -166,6 +217,22 @@ export interface AiRegisteredModelView {
   priceKnown: boolean;
   supportsAspectRatio?: boolean;
   supportsReferenceImages?: boolean;
+  supportedAspectRatios?: string[];
+  pricingModel?: 'per_token' | 'per_image' | 'image_tokens';
+  inputUsdPer1M?: number;
+  outputUsdPer1M?: number;
+  imageUsdPerImage?: number;
+  priceCheckedDate?: string;
+  priceIsCustom?: boolean;
+}
+
+export interface AiDiscoveredModelView extends AiRegisteredModelView {
+  selected: boolean;
+  recommended: boolean;
+  defaultSelected: boolean;
+  descriptionEn?: string;
+  descriptionVi?: string;
+  priceSource?: 'owner' | 'provider' | 'catalog' | 'unknown';
 }
 
 export interface AiPurposeAssignmentView {
@@ -175,7 +242,7 @@ export interface AiPurposeAssignmentView {
   primaryModelId: string | null;
   backupProviderId: string | null;
   backupModelId: string | null;
-  primaryStatus: 'ok' | 'missing' | 'key_unreadable' | 'disabled';
+  primaryStatus: 'ok' | 'missing' | 'key_unreadable' | 'disabled' | 'rejected';
   primaryStatusMessage?: string;
 }
 
@@ -349,9 +416,17 @@ export const aiWorkspaceService = {
     };
   },
 
-  async listProviders(): Promise<{ providers: AiProviderView[]; supportedProviderTypes: string[] }> {
+  async listProviders(): Promise<{
+    providers: AiProviderView[];
+    supportedProviderTypes: string[];
+    providerCatalog?: AiProviderCatalogEntry[];
+  }> {
     const res = await webbios.client.requestAppGateway('ai-services', '/v1/providers', { method: 'GET' });
-    return res.data as { providers: AiProviderView[]; supportedProviderTypes: string[] };
+    return res.data as {
+      providers: AiProviderView[];
+      supportedProviderTypes: string[];
+      providerCatalog?: AiProviderCatalogEntry[];
+    };
   },
 
   lastAuditResult: null as AiAuditRelayStatus | null,
@@ -420,13 +495,42 @@ export const aiWorkspaceService = {
     };
   },
 
-  async discoverProviderModels(providerId: string): Promise<AiRegisteredModelView[]> {
+  async discoverProviderModels(providerId: string): Promise<AiDiscoveredModelView[]> {
+    const res = await this.discoverProviderModelsWithMeta(providerId);
+    return res.models;
+  },
+
+  async discoverProviderModelsWithMeta(
+    providerId: string
+  ): Promise<{ models: AiDiscoveredModelView[]; hiddenUnpricedCount: number }> {
     const res = await webbios.client.requestAppGateway(
       'ai-services',
       `/v1/providers/${encodeURIComponent(providerId)}/models/discover`,
       { method: 'GET' }
     );
-    return ((res.data as { models?: AiRegisteredModelView[] })?.models ?? []) as AiRegisteredModelView[];
+    const data = (res.data ?? {}) as { models?: AiDiscoveredModelView[]; hiddenUnpricedCount?: number };
+    return {
+      models: data.models ?? [],
+      hiddenUnpricedCount: typeof data.hiddenUnpricedCount === 'number' ? data.hiddenUnpricedCount : 0,
+    };
+  },
+
+  async saveSelectedModels(
+    providerId: string,
+    models: Array<{
+      modelId: string;
+      displayName?: string;
+      capabilities: Array<'text' | 'image'>;
+      source?: 'discovered' | 'manual';
+    }>
+  ): Promise<{ models: AiRegisteredModelView[]; addedModelIds: string[]; removedModelIds: string[] }> {
+    const res = await webbios.client.requestAppGateway(
+      'ai-services',
+      `/v1/providers/${encodeURIComponent(providerId)}/models`,
+      { method: 'PUT', body: JSON.stringify({ models }) }
+    );
+    aiWorkspaceService._captureAudit(res);
+    return res.data as { models: AiRegisteredModelView[]; addedModelIds: string[]; removedModelIds: string[] };
   },
 
   async addManualModel(
@@ -463,6 +567,21 @@ export const aiWorkspaceService = {
     return ((res.data as { purposes?: AiPurposeAssignmentView[] })?.purposes ?? []) as AiPurposeAssignmentView[];
   },
 
+  async listPurposesWithCatalog(): Promise<{
+    purposes: AiPurposeAssignmentView[];
+    appUsesCatalog: AiAppUseCatalogEntry[];
+  }> {
+    const res = await webbios.client.requestAppGateway('ai-services', '/v1/purposes', { method: 'GET' });
+    const data = (res.data ?? {}) as {
+      purposes?: AiPurposeAssignmentView[];
+      appUsesCatalog?: AiAppUseCatalogEntry[];
+    };
+    return {
+      purposes: data.purposes ?? [],
+      appUsesCatalog: data.appUsesCatalog ?? [],
+    };
+  },
+
   async updatePurpose(
     purpose: string,
     body: {
@@ -471,6 +590,7 @@ export const aiWorkspaceService = {
       primaryModelId?: string | null;
       backupProviderId?: string | null;
       backupModelId?: string | null;
+      capability?: 'text' | 'image';
     }
   ): Promise<AiPurposeAssignmentView> {
     const res = await webbios.client.requestAppGateway('ai-services', `/v1/purposes/${encodeURIComponent(purpose)}`, {
@@ -493,15 +613,16 @@ export const aiWorkspaceService = {
     outputUsdPer1M?: number | null;
     imageUsdPerImage?: number | null;
     confirmFree?: boolean;
+    resetToCatalog?: boolean;
     capabilities?: Array<'text' | 'image'>;
     sourceUrl?: string;
-  }): Promise<AiPricingRateView> {
+  }): Promise<AiPricingRateView | null> {
     const res = await webbios.client.requestAppGateway('ai-services', '/v1/pricing', {
       method: 'PUT',
       body: JSON.stringify(params),
     });
     aiWorkspaceService._captureAudit(res);
-    return res.data as AiPricingRateView;
+    return (res.data ?? null) as AiPricingRateView | null;
   },
 
   async listLimits(): Promise<{
