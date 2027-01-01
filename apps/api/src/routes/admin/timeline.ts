@@ -52,6 +52,7 @@ export interface CoreTimelineItem {
   source: 'core';
   category: string;
   title: string;
+  titleLocalized?: LocalizedText;
   kind: LocalizedText;
   verb: LocalizedText;
   detail: LocalizedText | null;
@@ -75,193 +76,255 @@ export interface TimelinePerson {
 interface CoreAuditTemplate {
   category: string;
   kind: LocalizedText;
+  pluralKind: LocalizedText;
   verb: LocalizedText;
   groupedVerb: LocalizedText;
-  stepText: (title: string) => LocalizedText;
+  stepText: (title: LocalizedText) => LocalizedText;
+}
+
+const SETTING_LABELS: Record<string, LocalizedText> = {
+  'site.name': { vi: 'Tên trang web', en: 'Site name' },
+  'site.description': { vi: 'Mô tả trang web', en: 'Site description' },
+  'site.tagline': { vi: 'Khẩu hiệu trang web', en: 'Site tagline' },
+  'site.logo': { vi: 'Logo trang web', en: 'Site logo' },
+  'site.favicon': { vi: 'Biểu tượng trang web', en: 'Site favicon' },
+  'site.maintenance': { vi: 'Chế độ bảo trì', en: 'Maintenance mode' },
+  'site.language': { vi: 'Ngôn ngữ trang web', en: 'Site language' },
+  'site.timezone': { vi: 'Múi giờ', en: 'Timezone' },
+  'site.email': { vi: 'Email liên hệ', en: 'Contact email' },
+  'site.phone': { vi: 'Số điện thoại liên hệ', en: 'Contact phone' },
+  'site.address': { vi: 'Địa chỉ liên hệ', en: 'Contact address' },
+  'system.cdn_url': { vi: 'Địa chỉ CDN', en: 'CDN URL' },
+  'system.timezone': { vi: 'Múi giờ hệ thống', en: 'System timezone' },
+};
+
+function formatReadableSettingTitle(rawKey: string): LocalizedText {
+  const key = rawKey.trim().toLowerCase();
+  if (SETTING_LABELS[key]) return SETTING_LABELS[key]!;
+  if (key.startsWith('seo.')) return { vi: 'Cài đặt SEO', en: 'SEO settings' };
+  if (key.startsWith('site.')) return { vi: 'Cài đặt chung', en: 'General settings' };
+  if (key.startsWith('mail.') || key.startsWith('smtp.')) {
+    return { vi: 'Cài đặt email', en: 'Email settings' };
+  }
+  return { vi: 'Cài đặt hệ thống', en: 'System settings' };
+}
+
+function sanitizeNoEmail(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || /[^\s@]+@[^\s@]+\.[^\s@]+/.test(trimmed) || trimmed.includes('@')) {
+    return '';
+  }
+  return trimmed.slice(0, 140);
 }
 
 const CORE_AUDIT_ALLOWLIST: Record<string, CoreAuditTemplate> = {
   'upload:media': {
     category: 'media',
     kind: { vi: 'tệp Media', en: 'media file' },
+    pluralKind: { vi: 'tệp Media', en: 'media files' },
     verb: { vi: 'tải lên', en: 'uploaded' },
     groupedVerb: { vi: 'tải lên', en: 'uploaded' },
-    stepText: (t) => ({ vi: `Tải lên ${t}`, en: `Uploaded ${t}` }),
+    stepText: (t) => ({ vi: `Tải lên ${t.vi}`, en: `Uploaded ${t.en}` }),
   },
   'delete:media': {
     category: 'media',
     kind: { vi: 'tệp Media', en: 'media file' },
+    pluralKind: { vi: 'tệp Media', en: 'media files' },
     verb: { vi: 'xóa', en: 'deleted' },
     groupedVerb: { vi: 'xóa', en: 'deleted' },
-    stepText: (t) => ({ vi: `Xóa ${t}`, en: `Deleted ${t}` }),
+    stepText: (t) => ({ vi: `Xóa ${t.vi}`, en: `Deleted ${t.en}` }),
   },
   'update:media': {
     category: 'media',
     kind: { vi: 'tệp Media', en: 'media file' },
+    pluralKind: { vi: 'tệp Media', en: 'media files' },
     verb: { vi: 'cập nhật', en: 'updated' },
-    groupedVerb: { vi: 'cập nhật nhiều tệp Media', en: 'updated media files' },
-    stepText: (t) => ({ vi: `Cập nhật ${t}`, en: `Updated ${t}` }),
+    groupedVerb: { vi: 'cập nhật', en: 'updated' },
+    stepText: (t) => ({ vi: `Cập nhật ${t.vi}`, en: `Updated ${t.en}` }),
   },
   'update:setting': {
     category: 'system',
     kind: { vi: 'cài đặt', en: 'setting' },
+    pluralKind: { vi: 'cài đặt', en: 'settings' },
     verb: { vi: 'đổi cài đặt', en: 'updated setting' },
     groupedVerb: { vi: 'đổi', en: 'updated' },
-    stepText: (t) => ({ vi: `Đổi cài đặt ${t}`, en: `Updated setting ${t}` }),
+    stepText: (t) => ({ vi: `Đổi ${t.vi}`, en: `Updated ${t.en}` }),
   },
   'create:user': {
     category: 'system',
     kind: { vi: 'tài khoản', en: 'account' },
+    pluralKind: { vi: 'tài khoản', en: 'accounts' },
     verb: { vi: 'tạo tài khoản', en: 'created account' },
-    groupedVerb: { vi: 'tạo nhiều tài khoản', en: 'created accounts' },
-    stepText: (t) => ({ vi: `Tạo tài khoản ${t}`, en: `Created account ${t}` }),
+    groupedVerb: { vi: 'tạo', en: 'created' },
+    stepText: (t) => ({ vi: `Tạo tài khoản ${t.vi}`, en: `Created account ${t.en}` }),
   },
   'update:user': {
     category: 'system',
     kind: { vi: 'tài khoản', en: 'account' },
+    pluralKind: { vi: 'tài khoản', en: 'accounts' },
     verb: { vi: 'cập nhật tài khoản', en: 'updated account' },
-    groupedVerb: { vi: 'cập nhật nhiều tài khoản', en: 'updated accounts' },
-    stepText: (t) => ({ vi: `Cập nhật tài khoản ${t}`, en: `Updated account ${t}` }),
+    groupedVerb: { vi: 'cập nhật', en: 'updated' },
+    stepText: (t) => ({ vi: `Cập nhật tài khoản ${t.vi}`, en: `Updated account ${t.en}` }),
   },
   'update_status:user': {
     category: 'system',
     kind: { vi: 'tài khoản', en: 'account' },
+    pluralKind: { vi: 'tài khoản', en: 'accounts' },
     verb: { vi: 'đổi trạng thái tài khoản', en: 'changed account status' },
-    groupedVerb: { vi: 'đổi trạng thái nhiều tài khoản', en: 'changed account statuses' },
-    stepText: (t) => ({ vi: `Đổi trạng thái ${t}`, en: `Changed status of ${t}` }),
+    groupedVerb: { vi: 'đổi trạng thái', en: 'changed status of' },
+    stepText: (t) => ({ vi: `Đổi trạng thái ${t.vi}`, en: `Changed status of ${t.en}` }),
   },
   'reset_password:user': {
     category: 'system',
     kind: { vi: 'tài khoản', en: 'account' },
+    pluralKind: { vi: 'tài khoản', en: 'accounts' },
     verb: { vi: 'đặt lại mật khẩu cho', en: 'reset password for' },
-    groupedVerb: { vi: 'đặt lại mật khẩu nhiều tài khoản', en: 'reset passwords' },
-    stepText: (t) => ({ vi: `Đặt lại mật khẩu ${t}`, en: `Reset password for ${t}` }),
+    groupedVerb: { vi: 'đặt lại mật khẩu cho', en: 'reset passwords for' },
+    stepText: (t) => ({ vi: `Đặt lại mật khẩu ${t.vi}`, en: `Reset password for ${t.en}` }),
   },
   'create:role': {
     category: 'system',
     kind: { vi: 'vai trò', en: 'role' },
+    pluralKind: { vi: 'vai trò', en: 'roles' },
     verb: { vi: 'tạo vai trò', en: 'created role' },
-    groupedVerb: { vi: 'tạo nhiều vai trò', en: 'created roles' },
-    stepText: (t) => ({ vi: `Tạo vai trò ${t}`, en: `Created role ${t}` }),
+    groupedVerb: { vi: 'tạo', en: 'created' },
+    stepText: (t) => ({ vi: `Tạo vai trò ${t.vi}`, en: `Created role ${t.en}` }),
   },
   'update:role': {
     category: 'system',
     kind: { vi: 'vai trò', en: 'role' },
+    pluralKind: { vi: 'vai trò', en: 'roles' },
     verb: { vi: 'cập nhật vai trò', en: 'updated role' },
-    groupedVerb: { vi: 'cập nhật nhiều vai trò', en: 'updated roles' },
-    stepText: (t) => ({ vi: `Cập nhật vai trò ${t}`, en: `Updated role ${t}` }),
+    groupedVerb: { vi: 'cập nhật', en: 'updated' },
+    stepText: (t) => ({ vi: `Cập nhật vai trò ${t.vi}`, en: `Updated role ${t.en}` }),
   },
   'delete:role': {
     category: 'system',
     kind: { vi: 'vai trò', en: 'role' },
+    pluralKind: { vi: 'vai trò', en: 'roles' },
     verb: { vi: 'xóa vai trò', en: 'deleted role' },
-    groupedVerb: { vi: 'xóa nhiều vai trò', en: 'deleted roles' },
-    stepText: (t) => ({ vi: `Xóa vai trò ${t}`, en: `Deleted role ${t}` }),
+    groupedVerb: { vi: 'xóa', en: 'deleted' },
+    stepText: (t) => ({ vi: `Xóa vai trò ${t.vi}`, en: `Deleted role ${t.en}` }),
   },
   'create:permission': {
     category: 'system',
     kind: { vi: 'quyền', en: 'permission' },
+    pluralKind: { vi: 'quyền', en: 'permissions' },
     verb: { vi: 'tạo quyền', en: 'created permission' },
-    groupedVerb: { vi: 'tạo nhiều quyền', en: 'created permissions' },
-    stepText: (t) => ({ vi: `Tạo quyền ${t}`, en: `Created permission ${t}` }),
+    groupedVerb: { vi: 'tạo', en: 'created' },
+    stepText: (t) => ({ vi: `Tạo quyền ${t.vi}`, en: `Created permission ${t.en}` }),
   },
   'update:permission': {
     category: 'system',
     kind: { vi: 'quyền', en: 'permission' },
+    pluralKind: { vi: 'quyền', en: 'permissions' },
     verb: { vi: 'cập nhật quyền', en: 'updated permission' },
-    groupedVerb: { vi: 'cập nhật nhiều quyền', en: 'updated permissions' },
-    stepText: (t) => ({ vi: `Cập nhật quyền ${t}`, en: `Updated permission ${t}` }),
+    groupedVerb: { vi: 'cập nhật', en: 'updated' },
+    stepText: (t) => ({ vi: `Cập nhật quyền ${t.vi}`, en: `Updated permission ${t.en}` }),
   },
   'delete:permission': {
     category: 'system',
     kind: { vi: 'quyền', en: 'permission' },
+    pluralKind: { vi: 'quyền', en: 'permissions' },
     verb: { vi: 'xóa quyền', en: 'deleted permission' },
-    groupedVerb: { vi: 'xóa nhiều quyền', en: 'deleted permissions' },
-    stepText: (t) => ({ vi: `Xóa quyền ${t}`, en: `Deleted permission ${t}` }),
+    groupedVerb: { vi: 'xóa', en: 'deleted' },
+    stepText: (t) => ({ vi: `Xóa quyền ${t.vi}`, en: `Deleted permission ${t.en}` }),
   },
   'create:api_key': {
     category: 'system',
     kind: { vi: 'khóa API', en: 'API key' },
+    pluralKind: { vi: 'khóa API', en: 'API keys' },
     verb: { vi: 'tạo khóa API', en: 'created API key' },
-    groupedVerb: { vi: 'tạo nhiều khóa API', en: 'created API keys' },
-    stepText: (t) => ({ vi: `Tạo khóa API ${t}`, en: `Created API key ${t}` }),
+    groupedVerb: { vi: 'tạo', en: 'created' },
+    stepText: (t) => ({ vi: `Tạo khóa API ${t.vi}`, en: `Created API key ${t.en}` }),
   },
   'revoke:api_key': {
     category: 'system',
     kind: { vi: 'khóa API', en: 'API key' },
+    pluralKind: { vi: 'khóa API', en: 'API keys' },
     verb: { vi: 'thu hồi khóa API', en: 'revoked API key' },
-    groupedVerb: { vi: 'thu hồi nhiều khóa API', en: 'revoked API keys' },
-    stepText: (t) => ({ vi: `Thu hồi khóa API ${t}`, en: `Revoked API key ${t}` }),
+    groupedVerb: { vi: 'thu hồi', en: 'revoked' },
+    stepText: (t) => ({ vi: `Thu hồi khóa API ${t.vi}`, en: `Revoked API key ${t.en}` }),
   },
   'delete:api_key': {
     category: 'system',
     kind: { vi: 'khóa API', en: 'API key' },
+    pluralKind: { vi: 'khóa API', en: 'API keys' },
     verb: { vi: 'xóa khóa API', en: 'deleted API key' },
-    groupedVerb: { vi: 'xóa nhiều khóa API', en: 'deleted API keys' },
-    stepText: (t) => ({ vi: `Xóa khóa API ${t}`, en: `Deleted API key ${t}` }),
+    groupedVerb: { vi: 'xóa', en: 'deleted' },
+    stepText: (t) => ({ vi: `Xóa khóa API ${t.vi}`, en: `Deleted API key ${t.en}` }),
   },
   'theme.registered:theme': {
     category: 'system',
     kind: { vi: 'giao diện', en: 'theme' },
+    pluralKind: { vi: 'giao diện', en: 'themes' },
     verb: { vi: 'đăng ký giao diện', en: 'registered theme' },
-    groupedVerb: { vi: 'đăng ký nhiều giao diện', en: 'registered themes' },
-    stepText: (t) => ({ vi: `Đăng ký giao diện ${t}`, en: `Registered theme ${t}` }),
+    groupedVerb: { vi: 'đăng ký', en: 'registered' },
+    stepText: (t) => ({ vi: `Đăng ký giao diện ${t.vi}`, en: `Registered theme ${t.en}` }),
   },
   'theme.activated:theme': {
     category: 'system',
     kind: { vi: 'giao diện', en: 'theme' },
+    pluralKind: { vi: 'giao diện', en: 'themes' },
     verb: { vi: 'kích hoạt giao diện', en: 'activated theme' },
-    groupedVerb: { vi: 'kích hoạt giao diện', en: 'activated themes' },
-    stepText: (t) => ({ vi: `Kích hoạt giao diện ${t}`, en: `Activated theme ${t}` }),
+    groupedVerb: { vi: 'kích hoạt', en: 'activated' },
+    stepText: (t) => ({ vi: `Kích hoạt giao diện ${t.vi}`, en: `Activated theme ${t.en}` }),
   },
   'theme.deactivated:theme': {
     category: 'system',
     kind: { vi: 'giao diện', en: 'theme' },
+    pluralKind: { vi: 'giao diện', en: 'themes' },
     verb: { vi: 'tắt giao diện', en: 'deactivated theme' },
-    groupedVerb: { vi: 'tắt giao diện', en: 'deactivated themes' },
-    stepText: (t) => ({ vi: `Tắt giao diện ${t}`, en: `Deactivated theme ${t}` }),
+    groupedVerb: { vi: 'tắt', en: 'deactivated' },
+    stepText: (t) => ({ vi: `Tắt giao diện ${t.vi}`, en: `Deactivated theme ${t.en}` }),
   },
   'create:ai_provider': {
     category: 'system',
     kind: { vi: 'nhà cung cấp AI', en: 'AI provider' },
+    pluralKind: { vi: 'nhà cung cấp AI', en: 'AI providers' },
     verb: { vi: 'thêm nhà cung cấp AI', en: 'added AI provider' },
-    groupedVerb: { vi: 'thêm nhà cung cấp AI', en: 'added AI providers' },
-    stepText: (t) => ({ vi: `Thêm nhà cung cấp AI ${t}`, en: `Added AI provider ${t}` }),
+    groupedVerb: { vi: 'thêm', en: 'added' },
+    stepText: (t) => ({ vi: `Thêm nhà cung cấp AI ${t.vi}`, en: `Added AI provider ${t.en}` }),
   },
   'update:ai_provider': {
     category: 'system',
     kind: { vi: 'nhà cung cấp AI', en: 'AI provider' },
+    pluralKind: { vi: 'nhà cung cấp AI', en: 'AI providers' },
     verb: { vi: 'cập nhật nhà cung cấp AI', en: 'updated AI provider' },
-    groupedVerb: { vi: 'cập nhật nhà cung cấp AI', en: 'updated AI providers' },
-    stepText: (t) => ({ vi: `Cập nhật nhà cung cấp AI ${t}`, en: `Updated AI provider ${t}` }),
+    groupedVerb: { vi: 'cập nhật', en: 'updated' },
+    stepText: (t) => ({ vi: `Cập nhật nhà cung cấp AI ${t.vi}`, en: `Updated AI provider ${t.en}` }),
   },
   'delete:ai_provider': {
     category: 'system',
     kind: { vi: 'nhà cung cấp AI', en: 'AI provider' },
+    pluralKind: { vi: 'nhà cung cấp AI', en: 'AI providers' },
     verb: { vi: 'xóa nhà cung cấp AI', en: 'deleted AI provider' },
-    groupedVerb: { vi: 'xóa nhà cung cấp AI', en: 'deleted AI providers' },
-    stepText: (t) => ({ vi: `Xóa nhà cung cấp AI ${t}`, en: `Deleted AI provider ${t}` }),
+    groupedVerb: { vi: 'xóa', en: 'deleted' },
+    stepText: (t) => ({ vi: `Xóa nhà cung cấp AI ${t.vi}`, en: `Deleted AI provider ${t.en}` }),
   },
   'create:ai_model_config': {
     category: 'system',
     kind: { vi: 'mô hình AI', en: 'AI model' },
+    pluralKind: { vi: 'mô hình AI', en: 'AI models' },
     verb: { vi: 'thêm mô hình AI', en: 'added AI model' },
-    groupedVerb: { vi: 'thêm nhiều mô hình AI', en: 'added AI models' },
-    stepText: (t) => ({ vi: `Thêm mô hình AI ${t}`, en: `Added AI model ${t}` }),
+    groupedVerb: { vi: 'thêm', en: 'added' },
+    stepText: (t) => ({ vi: `Thêm mô hình AI ${t.vi}`, en: `Added AI model ${t.en}` }),
   },
   'update:ai_model_config': {
     category: 'system',
     kind: { vi: 'mô hình AI', en: 'AI model' },
+    pluralKind: { vi: 'mô hình AI', en: 'AI models' },
     verb: { vi: 'cập nhật mô hình AI', en: 'updated AI model' },
-    groupedVerb: { vi: 'cập nhật nhiều mô hình AI', en: 'updated AI models' },
-    stepText: (t) => ({ vi: `Cập nhật mô hình AI ${t}`, en: `Updated AI model ${t}` }),
+    groupedVerb: { vi: 'cập nhật', en: 'updated' },
+    stepText: (t) => ({ vi: `Cập nhật mô hình AI ${t.vi}`, en: `Updated AI model ${t.en}` }),
   },
   'delete:ai_model_config': {
     category: 'system',
     kind: { vi: 'mô hình AI', en: 'AI model' },
+    pluralKind: { vi: 'mô hình AI', en: 'AI models' },
     verb: { vi: 'xóa mô hình AI', en: 'deleted AI model' },
-    groupedVerb: { vi: 'xóa nhiều mô hình AI', en: 'deleted AI models' },
-    stepText: (t) => ({ vi: `Xóa mô hình AI ${t}`, en: `Deleted AI model ${t}` }),
+    groupedVerb: { vi: 'xóa', en: 'deleted' },
+    stepText: (t) => ({ vi: `Xóa mô hình AI ${t.vi}`, en: `Deleted AI model ${t.en}` }),
   },
 };
 
@@ -529,6 +592,36 @@ timelineApp.get('/', async (c) => {
     let rowsRead = auditRows.length;
     const auditTruncated = auditRows.length >= rawAuditFetchLimit;
 
+    // T9: Resolve display names for target user IDs on account events so emails never appear
+    const targetUserIds = Array.from(
+      new Set(
+        auditRows
+          .filter((r) => r.resource_type === 'user' && typeof r.resource_id === 'string' && r.resource_id.trim())
+          .map((r) => r.resource_id!.trim())
+      )
+    );
+    const targetUserNameMap = new Map<string, string>();
+    if (targetUserIds.length > 0) {
+      try {
+        const uRows = await c.env.DB.prepare(
+          `SELECT id, first_name, last_name, username FROM wb_users WHERE id IN (SELECT value FROM json_each(?1))`
+        )
+          .bind(JSON.stringify(targetUserIds))
+          .all();
+        for (const u of (uRows.results ?? []) as Array<{
+          id: string;
+          first_name: string | null;
+          last_name: string | null;
+          username: string | null;
+        }>) {
+          const dn = deriveTimelineDisplayName(u);
+          if (dn) targetUserNameMap.set(u.id, dn);
+        }
+      } catch {
+        // Non-fatal fallback to generic label
+      }
+    }
+
     // Filter allowlisted rows and group small repeats (same actor, action, resource_type within 60 min)
     interface PendingGroup {
       id: string;
@@ -539,7 +632,7 @@ timelineApp.get('/', async (c) => {
       latestAtIso: string;
       latestAtMs: number;
       earliestAtMs: number;
-      titles: string[];
+      titles: LocalizedText[];
       steps: TimelineStep[];
     }
 
@@ -558,11 +651,26 @@ timelineApp.get('/', async (c) => {
       const atMs = Date.parse(atIso);
       if (!Number.isFinite(atMs)) continue;
 
-      const rawTitle = (row.resource_title || row.resource_id || template.kind.en || '').trim().slice(0, 140);
+      // T9: Readable labels for settings, display names (never emails) for users
+      let itemTitleLoc: LocalizedText;
+      if (row.resource_type === 'setting') {
+        itemTitleLoc = formatReadableSettingTitle(String(row.resource_title || row.resource_id || ''));
+      } else if (row.resource_type === 'user') {
+        const resolved =
+          (row.resource_id ? targetUserNameMap.get(row.resource_id) : undefined) ||
+          sanitizeNoEmail(String(row.resource_title || ''));
+        itemTitleLoc = resolved
+          ? { vi: resolved, en: resolved }
+          : { vi: 'tài khoản', en: 'account' };
+      } else {
+        const clean = sanitizeNoEmail(String(row.resource_title || row.resource_id || ''));
+        itemTitleLoc = clean ? { vi: clean, en: clean } : template.kind;
+      }
+
       const step: TimelineStep = {
         at: atIso,
         actorUserId: row.user_id,
-        text: template.stepText(rawTitle || template.kind.vi),
+        text: template.stepText(itemTitleLoc),
       };
 
       const existing = groups.find(
@@ -575,7 +683,7 @@ timelineApp.get('/', async (c) => {
 
       if (existing) {
         existing.earliestAtMs = Math.min(existing.earliestAtMs, atMs);
-        if (rawTitle) existing.titles.push(rawTitle);
+        existing.titles.push(itemTitleLoc);
         existing.steps.push(step);
       } else {
         groups.push({
@@ -587,7 +695,7 @@ timelineApp.get('/', async (c) => {
           latestAtIso: atIso,
           latestAtMs: atMs,
           earliestAtMs: atMs,
-          titles: rawTitle ? [rawTitle] : [],
+          titles: [itemTitleLoc],
           steps: [step],
         });
       }
@@ -597,14 +705,22 @@ timelineApp.get('/', async (c) => {
       const count = g.steps.length;
       // Keep newest 20 steps, ordered oldest-first
       const orderedSteps = g.steps.slice(0, MAX_STEPS_PER_ITEM).reverse();
-      const firstTitle = g.titles[0] || g.template.kind.vi;
+      const firstTitle = g.titles[0] || g.template.kind;
       const isGrouped = count > 1;
+      // T10: Localized grouped titles so EN renders "2 media files" and VI renders "2 tệp Media"
+      const titleLocalized: LocalizedText = isGrouped
+        ? {
+            vi: `${count} ${g.template.pluralKind.vi}`,
+            en: `${count} ${g.template.pluralKind.en}`,
+          }
+        : firstTitle;
       return {
         id: g.id,
         state: 'done',
         source: 'core',
         category: g.template.category,
-        title: isGrouped ? `${count} ${g.template.kind.vi}` : firstTitle,
+        title: titleLocalized.en,
+        titleLocalized,
         kind: g.template.kind,
         verb: isGrouped ? g.template.groupedVerb : g.template.verb,
         detail: isGrouped
@@ -623,6 +739,7 @@ timelineApp.get('/', async (c) => {
     });
 
     // Succeeded operation journal rows (owner or apps:view only; never guesses an actor)
+    // T7: Normalize both ISO-T (`2027-01-01T08:00:00.000Z`) and SQLite space (`2027-01-01 08:00:00`) formats
     let opTruncated = false;
     const canViewOps = await callerHasAppsView(c.env.DB, auth);
     if (canViewOps) {
@@ -631,8 +748,10 @@ timelineApp.get('/', async (c) => {
         const opResult = await c.env.DB.prepare(
           `SELECT op_id, operation_type, target_slug, updated_at
            FROM wb_operation_journal
-           WHERE state = 'succeeded' AND updated_at >= ?1 AND updated_at <= ?2
-           ORDER BY updated_at DESC
+           WHERE state = 'succeeded'
+             AND REPLACE(SUBSTR(updated_at, 1, 19), 'T', ' ') >= ?1
+             AND REPLACE(SUBSTR(updated_at, 1, 19), 'T', ' ') <= ?2
+           ORDER BY REPLACE(SUBSTR(updated_at, 1, 19), 'T', ' ') DESC
            LIMIT ?3`
         )
           .bind(sinceSql, beforeSql, opLimit)

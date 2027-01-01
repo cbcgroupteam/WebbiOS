@@ -48,6 +48,7 @@ export interface TimelineFeedItem {
   openSubPathTemplate: string | null;
   state: TimelineItemState;
   title: string;
+  titleLocalized?: WorkspaceActivityFeedLocalizedText;
   kind: WorkspaceActivityFeedLocalizedText;
   verb: WorkspaceActivityFeedLocalizedText;
   detail: WorkspaceActivityFeedLocalizedText | null;
@@ -270,6 +271,10 @@ export function parseCoreTimelineItems(rawList: unknown, coreLabel: string): Tim
       }
     }
 
+    const titleLocalized = rec.titleLocalized
+      ? parseLocalizedText(rec.titleLocalized, 200) ?? undefined
+      : undefined;
+
     items.push({
       uid: `core:done:${id}:${rec.at}`,
       id,
@@ -280,6 +285,7 @@ export function parseCoreTimelineItems(rawList: unknown, coreLabel: string): Tim
       openSubPathTemplate: null,
       state: 'done',
       title,
+      titleLocalized,
       kind,
       verb,
       detail: rec.detail ? parseLocalizedText(rec.detail, 200) : null,
@@ -334,6 +340,7 @@ export const timelineService = {
     qs.set('since', params.since);
     if (params.before) qs.set('before', params.before);
     qs.set('limit', String(params.limit ?? 100));
+    qs.set('tzOffset', String(new Date().getTimezoneOffset()));
 
     const resp = (await withTimeout(
       webbios.client.get(`/timeline?${qs.toString()}`),
@@ -355,6 +362,7 @@ export const timelineService = {
     qs.set('since', params.since);
     if (params.before) qs.set('before', params.before);
     qs.set('limit', String(params.limit ?? 100));
+    qs.set('tzOffset', String(new Date().getTimezoneOffset()));
 
     const resp = (await withTimeout(
       webbios.client.requestAppGateway(app.slug, `${app.activityFeed.listRoute}?${qs.toString()}`, {

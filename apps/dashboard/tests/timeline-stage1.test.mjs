@@ -109,3 +109,85 @@ test('[TIMELINE-S1] Public Timeline sources contain zero hardcoded app slugs, ze
   const viKeys = collectKeys(vi.timeline).sort();
   assert.deepEqual(enKeys, viKeys);
 });
+
+test('[TIMELINE-T6] Picking a model on Timeline before first message preserves modelSelectionMode=fixed and modelId', async () => {
+  const { WorkspaceStore } = await import('../src/contexts/workspaceStore.ts');
+  let createdPayload = null;
+  const adapter = {
+    getCapabilities: async () => ({
+      instanceId: 'inst_t6',
+      advisoryOnly: true,
+      executionAuthRecheckRequired: true,
+      aiServicesAvailable: true,
+      apps: [],
+    }),
+    getProviderHealth: async () => ({
+      providerId: 'cloudflare-workers-ai',
+      installed: true,
+      bindingAvailable: true,
+      modelConfigured: true,
+      verifiedModelReadiness: 'verified',
+      status: 'ready',
+      defaultModel: 'model_default',
+      policy: 'owner_keys',
+    }),
+    getModels: async () => ({
+      defaultModel: 'model_default',
+      settingsEffectiveModelId: 'model_default',
+      models: [
+        { id: 'model_default', providerId: 'p1', displayName: 'Default Model', isDefault: true, contextWindow: 8000, maxOutputTokens: 1000, inputNeuronsPerMillion: 0, outputNeuronsPerMillion: 0, supportsStreaming: true, supportsVietnamese: true, notes: '' },
+        { id: 'model_chosen', providerId: 'p2', displayName: 'Chosen Model', isDefault: false, contextWindow: 8000, maxOutputTokens: 1000, inputNeuronsPerMillion: 0, outputNeuronsPerMillion: 0, supportsStreaming: true, supportsVietnamese: true, notes: '' },
+      ],
+    }),
+    getSettings: async () => ({ defaultModel: 'model_default', providerPolicy: 'owner_keys', dailyLocalNeuronCap: 8000, maxOutputTokens: 1000, maxInputTokens: 8000 }),
+    updateSettings: async (p) => p,
+    getUsage: async () => ({}),
+    listConversations: async () => [],
+    createConversation: async (input) => {
+      createdPayload = input;
+      return {
+        id: 'conv_t6_1',
+        instance_id: 'inst_t6',
+        user_id: 'u1',
+        title: input.title || 'Chat',
+        model_id: input.modelId || 'model_default',
+        model_selection_mode: input.modelSelectionMode || 'follow_settings',
+        effective_model_id: input.modelId || 'model_default',
+        effective_model_status: 'ok',
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      };
+    },
+    getConversation: async () => ({ conversation: null, messages: [] }),
+    updateConversation: async () => ({}),
+    deleteConversation: async () => undefined,
+    streamMessage: async ({ onEvent }) => {
+      onEvent?.({ event: 'meta', data: { userMessageId: 'u1', assistantMessageId: 'a1' } });
+      onEvent?.({ event: 'delta', data: { text: 'Hi' } });
+      onEvent?.({ event: 'done', data: { messageId: 'a1', status: 'completed' } });
+      return { ok: true };
+    },
+    regenerateMessage: async () => ({ ok: true }),
+  };
+
+  const store = new WorkspaceStore(adapter);
+  store.setSession(true, 'inst_t6:u1:1');
+  await store.refreshWorkspace();
+
+  // User picks `model_chosen` on Timeline before sending (and onBeforeSend must NOT call startNewChat())
+  store.setSelectedModel('model_chosen');
+  assert.equal(store.getState().isFollowingSettings, false);
+  assert.equal(store.getState().selectedModel, 'model_chosen');
+
+  store.setDraft('Hello from Timeline with chosen model');
+  await store.sendMessage();
+
+  assert.ok(createdPayload, 'createConversation must be called');
+  assert.equal(createdPayload.modelSelectionMode, 'fixed');
+  assert.equal(createdPayload.modelId, 'model_chosen');
+
+  // Verify TimelinePage.tsx does NOT call startNewChat inside onBeforeSend
+  const tlSrc = fs.readFileSync(path.join(root, 'src/pages/timeline/TimelinePage.tsx'), 'utf8');
+  const onBeforeSendBlock = tlSrc.slice(tlSrc.indexOf('onBeforeSend:'), tlSrc.indexOf('onBeforeSend:') + 220);
+  assert.ok(!onBeforeSendBlock.includes('startNewChat'), 'TimelinePage onBeforeSend must not call startNewChat()');
+});

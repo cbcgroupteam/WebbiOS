@@ -296,7 +296,7 @@ export function WorkspacePage() {
         },
       });
     },
-    [t, clearDirtySentinelIfPresent]
+    [t, clearDirtySentinelIfPresent, setPendingGuardAction, setPaneDirty, setHandoffSession]
   );
 
   // Register global Dashboard navigation guard (sidebar links, New Chat, conversation switches, panels, preview views)

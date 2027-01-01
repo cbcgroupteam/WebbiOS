@@ -79,6 +79,24 @@ function formatClock(iso: string): string {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
 
+function formatStepTimestamp(stepIso: string, lang: 'vi' | 'en'): string {
+  const d = new Date(stepIso);
+  if (!Number.isFinite(d.getTime())) return '';
+  const clock = formatClock(stepIso);
+  const todayKey = getLocalDayKey(new Date().toISOString());
+  const stepDayKey = getLocalDayKey(stepIso);
+  if (stepDayKey === todayKey) return clock;
+  const datePart = new Intl.DateTimeFormat(lang === 'vi' ? 'vi-VN' : 'en-US', {
+    day: '2-digit',
+    month: '2-digit',
+  }).format(d);
+  return `${datePart} ${clock}`;
+}
+
+function getItemTitle(item: TimelineFeedItem, lang: 'vi' | 'en'): string {
+  return pickText(item.titleLocalized, lang) || item.title;
+}
+
 function getLocalDayKey(iso: string): string {
   const d = new Date(iso);
   if (!Number.isFinite(d.getTime())) return 'unknown';
@@ -146,6 +164,7 @@ export function TimelinePage() {
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
 
   const {
+    capabilities,
     availability,
     activeConversation,
     messages,
@@ -156,20 +175,31 @@ export function TimelinePage() {
     composerProps,
   } = useWorkspaceChatComposer({
     onAddAiModel: (focus) => navigate(`/settings/ai?focus=${focus}`),
+    // T6: Never call startNewChat() here — doing so would wipe the user's chosen model before sending!
     onBeforeSend: () => {
       if (!showInlineChat) {
-        startNewChat();
         setShowInlineChat(true);
       }
     },
   });
 
+  // T6: Detach any previously open conversation once when landing on `/` without inline chat open,
+  // so subsequent model selection on `/` applies to the new conversation without being overwritten.
+  const detachedOnMountRef = useRef(false);
+  useEffect(() => {
+    if (detachedOnMountRef.current) return;
+    detachedOnMountRef.current = true;
+    if (!showInlineChat && activeConversation && !isGenerating) {
+      startNewChat();
+    }
+  }, [activeConversation, isGenerating, showInlineChat, startNewChat]);
+
   // Per-source items & loading/error state (so Core and each App render independently)
   const [sourceItems, setSourceItems] = useState<Record<string, TimelineFeedItem[]>>({});
   const [sourceErrors, setSourceErrors] = useState<Record<string, string>>({});
   const [sourceTruncated, setSourceTruncated] = useState<Record<string, boolean>>({});
-  const [hasLoadedOnce, setHasLoadedOnce] = useState(false);
-  const [lookbackDays, setLookbackDays] = useState(INITIAL_LOOKBACK_DAYS);
+  const [loadedSources, setLoadedSources] = useState<Record<string, boolean>>({});
+  const [earlierCursorIso, setEarlierCursorIso] = useState<string | null>(null);
   const [isLoadingEarlier, setIsLoadingEarlier] = useState(false);
 
   // Resolved people map (userId -> TimelinePerson)
@@ -206,16 +236,25 @@ export function TimelinePage() {
 
   const coreLabel = t('timeline.filters.coreSystem', 'System');
 
+  const capabilitiesReady = capabilities !== null;
+
   const fetchCoreSource = useCallback(
-    async (days: number) => {
-      const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
+    async (opts?: { since?: string; before?: string; append?: boolean }) => {
+      const since =
+        opts?.since ?? new Date(Date.now() - INITIAL_LOOKBACK_DAYS * 24 * 60 * 60 * 1000).toISOString();
       try {
         const res = await timelineService.fetchCoreTimeline({
           since,
+          before: opts?.before,
           limit: 100,
           coreLabel,
         });
-        setSourceItems((prev) => ({ ...prev, core: res.items }));
+        setSourceItems((prev) => {
+          if (!opts?.append) return { ...prev, core: res.items };
+          const existing = prev.core ?? [];
+          const seen = new Set(existing.map((i) => i.uid));
+          return { ...prev, core: [...existing, ...res.items.filter((i) => !seen.has(i.uid))] };
+        });
         setSourceTruncated((prev) => ({ ...prev, core: res.truncated }));
         setSourceErrors((prev) => {
           if (!prev.core) return prev;
@@ -225,47 +264,58 @@ export function TimelinePage() {
         });
       } catch {
         setSourceErrors((prev) => ({ ...prev, core: coreLabel }));
+      } finally {
+        setLoadedSources((prev) => (prev.core ? prev : { ...prev, core: true }));
       }
     },
     [coreLabel]
   );
 
-  const fetchAppSource = useCallback(async (app: AppFeedDescriptor, days: number) => {
-    const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
-    try {
-      const res = await timelineService.fetchAppActivityFeed(app, {
-        since,
-        limit: 100,
-      });
-      setSourceItems((prev) => ({ ...prev, [app.slug]: res.items }));
-      setSourceTruncated((prev) => ({ ...prev, [app.slug]: res.truncated }));
-      setSourceErrors((prev) => {
-        if (!prev[app.slug]) return prev;
-        const next = { ...prev };
-        delete next[app.slug];
-        return next;
-      });
-    } catch {
-      setSourceErrors((prev) => ({ ...prev, [app.slug]: app.name }));
-    }
-  }, []);
-
-  const reloadAllSources = useCallback(
-    async (days = lookbackDays) => {
-      const tasks: Promise<void>[] = [
-        fetchCoreSource(days),
-        ...feedApps.map((app) => fetchAppSource(app, days)),
-      ];
-      await Promise.allSettled(tasks);
-      setHasLoadedOnce(true);
+  const fetchAppSource = useCallback(
+    async (app: AppFeedDescriptor, opts?: { since?: string; before?: string; append?: boolean }) => {
+      const since =
+        opts?.since ?? new Date(Date.now() - INITIAL_LOOKBACK_DAYS * 24 * 60 * 60 * 1000).toISOString();
+      try {
+        const res = await timelineService.fetchAppActivityFeed(app, {
+          since,
+          before: opts?.before,
+          limit: 100,
+        });
+        setSourceItems((prev) => {
+          if (!opts?.append) return { ...prev, [app.slug]: res.items };
+          const existing = prev[app.slug] ?? [];
+          const seen = new Set(existing.map((i) => i.uid));
+          return { ...prev, [app.slug]: [...existing, ...res.items.filter((i) => !seen.has(i.uid))] };
+        });
+        setSourceTruncated((prev) => ({ ...prev, [app.slug]: res.truncated }));
+        setSourceErrors((prev) => {
+          if (!prev[app.slug]) return prev;
+          const next = { ...prev };
+          delete next[app.slug];
+          return next;
+        });
+      } catch {
+        setSourceErrors((prev) => ({ ...prev, [app.slug]: app.name }));
+      } finally {
+        setLoadedSources((prev) => (prev[app.slug] ? prev : { ...prev, [app.slug]: true }));
+      }
     },
-    [feedApps, fetchAppSource, fetchCoreSource, lookbackDays]
+    []
   );
 
-  // Initial load & reload when feedApps list changes
+  const reloadAllSources = useCallback(async () => {
+    const tasks: Promise<void>[] = [
+      fetchCoreSource(),
+      ...feedApps.map((app) => fetchAppSource(app)),
+    ];
+    await Promise.allSettled(tasks);
+  }, [feedApps, fetchAppSource, fetchCoreSource]);
+
+  // Initial load once capabilities arrive (T2: never flash empty state before capabilities load)
   useEffect(() => {
-    void reloadAllSources(lookbackDays);
-  }, [reloadAllSources, lookbackDays]);
+    if (!capabilitiesReady) return;
+    void reloadAllSources();
+  }, [capabilitiesReady, reloadAllSources]);
 
   // Reload when window regains focus after > 60s away (no polling timer!)
   useEffect(() => {
@@ -394,9 +444,21 @@ export function TimelinePage() {
   }, [allItems]);
 
   const doneItemsAll = useMemo(() => {
-    return allItems
+    const rawDone = allItems
       .filter((i) => i.state === 'done')
       .sort((a, b) => b.at.localeCompare(a.at));
+    // T3: Deduplicate App `done` items per (sourceSlug, id, localDayKey) keeping the latest event
+    const seenPerLocalDay = new Set<string>();
+    const deduped: TimelineFeedItem[] = [];
+    for (const item of rawDone) {
+      if (item.sourceSlug !== 'core') {
+        const key = `${item.sourceSlug}:${item.id}:${getLocalDayKey(item.at)}`;
+        if (seenPerLocalDay.has(key)) continue;
+        seenPerLocalDay.add(key);
+      }
+      deduped.push(item);
+    }
+    return deduped;
   }, [allItems]);
 
   // Sync needsYouCount to left menu badge
@@ -538,7 +600,7 @@ export function TimelinePage() {
         }
 
         if (appDesc) {
-          await fetchAppSource(appDesc, lookbackDays);
+          await fetchAppSource(appDesc);
         }
       } catch (err) {
         const is409 =
@@ -554,14 +616,15 @@ export function TimelinePage() {
               'This item was just changed. Review the latest version before approving.'
             )
           );
-          if (appDesc) {
-            await fetchAppSource(appDesc, lookbackDays);
-          }
         } else {
           showToast(
             'error',
             t('timeline.errors.actionFailed', 'Action could not be completed. Please try again.')
           );
+        }
+        // T8: Always reload that App's feed after EVERY failed action (e.g. lost response after publish)
+        if (appDesc) {
+          await fetchAppSource(appDesc);
         }
       } finally {
         setBusyActionKey(null);
@@ -587,14 +650,15 @@ export function TimelinePage() {
         idempotencyKey,
       });
       showToast('success', pickText(notice.reverseAction.done, lang));
-      if (appDesc) {
-        await fetchAppSource(appDesc, lookbackDays);
-      }
     } catch {
       showToast(
         'error',
         t('timeline.errors.actionFailed', 'Action could not be completed. Please try again.')
       );
+    } finally {
+      if (appDesc) {
+        await fetchAppSource(appDesc);
+      }
     }
   };
 
@@ -619,11 +683,42 @@ export function TimelinePage() {
     navigate(`${item.entryRoute}${sub}`);
   };
 
+  const expectedSourceSlugs = useMemo(
+    () => ['core', ...feedApps.map((a) => a.slug)],
+    [feedApps]
+  );
+  const allSourcesSettled =
+    capabilitiesReady && expectedSourceSlugs.every((slug) => Boolean(loadedSources[slug]));
   const failedSources = Object.entries(sourceErrors);
   const hasAnyError = failedSources.length > 0;
-  const isFirstLoad = !hasLoadedOnce;
-  const isEmptyInstance = hasLoadedOnce && !hasAnyError && allItems.length === 0;
+  const isFirstLoad = !allSourcesSettled;
+  const isEmptyInstance = allSourcesSettled && !hasAnyError && allItems.length === 0;
   const anyTruncated = Object.values(sourceTruncated).some(Boolean);
+
+  // T11: Load earlier days using `before` cursor, firing exactly ONCE per click and merging results
+  const handleLoadEarlier = async () => {
+    if (isLoadingEarlier) return;
+    setIsLoadingEarlier(true);
+    try {
+      const oldestDoneAt =
+        doneItemsAll.length > 0 ? doneItemsAll[doneItemsAll.length - 1]!.at : null;
+      const defaultBeforeMs = Date.now() - INITIAL_LOOKBACK_DAYS * 24 * 60 * 60 * 1000;
+      const cursorMs = earlierCursorIso
+        ? Date.parse(earlierCursorIso)
+        : oldestDoneAt
+          ? Math.min(Date.parse(oldestDoneAt) - 1000, defaultBeforeMs)
+          : defaultBeforeMs;
+      const beforeIso = new Date(cursorMs).toISOString();
+      const sinceIso = new Date(cursorMs - INITIAL_LOOKBACK_DAYS * 24 * 60 * 60 * 1000).toISOString();
+      await Promise.allSettled([
+        fetchCoreSource({ since: sinceIso, before: beforeIso, append: true }),
+        ...feedApps.map((app) => fetchAppSource(app, { since: sinceIso, before: beforeIso, append: true })),
+      ]);
+      setEarlierCursorIso(sinceIso);
+    } finally {
+      setIsLoadingEarlier(false);
+    }
+  };
 
   const appFilterOptions = useMemo(() => {
     const opts = [
@@ -644,7 +739,21 @@ export function TimelinePage() {
     return '';
   }, [feedAppsBySlug, resolveActorName, sidebarFilter]);
 
+  // T2: Never say "nothing waiting" while loading, slow, or when any source failed
   const summaryLine = useMemo(() => {
+    if (isFirstLoad) {
+      return t('timeline.summaryLoading', 'Loading your timeline…');
+    }
+    if (hasAnyError) {
+      if (needsYouItems.length > 0 || inProgressItems.length > 0) {
+        return t('timeline.summaryPartialWithNeeds', {
+          need: needsYouItems.length,
+          run: inProgressItems.length,
+          defaultValue: `${needsYouItems.length} waiting for you, ${inProgressItems.length} in progress. Some sources could not be loaded.`,
+        });
+      }
+      return t('timeline.summaryPartial', 'Some sources could not be loaded.');
+    }
     if (isEmptyInstance) {
       return t(
         'timeline.summaryEmpty',
@@ -662,7 +771,7 @@ export function TimelinePage() {
       run: inProgressItems.length,
       defaultValue: `Nothing waiting for you. ${inProgressItems.length} in progress.`,
     });
-  }, [inProgressItems.length, isEmptyInstance, needsYouItems.length, t]);
+  }, [hasAnyError, inProgressItems.length, isEmptyInstance, isFirstLoad, needsYouItems.length, t]);
 
   const isAiAvailable =
     availability === 'ready' || availability === 'ready_unverified_live' || availability === 'loading';
@@ -782,7 +891,10 @@ export function TimelinePage() {
                 <button
                   type="button"
                   data-testid="timeline-chat-close"
-                  onClick={() => setShowInlineChat(false)}
+                  onClick={() => {
+                    setShowInlineChat(false);
+                    if (!isGenerating) startNewChat();
+                  }}
                   aria-label={t('timeline.closeChat', 'Close')}
                   className="w-7 h-7 rounded-full flex items-center justify-center text-[var(--ws-muted)] hover:bg-[var(--ws-hover)] hover:text-[var(--ws-ink)]"
                 >
@@ -849,10 +961,10 @@ export function TimelinePage() {
                     type="button"
                     onClick={() => {
                       if (slug === 'core') {
-                        void fetchCoreSource(lookbackDays);
+                        void fetchCoreSource();
                       } else {
                         const appDesc = feedAppsBySlug.get(slug);
-                        if (appDesc) void fetchAppSource(appDesc, lookbackDays);
+                        if (appDesc) void fetchAppSource(appDesc);
                       }
                     }}
                     className="inline-flex items-center gap-1 font-medium underline whitespace-nowrap"
@@ -877,10 +989,11 @@ export function TimelinePage() {
             </div>
           )}
 
-          {/* New Instance Empty State (only when all sources succeeded & 0 items) */}
+          {/* New Instance Empty State (only when all sources succeeded & 0 items; T12: hide Hỏi AI when AI Services unavailable) */}
           {isEmptyInstance && (
             <section className="mt-6" data-testid="timeline-empty-cards">
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                {isAiAvailable && (
                 <button
                   type="button"
                   onClick={() => composerInputRef.current?.focus()}
@@ -894,6 +1007,7 @@ export function TimelinePage() {
                     {t('timeline.emptyCards.askAiDesc', 'Draft content, brainstorm, or get quick answers right here')}
                   </span>
                 </button>
+                )}
 
                 {hasPerm('apps:view') && (
                   <button
@@ -1065,7 +1179,18 @@ export function TimelinePage() {
                           {item.title}
                         </button>
                         <p className="mt-0.5 text-[13px] text-[var(--ws-muted)]">
-                          {[actorName, reason || detail].filter(Boolean).join('. ')}
+                          {[
+                            actorName,
+                            reason ||
+                              (detail && item.progress === null
+                                ? `${detail}, ${t('timeline.savedAt', {
+                                    time: formatClock(item.at),
+                                    defaultValue: `saved at ${formatClock(item.at)}`,
+                                  })}`
+                                : detail),
+                          ]
+                            .filter(Boolean)
+                            .join('. ')}
                           {item.progress !== null ? `, ${item.progress}%` : ''}
                         </p>
                         {item.progress !== null && (
@@ -1225,7 +1350,7 @@ export function TimelinePage() {
                                         }
                                         className="font-medium hover:underline underline-offset-2 text-left"
                                       >
-                                        {item.title}
+                                        {getItemTitle(item, lang)}
                                       </button>
                                     </>
                                   ) : (
@@ -1237,7 +1362,7 @@ export function TimelinePage() {
                                         }
                                         className="font-medium hover:underline underline-offset-2 text-left"
                                       >
-                                        {item.title}
+                                        {getItemTitle(item, lang)}
                                       </button>{' '}
                                       {verb}
                                     </>
@@ -1293,16 +1418,20 @@ export function TimelinePage() {
 
                                 {isExpanded && item.steps.length > 0 && (
                                   <ol className="mt-1.5 px-3 py-2 rounded-[11px] bg-[var(--ws-hover)] text-[13px] space-y-1">
-                                    {item.steps.map((st, sIdx) => (
-                                      <li key={sIdx} className="grid grid-cols-[44px_minmax(0,1fr)] gap-2">
-                                        <time className="text-[var(--ws-muted)] tabular-nums">
-                                          {formatClock(st.at)}
-                                        </time>
-                                        <span className="text-[var(--ws-ink)]">
-                                          {pickText(st.text, lang)}
-                                        </span>
-                                      </li>
-                                    ))}
+                                    {item.steps.map((st, sIdx) => {
+                                      const stepActor = resolveActorName(st.actorUserId);
+                                      return (
+                                        <li key={sIdx} className="grid grid-cols-[minmax(44px,auto)_minmax(0,1fr)] gap-2">
+                                          <time className="text-[var(--ws-muted)] tabular-nums whitespace-nowrap">
+                                            {formatStepTimestamp(st.at, lang)}
+                                          </time>
+                                          <span className="text-[var(--ws-ink)]">
+                                            {stepActor ? `${stepActor}: ` : ''}
+                                            {pickText(st.text, lang)}
+                                          </span>
+                                        </li>
+                                      );
+                                    })}
                                   </ol>
                                 )}
                               </div>
@@ -1315,18 +1444,13 @@ export function TimelinePage() {
                 </div>
               )}
 
-              {(anyTruncated || lookbackDays < 90) && (
+              {(anyTruncated || !earlierCursorIso) && (
                 <div className="mt-4">
                   <button
                     type="button"
+                    data-testid="timeline-load-earlier"
                     disabled={isLoadingEarlier}
-                    onClick={async () => {
-                      const nextDays = Math.min(90, lookbackDays + 7);
-                      setIsLoadingEarlier(true);
-                      setLookbackDays(nextDays);
-                      await reloadAllSources(nextDays);
-                      setIsLoadingEarlier(false);
-                    }}
+                    onClick={() => void handleLoadEarlier()}
                     className="min-h-[28px] px-3 py-1 rounded-[8px] border border-[var(--ws-edge)] bg-[var(--ws-surface)] hover:bg-[var(--ws-hover)] text-[13px] font-medium text-[var(--ws-ink)] disabled:opacity-50"
                   >
                     {t('timeline.actions.loadEarlier', 'Load earlier days')}
@@ -1396,7 +1520,7 @@ export function TimelinePage() {
             )}
 
             <h3 className="text-[18px] leading-[1.3] font-medium text-[var(--ws-ink)]">
-              {openItem.title}
+              {getItemTitle(openItem, lang)}
             </h3>
             <p className="mt-1 text-[13px] text-[var(--ws-muted)]">
               {[resolveActorName(openItem.actorUserId), pickText(openItem.detail, lang)]
@@ -1438,14 +1562,20 @@ export function TimelinePage() {
                   {t('timeline.actions.whoDidWhat', 'Activity history')}
                 </h4>
                 <ol className="px-3 py-2 rounded-[11px] bg-[var(--ws-hover)] text-[13px] space-y-1.5">
-                  {openItem.steps.map((st, idx) => (
-                    <li key={idx} className="grid grid-cols-[44px_minmax(0,1fr)] gap-2">
-                      <time className="text-[var(--ws-muted)] tabular-nums">
-                        {formatClock(st.at)}
-                      </time>
-                      <span className="text-[var(--ws-ink)]">{pickText(st.text, lang)}</span>
-                    </li>
-                  ))}
+                  {openItem.steps.map((st, idx) => {
+                    const stepActor = resolveActorName(st.actorUserId);
+                    return (
+                      <li key={idx} className="grid grid-cols-[minmax(44px,auto)_minmax(0,1fr)] gap-2">
+                        <time className="text-[var(--ws-muted)] tabular-nums whitespace-nowrap">
+                          {formatStepTimestamp(st.at, lang)}
+                        </time>
+                        <span className="text-[var(--ws-ink)]">
+                          {stepActor ? `${stepActor}: ` : ''}
+                          {pickText(st.text, lang)}
+                        </span>
+                      </li>
+                    );
+                  })}
                 </ol>
               </div>
             )}
