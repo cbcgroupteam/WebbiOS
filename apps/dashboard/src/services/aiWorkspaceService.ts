@@ -38,6 +38,30 @@ export interface WorkspaceSourceLinksCapability {
   requiredPermission: string;
 }
 
+export interface WorkspaceActivityFeedLocalizedText {
+  vi: string;
+  en: string;
+}
+
+export interface WorkspaceActivityFeedAction {
+  id: string;
+  method: 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+  pathTemplate: string;
+  requiredPermission: string;
+  input: 'none' | 'message';
+  label: WorkspaceActivityFeedLocalizedText;
+  done: WorkspaceActivityFeedLocalizedText;
+  reverseActionId?: string;
+}
+
+export interface WorkspaceActivityFeedCapability {
+  enabled: true;
+  listRoute: string;
+  openSubPathTemplate: string | null;
+  requiredPermission: string;
+  actions: WorkspaceActivityFeedAction[];
+}
+
 export interface WorkspaceCapabilitiesPayload {
   instanceId: string;
   advisoryOnly: boolean;
@@ -51,6 +75,7 @@ export interface WorkspaceCapabilitiesPayload {
     entryRoute?: string | null;
     textHandoff?: WorkspaceTextHandoffCapability | null;
     sourceLinks?: WorkspaceSourceLinksCapability | null;
+    activityFeed?: WorkspaceActivityFeedCapability | null;
   }>;
 }
 

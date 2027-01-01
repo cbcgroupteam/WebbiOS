@@ -449,6 +449,25 @@ export function extractVerifiedWorkspaceActivityFeed(params: {
     return null;
   }
 
+  let elevatedListRoute: string | null = null;
+  let elevatedPermission: string | null = null;
+  if (rec.elevatedListRoute !== undefined || rec.elevatedPermission !== undefined) {
+    const eRoute = typeof rec.elevatedListRoute === 'string' ? rec.elevatedListRoute.trim() : '';
+    const ePerm = typeof rec.elevatedPermission === 'string' ? rec.elevatedPermission.trim() : '';
+    if (
+      !SAFE_HANDOFF_SUBPATH_RE.test(eRoute) ||
+      eRoute.includes('..') ||
+      eRoute.includes('//') ||
+      !routeSet.has(`GET ${eRoute}`) ||
+      !ePerm ||
+      !declaredPermissions.has(ePerm)
+    ) {
+      return null;
+    }
+    elevatedListRoute = eRoute;
+    elevatedPermission = ePerm;
+  }
+
   const rawActions = rec.actions === undefined ? [] : rec.actions;
   if (!Array.isArray(rawActions) || rawActions.length > ACTIVITY_FEED_MAX_ACTIONS) {
     return null;
@@ -545,9 +564,14 @@ export function extractVerifiedWorkspaceActivityFeed(params: {
     return action;
   });
 
+  const effectiveListRoute =
+    elevatedListRoute && elevatedPermission && (isOwner || callerPermissions.has(elevatedPermission))
+      ? elevatedListRoute
+      : listRoute;
+
   return {
     enabled: true,
-    listRoute,
+    listRoute: effectiveListRoute,
     openSubPathTemplate,
     requiredPermission,
     actions: finalActions,

@@ -447,7 +447,7 @@ export function WorkspacePage() {
     if (activeId && activeId !== routeConversationId && activeId !== prevId) {
       navigate(`/c/${encodeURIComponent(activeId)}`, { replace: true });
     } else if (!activeId && prevId && routeConversationId) {
-      navigate('/', { replace: true });
+      navigate('/workspace', { replace: true });
     }
   }, [activeConversation?.id, routeConversationId, panel, navigate]);
 

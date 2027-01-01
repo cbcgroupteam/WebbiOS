@@ -85,14 +85,14 @@ const CORE_AUDIT_ALLOWLIST: Record<string, CoreAuditTemplate> = {
     category: 'media',
     kind: { vi: 'tệp Media', en: 'media file' },
     verb: { vi: 'tải lên', en: 'uploaded' },
-    groupedVerb: { vi: 'tải lên nhiều tệp Media', en: 'uploaded media files' },
+    groupedVerb: { vi: 'tải lên', en: 'uploaded' },
     stepText: (t) => ({ vi: `Tải lên ${t}`, en: `Uploaded ${t}` }),
   },
   'delete:media': {
     category: 'media',
     kind: { vi: 'tệp Media', en: 'media file' },
     verb: { vi: 'xóa', en: 'deleted' },
-    groupedVerb: { vi: 'xóa nhiều tệp Media', en: 'deleted media files' },
+    groupedVerb: { vi: 'xóa', en: 'deleted' },
     stepText: (t) => ({ vi: `Xóa ${t}`, en: `Deleted ${t}` }),
   },
   'update:media': {
@@ -106,7 +106,7 @@ const CORE_AUDIT_ALLOWLIST: Record<string, CoreAuditTemplate> = {
     category: 'system',
     kind: { vi: 'cài đặt', en: 'setting' },
     verb: { vi: 'đổi cài đặt', en: 'updated setting' },
-    groupedVerb: { vi: 'đổi nhiều cài đặt', en: 'updated settings' },
+    groupedVerb: { vi: 'đổi', en: 'updated' },
     stepText: (t) => ({ vi: `Đổi cài đặt ${t}`, en: `Updated setting ${t}` }),
   },
   'create:user': {
