@@ -232,7 +232,7 @@ async function setupPublicPostGatewayFixture(params?: {
 
   const slug = 'repair-service';
   const version = '1.0.0-rc.4';
-  const originHost = 'repair-service.apps.thodientu.vn';
+  const originHost = 'repair-service.apps.example.com';
   const manifest = makeBaseManifest({
     slug,
     publisher: params?.publisher ?? 'first-party',
@@ -294,7 +294,7 @@ async function setupPublicPostGatewayFixture(params?: {
     signedDescriptorJwt: descriptorJwt,
     signedAdapterPlanJwt: planJwt,
     expectedInstanceId: TEST_INSTANCE_ID,
-    allowedZoneSuffix: 'apps.thodientu.vn',
+    allowedZoneSuffix: 'apps.example.com',
     resolvePublisherKey: async () => publisherKeys.publicJwk,
     resolveAdapterKey: async () => adapterKeys.publicJwk,
   });
@@ -333,7 +333,7 @@ async function setupPublicPostGatewayFixture(params?: {
     CORE_ISSUER: TEST_ISSUER,
     CORE_SIGNING_KEY_ID: 'core-k1',
     CORE_SIGNING_PRIVATE_KEY_JWK: JSON.stringify({ ...corePrivateJwk, kid: 'core-k1' }),
-    GATEWAY_ALLOWED_ZONE_SUFFIX: 'apps.thodientu.vn',
+    GATEWAY_ALLOWED_ZONE_SUFFIX: 'apps.example.com',
   } as any;
 
   return {
@@ -347,7 +347,7 @@ async function setupPublicPostGatewayFixture(params?: {
 test('RC.11-PUBPOST-01: declared first-party public POST forwards anonymous_public JWT and bounded JSON body', async () => {
   const { gateway, env, corePublicJwk, getCaptured } = await setupPublicPostGatewayFixture();
   const res = await gateway.fetch(
-    new Request('https://api.thodientu.vn/v1/public/apps/repair-service/v1/public/requests', {
+    new Request('https://api.example.com/v1/public/apps/repair-service/v1/public/requests', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ contact_phone: '0901234567', device_description_free: 'Test device' }),
@@ -369,7 +369,7 @@ test('RC.11-PUBPOST-01: declared first-party public POST forwards anonymous_publ
     token: captured.delegationJwt,
     expectedIssuer: TEST_ISSUER,
     expectedInstanceId: TEST_INSTANCE_ID,
-    expectedAudience: 'repair-service.apps.thodientu.vn',
+    expectedAudience: 'repair-service.apps.example.com',
     expectedTargetSlug: 'repair-service',
     minRevocationEpoch: 1,
     resolvePublicKey: async () => corePublicJwk,
@@ -387,7 +387,7 @@ test('RC.11-PUBPOST-02: public POST enforces deny-by-default route allowlist, fi
 
   // 1. Undeclared POST route blocked fail-closed
   const undeclared = await gateway.fetch(
-    new Request('https://api.thodientu.vn/v1/public/apps/repair-service/v1/public/undeclared', {
+    new Request('https://api.example.com/v1/public/apps/repair-service/v1/public/undeclared', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ test: true }),
@@ -398,7 +398,7 @@ test('RC.11-PUBPOST-02: public POST enforces deny-by-default route allowlist, fi
 
   // 2. Non-JSON Content-Type rejected fail-closed (415)
   const wrongMime = await gateway.fetch(
-    new Request('https://api.thodientu.vn/v1/public/apps/repair-service/v1/public/requests', {
+    new Request('https://api.example.com/v1/public/apps/repair-service/v1/public/requests', {
       method: 'POST',
       headers: { 'Content-Type': 'text/plain' },
       body: 'not json',
@@ -409,7 +409,7 @@ test('RC.11-PUBPOST-02: public POST enforces deny-by-default route allowlist, fi
 
   // 3. Empty body rejected fail-closed (400)
   const emptyBody = await gateway.fetch(
-    new Request('https://api.thodientu.vn/v1/public/apps/repair-service/v1/public/requests', {
+    new Request('https://api.example.com/v1/public/apps/repair-service/v1/public/requests', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: '',
@@ -421,7 +421,7 @@ test('RC.11-PUBPOST-02: public POST enforces deny-by-default route allowlist, fi
   // 4. Oversize body (> 32 KiB) rejected fail-closed (413)
   const oversizePayload = JSON.stringify({ pad: 'x'.repeat(MAX_PUBLIC_POST_REQUEST_BYTES + 256) });
   const oversize = await gateway.fetch(
-    new Request('https://api.thodientu.vn/v1/public/apps/repair-service/v1/public/requests', {
+    new Request('https://api.example.com/v1/public/apps/repair-service/v1/public/requests', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: oversizePayload,
@@ -433,7 +433,7 @@ test('RC.11-PUBPOST-02: public POST enforces deny-by-default route allowlist, fi
   // 5. Third-party publisher blocked fail-closed (403 PUBLIC_POST_PUBLISHER_NOT_ALLOWED)
   const thirdPartyFixture = await setupPublicPostGatewayFixture({ publisher: 'third-party-vendor' });
   const thirdPartyRes = await thirdPartyFixture.gateway.fetch(
-    new Request('https://api.thodientu.vn/v1/public/apps/repair-service/v1/public/requests', {
+    new Request('https://api.example.com/v1/public/apps/repair-service/v1/public/requests', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ contact_phone: '0901234567' }),

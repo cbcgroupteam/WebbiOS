@@ -16,6 +16,13 @@ import {
 import { webbios } from '../../api';
 import { hasRouteAccess, useAuth } from '../../App';
 import { localizePermissionLabel, sanitizeAdminError } from '../../utils/admin-i18n';
+import {
+  getOwnerOnlyPermissionBadge,
+  getPermissionDisplayDescription,
+  getPermissionDisplayName,
+  isOwnerOnlyPermission,
+  isSystemPermission,
+} from '../../utils/permissionPresentation';
 
 interface ApiKeyItem {
   id: string;
@@ -80,7 +87,12 @@ export default function ApiKeysPage() {
         if (Array.isArray(pRes?.data)) {
           const isOwner = user?.role === 'owner';
           setAvailablePerms(
-            pRes.data.filter((p) => p.slug !== '*' && (isOwner || callerPerms.includes(p.slug)))
+            pRes.data.filter(
+              (p) =>
+                p.slug !== '*' &&
+                !isSystemPermission(p as unknown as { id: string; slug: string; translations?: unknown }) &&
+                (isOwner || callerPerms.includes(p.slug))
+            )
           );
         }
       }
@@ -333,15 +345,45 @@ export default function ApiKeysPage() {
           </FormField>
           <FormField label={isVi ? 'Phạm vi quyền' : 'Permission scopes'} required>
             <div className="max-h-[280px] overflow-y-auto rounded-[8px] border border-[var(--ws-line)] p-2.5 space-y-2">
-              {availablePerms.map((p) => (
-                <label key={p.id} className="flex items-center gap-2.5 text-[13.5px] text-[var(--ws-ink)] cursor-pointer">
-                  <Checkbox
-                    checked={selectedScopes.includes(p.slug)}
-                    onChange={() => toggleScope(p.slug)}
-                  />
-                  <span>{localizePermissionLabel(p.slug, p.name, p.description, isVi)}</span>
-                </label>
-              ))}
+              {availablePerms.map((p) => {
+                const permObj = p as unknown as {
+                  id: string;
+                  slug: string;
+                  name?: string;
+                  description?: string | null;
+                  translations?: unknown;
+                };
+                const hasManifestMeta = Boolean(
+                  permObj.translations &&
+                    typeof permObj.translations === 'object' &&
+                    ('names' in (permObj.translations as Record<string, unknown>) ||
+                      'descriptions' in (permObj.translations as Record<string, unknown>))
+                );
+                const label = hasManifestMeta
+                  ? getPermissionDisplayName(permObj, isVi)
+                  : localizePermissionLabel(p.slug, p.name, p.description, isVi);
+                const desc = hasManifestMeta ? getPermissionDisplayDescription(permObj, isVi) : '';
+                const ownerOnly = isOwnerOnlyPermission(permObj);
+                return (
+                  <label key={p.id} className="flex items-start gap-2.5 text-[13.5px] text-[var(--ws-ink)] cursor-pointer">
+                    <div className="pt-0.5 shrink-0">
+                      <Checkbox
+                        checked={selectedScopes.includes(p.slug)}
+                        onChange={() => toggleScope(p.slug)}
+                      />
+                    </div>
+                    <div className="flex flex-col min-w-0">
+                      <span className="font-medium break-words">{label}</span>
+                      {desc && <span className="text-[12px] text-[var(--ws-muted)] break-words">{desc}</span>}
+                      {ownerOnly && (
+                        <span className="text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                          {getOwnerOnlyPermissionBadge(isVi)}
+                        </span>
+                      )}
+                    </div>
+                  </label>
+                );
+              })}
             </div>
           </FormField>
           <div className="flex justify-end gap-2 pt-2">

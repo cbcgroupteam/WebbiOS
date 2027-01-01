@@ -522,24 +522,47 @@ export class WorkspaceStore {
         ]);
         if (isStale()) return;
 
-        // S4-6 #2: Use server-authoritative `chatEligibleModels` directly (Dashboard never re-computes eligibility)
+        // S4-6 #2 & Chat Model Menu: Use server-authoritative `chatEligibleModels` directly,
+        // falling back to `registeredModels` for price/description on older ai-services releases (e.g. 0.1.0-rc.7).
+        const registeredByKey = new Map<string, NonNullable<typeof modelCatalog.registeredModels>[number]>();
+        const registeredByModelId = new Map<string, NonNullable<typeof modelCatalog.registeredModels>[number]>();
+        for (const rm of modelCatalog.registeredModels ?? []) {
+          registeredByKey.set(`${rm.providerId}:${rm.modelId}`, rm);
+          if (!registeredByModelId.has(rm.modelId)) {
+            registeredByModelId.set(rm.modelId, rm);
+          }
+        }
+
         let mergedModels: AiModelItem[];
         if (Array.isArray(modelCatalog.chatEligibleModels)) {
-          mergedModels = modelCatalog.chatEligibleModels.map((em) => ({
-            id: em.id,
-            providerId: em.providerId,
-            providerType: em.providerType,
-            displayName: em.displayName,
-            pricingTier: em.pricingTier,
-            isDefault: em.isDefault,
-            contextWindow: 128_000,
-            maxOutputTokens: 16_384,
-            inputNeuronsPerMillion: 0,
-            outputNeuronsPerMillion: 0,
-            supportsStreaming: true,
-            supportsVietnamese: true,
-            notes: em.providerType,
-          }));
+          mergedModels = modelCatalog.chatEligibleModels.map((em) => {
+            const rm = registeredByKey.get(`${em.providerId}:${em.id}`) ?? registeredByModelId.get(em.id);
+            const isFree = em.pricingTier === 'free' || em.providerId === 'cloudflare-workers-ai';
+            return {
+              id: em.id,
+              providerId: em.providerId,
+              providerType: em.providerType,
+              displayName: em.displayName,
+              pricingTier: em.pricingTier,
+              isDefault: em.isDefault,
+              priceKnown: em.priceKnown ?? (isFree ? true : rm?.priceKnown),
+              pricingModel: em.pricingModel ?? rm?.pricingModel,
+              inputUsdPer1M: em.inputUsdPer1M ?? rm?.inputUsdPer1M,
+              outputUsdPer1M: em.outputUsdPer1M ?? rm?.outputUsdPer1M,
+              imageUsdPerImage: em.imageUsdPerImage ?? rm?.imageUsdPerImage,
+              priceCheckedDate: em.priceCheckedDate ?? rm?.priceCheckedDate,
+              priceIsCustom: em.priceIsCustom ?? rm?.priceIsCustom,
+              descriptionEn: em.descriptionEn ?? (rm as { descriptionEn?: string } | undefined)?.descriptionEn,
+              descriptionVi: em.descriptionVi ?? (rm as { descriptionVi?: string } | undefined)?.descriptionVi,
+              contextWindow: 128_000,
+              maxOutputTokens: 16_384,
+              inputNeuronsPerMillion: 0,
+              outputNeuronsPerMillion: 0,
+              supportsStreaming: true,
+              supportsVietnamese: true,
+              notes: em.providerType,
+            };
+          });
         } else {
           // Backward compatibility with older mock/server responses without `chatEligibleModels`
           const builtInTextModels = (modelCatalog.models.length > 0 ? modelCatalog.models : FALLBACK_MODELS)

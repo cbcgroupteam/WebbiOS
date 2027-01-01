@@ -17,6 +17,8 @@ import {
 import { webbios } from '../../api';
 import { SafeMarkdown } from './SafeMarkdown';
 import { WorkspaceComposer } from './WorkspaceComposer';
+import { ChatImageCard } from './ChatImageCard';
+import { ChatImageDialog } from './ChatImageDialog';
 import {
   useWorkspaceChatComposer,
   WorkspaceAvailabilityNotice,
@@ -49,6 +51,12 @@ export function WorkspacePage() {
     registerNavigationGuard,
     previewModal,
     setPreviewModal,
+    imageDialogRequest,
+    setImageDialogRequest,
+    openCreateImageDialog,
+    ensureConversationId,
+    setDraft,
+    settings,
     composerProps,
   } = useWorkspaceChatComposer({
     onAddAiModel: (focus) =>
@@ -723,8 +731,23 @@ export function WorkspacePage() {
                         }}
                         className="text-[var(--ws-ink)]"
                       >
-                        {msg.content ? (
-                          <SafeMarkdown content={msg.content} />
+                        {msg.image_attachment && activeConversation?.id ? (
+                          <ChatImageCard
+                            conversationId={activeConversation.id}
+                            attachment={msg.image_attachment}
+                            canManageAiSettings={settings !== null}
+                            onEditAndRemake={(prompt, aspectRatio) =>
+                              openCreateImageDialog({
+                                requestText: '',
+                                initialPrompt: prompt,
+                                initialAspectRatio: aspectRatio,
+                              })
+                            }
+                            onGoToAiSettings={() => navigate('/settings/ai')}
+                            onGoToAiUsage={() => navigate('/settings/ai?tab=usage')}
+                          />
+                        ) : msg.content ? (
+                          <SafeMarkdown content={msg.content} isStreaming={msg.status === 'streaming'} />
                         ) : msg.status === 'streaming' ? (
                           <div className="inline-flex items-center gap-2 text-sm text-[var(--ws-muted)]">
                             <Sparkles className="w-4 h-4 animate-pulse text-[var(--ws-brand)]" strokeWidth={UI_ICON_STROKE} />
@@ -1245,6 +1268,29 @@ export function WorkspacePage() {
       <WorkspacePreviewNoticeDialog
         title={previewModal}
         onClose={() => setPreviewModal(null)}
+      />
+
+      {/* Chat Image Creation Dialog */}
+      <ChatImageDialog
+        open={imageDialogRequest !== null}
+        conversationId={activeConversation?.id ?? null}
+        initialRequestText={imageDialogRequest?.requestText ?? ''}
+        initialPrompt={imageDialogRequest?.initialPrompt}
+        initialAspectRatio={imageDialogRequest?.initialAspectRatio}
+        selectedTextModel={selectedModel}
+        canManageAiSettings={settings !== null}
+        onEnsureConversation={ensureConversationId}
+        onClose={() => setImageDialogRequest(null)}
+        onAnswerInTextOnly={(text) => {
+          setDraft('');
+          void sendMessage(text);
+        }}
+        onImageStarted={(convId) => {
+          setDraft('');
+          void selectConversation(convId);
+        }}
+        onGoToAiSettings={() => navigate('/settings/ai')}
+        onGoToAiUsage={() => navigate('/settings/ai?tab=usage')}
       />
     </div>
   );

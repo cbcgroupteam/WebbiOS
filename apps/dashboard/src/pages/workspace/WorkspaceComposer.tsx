@@ -1,5 +1,5 @@
 import { UI_ICON_STROKE } from '@webbios/ui';
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   AlertCircle,
@@ -14,6 +14,7 @@ import {
   Square,
 } from 'lucide-react';
 import type { AiModelItem } from '../../services/aiWorkspaceService';
+import { formatModelPrice } from '../../components/settings/aiSettingsUtils';
 
 interface WorkspaceComposerProps {
   draft: string;
@@ -31,6 +32,7 @@ interface WorkspaceComposerProps {
   disabled?: boolean;
   onSend: () => void;
   onStop: () => void;
+  onCreateImage?: () => void;
   onPreviewNotice: (title: string) => void;
   placeholder?: string;
   ariaLabel?: string;
@@ -43,6 +45,49 @@ interface WorkspaceComposerProps {
 
 const SINGLE_LINE_HEIGHT_PX = 24;
 const MAX_TEXTAREA_HEIGHT_PX = 200;
+const MODEL_MENU_EDGE_MARGIN_PX = 12;
+const MODEL_MENU_GAP_PX = 8;
+const MODEL_MENU_MIN_LIST_HEIGHT_PX = 68;
+
+function getChatModelDescription(model: AiModelItem | undefined, isVi: boolean): string | null {
+  if (!model) return null;
+  const text = isVi ? model.descriptionVi : model.descriptionEn;
+  const trimmed = text?.trim();
+  return trimmed ? trimmed : null;
+}
+
+function getChatModelPriceLine(
+  model: AiModelItem | undefined,
+  isVi: boolean,
+  freeLabel: string,
+  paidFallback: string
+): string {
+  if (!model) return freeLabel;
+  const isFree =
+    model.pricingTier === 'free' ||
+    model.providerId === 'cloudflare-workers-ai' ||
+    model.providerType === 'cloudflare-workers-ai';
+  if (isFree) return freeLabel;
+  if (
+    model.priceKnown &&
+    (model.inputUsdPer1M !== undefined ||
+      model.outputUsdPer1M !== undefined ||
+      model.imageUsdPerImage !== undefined)
+  ) {
+    return formatModelPrice(
+      {
+        priceKnown: true,
+        pricingModel: model.pricingModel,
+        capabilities: ['text'],
+        inputUsdPer1M: model.inputUsdPer1M,
+        outputUsdPer1M: model.outputUsdPer1M,
+        imageUsdPerImage: model.imageUsdPerImage,
+      },
+      isVi
+    );
+  }
+  return paidFallback;
+}
 
 /**
  * Compact adaptive Workspace composer (ChatGPT-inspired):
@@ -67,6 +112,7 @@ export function WorkspaceComposer({
   disabled,
   onSend,
   onStop,
+  onCreateImage,
   onPreviewNotice,
   placeholder,
   ariaLabel,
@@ -76,16 +122,78 @@ export function WorkspaceComposer({
   hideModelSelector = false,
   inputRef,
 }: WorkspaceComposerProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const isVi = (i18n.resolvedLanguage || i18n.language || 'vi').toLowerCase().startsWith('vi');
   const [isSourcesOpen, setIsSourcesOpen] = useState(false);
   const [isModelOpen, setIsModelOpen] = useState(false);
   const [isExpanded, setIsExpanded] = useState(false);
+  const [modelMenuLayout, setModelMenuLayout] = useState<{
+    style: CSSProperties;
+    direction: 'up' | 'down';
+    scrollWholeMenu: boolean;
+  } | null>(null);
   const plusBtnRef = useRef<HTMLButtonElement | null>(null);
   const sourcesRef = useRef<HTMLDivElement | null>(null);
   const modelBtnRef = useRef<HTMLButtonElement | null>(null);
   const modelMenuRef = useRef<HTMLDivElement | null>(null);
+  const modelMenuHeaderRef = useRef<HTMLDivElement | null>(null);
+  const modelMenuFooterRef = useRef<HTMLDivElement | null>(null);
   const internalTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const textareaRef = inputRef ?? internalTextareaRef;
+
+  const updateModelMenuLayout = useCallback(() => {
+    const btn = modelBtnRef.current;
+    if (!btn) return;
+    const rect = btn.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const spaceAbove = Math.floor(rect.top - MODEL_MENU_EDGE_MARGIN_PX - MODEL_MENU_GAP_PX);
+    const spaceBelow = Math.floor(vh - rect.bottom - MODEL_MENU_EDGE_MARGIN_PX - MODEL_MENU_GAP_PX);
+    const openUp = spaceAbove >= spaceBelow;
+    const availableHeight = Math.max(84, openUp ? spaceAbove : spaceBelow);
+    const menuWidth = Math.min(340, Math.max(240, vw - MODEL_MENU_EDGE_MARGIN_PX * 2));
+    const rightOffset = Math.max(
+      MODEL_MENU_EDGE_MARGIN_PX,
+      Math.min(vw - menuWidth - MODEL_MENU_EDGE_MARGIN_PX, vw - rect.right)
+    );
+
+    const headerH = modelMenuHeaderRef.current?.offsetHeight ?? 76;
+    const footerH = modelMenuFooterRef.current?.offsetHeight ?? (canManageAiSettings && onAddAiModel ? 48 : 0);
+    const chromeH = headerH + footerH + 28;
+    const scrollWholeMenu = availableHeight - chromeH < MODEL_MENU_MIN_LIST_HEIGHT_PX;
+
+    const style: CSSProperties = {
+      position: 'fixed',
+      width: `${menuWidth}px`,
+      right: `${rightOffset}px`,
+      maxHeight: `${availableHeight}px`,
+      ...(openUp
+        ? { bottom: `${Math.max(MODEL_MENU_EDGE_MARGIN_PX, vh - rect.top + MODEL_MENU_GAP_PX)}px` }
+        : { top: `${Math.max(MODEL_MENU_EDGE_MARGIN_PX, rect.bottom + MODEL_MENU_GAP_PX)}px` }),
+    };
+
+    setModelMenuLayout({
+      style,
+      direction: openUp ? 'up' : 'down',
+      scrollWholeMenu,
+    });
+  }, [canManageAiSettings, onAddAiModel]);
+
+  useLayoutEffect(() => {
+    if (!isModelOpen) {
+      setModelMenuLayout(null);
+      return;
+    }
+    updateModelMenuLayout();
+    const rafId = window.requestAnimationFrame(updateModelMenuLayout);
+    window.addEventListener('resize', updateModelMenuLayout);
+    window.addEventListener('scroll', updateModelMenuLayout, true);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.removeEventListener('resize', updateModelMenuLayout);
+      window.removeEventListener('scroll', updateModelMenuLayout, true);
+    };
+  }, [isModelOpen, updateModelMenuLayout, models.length]);
 
   useLayoutEffect(() => {
     const el = textareaRef.current;
@@ -149,7 +257,7 @@ export function WorkspaceComposer({
     };
   }, [isSourcesOpen, isModelOpen]);
 
-  // Focus active/first menu item when the model menu opens (S4-6 keyboard accessibility)
+  // Focus and scroll to the chosen model when the model menu opens
   useEffect(() => {
     if (!isModelOpen) return;
     const menu = modelMenuRef.current;
@@ -157,7 +265,8 @@ export function WorkspaceComposer({
     const items = Array.from(menu.querySelectorAll<HTMLButtonElement>('button[data-model-menu-item="true"]'));
     if (items.length === 0) return;
     const activeItem = items.find((b) => b.getAttribute('aria-checked') === 'true') ?? items[0];
-    activeItem.focus();
+    activeItem.scrollIntoView({ block: 'nearest' });
+    activeItem.focus({ preventScroll: true });
   }, [isModelOpen]);
 
   const handleModelMenuKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
@@ -239,7 +348,12 @@ export function WorkspaceComposer({
   const activeModelMatch = models.find((m) => m.id === selectedModel);
   const activeModelLabel = activeModelMatch?.displayName || selectedModel;
   const settingsModelId = settingsDefaultChatModel || models[0]?.id || selectedModel;
-  const settingsModelLabel = models.find((m) => m.id === settingsModelId)?.displayName || settingsModelId;
+  const settingsModelMatch = models.find((m) => m.id === settingsModelId);
+  const settingsModelLabel = settingsModelMatch?.displayName || settingsModelId;
+  const freeLabel = t('workspace.composer.tierFree', 'Free');
+  const paidFallbackLabel = t('workspace.composer.tierPaid', 'Paid');
+  const settingsModelDescription = getChatModelDescription(settingsModelMatch, isVi);
+  const settingsModelPrice = getChatModelPriceLine(settingsModelMatch, isVi, freeLabel, paidFallbackLabel);
 
   // S4-6 #5: Mark fixed conversation model as unavailable if it cannot answer right now
   const isFixedUnavailable = !isFollowingSettings && (activeModelUnavailable || !activeModelMatch);
@@ -332,78 +446,109 @@ export function WorkspaceComposer({
                 ref={modelMenuRef}
                 role="menu"
                 aria-label={t('workspace.composer.modelLabel', 'Model')}
+                data-model-menu-direction={modelMenuLayout?.direction ?? 'up'}
+                data-model-menu-whole-scroll={modelMenuLayout?.scrollWholeMenu ? 'true' : 'false'}
                 onKeyDown={handleModelMenuKeyDown}
-                className="absolute bottom-[calc(100%+10px)] right-0 z-30 w-[min(300px,calc(100vw-24px))] p-[6px] bg-[var(--ws-surface)] text-[var(--ws-ink)] border border-[var(--ws-line)] rounded-[14px] shadow-[0_8px_30px_rgba(0,0,0,0.12)]"
+                style={modelMenuLayout?.style}
+                className={`z-50 p-[6px] bg-[var(--ws-surface)] text-[var(--ws-ink)] border border-[var(--ws-line)] rounded-[14px] shadow-[0_8px_30px_rgba(0,0,0,0.12)] ${
+                  modelMenuLayout?.scrollWholeMenu
+                    ? 'overflow-y-auto overscroll-contain'
+                    : 'flex flex-col overflow-hidden'
+                }`}
               >
-                {/* S4-3 & S4-6 #4: First row is always "Follow Settings (model name)" */}
-                <button
-                  type="button"
-                  role="menuitemradio"
-                  aria-checked={isFollowingSettings}
-                  data-model-menu-item="true"
-                  onClick={() => {
-                    onFollowSettings?.();
-                    setIsModelOpen(false);
-                    modelBtnRef.current?.focus();
-                  }}
-                  className={`w-full flex items-center justify-between gap-2 px-[10px] py-[8px] rounded-[9px] text-left transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ws-brand)] ${
-                    isFollowingSettings ? 'bg-[var(--ws-hover)] font-medium' : 'hover:bg-[var(--ws-hover)]'
-                  }`}
-                >
-                  <div className="min-w-0">
-                    <div className="text-[13.5px] truncate">
-                      {t('workspace.composer.followSettings', 'Follow Settings ({{model}})', {
-                        model: settingsModelLabel,
-                      })}
-                    </div>
-                  </div>
-                  {isFollowingSettings && (
-                    <Check className="w-4 h-4 text-[var(--ws-brand)] shrink-0" strokeWidth={UI_ICON_STROKE} />
-                  )}
-                </button>
-
-                {models.length > 0 && <hr className="my-[5px] mx-[6px] border-t border-[var(--ws-line)]" />}
-
-                {/* S4-6 #2 & #4: Only models that can answer now; show Free / Paid instead of technical model ID */}
-                {models.map((m) => {
-                  const active = !isFollowingSettings && m.id === selectedModel;
-                  const isPaid =
-                    m.pricingTier === 'paid' ||
-                    (m.pricingTier !== 'free' && m.providerId !== 'cloudflare-workers-ai');
-                  return (
-                    <button
-                      key={m.id}
-                      type="button"
-                      role="menuitemradio"
-                      aria-checked={active}
-                      data-model-menu-item="true"
-                      onClick={() => {
-                        onSelectModel(m.id);
-                        setIsModelOpen(false);
-                        modelBtnRef.current?.focus();
-                      }}
-                      className={`w-full flex items-center justify-between gap-2 px-[10px] py-[8px] rounded-[9px] text-left transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ws-brand)] ${
-                        active ? 'bg-[var(--ws-hover)] font-medium' : 'hover:bg-[var(--ws-hover)]'
-                      }`}
-                    >
-                      <div className="min-w-0">
-                        <div className="text-[13.5px] truncate">{m.displayName}</div>
-                        <div className="text-[11px] text-[var(--ws-muted)] truncate">
-                          {isPaid
-                            ? t('workspace.composer.tierPaid', 'Paid')
-                            : t('workspace.composer.tierFree', 'Free')}
-                        </div>
+                {/* First row: Default (model name) with same description and price as the active Settings model */}
+                <div ref={modelMenuHeaderRef} className={modelMenuLayout?.scrollWholeMenu ? '' : 'shrink-0'}>
+                  <button
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={isFollowingSettings}
+                    data-model-menu-item="true"
+                    onClick={() => {
+                      onFollowSettings?.();
+                      setIsModelOpen(false);
+                      modelBtnRef.current?.focus();
+                    }}
+                    className={`w-full flex items-start justify-between gap-2 px-[10px] py-[8px] rounded-[9px] text-left transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ws-brand)] focus-visible:ring-inset ${
+                      isFollowingSettings
+                        ? 'bg-[#e6ebf1] dark:bg-[#2a3441] font-medium'
+                        : 'hover:bg-[var(--ws-hover)]/65'
+                    }`}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[13.5px] leading-[1.35] truncate">
+                        {t('workspace.composer.followSettings', 'Default ({{model}})', {
+                          model: settingsModelLabel,
+                        })}
                       </div>
-                      {active && (
-                        <Check className="w-4 h-4 text-[var(--ws-brand)] shrink-0" strokeWidth={UI_ICON_STROKE} />
+                      {settingsModelDescription && (
+                        <div className="mt-0.5 text-[11.5px] leading-[1.35] text-[var(--ws-muted)] line-clamp-2 font-normal">
+                          {settingsModelDescription}
+                        </div>
                       )}
-                    </button>
-                  );
-                })}
+                      <div className="mt-0.5 text-[11px] leading-[1.35] text-[var(--ws-muted)] whitespace-normal break-words font-normal">
+                        {settingsModelPrice}
+                      </div>
+                    </div>
+                    {isFollowingSettings && (
+                      <Check className="w-4 h-4 mt-0.5 text-[var(--ws-brand)] shrink-0" strokeWidth={UI_ICON_STROKE} />
+                    )}
+                  </button>
+                  {models.length > 0 && <hr className="my-[5px] mx-[6px] border-t border-[var(--ws-line)]" />}
+                </div>
 
-                {/* S4-6 #1: Real button "Add a new AI model" linking to Settings > AI (hidden if user cannot manage AI settings) */}
+                {/* Scrollable model list (unless viewport is so low that the whole menu scrolls) */}
+                <div
+                  data-model-menu-list="true"
+                  className={
+                    modelMenuLayout?.scrollWholeMenu
+                      ? 'space-y-0.5'
+                      : 'flex-1 min-h-0 overflow-y-auto overscroll-contain space-y-0.5'
+                  }
+                >
+                  {models.map((m) => {
+                    const active = !isFollowingSettings && m.id === selectedModel;
+                    const desc = getChatModelDescription(m, isVi);
+                    const priceLine = getChatModelPriceLine(m, isVi, freeLabel, paidFallbackLabel);
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={active}
+                        data-model-menu-item="true"
+                        onClick={() => {
+                          onSelectModel(m.id);
+                          setIsModelOpen(false);
+                          modelBtnRef.current?.focus();
+                        }}
+                        className={`w-full flex items-start justify-between gap-2 px-[10px] py-[8px] rounded-[9px] text-left transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ws-brand)] focus-visible:ring-inset ${
+                          active
+                            ? 'bg-[#e6ebf1] dark:bg-[#2a3441] font-medium'
+                            : 'hover:bg-[var(--ws-hover)]/65'
+                        }`}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="text-[13.5px] leading-[1.35] truncate">{m.displayName}</div>
+                          {desc && (
+                            <div className="mt-0.5 text-[11.5px] leading-[1.35] text-[var(--ws-muted)] line-clamp-2 font-normal">
+                              {desc}
+                            </div>
+                          )}
+                          <div className="mt-0.5 text-[11px] leading-[1.35] text-[var(--ws-muted)] whitespace-normal break-words font-normal">
+                            {priceLine}
+                          </div>
+                        </div>
+                        {active && (
+                          <Check className="w-4 h-4 mt-0.5 text-[var(--ws-brand)] shrink-0" strokeWidth={UI_ICON_STROKE} />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Footer: Add a new AI model (stays pinned unless whole menu scrolls) */}
                 {canManageAiSettings && onAddAiModel && (
-                  <>
+                  <div ref={modelMenuFooterRef} className={modelMenuLayout?.scrollWholeMenu ? '' : 'shrink-0'}>
                     <hr className="my-[5px] mx-[6px] border-t border-[var(--ws-line)]" />
                     <button
                       type="button"
@@ -413,12 +558,12 @@ export function WorkspaceComposer({
                         setIsModelOpen(false);
                         onAddAiModel();
                       }}
-                      className="w-full flex items-center gap-2 px-[10px] py-[8px] rounded-[9px] text-left text-[13px] font-medium text-[var(--ws-brand)] hover:bg-[var(--ws-hover)] transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ws-brand)]"
+                      className="w-full flex items-center gap-2 px-[10px] py-[8px] rounded-[9px] text-left text-[13px] font-medium text-[var(--ws-brand)] hover:bg-[var(--ws-hover)]/65 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ws-brand)] focus-visible:ring-inset"
                     >
                       <Plus className="w-4 h-4 shrink-0" strokeWidth={UI_ICON_STROKE} />
                       <span className="truncate">{t('workspace.composer.addNewModel', 'Add a new AI model')}</span>
                     </button>
-                  </>
+                  </div>
                 )}
               </div>
             )}
@@ -465,6 +610,24 @@ export function WorkspaceComposer({
           aria-label={t('workspace.composer.sourcesMenu', 'Files and services')}
           className="absolute bottom-[calc(100%+8px)] left-0 z-30 w-[min(272px,calc(100vw-24px))] p-[6px] bg-[var(--ws-surface)] text-[var(--ws-ink)] border border-[var(--ws-line)] rounded-[14px] shadow-[0_8px_30px_rgba(0,0,0,0.12)]"
         >
+          {onCreateImage && (
+            <div>
+              <button
+                type="button"
+                role="menuitem"
+                data-testid="composer-create-image-item"
+                onClick={() => {
+                  setIsSourcesOpen(false);
+                  onCreateImage();
+                }}
+                className="w-full min-h-[34px] flex items-center gap-[10px] px-[10px] py-[6px] rounded-[9px] text-[13.5px] font-medium text-[var(--ws-ink)] text-left hover:bg-[var(--ws-hover)] transition-colors"
+              >
+                <ImageIcon className="w-[16px] h-[16px] text-[var(--ws-brand)]" strokeWidth={UI_ICON_STROKE} />
+                <span className="truncate">{t('workspace.chatImage.menuItem', 'Create image')}</span>
+              </button>
+              <hr className="my-[6px] mx-[6px] border-t border-[var(--ws-line)]" />
+            </div>
+          )}
           {previewItems.map((item) => (
             <div key={item.key}>
               {item.dividerBefore && <hr className="my-[6px] mx-[6px] border-t border-[var(--ws-line)]" />}

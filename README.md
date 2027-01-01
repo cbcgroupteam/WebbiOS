@@ -32,7 +32,7 @@ WebbiOS Core is organized as a **Monorepo** (`pnpm` + `Turborepo`) separating Co
 
 ### Current Architecture (`As-Built Foundation`)
 
-WebbiOS Core provides the standalone open-core foundation today: fail-closed authentication, RBAC, Local Registry, Single API Entry Point Gateway, Inter-App Broker, isolated per-App D1 databases, and an admin host shell with optional single-bundle SRI micro-frontends.
+WebbiOS Core provides the standalone open-core foundation today: fail-closed authentication, RBAC, Local Registry, Single API Entry Point Gateway, Inter-App Broker, isolated per-App D1 databases, and an admin host shell featuring the Timeline (`/`), **AI Workspace** (`/workspace`, backed by the independent **AI Services** App), and optional single-bundle SRI micro-frontends.
 
 ```mermaid
 flowchart TB

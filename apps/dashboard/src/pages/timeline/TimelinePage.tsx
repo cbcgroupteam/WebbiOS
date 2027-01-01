@@ -35,6 +35,8 @@ import type {
 } from '../../services/aiWorkspaceService';
 import { SafeMarkdown } from '../workspace/SafeMarkdown';
 import { WorkspaceComposer } from '../workspace/WorkspaceComposer';
+import { ChatImageCard } from '../workspace/ChatImageCard';
+import { ChatImageDialog } from '../workspace/ChatImageDialog';
 import {
   useWorkspaceChatComposer,
   WorkspaceAvailabilityNotice,
@@ -183,8 +185,13 @@ export function TimelinePage() {
     startNewChat,
     detachConversationKeepModel,
     refreshWorkspace,
+    sendMessage,
     previewModal,
     setPreviewModal,
+    imageDialogRequest,
+    setImageDialogRequest,
+    openCreateImageDialog,
+    ensureConversationId,
     composerProps,
   } = useWorkspaceChatComposer({
     onAddAiModel: (focus) => navigate(`/settings/ai?focus=${focus}`),
@@ -1021,8 +1028,23 @@ export function TimelinePage() {
                     </div>
                   ) : (
                     <div key={msg.id} className="text-[14.5px] text-[var(--ws-ink)] max-w-[64ch]">
-                      {msg.content ? (
-                        <SafeMarkdown content={msg.content} />
+                      {msg.image_attachment && activeConversation?.id ? (
+                        <ChatImageCard
+                          conversationId={activeConversation.id}
+                          attachment={msg.image_attachment}
+                          canManageAiSettings={composerProps.canManageAiSettings}
+                          onEditAndRemake={(prompt, aspectRatio) =>
+                            openCreateImageDialog({
+                              requestText: '',
+                              initialPrompt: prompt,
+                              initialAspectRatio: aspectRatio,
+                            })
+                          }
+                          onGoToAiSettings={() => navigate('/settings/ai')}
+                          onGoToAiUsage={() => navigate('/settings/ai?tab=usage')}
+                        />
+                      ) : msg.content ? (
+                        <SafeMarkdown content={msg.content} isStreaming={msg.status === 'streaming'} />
                       ) : msg.status === 'streaming' ? (
                         <div className="inline-flex items-center gap-2 text-sm text-[var(--ws-muted)]">
                           <Sparkles className="w-4 h-4 animate-pulse text-[var(--ws-brand)]" strokeWidth={UI_ICON_STROKE} />
@@ -1738,6 +1760,29 @@ export function TimelinePage() {
       )}
 
       <WorkspacePreviewNoticeDialog title={previewModal} onClose={() => setPreviewModal(null)} />
+
+      <ChatImageDialog
+        open={imageDialogRequest !== null}
+        conversationId={activeConversation?.id ?? null}
+        initialRequestText={imageDialogRequest?.requestText ?? ''}
+        initialPrompt={imageDialogRequest?.initialPrompt}
+        initialAspectRatio={imageDialogRequest?.initialAspectRatio}
+        selectedTextModel={composerProps.selectedModel}
+        canManageAiSettings={composerProps.canManageAiSettings}
+        onEnsureConversation={ensureConversationId}
+        onClose={() => setImageDialogRequest(null)}
+        onAnswerInTextOnly={(text) => {
+          composerProps.onDraftChange('');
+          setShowInlineChat(true);
+          void sendMessage(text);
+        }}
+        onImageStarted={(convId) => {
+          composerProps.onDraftChange('');
+          navigate(`/workspace/${encodeURIComponent(convId)}`);
+        }}
+        onGoToAiSettings={() => navigate('/settings/ai')}
+        onGoToAiUsage={() => navigate('/settings/ai?tab=usage')}
+      />
     </div>
   );
 }

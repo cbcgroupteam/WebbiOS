@@ -86,6 +86,15 @@ export interface AiModelItem {
   displayName: string;
   pricingTier?: 'free' | 'paid';
   isDefault: boolean;
+  priceKnown?: boolean;
+  pricingModel?: 'per_token' | 'per_image' | 'image_tokens';
+  inputUsdPer1M?: number;
+  outputUsdPer1M?: number;
+  imageUsdPerImage?: number;
+  priceCheckedDate?: string;
+  priceIsCustom?: boolean;
+  descriptionEn?: string;
+  descriptionVi?: string;
   contextWindow: number;
   maxOutputTokens: number;
   inputNeuronsPerMillion: number;
@@ -102,6 +111,15 @@ export interface AiChatEligibleModel {
   displayName: string;
   pricingTier: 'free' | 'paid';
   isDefault: boolean;
+  priceKnown?: boolean;
+  pricingModel?: 'per_token' | 'per_image' | 'image_tokens';
+  inputUsdPer1M?: number;
+  outputUsdPer1M?: number;
+  imageUsdPerImage?: number;
+  priceCheckedDate?: string;
+  priceIsCustom?: boolean;
+  descriptionEn?: string;
+  descriptionVi?: string;
 }
 
 export interface AiProviderHealth {
@@ -353,6 +371,67 @@ export interface AiConversation {
   updated_at: string;
 }
 
+export interface AiChatImageAttachment {
+  jobId: string;
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+  prompt: string;
+  aspectRatio: string;
+  providerId: string;
+  providerType: string;
+  modelId: string;
+  estimatedCostUsd: number;
+  retentionDays: number;
+  expiresAt: string;
+  errorCode: string | null;
+  errorMessage: string | null;
+  mimeType: string | null;
+  totalBytes: number;
+  totalChunks: number;
+}
+
+export interface AiChatImageConfig {
+  providerId: string;
+  providerType: string;
+  modelId: string;
+  displayName: string;
+  isFree: boolean;
+  noPaidImageAiConfigured: boolean;
+  supportedAspectRatios: string[];
+  maxEstimatedCostUsd: number;
+  pricingModel?: 'per_token' | 'per_image' | 'image_tokens';
+  priceKnown: boolean;
+  retentionDays: number;
+  storageUsedBytes: number;
+  storageLimitBytes: number;
+  storageFull: boolean;
+  errorCode: string | null;
+  errorMessage: string | null;
+}
+
+export interface AiChatImageDraftResult {
+  prompt: string;
+  noTextDefault: boolean;
+  isCover: boolean;
+  suggestedAspectRatio: string;
+  modelId: string;
+  providerId: string;
+  estimatedCostUsd: number;
+  imageConfig: AiChatImageConfig;
+}
+
+export interface AiChatImageChunk {
+  jobId: string;
+  imageIndex: number;
+  chunkIndex: number;
+  totalChunks: number;
+  mimeType: 'image/png' | 'image/jpeg' | 'image/webp';
+  totalBytes: number;
+  sha256: string;
+  dataB64: string;
+  hasMoreChunks: boolean;
+  nextChunkIndex: number | null;
+}
+
 export interface AiMessage {
   id: string;
   conversation_id: string;
@@ -370,6 +449,7 @@ export interface AiMessage {
   parent_message_id?: string | null;
   created_at: string;
   completed_at?: string | null;
+  image_attachment?: AiChatImageAttachment;
 }
 
 export function createIdempotencyKey(prefix = 'wbchat'): string {
@@ -877,5 +957,77 @@ export const aiWorkspaceService = {
         onEvent: params.onEvent,
       }
     );
+  },
+
+  async getChatImageConfig(conversationId: string): Promise<AiChatImageConfig> {
+    const res = await webbios.client.requestAppGateway(
+      'ai-services',
+      `/v1/conversations/${encodeURIComponent(conversationId)}/image-config`,
+      { method: 'GET' }
+    );
+    return res.data as AiChatImageConfig;
+  },
+
+  async draftChatImagePrompt(
+    conversationId: string,
+    body: { requestText?: string; modelId?: string; language?: 'vi' | 'en' }
+  ): Promise<AiChatImageDraftResult> {
+    const res = await webbios.client.requestAppGateway(
+      'ai-services',
+      `/v1/conversations/${encodeURIComponent(conversationId)}/images/draft`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }
+    );
+    return res.data as AiChatImageDraftResult;
+  },
+
+  async createChatImage(
+    conversationId: string,
+    body: { prompt: string; aspectRatio?: string; userMessageText?: string },
+    idempotencyKey: string
+  ): Promise<{ job: AiImageJobView; messageId: string; userMessageId: string | null; retentionDays: number }> {
+    const res = await webbios.client.requestAppGateway(
+      'ai-services',
+      `/v1/conversations/${encodeURIComponent(conversationId)}/images`,
+      {
+        method: 'POST',
+        headers: { 'Idempotency-Key': idempotencyKey },
+        body: JSON.stringify(body),
+      }
+    );
+    return res.data as {
+      job: AiImageJobView;
+      messageId: string;
+      userMessageId: string | null;
+      retentionDays: number;
+    };
+  },
+
+  async getChatImageJob(
+    conversationId: string,
+    jobId: string
+  ): Promise<AiImageJobView & { messageId: string; retentionDays: number }> {
+    const res = await webbios.client.requestAppGateway(
+      'ai-services',
+      `/v1/conversations/${encodeURIComponent(conversationId)}/images/${encodeURIComponent(jobId)}`,
+      { method: 'GET' }
+    );
+    return res.data as AiImageJobView & { messageId: string; retentionDays: number };
+  },
+
+  async getChatImageChunk(
+    conversationId: string,
+    jobId: string,
+    imageIndex = 0,
+    chunkIndex = 0
+  ): Promise<AiChatImageChunk> {
+    const res = await webbios.client.requestAppGateway(
+      'ai-services',
+      `/v1/conversations/${encodeURIComponent(conversationId)}/images/${encodeURIComponent(jobId)}/chunks?imageIndex=${imageIndex}&chunkIndex=${chunkIndex}`,
+      { method: 'GET' }
+    );
+    return res.data as AiChatImageChunk;
   },
 };

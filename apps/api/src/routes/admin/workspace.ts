@@ -31,6 +31,8 @@ export interface WorkspaceDiscoveredAction {
   risk: WorkspaceActionRisk;
   aiExecutionAllowed: boolean;
   requiresHumanApproval: boolean;
+  aiBlocked: boolean;
+  summary?: { vi: string; en: string };
 }
 
 export interface WorkspaceTextHandoffCapability {
@@ -141,40 +143,57 @@ export function classifyWorkspaceActionRisk(rawRoute: {
   method?: unknown;
   risk?: unknown;
   aiReadable?: unknown;
+  aiBlocked?: unknown;
 }): {
   risk: WorkspaceActionRisk;
   aiExecutionAllowed: boolean;
   requiresHumanApproval: boolean;
+  aiBlocked?: boolean;
 } {
+  // Respect aiBlocked fail-closed: true OR any non-boolean value counts as blocked.
+  const isBlocked =
+    rawRoute.aiBlocked === true ||
+    (rawRoute.aiBlocked !== undefined && typeof rawRoute.aiBlocked !== 'boolean');
+  const blockedProp = isBlocked ? { aiBlocked: true } : {};
+
   const method = typeof rawRoute.method === 'string' ? rawRoute.method.trim().toUpperCase() : '';
   const isSafeRead = SAFE_READ_METHODS.has(method);
   const isMutation = MUTATION_METHODS.has(method);
   if (!isSafeRead && !isMutation) {
-    return { ...FAIL_CLOSED_RISK };
+    return { ...FAIL_CLOSED_RISK, ...blockedProp };
   }
 
   if (rawRoute.aiReadable !== undefined && typeof rawRoute.aiReadable !== 'boolean') {
-    return { ...FAIL_CLOSED_RISK };
+    return { ...FAIL_CLOSED_RISK, ...blockedProp };
   }
 
   const rawRisk = typeof rawRoute.risk === 'string' ? rawRoute.risk.trim() : '';
   if (!VALID_RISKS.has(rawRisk)) {
-    return { ...FAIL_CLOSED_RISK };
+    return { ...FAIL_CLOSED_RISK, ...blockedProp };
   }
 
   const risk = rawRisk as Exclude<WorkspaceActionRisk, 'unspecified'>;
 
   // Reject contradictory method <-> risk combinations fail-closed
   if (isMutation && risk === 'read_only') {
-    return { ...FAIL_CLOSED_RISK };
+    return { ...FAIL_CLOSED_RISK, ...blockedProp };
   }
   if (isSafeRead && (risk === 'write_low' || risk === 'write_consequential')) {
-    return { ...FAIL_CLOSED_RISK };
+    return { ...FAIL_CLOSED_RISK, ...blockedProp };
   }
 
   // `aiReadable` is only meaningful on consistent `read_only` safe-read operations
   if (rawRoute.aiReadable !== undefined && risk !== 'read_only') {
-    return { ...FAIL_CLOSED_RISK };
+    return { ...FAIL_CLOSED_RISK, ...blockedProp };
+  }
+
+  if (isBlocked) {
+    return {
+      risk,
+      aiExecutionAllowed: false,
+      requiresHumanApproval: true,
+      aiBlocked: true,
+    };
   }
 
   if (risk === 'write_consequential') {
@@ -197,6 +216,19 @@ export function classifyWorkspaceActionRisk(rawRoute: {
     aiExecutionAllowed: rawRoute.aiReadable === true,
     requiresHumanApproval: false,
   };
+}
+
+function parseRouteSummary(raw: unknown): { vi: string; en: string } | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  const clean = (val: unknown): string =>
+    typeof val === 'string'
+      ? val.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 240)
+      : '';
+  const vi = clean(rec.vi);
+  const en = clean(rec.en);
+  if (!vi && !en) return undefined;
+  return { vi: vi || en, en: en || vi };
 }
 
 function resolveExperienceMode(manifest: Record<string, unknown>): {
@@ -752,6 +784,9 @@ workspaceApp.get('/capabilities', async (c) => {
         // Every required scope must be declared by this App (fail closed against undeclared scopes)
         if (!reqScopes.every((s) => declaredPermissions.has(s))) continue;
 
+        // Do not return ownerOnly routes to a non-owner (fail closed if ownerOnly is non-boolean)
+        if (!isOwner && r.ownerOnly !== undefined && r.ownerOnly !== false) continue;
+
         // Caller must hold ALL required scopes (or owner)
         const allowed = isOwner || reqScopes.every((s) => callerPerms.has(s));
         if (!allowed) continue;
@@ -760,7 +795,9 @@ workspaceApp.get('/capabilities', async (c) => {
           method,
           risk: r.risk,
           aiReadable: r.aiReadable,
+          aiBlocked: r.aiBlocked,
         });
+        const summary = parseRouteSummary(r.summary);
 
         permittedActions.push({
           method,
@@ -769,6 +806,8 @@ workspaceApp.get('/capabilities', async (c) => {
           risk: classification.risk,
           aiExecutionAllowed: classification.aiExecutionAllowed,
           requiresHumanApproval: classification.requiresHumanApproval,
+          aiBlocked: Boolean(classification.aiBlocked),
+          ...(summary ? { summary } : {}),
         });
       }
 

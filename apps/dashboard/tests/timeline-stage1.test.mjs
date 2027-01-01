@@ -94,7 +94,7 @@ test('[TIMELINE-S1] Public Timeline sources contain zero hardcoded app slugs, ze
   for (const rel of files) {
     const src = fs.readFileSync(path.join(root, rel), 'utf8');
     assert.ok(!/ai-content/i.test(src), `Hardcoded app slug found in ${rel}`);
-    assert.ok(!/THODIENTU|Chiêu|máy hút sữa/i.test(src), `Prototype text leaked in ${rel}`);
+    assert.ok(!/example-tenant|sample-customer/i.test(src), `Prototype text leaked in ${rel}`);
     assert.ok(!/<select\b/.test(src), `Raw <select> found in ${rel}`);
     assert.ok(!/dangerouslySetInnerHTML/i.test(src), `Unsafe HTML rendering in ${rel}`);
   }

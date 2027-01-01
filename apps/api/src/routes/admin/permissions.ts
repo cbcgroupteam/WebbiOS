@@ -19,14 +19,35 @@ const permissionsApp = new Hono<{ Bindings: Bindings }>()
 
 permissionsApp.use('*', authMiddleware)
 
-// Get all permissions
+// Get all grantable permissions (hides permissions an App no longer declares without deleting/revoking grants)
 permissionsApp.get('/', checkPermission('permissions:view'), async (c) => {
   await ensureDefaultRolesAndPermissionsSeeded(c.env.DB).catch((err) => {
     console.error('Failed to seed default roles and permissions:', err)
   })
   const db = getDb(c.env.DB)
+  const includeUndeclared = c.req.query('includeUndeclared') === '1'
   const allPermissions = await db.select().from(wbPermissions)
-  return c.json({ data: allPermissions })
+  const filtered = includeUndeclared
+    ? allPermissions
+    : allPermissions.filter((perm) => {
+        const raw = perm.translations
+        if (!raw) return true
+        let obj: Record<string, unknown> | null = null
+        if (typeof raw === 'string') {
+          try {
+            const parsed = JSON.parse(raw)
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+              obj = parsed as Record<string, unknown>
+            }
+          } catch {
+            return true
+          }
+        } else if (typeof raw === 'object' && !Array.isArray(raw)) {
+          obj = raw as Record<string, unknown>
+        }
+        return obj?.declared !== false
+      })
+  return c.json({ data: filtered })
 })
 
 // Create permission

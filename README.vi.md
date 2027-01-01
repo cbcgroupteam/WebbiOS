@@ -28,7 +28,7 @@ Repository này lưu trữ **WebbiOS Core** (`cbcgroupteam/WebbiOS`) — phần 
 
 ## 🏗️ Kiến trúc (`As-Built` vs `Target`)
 
-WebbiOS Core được tổ chức dưới dạng **Monorepo** (`pnpm` + `Turborepo`), tách biệt hạ tầng nền tảng lõi khỏi các Apps độc lập và các Theme frontend không phụ thuộc framework. Xem tổng quan kiến trúc chi tiết, sơ đồ luồng xử lý và các hợp đồng mở rộng mục tiêu tại **[`ARCHITECTURE.md`](ARCHITECTURE.md)**.
+WebbiOS Core được tổ chức dưới dạng **Monorepo** (`pnpm` + `Turborepo`), tách biệt hạ tầng nền tảng lõi khỏi các Apps độc lập (bao gồm **AI Services** phục vụ **AI Workspace** và Timeline trong Dashboard) và các Theme frontend không phụ thuộc framework. Xem tổng quan kiến trúc chi tiết, sơ đồ luồng xử lý và các hợp đồng mở rộng mục tiêu tại **[`ARCHITECTURE.md`](ARCHITECTURE.md)**.
 
 ```mermaid
 flowchart TB

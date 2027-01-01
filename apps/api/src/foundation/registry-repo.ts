@@ -8208,22 +8208,101 @@ export async function commitOperationReceipt(
       }
 
       if (parsedManifestForSync) {
+        const sanitizeAppText = (raw: unknown, maxLen: number): string | null => {
+          if (typeof raw !== 'string') return null;
+          const cleaned = raw.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
+          if (!cleaned) return null;
+          return cleaned.slice(0, maxLen);
+        };
+        const activePermSlugs: string[] = [];
         for (const perm of parsedManifestForSync.permissions || []) {
+          const permRec = perm as unknown as Record<string, unknown>;
+          const rawNames =
+            permRec.names && typeof permRec.names === 'object' && !Array.isArray(permRec.names)
+              ? (permRec.names as Record<string, unknown>)
+              : null;
+          const rawDescs =
+            permRec.descriptions && typeof permRec.descriptions === 'object' && !Array.isArray(permRec.descriptions)
+              ? (permRec.descriptions as Record<string, unknown>)
+              : null;
+
+          const nameVi = sanitizeAppText(rawNames?.vi, 120);
+          const nameEn = sanitizeAppText(rawNames?.en, 120);
+          const descVi = sanitizeAppText(rawDescs?.vi, 400);
+          const descEn = sanitizeAppText(rawDescs?.en, 400);
+          const fallbackDesc = sanitizeAppText(perm.description, 400);
+          const audience =
+            permRec.audience === 'system' || permRec.audience === 'person'
+              ? permRec.audience
+              : undefined;
+          const ownerOnly = permRec.ownerOnly === true ? true : undefined;
+
+          const translationsObj: Record<string, unknown> = { declared: true };
+          if (nameVi || nameEn) {
+            translationsObj.names = {
+              ...(nameVi ? { vi: nameVi } : {}),
+              ...(nameEn ? { en: nameEn } : {}),
+            };
+          }
+          if (descVi || descEn) {
+            translationsObj.descriptions = {
+              ...(descVi ? { vi: descVi } : {}),
+              ...(descEn ? { en: descEn } : {}),
+            };
+          }
+          if (audience) translationsObj.audience = audience;
+          if (ownerOnly) translationsObj.ownerOnly = true;
+
+          const displayName = nameEn ?? nameVi ?? perm.slug;
+          const displayDesc = descEn ?? descVi ?? fallbackDesc ?? perm.slug;
+          activePermSlugs.push(perm.slug);
+
           stmts.push(
             db
               .prepare(
-                `INSERT OR IGNORE INTO wb_permissions (id, name, slug, group_name, description, sort_order, translations)
-                 SELECT ?, ?, ?, ?, ?, 0, '{}'
-                 WHERE ${winnerGuardSql}`
+                `INSERT INTO wb_permissions (id, name, slug, group_name, description, sort_order, translations)
+                 SELECT ?, ?, ?, ?, ?, 0, ?
+                 WHERE ${winnerGuardSql}
+                 ON CONFLICT(slug) DO UPDATE
+                 SET name = excluded.name,
+                     description = excluded.description,
+                     translations = excluded.translations
+                 WHERE wb_permissions.group_name = excluded.group_name AND ${winnerGuardSql}`
               )
               .bind(
                 `perm_${plan.targetSlug}_${perm.slug.replace(/[^a-zA-Z0-9._-]/g, '_')}`,
-                perm.slug,
+                displayName,
                 perm.slug,
                 plan.targetSlug,
-                perm.description || perm.slug,
+                displayDesc,
+                JSON.stringify(translationsObj),
+                ...winnerGuardArgs,
                 ...winnerGuardArgs
               )
+          );
+        }
+
+        // Permissions no longer declared by this App disappear from new-grant lists without deleting or revoking existing grants.
+        if (activePermSlugs.length > 0) {
+          const placeholders = activePermSlugs.map(() => '?').join(', ');
+          stmts.push(
+            db
+              .prepare(
+                `UPDATE wb_permissions
+                 SET translations = json_set(COALESCE(NULLIF(translations, ''), '{}'), '$.declared', json('false'))
+                 WHERE group_name = ? AND slug NOT IN (${placeholders}) AND ${winnerGuardSql}`
+              )
+              .bind(plan.targetSlug, ...activePermSlugs, ...winnerGuardArgs)
+          );
+        } else {
+          stmts.push(
+            db
+              .prepare(
+                `UPDATE wb_permissions
+                 SET translations = json_set(COALESCE(NULLIF(translations, ''), '{}'), '$.declared', json('false'))
+                 WHERE group_name = ? AND ${winnerGuardSql}`
+              )
+              .bind(plan.targetSlug, ...winnerGuardArgs)
           );
         }
         const activeMenuIds: string[] = [];
