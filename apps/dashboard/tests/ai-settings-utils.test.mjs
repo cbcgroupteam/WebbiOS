@@ -4,6 +4,7 @@ import {
   formatModelPrice,
   formatUsdAmount,
   getProviderDisplayStatus,
+  getProviderKeyErrorText,
   precheckApiKey,
 } from '../src/components/settings/aiSettingsUtils.ts';
 
@@ -34,7 +35,7 @@ const SAMPLE_CATALOG = [
     cardLine2En: 'One key for both.',
     cardLine2Vi: 'Một khóa dùng cho cả hai.',
     keyPageUrl: 'https://aistudio.google.com/apikey',
-    knownKeyPrefixes: ['AIza'],
+    knownKeyPrefixes: ['AIza', 'AQ.'],
     dataNoticeEn: 'Direct to Google.',
     dataNoticeVi: 'Trực tiếp tới Google.',
     termsUrl: 'https://ai.google.dev/gemini-api/terms',
@@ -108,38 +109,56 @@ test('precheckApiKey blocks emails, whitespace, and short strings, and compares 
   // Matching prefix >= 20 chars -> ok
   const ok = precheckApiKey('sk-proj-12345678901234567890', openai, SAMPLE_CATALOG, true);
   assert.equal(ok.status, 'ok');
+
+  // P3-2: Google Gemini accepts both AIza and AQ. prefixes
+  const gemini = SAMPLE_CATALOG[1];
+  assert.equal(precheckApiKey('AQ.Ab8RN612345678901234567890', gemini, SAMPLE_CATALOG, true).status, 'ok');
+  assert.equal(precheckApiKey('AIzaSyA12345678901234567890', gemini, SAMPLE_CATALOG, true).status, 'ok');
 });
 
-test('formatUsdAmount and formatModelPrice respect vi and en locales', () => {
+test('formatUsdAmount and formatModelPrice respect vi and en locales (Amendment 1)', () => {
   assert.equal(formatUsdAmount(0.42, 'vi'), '0,42 USD');
   assert.equal(formatUsdAmount(0.42, 'en'), '0.42 USD');
   assert.equal(formatUsdAmount(0, 'vi'), '0 USD');
 
   assert.equal(
     formatModelPrice(
-      { priceKnown: true, pricingModel: 'per_token', capabilities: ['text'], inputUsdPer1M: 2, outputUsdPer1M: 10 },
+      { priceKnown: true, pricingModel: 'per_token', capabilities: ['text'], inputUsdPer1M: 1.5, outputUsdPer1M: 7.5 },
       true
     ),
-    '2 / 10 USD'
+    'Vào 1,5 USD · Ra 7,5 USD / 1 triệu token'
   );
   assert.equal(
     formatModelPrice(
-      { priceKnown: true, pricingModel: 'per_image', capabilities: ['image'], imageUsdPerImage: 0.067 },
+      { priceKnown: true, pricingModel: 'per_token', capabilities: ['text'], inputUsdPer1M: 1.5, outputUsdPer1M: 7.5 },
+      false
+    ),
+    'In 1.5 USD · Out 7.5 USD / 1M tokens'
+  );
+  assert.equal(
+    formatModelPrice(
+      { priceKnown: true, pricingModel: 'per_image', capabilities: ['image'], imageUsdPerImage: 0.0336 },
       true
     ),
-    '0,067 USD mỗi ảnh'
+    '0,0336 USD mỗi ảnh'
   );
   assert.equal(
     formatModelPrice(
       { priceKnown: true, pricingModel: 'image_tokens', capabilities: ['image'] },
       true
     ),
-    'Tính theo cỡ ảnh'
+    'Khoảng 0,032 USD mỗi ảnh (1:1)'
   );
   assert.equal(
     formatModelPrice({ priceKnown: false, capabilities: ['text'] }, true),
     'Chưa có giá'
   );
+
+  // R1-6: NO_PERMISSION names both key permission and server region
+  const permVi = getProviderKeyErrorText('NO_PERMISSION', 'Claude', true);
+  assert.ok(permVi.includes('quyền') && permVi.includes('khu vực'));
+  const permEn = getProviderKeyErrorText('NO_PERMISSION', 'Claude', false);
+  assert.ok(permEn.toLowerCase().includes('permission') && permEn.toLowerCase().includes('region'));
 });
 
 test('getProviderDisplayStatus maps all five states accurately', () => {

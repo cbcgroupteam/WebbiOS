@@ -36,15 +36,18 @@ export function formatModelPrice(
     return isVi ? 'Chưa có giá' : 'No price yet';
   }
   if (model.pricingModel === 'image_tokens') {
-    return isVi ? 'Tính theo cỡ ảnh' : 'Priced by image size';
+    const amt = formatNumberLocale(0.032, locale, 3);
+    return isVi ? `Khoảng ${amt} USD mỗi ảnh (1:1)` : `About ${amt} USD per image (1:1)`;
   }
   if (model.capabilities.includes('image') && (model.imageUsdPerImage ?? 0) > 0) {
-    const amt = formatNumberLocale(model.imageUsdPerImage!, locale, 3);
+    const amt = formatNumberLocale(model.imageUsdPerImage!, locale, 4);
     return isVi ? `${amt} USD mỗi ảnh` : `${amt} USD per image`;
   }
   const inStr = formatNumberLocale(model.inputUsdPer1M ?? 0, locale, 3);
   const outStr = formatNumberLocale(model.outputUsdPer1M ?? 0, locale, 3);
-  return `${inStr} / ${outStr} USD`;
+  return isVi
+    ? `Vào ${inStr} USD · Ra ${outStr} USD / 1 triệu token`
+    : `In ${inStr} USD · Out ${outStr} USD / 1M tokens`;
 }
 
 export function formatDateLocale(isoDate: string | null | undefined, locale: string): string {
@@ -106,8 +109,8 @@ export function getProviderKeyErrorText(
         : `${providerName} does not serve the region the server called from. Your key may still be valid; try again in a few minutes.`;
     case 'NO_PERMISSION':
       return isVi
-        ? 'Khóa này thiếu quyền. Tạo khóa có quyền dùng mô hình.'
-        : 'This key lacks permission. Create a key with model access.';
+        ? `Khóa này thiếu quyền hoặc máy chủ đang ở khu vực ${providerName} chưa phục vụ. Kiểm tra quyền khóa hoặc thử lại sau ít phút.`
+        : `This key lacks permission, or the server is in a region ${providerName} does not serve. Check key permissions or try again in a few minutes.`;
     case 'PROVIDER_ALREADY_ADDED':
       return isVi
         ? `${providerName} đã được thêm rồi.`
@@ -199,6 +202,23 @@ export function getProviderDisplayStatus(
   if (provider.lastTestStatus === 'error' || provider.lastTestStatus === 'failed') return 'rejected';
   if (verifiedModelCount === 0) return 'no_models';
   return 'active';
+}
+
+export function getBrokenReasonSuffix(
+  status: 'ok' | 'missing' | 'key_unreadable' | 'disabled' | 'rejected',
+  isVi: boolean
+): string {
+  switch (status) {
+    case 'rejected':
+      return isVi ? 'khóa bị từ chối' : 'key rejected';
+    case 'key_unreadable':
+      return isVi ? 'cần nhập lại khóa' : 're-enter key';
+    case 'disabled':
+      return isVi ? 'đang tắt' : 'paused';
+    case 'missing':
+    default:
+      return isVi ? 'không khả dụng' : 'unavailable';
+  }
 }
 
 export async function pollAsyncJobUntilDone<T extends { status: string }>(

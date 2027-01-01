@@ -6,6 +6,7 @@ import {
   aiWorkspaceService,
   type AiAppUseCatalogEntry,
   type AiPricingRateView,
+  type AiProviderView,
   type AiPurposeAssignmentView,
   type AiRegisteredModelView,
   type AiSettingsData,
@@ -13,11 +14,18 @@ import {
 } from '../../services/aiWorkspaceService';
 import { translateAiError } from '../../utils/aiErrorMessages';
 import { SettingsHeader, SettingsRow } from './SettingsRow';
-import { extractAiErrorCode, formatDateLocale, formatModelPrice } from './aiSettingsUtils';
+import {
+  extractAiErrorCode,
+  formatDateLocale,
+  formatModelPrice,
+  getBrokenReasonSuffix,
+} from './aiSettingsUtils';
 
 interface AiAdvancedViewProps {
   onBack: () => void;
   settings: AiSettingsData;
+  providers: AiProviderView[];
+  registeredModels: AiRegisteredModelView[];
   appUsesCatalog: AiAppUseCatalogEntry[];
   purposes: AiPurposeAssignmentView[];
   limits: AiSpendLimitView[];
@@ -35,9 +43,21 @@ const NEURON_PRESETS = [
   { value: '10000', label: '100%' },
 ];
 
+function inferProviderBrokenStatus(
+  provider: AiProviderView | undefined
+): 'missing' | 'key_unreadable' | 'disabled' | 'rejected' {
+  if (!provider) return 'missing';
+  if (!provider.enabled) return 'disabled';
+  if (provider.lastTestStatus === 'key_unreadable') return 'key_unreadable';
+  if (provider.lastTestStatus === 'error' || provider.lastTestStatus === 'failed') return 'rejected';
+  return 'missing';
+}
+
 export function AiAdvancedView({
   onBack,
   settings,
+  providers,
+  registeredModels,
   appUsesCatalog,
   purposes,
   limits,
@@ -63,13 +83,6 @@ export function AiAdvancedView({
     return map;
   });
 
-  // Price editor row
-  const [editingPriceModel, setEditingPriceModel] = useState<AiRegisteredModelView | null>(null);
-  const [priceIn, setPriceIn] = useState('');
-  const [priceOut, setPriceOut] = useState('');
-  const [priceImg, setPriceImg] = useState('');
-  const [priceErr, setPriceErr] = useState<string | null>(null);
-
   const uniqueApps = useMemo(() => {
     const map = new Map<string, { slug: string; name: string }>();
     for (const entry of appUsesCatalog) {
@@ -88,6 +101,42 @@ export function AiAdvancedView({
     workspaceChatPurpose?.backupProviderId && workspaceChatPurpose?.backupModelId
       ? `${workspaceChatPurpose.backupProviderId}::${workspaceChatPurpose.backupModelId}`
       : '__none__';
+
+  // R1-7: Keep broken backup model visible with reason suffix instead of showing empty select
+  const backupOptions = useMemo(() => {
+    const opts: Array<{ value: string; label: string }> = [
+      { value: '__none__', label: isVi ? 'Dừng và báo lỗi' : 'Stop and show error' },
+      ...workingTextModels.map((m) => ({
+        value: `${m.providerId}::${m.modelId}`,
+        label:
+          m.providerId === 'cloudflare-workers-ai'
+            ? isVi
+              ? 'Cloudflare miễn phí'
+              : 'Cloudflare free'
+            : m.displayName || m.modelId,
+      })),
+    ];
+    if (
+      backupValue !== '__none__' &&
+      !opts.some((o) => o.value === backupValue) &&
+      workspaceChatPurpose?.backupProviderId &&
+      workspaceChatPurpose?.backupModelId
+    ) {
+      const reg = registeredModels.find(
+        (m) =>
+          m.providerId === workspaceChatPurpose.backupProviderId &&
+          m.modelId === workspaceChatPurpose.backupModelId
+      );
+      const prov = providers.find((p) => p.id === workspaceChatPurpose.backupProviderId);
+      const status = inferProviderBrokenStatus(prov);
+      const name = reg?.displayName || workspaceChatPurpose.backupModelId;
+      opts.push({
+        value: backupValue,
+        label: `${name} (${getBrokenReasonSuffix(status, isVi)})`,
+      });
+    }
+    return opts;
+  }, [backupValue, workingTextModels, workspaceChatPurpose, registeredModels, providers, isVi]);
 
   const neuronCapStr = String(settings.dailyLocalNeuronCap);
   const neuronOptions = useMemo(() => {
@@ -207,71 +256,6 @@ export function AiAdvancedView({
     }
   };
 
-  const openPriceEditor = (m: AiRegisteredModelView) => {
-    const rate = rateByKey.get(`${m.providerType}:${m.modelId}`);
-    setEditingPriceModel(m);
-    setPriceIn(rate ? String(rate.inputUsdPer1M) : '');
-    setPriceOut(rate ? String(rate.outputUsdPer1M) : '');
-    setPriceImg(rate ? String(rate.imageUsdPerImage) : '');
-    setPriceErr(null);
-  };
-
-  const saveEditedPrice = async () => {
-    if (!editingPriceModel) return;
-    setPriceErr(null);
-    const isImageOnly =
-      editingPriceModel.capabilities.includes('image') && !editingPriceModel.capabilities.includes('text');
-    try {
-      if (isImageOnly) {
-        const img = Number(priceImg.replace(',', '.'));
-        if (!priceImg.trim() || !Number.isFinite(img) || img < 0) {
-          setPriceErr(isVi ? 'Nhập giá hợp lệ.' : 'Enter a valid price.');
-          return;
-        }
-        await aiWorkspaceService.updatePricing({
-          providerType: editingPriceModel.providerType,
-          modelId: editingPriceModel.modelId,
-          imageUsdPerImage: img,
-          confirmFree: img === 0,
-        });
-      } else {
-        const inN = Number(priceIn.replace(',', '.'));
-        const outN = Number(priceOut.replace(',', '.'));
-        if (!priceIn.trim() || !priceOut.trim() || !Number.isFinite(inN) || !Number.isFinite(outN) || inN < 0 || outN < 0) {
-          setPriceErr(isVi ? 'Nhập đủ giá vào và ra hợp lệ.' : 'Enter valid input and output prices.');
-          return;
-        }
-        await aiWorkspaceService.updatePricing({
-          providerType: editingPriceModel.providerType,
-          modelId: editingPriceModel.modelId,
-          inputUsdPer1M: inN,
-          outputUsdPer1M: outN,
-          confirmFree: inN === 0 || outN === 0,
-        });
-      }
-      setEditingPriceModel(null);
-      await onRefresh();
-      showToast('success', isVi ? 'Đã lưu' : 'Saved');
-    } catch (err) {
-      setPriceErr(translateAiError(t, extractAiErrorCode(err)));
-    }
-  };
-
-  const resetPriceToCatalog = async (m: AiRegisteredModelView) => {
-    try {
-      await aiWorkspaceService.updatePricing({
-        providerType: m.providerType,
-        modelId: m.modelId,
-        resetToCatalog: true,
-      });
-      setEditingPriceModel(null);
-      await onRefresh();
-      showToast('success', isVi ? 'Đã lưu' : 'Saved');
-    } catch (err) {
-      setPriceErr(translateAiError(t, extractAiErrorCode(err)));
-    }
-  };
-
   return (
     <div className="space-y-6">
       <div className="flex items-center gap-2">
@@ -302,9 +286,20 @@ export function AiAdvancedView({
                       ? isVi
                         ? 'Cloudflare miễn phí'
                         : 'Cloudflare free'
-                      : m.displayName,
+                      : m.displayName || m.modelId,
                 })),
               ];
+              // R1-7: Keep broken app-specific model visible with reason suffix
+              if (val !== '__general__' && !options.some((o) => o.value === val) && current) {
+                const reg = registeredModels.find(
+                  (m) => m.providerId === current.primaryProviderId && m.modelId === current.primaryModelId
+                );
+                const name = reg?.displayName || current.primaryModelId || '';
+                options.push({
+                  value: val,
+                  label: `${name} (${getBrokenReasonSuffix(current.primaryStatus, isVi)})`,
+                });
+              }
               return (
                 <SettingsRow
                   key={entry.purpose}
@@ -369,18 +364,7 @@ export function AiAdvancedView({
               value={backupValue}
               disabled={busyKey === 'backup'}
               onChange={(e) => void saveBackup(e.target.value)}
-              options={[
-                { value: '__none__', label: isVi ? 'Dừng và báo lỗi' : 'Stop and show error' },
-                ...workingTextModels.map((m) => ({
-                  value: `${m.providerId}::${m.modelId}`,
-                  label:
-                    m.providerId === 'cloudflare-workers-ai'
-                      ? isVi
-                        ? 'Cloudflare miễn phí'
-                        : 'Cloudflare free'
-                      : m.displayName,
-                })),
-              ]}
+              options={backupOptions}
             />
           }
         />
@@ -415,7 +399,7 @@ export function AiAdvancedView({
         />
       </section>
 
-      {/* 4. Prices used to estimate spend */}
+      {/* 4. Read-only prices used to estimate spend (Amendment 1 #2) */}
       {allTickedModels.length > 0 && (
         <section>
           <SettingsHeader
@@ -424,84 +408,24 @@ export function AiAdvancedView({
           <div className="divide-y divide-[var(--ws-line-soft)] border-t border-b border-[var(--ws-line-soft)]">
             {allTickedModels.map((m) => {
               const rate = rateByKey.get(`${m.providerType}:${m.modelId}`);
-              const isEditing = editingPriceModel?.id === m.id;
               return (
-                <div key={m.id} className="py-2.5">
-                  <button
-                    type="button"
-                    className="w-full flex items-center justify-between gap-3 text-left hover:bg-[var(--ws-fill)] rounded-[8px] px-2 py-1 -mx-2"
-                    onClick={() => (isEditing ? setEditingPriceModel(null) : openPriceEditor(m))}
-                  >
-                    <div className="min-w-0">
-                      <div className="text-[14px] text-[var(--ws-ink)] truncate">{m.displayName}</div>
-                      {rate?.checkedDate && (
-                        <div className="text-[12px] text-[var(--ws-muted)]">
-                          {formatDateLocale(rate.checkedDate, locale)}
-                        </div>
-                      )}
-                    </div>
-                    <span className="text-[13px] text-[var(--ws-muted)] whitespace-nowrap">
-                      {formatModelPrice(m, isVi)}
-                    </span>
-                  </button>
-
-                  {isEditing && (
-                    <div className="mt-2 p-2.5 rounded-[10px] bg-[var(--ws-fill)] space-y-2">
-                      {m.capabilities.includes('image') && !m.capabilities.includes('text') ? (
-                        <Input
-                          type="text"
-                          inputMode="decimal"
-                          value={priceImg}
-                          onChange={(e) => setPriceImg(e.target.value)}
-                          placeholder={isVi ? 'USD mỗi ảnh' : 'USD per image'}
-                        />
-                      ) : (
-                        <div className="grid grid-cols-2 gap-2">
-                          <Input
-                            type="text"
-                            inputMode="decimal"
-                            value={priceIn}
-                            onChange={(e) => setPriceIn(e.target.value)}
-                            placeholder={isVi ? 'Vào (USD/1M)' : 'Input (USD/1M)'}
-                          />
-                          <Input
-                            type="text"
-                            inputMode="decimal"
-                            value={priceOut}
-                            onChange={(e) => setPriceOut(e.target.value)}
-                            placeholder={isVi ? 'Ra (USD/1M)' : 'Output (USD/1M)'}
-                          />
-                        </div>
-                      )}
-                      {priceErr && <p className="text-[12px] text-[var(--ws-danger)]">{priceErr}</p>}
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        {rate?.isCustom ? (
-                          <Button variant="secondary" onClick={() => void resetPriceToCatalog(m)}>
-                            {isVi ? 'Dùng lại giá danh mục' : 'Reset to catalogue price'}
-                          </Button>
-                        ) : (
-                          <span />
-                        )}
-                        <div className="flex items-center gap-2">
-                          <Button variant="secondary" onClick={() => setEditingPriceModel(null)}>
-                            {isVi ? 'Hủy' : 'Cancel'}
-                          </Button>
-                          <Button variant="primary" onClick={() => void saveEditedPrice()}>
-                            {isVi ? 'Lưu' : 'Save'}
-                          </Button>
-                        </div>
-                      </div>
+                <div key={m.id} className="py-2.5 space-y-0.5">
+                  <div className="text-[14px] font-medium text-[var(--ws-ink)] break-words">
+                    {m.displayName || m.modelId}
+                  </div>
+                  <div className="text-[12.5px] text-[var(--ws-muted)] whitespace-normal break-words">
+                    {formatModelPrice(m, isVi)}
+                  </div>
+                  {rate?.checkedDate && (
+                    <div className="text-[12px] text-[var(--ws-muted)]">
+                      {isVi ? 'Kiểm tra ngày ' : 'Checked '}
+                      {formatDateLocale(rate.checkedDate, locale)}
                     </div>
                   )}
                 </div>
               );
             })}
           </div>
-          <p className="text-[12.5px] text-[var(--ws-muted)] mt-2">
-            {isVi
-              ? 'Giá chữ tính cho 1 triệu token gửi vào / trả ra.'
-              : 'Text prices are per 1 million input / output tokens.'}
-          </p>
         </section>
       )}
     </div>

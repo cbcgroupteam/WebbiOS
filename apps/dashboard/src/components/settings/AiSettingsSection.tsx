@@ -30,6 +30,7 @@ import { AiAdvancedView } from './AiAdvancedView';
 import {
   extractAiErrorCode,
   formatUsdAmount,
+  getBrokenReasonSuffix,
   getProviderDisplayStatus,
   type ProviderDisplayStatus,
 } from './aiSettingsUtils';
@@ -72,23 +73,6 @@ function statusBadgeMeta(status: ProviderDisplayStatus, isVi: boolean): { text: 
   }
 }
 
-function brokenReasonSuffix(
-  status: AiPurposeAssignmentView['primaryStatus'],
-  isVi: boolean
-): string {
-  switch (status) {
-    case 'rejected':
-      return isVi ? 'khóa bị từ chối' : 'key rejected';
-    case 'key_unreadable':
-      return isVi ? 'cần nhập lại khóa' : 're-enter key';
-    case 'disabled':
-      return isVi ? 'đang tắt' : 'paused';
-    case 'missing':
-    default:
-      return isVi ? 'không khả dụng' : 'unavailable';
-  }
-}
-
 export function AiSettingsSection({ onDirtyChange }: AiSettingsSectionProps) {
   const { t, i18n } = useTranslation();
   const locale = i18n.resolvedLanguage || i18n.language || 'vi';
@@ -127,8 +111,10 @@ export function AiSettingsSection({ onDirtyChange }: AiSettingsSectionProps) {
     onDirtyChange(false);
   }, [onDirtyChange]);
 
-  const loadAll = useCallback(async () => {
-    setLoading(true);
+  const loadAll = useCallback(async (opts?: { silent?: boolean }) => {
+    if (!opts?.silent) {
+      setLoading(true);
+    }
     setLoadError(null);
     setNeedsUpdate(false);
     try {
@@ -156,9 +142,13 @@ export function AiSettingsSection({ onDirtyChange }: AiSettingsSectionProps) {
       setLimits(limRes.limits ?? []);
       setInstanceLimitMode(limRes.instanceLimitMode ?? 'unconfigured');
     } catch (err) {
-      setLoadError(translateAiError(t, extractAiErrorCode(err)));
+      if (!opts?.silent) {
+        setLoadError(translateAiError(t, extractAiErrorCode(err)));
+      }
     } finally {
-      setLoading(false);
+      if (!opts?.silent) {
+        setLoading(false);
+      }
     }
   }, [t]);
 
@@ -178,8 +168,9 @@ export function AiSettingsSection({ onDirtyChange }: AiSettingsSectionProps) {
     }
   }, [loading, needsUpdate, searchParams, setSearchParams]);
 
+  // R1-4: Silent background refresh so open dialogs and sub-views are never unmounted
   const refreshAll = useCallback(async () => {
-    await Promise.all([loadAll(), refreshWorkspace()]);
+    await Promise.all([loadAll({ silent: true }), refreshWorkspace()]);
   }, [loadAll, refreshWorkspace]);
 
   const externalProviders = useMemo(
@@ -282,7 +273,7 @@ export function AiSettingsSection({ onDirtyChange }: AiSettingsSectionProps) {
       const name = reg?.displayName ?? chatPurpose.primaryModelId ?? '';
       opts.push({
         value: currentTextValue,
-        label: `${name} (${brokenReasonSuffix(chatPurpose.primaryStatus, isVi)})`,
+        label: `${name} (${getBrokenReasonSuffix(chatPurpose.primaryStatus, isVi)})`,
       });
     }
     return opts;
@@ -303,7 +294,7 @@ export function AiSettingsSection({ onDirtyChange }: AiSettingsSectionProps) {
       const name = reg?.displayName ?? imagePurpose.primaryModelId ?? '';
       opts.push({
         value: currentImageValue,
-        label: `${name} (${brokenReasonSuffix(imagePurpose.primaryStatus, isVi)})`,
+        label: `${name} (${getBrokenReasonSuffix(imagePurpose.primaryStatus, isVi)})`,
       });
     }
     return opts;
@@ -445,6 +436,8 @@ export function AiSettingsSection({ onDirtyChange }: AiSettingsSectionProps) {
       <AiAdvancedView
         onBack={() => setShowAdvanced(false)}
         settings={settings}
+        providers={providers}
+        registeredModels={registeredModels}
         appUsesCatalog={appUsesCatalog}
         purposes={purposes}
         limits={limits}
@@ -641,6 +634,7 @@ export function AiSettingsSection({ onDirtyChange }: AiSettingsSectionProps) {
         existingProviders={externalProviders}
         onOpenExistingProvider={(prov) => setEditingProviderId(prov.id)}
         instanceLimitMode={instanceLimitMode}
+        isFreeOnly={isFreeOnly}
         generalTextIsFree={currentTextValue === FREE_VALUE}
         onCompleted={refreshAll}
         isVi={isVi}

@@ -42,6 +42,7 @@ export function ProviderDetailDialog({
 
   const [mode, setMode] = useState<'main' | 'replace_key' | 'confirm_pause' | 'confirm_delete'>('main');
   const [discovered, setDiscovered] = useState<AiDiscoveredModelView[]>([]);
+  const [hiddenUnpricedCount, setHiddenUnpricedCount] = useState(0);
   const [initialSelectedIds, setInitialSelectedIds] = useState<Set<string>>(new Set());
   const [selectedMap, setSelectedMap] = useState<Map<string, SelectedModelDraft>>(new Map());
   const [loadingModels, setLoadingModels] = useState(false);
@@ -59,8 +60,10 @@ export function ProviderDetailDialog({
     setLoadingModels(true);
     setNotice(null);
     try {
-      const list = await aiWorkspaceService.discoverProviderModels(provId);
+      const res = await aiWorkspaceService.discoverProviderModelsWithMeta(provId);
+      const list = res.models;
       setDiscovered(list);
+      setHiddenUnpricedCount(res.hiddenUnpricedCount);
       const next = new Map<string, SelectedModelDraft>();
       const initIds = new Set<string>();
       for (const m of list) {
@@ -68,7 +71,7 @@ export function ProviderDetailDialog({
           initIds.add(m.modelId);
           next.set(m.modelId, {
             modelId: m.modelId,
-            displayName: m.displayName,
+            displayName: m.displayName || m.modelId,
             capabilities: [...m.capabilities],
             source: m.source === 'manual' ? 'manual' : 'discovered',
             priceKnown: m.priceKnown,
@@ -76,7 +79,6 @@ export function ProviderDetailDialog({
             inputUsdPer1M: m.inputUsdPer1M,
             outputUsdPer1M: m.outputUsdPer1M,
             imageUsdPerImage: m.imageUsdPerImage,
-            isCustomPrice: m.priceIsCustom,
             pricingCheckedDate: m.priceCheckedDate,
           });
         }
@@ -188,11 +190,6 @@ export function ProviderDetailDialog({
         displayName: d.displayName,
         capabilities: d.capabilities,
         source: d.source,
-        ...(d.inputUsdPer1M !== undefined ? { inputUsdPer1M: d.inputUsdPer1M } : {}),
-        ...(d.outputUsdPer1M !== undefined ? { outputUsdPer1M: d.outputUsdPer1M } : {}),
-        ...(d.imageUsdPerImage !== undefined ? { imageUsdPerImage: d.imageUsdPerImage } : {}),
-        ...(d.isCustomPrice ? { isCustomPrice: true } : {}),
-        ...(d.pricingCheckedDate ? { pricingCheckedDate: d.pricingCheckedDate } : {}),
       }));
       const savedRes = await aiWorkspaceService.saveSelectedModels(provider.id, payload);
 
@@ -338,7 +335,7 @@ export function ProviderDetailDialog({
           ) : discovered.length > 0 ? (
             <AiModelChecklist
               models={discovered}
-              providerCapabilities={provider.capabilities}
+              hiddenUnpricedCount={hiddenUnpricedCount}
               selectedMap={selectedMap}
               onChangeSelected={setSelectedMap}
               checkingModelId={checkingModelId}

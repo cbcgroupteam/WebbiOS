@@ -471,12 +471,23 @@ export const aiWorkspaceService = {
   },
 
   async discoverProviderModels(providerId: string): Promise<AiDiscoveredModelView[]> {
+    const res = await this.discoverProviderModelsWithMeta(providerId);
+    return res.models;
+  },
+
+  async discoverProviderModelsWithMeta(
+    providerId: string
+  ): Promise<{ models: AiDiscoveredModelView[]; hiddenUnpricedCount: number }> {
     const res = await webbios.client.requestAppGateway(
       'ai-services',
       `/v1/providers/${encodeURIComponent(providerId)}/models/discover`,
       { method: 'GET' }
     );
-    return ((res.data as { models?: AiDiscoveredModelView[] })?.models ?? []) as AiDiscoveredModelView[];
+    const data = (res.data ?? {}) as { models?: AiDiscoveredModelView[]; hiddenUnpricedCount?: number };
+    return {
+      models: data.models ?? [],
+      hiddenUnpricedCount: typeof data.hiddenUnpricedCount === 'number' ? data.hiddenUnpricedCount : 0,
+    };
   },
 
   async saveSelectedModels(
@@ -486,12 +497,6 @@ export const aiWorkspaceService = {
       displayName?: string;
       capabilities: Array<'text' | 'image'>;
       source?: 'discovered' | 'manual';
-      inputUsdPer1M?: number;
-      outputUsdPer1M?: number;
-      imageUsdPerImage?: number;
-      isCustomPrice?: boolean;
-      pricingSourceUrl?: string;
-      pricingCheckedDate?: string;
     }>
   ): Promise<{ models: AiRegisteredModelView[]; addedModelIds: string[]; removedModelIds: string[] }> {
     const res = await webbios.client.requestAppGateway(

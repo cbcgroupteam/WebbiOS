@@ -24,6 +24,7 @@ interface AddProviderDialogProps {
   existingProviders: AiProviderView[];
   onOpenExistingProvider: (provider: AiProviderView) => void;
   instanceLimitMode: 'capped' | 'no_limit' | 'unconfigured';
+  isFreeOnly: boolean;
   generalTextIsFree: boolean;
   onCompleted: () => Promise<void> | void;
   isVi: boolean;
@@ -40,6 +41,7 @@ export function AddProviderDialog({
   existingProviders,
   onOpenExistingProvider,
   instanceLimitMode,
+  isFreeOnly,
   generalTextIsFree,
   onCompleted,
   isVi,
@@ -55,6 +57,7 @@ export function AddProviderDialog({
   // Step 3 state
   const [createdProvider, setCreatedProvider] = useState<AiProviderView | null>(null);
   const [discovered, setDiscovered] = useState<AiDiscoveredModelView[]>([]);
+  const [hiddenUnpricedCount, setHiddenUnpricedCount] = useState(0);
   const [loadingModels, setLoadingModels] = useState(false);
   const [selectedMap, setSelectedMap] = useState<Map<string, SelectedModelDraft>>(new Map());
   const [dailyLimit, setDailyLimit] = useState('2');
@@ -73,6 +76,7 @@ export function AddProviderDialog({
     setKeyError(null);
     setCreatedProvider(null);
     setDiscovered([]);
+    setHiddenUnpricedCount(0);
     setLoadingModels(false);
     setSelectedMap(new Map());
     setDailyLimit('2');
@@ -136,14 +140,16 @@ export function AddProviderDialog({
       // Load models for Step 3
       setLoadingModels(true);
       try {
-        const list = await aiWorkspaceService.discoverProviderModels(created.id);
+        const res = await aiWorkspaceService.discoverProviderModelsWithMeta(created.id);
+        const list = res.models;
         setDiscovered(list);
+        setHiddenUnpricedCount(res.hiddenUnpricedCount);
         const initial = new Map<string, SelectedModelDraft>();
         for (const m of list) {
           if (m.defaultSelected && m.priceKnown) {
             initial.set(m.modelId, {
               modelId: m.modelId,
-              displayName: m.displayName,
+              displayName: m.displayName || m.modelId,
               capabilities: [...m.capabilities],
               source: 'discovered',
               priceKnown: true,
@@ -151,30 +157,11 @@ export function AddProviderDialog({
               inputUsdPer1M: m.inputUsdPer1M,
               outputUsdPer1M: m.outputUsdPer1M,
               imageUsdPerImage: m.imageUsdPerImage,
-              isCustomPrice: m.priceIsCustom,
               pricingCheckedDate: m.priceCheckedDate,
             });
           }
         }
-        // Fallback: if no defaultSelected model matched in live list, pre-tick first 1 priced model
-        if (initial.size === 0) {
-          const firstPriced = list.find((m) => m.priceKnown);
-          if (firstPriced) {
-            initial.set(firstPriced.modelId, {
-              modelId: firstPriced.modelId,
-              displayName: firstPriced.displayName,
-              capabilities: [...firstPriced.capabilities],
-              source: 'discovered',
-              priceKnown: true,
-              pricingModel: firstPriced.pricingModel,
-              inputUsdPer1M: firstPriced.inputUsdPer1M,
-              outputUsdPer1M: firstPriced.outputUsdPer1M,
-              imageUsdPerImage: firstPriced.imageUsdPerImage,
-              isCustomPrice: firstPriced.priceIsCustom,
-              pricingCheckedDate: firstPriced.priceCheckedDate,
-            });
-          }
-        }
+        // P3-1: If no recommended default model is found in the live list, tick nothing.
         setSelectedMap(initial);
       } catch (err) {
         setStep3Notice(translateAiError(t, extractAiErrorCode(err)));
@@ -223,17 +210,12 @@ export function AddProviderDialog({
         limitSaved = true;
       }
 
-      // 2. Save ticked models in one batch
+      // 2. Save ticked models in one batch (server-side prices only — Amendment 1)
       const payload = Array.from(selectedMap.values()).map((d) => ({
         modelId: d.modelId,
         displayName: d.displayName,
         capabilities: d.capabilities,
         source: d.source,
-        ...(d.inputUsdPer1M !== undefined ? { inputUsdPer1M: d.inputUsdPer1M } : {}),
-        ...(d.outputUsdPer1M !== undefined ? { outputUsdPer1M: d.outputUsdPer1M } : {}),
-        ...(d.imageUsdPerImage !== undefined ? { imageUsdPerImage: d.imageUsdPerImage } : {}),
-        ...(d.isCustomPrice ? { isCustomPrice: true } : {}),
-        ...(d.pricingCheckedDate ? { pricingCheckedDate: d.pricingCheckedDate } : {}),
       }));
       const savedRes = await aiWorkspaceService.saveSelectedModels(createdProvider.id, payload);
 
@@ -260,7 +242,7 @@ export function AddProviderDialog({
       setCheckingModelId(null);
       setModelErrors(nextErrors);
 
-      // 4. Set general text choice if checked and verified
+      // 4. Set general text choice if checked and verified; otherwise still enable owner_keys (R1-5)
       let generalChoiceFailed = false;
       if (generalTextIsFree && setAsGeneralText && firstSelectedTextModel) {
         if (verifiedModelIds.has(firstSelectedTextModel.modelId)) {
@@ -277,6 +259,15 @@ export function AddProviderDialog({
           }
         } else {
           generalChoiceFailed = true;
+        }
+      } else if (isFreeOnly && verifiedModelIds.size > 0) {
+        // R1-5: Owner unticked "use right away" (or added image-only provider).
+        // Enable owner_keys so verified models appear in the chat menu while general text stays on free AI.
+        try {
+          await aiWorkspaceService.updateSettings({ providerPolicy: 'owner_keys' });
+        } catch (err) {
+          generalChoiceFailed = true;
+          setStep3Notice(translateAiError(t, extractAiErrorCode(err)));
         }
       }
 
@@ -489,7 +480,7 @@ export function AddProviderDialog({
           ) : (
             <AiModelChecklist
               models={discovered}
-              providerCapabilities={chosen.capabilities}
+              hiddenUnpricedCount={hiddenUnpricedCount}
               selectedMap={selectedMap}
               onChangeSelected={setSelectedMap}
               checkingModelId={checkingModelId}
