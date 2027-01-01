@@ -18,12 +18,24 @@ export interface ChatImageDialogProps {
   initialAspectRatio?: string;
   selectedTextModel?: string;
   canManageAiSettings?: boolean;
-  onEnsureConversation: () => Promise<string | null>;
+  onEnsureConversation: (titleHint?: string) => Promise<string | null>;
   onClose: () => void;
   onAnswerInTextOnly?: (requestText: string) => void;
   onImageStarted: (conversationId: string) => void;
   onGoToAiSettings: () => void;
   onGoToAiUsage: () => void;
+}
+
+const COVER_HINT_RE =
+  /(?<!\p{L})(?:cover|thumbnail|banner|featured|hero|ảnh\s+đại\s+diện|ảnh\s+bìa|hình\s+đại\s+diện|hình\s+bìa)(?!\p{L})/iu;
+
+function pickDefaultRatio(ratios: readonly string[], isCover: boolean): string {
+  if (isCover) {
+    if (ratios.includes('16:9')) return '16:9';
+    if (ratios.includes('3:2')) return '3:2';
+  }
+  if (ratios.includes('1:1')) return '1:1';
+  return ratios[0] ?? '1:1';
 }
 
 export function ChatImageDialog({
@@ -45,86 +57,149 @@ export function ChatImageDialog({
   const isVi = (i18n.resolvedLanguage || i18n.language || 'vi').toLowerCase().startsWith('vi');
   const locale = isVi ? 'vi-VN' : 'en-US';
 
-  const [prompt, setPrompt] = useState(initialPrompt ?? '');
-  const [aspectRatio, setAspectRatio] = useState(initialAspectRatio ?? '1:1');
+  const [prompt, setPrompt] = useState('');
+  const [aspectRatio, setAspectRatio] = useState('1:1');
   const [config, setConfig] = useState<AiChatImageConfig | null>(null);
+  const [useFreeFallback, setUseFreeFallback] = useState(false);
   const [loadingDraft, setLoadingDraft] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorCode, setErrorCode] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const activeConvIdRef = useRef<string | null>(conversationId);
   const idempotencyKeyRef = useRef<string>(createIdempotencyKey('chatimg'));
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  // A17: Escape closes the dialog (when not submitting)
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !submitting) {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [open, submitting, onClose]);
 
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
+    // A7: Always clear previous picture's description immediately on open
+    setPrompt('');
+    setConfig(null);
+    setUseFreeFallback(false);
     setErrorCode(null);
     setErrorMsg(null);
     setSubmitting(false);
     idempotencyKeyRef.current = createIdempotencyKey('chatimg');
 
+    const focusTimer = window.setTimeout(() => {
+      textareaRef.current?.focus();
+    }, 30);
+
     const load = async () => {
       setLoadingDraft(true);
       try {
-        let convId = conversationId;
-        if (!convId) {
-          convId = await onEnsureConversation();
-        }
-        if (cancelled || !convId) {
-          setLoadingDraft(false);
-          return;
-        }
-        activeConvIdRef.current = convId;
+        const trimmedReq = initialRequestText.trim();
+        const isCoverHint = COVER_HINT_RE.test(trimmedReq.normalize('NFC'));
 
         if (initialPrompt && initialPrompt.trim()) {
-          // "Edit and make again" path: load config only, keep user's previous prompt
+          // "Edit and make again" path: keep user's previous prompt for this remake, load config only
           setPrompt(initialPrompt);
-          const cfg = await aiWorkspaceService.getChatImageConfig(convId);
+          const cfg = conversationId
+            ? await aiWorkspaceService.getChatImageConfig(conversationId)
+            : await aiWorkspaceService.getGlobalChatImageConfig();
           if (cancelled) return;
           setConfig(cfg);
           const ratios = cfg.supportedAspectRatios;
           setAspectRatio(
             initialAspectRatio && ratios.includes(initialAspectRatio)
               ? initialAspectRatio
-              : ratios.includes('1:1')
-                ? '1:1'
-                : ratios[0] ?? '1:1'
+              : pickDefaultRatio(ratios, isCoverHint)
           );
+        } else if (!conversationId) {
+          // A16: Never create an empty conversation just by opening the dialog!
+          // With "+" and no text and no conversation: do not pay for a draft; show empty description.
+          const cfg = await aiWorkspaceService.getGlobalChatImageConfig();
+          if (cancelled) return;
+          setConfig(cfg);
+          setPrompt(trimmedReq);
+          setAspectRatio(pickDefaultRatio(cfg.supportedAspectRatios, isCoverHint));
         } else {
-          // Draft description using the chat's text model (ordinary text call, zero image cost)
-          const res = await aiWorkspaceService.draftChatImagePrompt(convId, {
-            requestText: initialRequestText,
+          // Existing conversation: draft description using the chat's text model (ordinary text call, zero image cost)
+          const res = await aiWorkspaceService.draftChatImagePrompt(conversationId, {
+            requestText: trimmedReq,
             modelId: selectedTextModel,
             language: isVi ? 'vi' : 'en',
           });
           if (cancelled) return;
           setPrompt(res.prompt);
           setConfig(res.imageConfig);
-          setAspectRatio(res.suggestedAspectRatio || res.imageConfig.supportedAspectRatios[0] || '1:1');
+          setAspectRatio(
+            res.suggestedAspectRatio || pickDefaultRatio(res.imageConfig.supportedAspectRatios, res.isCover)
+          );
         }
       } catch (err) {
         if (cancelled) return;
         const code = (err as { errorCode?: string })?.errorCode ?? null;
         setErrorCode(code);
         setErrorMsg(translateAiError(t, code, err instanceof Error ? err.message : undefined));
-        if (!prompt && initialRequestText) {
-          setPrompt(initialRequestText);
+        // A7: On failed draft, show the user's own request sentence (never previous picture's description)
+        setPrompt(initialRequestText.trim());
+        // Still attempt to load image config so picture AI / price / ratios are visible
+        try {
+          const fallbackCfg = conversationId
+            ? await aiWorkspaceService.getChatImageConfig(conversationId)
+            : await aiWorkspaceService.getGlobalChatImageConfig();
+          if (!cancelled) {
+            setConfig(fallbackCfg);
+            setAspectRatio(
+              pickDefaultRatio(
+                fallbackCfg.supportedAspectRatios,
+                COVER_HINT_RE.test(initialRequestText.normalize('NFC'))
+              )
+            );
+          }
+        } catch {
+          // ignore
         }
       } finally {
-        if (!cancelled) setLoadingDraft(false);
+        if (!cancelled) {
+          setLoadingDraft(false);
+          window.requestAnimationFrame(() => textareaRef.current?.focus());
+        }
       }
     };
 
     void load();
     return () => {
       cancelled = true;
+      window.clearTimeout(focusTimer);
     };
   }, [open, conversationId, initialRequestText, initialPrompt, initialAspectRatio, selectedTextModel, isVi]);
 
   if (!open) return null;
 
+  const activeIsFree = useFreeFallback || Boolean(config?.isFree);
+  const activeDisplayName = useFreeFallback
+    ? config?.freeFallback?.displayName ?? 'FLUX.1 Schnell (Workers AI)'
+    : config?.displayName ?? '…';
+  const activeProviderId = useFreeFallback
+    ? config?.freeFallback?.providerId ?? 'cloudflare-workers-ai'
+    : config?.providerId;
+  const activeModelId = useFreeFallback
+    ? config?.freeFallback?.modelId ?? '@cf/black-forest-labs/flux-1-schnell'
+    : config?.modelId;
+  const activeMaxCostUsd = activeIsFree ? 0 : (config?.maxEstimatedCostUsd ?? 0);
+  const ratios = useFreeFallback
+    ? (config?.freeFallback?.supportedAspectRatios ?? ['1:1'])
+    : (config?.supportedAspectRatios ?? ['1:1']);
+  const effectiveAspectRatio = ratios.includes(aspectRatio) ? aspectRatio : (ratios[0] ?? '1:1');
+
+  const blockedByUnavailableModel = Boolean(config?.configuredModelUnavailable) && !useFreeFallback;
+
   const handleGenerate = async () => {
-    if (submitting || loadingDraft || !prompt.trim()) return;
+    if (submitting || loadingDraft || !prompt.trim() || blockedByUnavailableModel) return;
     if (config?.storageFull) {
       setErrorCode('CHAT_IMAGE_STORAGE_FULL');
       setErrorMsg(
@@ -139,9 +214,14 @@ export function ChatImageDialog({
     setErrorCode(null);
     setErrorMsg(null);
     try {
-      let convId = activeConvIdRef.current ?? conversationId;
+      let convId = conversationId;
       if (!convId) {
-        convId = await onEnsureConversation();
+        // A16: Create conversation only on explicit submit, named after the request (never "New chat")
+        const titleHint =
+          initialRequestText.trim() ||
+          prompt.trim() ||
+          t('workspace.chatImage.dialogTitle', 'Create image');
+        convId = await onEnsureConversation(titleHint);
       }
       if (!convId) {
         setSubmitting(false);
@@ -151,8 +231,12 @@ export function ChatImageDialog({
         convId,
         {
           prompt: prompt.trim(),
-          aspectRatio,
+          aspectRatio: effectiveAspectRatio,
           userMessageText: initialRequestText.trim() || undefined,
+          expectedProviderId: activeProviderId,
+          expectedModelId: activeModelId,
+          expectedMaxCostUsd: activeMaxCostUsd,
+          useFreeFallback,
         },
         idempotencyKeyRef.current
       );
@@ -161,7 +245,25 @@ export function ChatImageDialog({
     } catch (err) {
       const code = (err as { errorCode?: string })?.errorCode ?? null;
       setErrorCode(code);
-      if (code === 'CHAT_IMAGE_STORAGE_FULL') {
+      if (code === 'IMAGE_CONFIG_CHANGED') {
+        // A12: Refresh config and show new values before paying
+        setErrorMsg(
+          t(
+            'workspace.chatImage.configChanged',
+            'Picture AI or price changed in Settings > AI. Please review the updated details and press Create image again.'
+          )
+        );
+        try {
+          const fresh = conversationId
+            ? await aiWorkspaceService.getChatImageConfig(conversationId)
+            : await aiWorkspaceService.getGlobalChatImageConfig();
+          setConfig(fresh);
+          setUseFreeFallback(false);
+          idempotencyKeyRef.current = createIdempotencyKey('chatimg');
+        } catch {
+          // ignore
+        }
+      } else if (code === 'CHAT_IMAGE_STORAGE_FULL') {
         setErrorMsg(
           t(
             'workspace.chatImage.storageFull',
@@ -175,13 +277,12 @@ export function ChatImageDialog({
     }
   };
 
-  const ratios = config?.supportedAspectRatios ?? ['1:1'];
   const priceText = !config
     ? '…'
-    : config.isFree
+    : activeIsFree
       ? t('workspace.composer.tierFree', 'Free')
       : t('workspace.chatImage.maxPrice', 'Up to {{price}}', {
-          price: formatUsdAmount(config.maxEstimatedCostUsd, locale),
+          price: formatUsdAmount(activeMaxCostUsd, locale),
         });
 
   return (
@@ -222,6 +323,7 @@ export function ChatImageDialog({
           </label>
           <div className="relative">
             <textarea
+              ref={textareaRef}
               data-testid="chat-image-prompt-input"
               rows={4}
               value={prompt}
@@ -256,7 +358,7 @@ export function ChatImageDialog({
           </div>
           <div className="flex flex-wrap gap-1.5" role="radiogroup" aria-label={t('workspace.chatImage.shapeLabel', 'Shape')}>
             {ratios.map((r) => {
-              const selected = aspectRatio === r;
+              const selected = effectiveAspectRatio === r;
               return (
                 <button
                   key={r}
@@ -285,7 +387,7 @@ export function ChatImageDialog({
               {t('workspace.chatImage.imageAiLabel', 'Picture AI')}
             </span>
             <span className="font-medium text-[var(--ws-ink)]" data-testid="chat-image-model-name">
-              {config?.displayName ?? '…'}
+              {activeDisplayName}
             </span>
           </div>
           <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -299,7 +401,48 @@ export function ChatImageDialog({
           <div className="text-[11.5px] text-[var(--ws-muted)]">
             {t('workspace.chatImage.retentionNote', 'Pictures in chat are kept for 30 days. Deleting a conversation deletes its pictures.')}
           </div>
-          {config?.noPaidImageAiConfigured && (
+
+          {/* A12: Explicit unavailability error + free model choice */}
+          {config?.configuredModelUnavailable && (
+            <div
+              role="alert"
+              data-testid="chat-image-unavailable-notice"
+              className="pt-1.5 space-y-1.5 text-[12px] text-amber-800 dark:text-amber-300"
+            >
+              <div className="flex items-start gap-1.5">
+                <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0" strokeWidth={UI_ICON_STROKE} />
+                <span>
+                  {translateAiError(t, config.errorCode, config.errorMessage ?? undefined)}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-3">
+                {canManageAiSettings && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onGoToAiSettings();
+                    }}
+                    className="underline font-medium text-[var(--ws-brand)]"
+                  >
+                    {t('workspace.chat.goToAiSettings', 'Open Settings > AI')}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  data-testid="chat-image-use-free-btn"
+                  onClick={() => setUseFreeFallback((v) => !v)}
+                  className="underline font-medium text-[var(--ws-ink)]"
+                >
+                  {useFreeFallback
+                    ? t('workspace.chatImage.usingFreeFallback', 'Using free 1:1 model')
+                    : t('workspace.chatImage.useFreeFallback', 'Use free 1:1 model instead')}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {!config?.configuredModelUnavailable && config?.noPaidImageAiConfigured && (
             <div className="pt-1 flex items-center justify-between gap-2 flex-wrap text-[12px] text-amber-800 dark:text-amber-300">
               <span>
                 {t(
@@ -385,7 +528,13 @@ export function ChatImageDialog({
           )}
           <button
             type="button"
-            disabled={loadingDraft || submitting || !prompt.trim() || Boolean(config?.storageFull)}
+            disabled={
+              loadingDraft ||
+              submitting ||
+              !prompt.trim() ||
+              Boolean(config?.storageFull) ||
+              blockedByUnavailableModel
+            }
             data-testid="chat-image-create-btn"
             onClick={() => void handleGenerate()}
             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-[10px] bg-[var(--ws-brand)] hover:brightness-95 text-[var(--ws-on-primary)] text-[13.5px] font-medium disabled:opacity-50"

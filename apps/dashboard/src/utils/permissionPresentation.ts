@@ -81,3 +81,22 @@ export function getPermissionDisplayDescription(perm: PermissionLike, isVi: bool
 export function getOwnerOnlyPermissionBadge(isVi: boolean): string {
   return isVi ? 'Chỉ chủ sở hữu dùng được' : 'Only the owner can use this';
 }
+
+/**
+ * Select all visible permissions while preserving any existing hidden
+ * (e.g. `audience: 'system'` or `declared: false`) grants on the role.
+ */
+export function selectAllVisiblePermissions(currentIds: string[], visibleIds: string[]): string[] {
+  const merged = new Set(currentIds);
+  for (const id of visibleIds) merged.add(id);
+  return Array.from(merged);
+}
+
+/**
+ * Unselect all visible permissions while preserving any existing hidden
+ * (e.g. `audience: 'system'` or `declared: false`) grants on the role.
+ */
+export function unselectAllVisiblePermissions(currentIds: string[], visibleIds: string[]): string[] {
+  const visibleSet = new Set(visibleIds);
+  return currentIds.filter((id) => !visibleSet.has(id));
+}

@@ -1,34 +1,48 @@
 /**
  * Deterministic rule-based detector for explicit chat picture creation requests
- * in Vietnamese and English.
+ * in Vietnamese and English (Unicode-aware, NFC-normalized).
  *
  * Security / Governance invariant:
  * - Purely local, fixed regex rules (no AI tool-calling).
- * - Excludes analytical, informational, or editorial requests ABOUT images
- *   (e.g. "phân tích ảnh này", "viết bài về thiết kế ảnh", "analyze this image").
+ * - Excludes questions, negations, tutorials, analytical/editorial requests ABOUT images,
+ *   and unrelated phrases like "tạo hình thức thanh toán" or "thiết kế hình học là gì".
  */
 
 const NEGATIVE_EXCLUSION_PATTERNS: readonly RegExp[] = [
-  // Vietnamese exclusions: analyzing, describing, comparing, writing articles ABOUT images/design
-  /\b(phân tích|mô tả|giải thích|so sánh|đánh giá|nhận xét|kiểm tra|đọc|dịch|tóm tắt)\s+(ảnh|hình|bức ảnh|tấm ảnh|hình ảnh)\b/i,
-  /\b(viết bài|soạn bài|lập dàn ý|tư vấn|hướng dẫn|chia sẻ|bài viết|nội dung)\s+(về|cho chủ đề|chủ đề)\s+.*?(thiết kế|tạo|vẽ)\s*(ảnh|hình|đồ họa|poster|banner)\b/i,
-  /\b(cách|làm sao|làm thế nào|kinh nghiệm|mẹo|nguyên tắc)\s+(để\s+)?(thiết kế|tạo|vẽ|chụp|chỉnh sửa)\s*(ảnh|hình)\b/i,
+  // Negations in VI & EN ("đừng tạo ảnh", "không tạo ảnh", "do not create an image", "don't draw")
+  /(?<!\p{L})(?:đừng|không|chớ|khoan)\s+(?:tạo|vẽ|thiết\s+kế|làm|sinh)\s*(?:ảnh|hình|poster|banner|logo)/iu,
+  /(?<!\p{L})(?:vì\s+sao|tại\s+sao|sao)\s+.*?(?:không|chưa)\s+(?:tạo|vẽ|thiết\s+kế)\s*(?:ảnh|hình)/iu,
+  /(?<!\p{L})(?:do\s+not|don['’]t|never|stop|cannot|can['’]t|why\s+can['’]t)\s+(?:create|generate|draw|design|make)\s+(?:an?\s+)?(?:image|picture|photo|illustration|graphic)/iu,
+
+  // Questions / definitions / tutorials ("hướng dẫn tạo ảnh", "là gì", "cách thiết kế ảnh")
+  /(?<!\p{L})(?:hướng\s+dẫn|cách|làm\s+sao|làm\s+thế\s+nào|kinh\s+nghiệm|mẹo|nguyên\s+tắc)\s+(?:để\s+)?(?:thiết\s+kế|tạo|vẽ|chụp|chỉnh\s+sửa)\s*(?:ảnh|hình|logo|poster|banner)/iu,
+  /(?<!\p{L})(?:là\s+gì|nghĩa\s+là\s+gì)\b/iu,
+
+  // Unrelated Vietnamese compound phrases ("hình thức", "hình học", "hình phạt", "hình sự")
+  /(?<!\p{L})(?:hình\s+(?:thức|học|phạt|sự|thành|dung|như|vuông\s+là|tròn\s+là))(?!\p{L})/iu,
+
+  // Vietnamese exclusions: analyzing, describing, comparing, writing articles/content ABOUT images/design/logo
+  /(?<!\p{L})(?:phân\s+tích|mô\s+tả|giải\s+thích|so\s+sánh|đánh\s+giá|nhận\s+xét|kiểm\s+tra|đọc|dịch|tóm\s+tắt)\s+(?:ảnh|hình|bức\s+ảnh|tấm\s+ảnh|hình\s+ảnh)(?!\p{L})/iu,
+  /(?<!\p{L})(?:viết\s+bài|soạn\s+bài|lập\s+dàn\s+ý|tư\s+vấn|chia\s+sẻ|bài\s+viết|nội\s+dung)\s+(?:về|giới\s+thiệu|cho\s+chủ\s+đề|chủ\s+đề)\s+.*?(?:thiết\s+kế|tạo|vẽ)\s*(?:ảnh|hình|đồ\s+họa|poster|banner|logo)/iu,
+
   // English exclusions: analyzing, explaining, writing articles about image design/creation
-  /\b(analy[sz]e|describe|explain|compare|review|inspect|read|transcribe|summarize)\s+(this|the|that|my|an?)?\s*(image|picture|photo|illustration|graphic)\b/i,
-  /\b(write\s+an?\s+(article|blog|post|essay|guide)|how\s+to|tips\s+(for|on)|guide\s+to)\s+.*?(image|picture|photo|graphic|design)\b/i,
-  /\babout\s+(image|picture|photo|graphic)\s+(design|creation|generation|editing)\b/i,
+  /(?<!\p{L})(?:analy[sz]e|describe|explain|compare|review|inspect|read|transcribe|summarize)\s+(?:this|the|that|my|an?)?\s*(?:image|picture|photo|illustration|graphic)(?!\p{L})/iu,
+  /(?<!\p{L})(?:write\s+an?\s+(?:article|blog|post|essay|guide)|how\s+to|tips\s+(?:for|on)|guide\s+to)\s+.*?(?:image|picture|photo|graphic|design)(?!\p{L})/iu,
+  /(?<!\p{L})about\s+(?:image|picture|photo|graphic)\s+(?:design|creation|generation|editing)(?!\p{L})/iu,
 ];
 
 const POSITIVE_REQUEST_PATTERNS: readonly RegExp[] = [
-  // Vietnamese direct creation imperatives
-  /(?:^|[\s,.;:!?])(tạo|vẽ|thiết kế|làm|sinh)\s+(?:cho\s+(?:tôi|mình|anh|chị|em)\s+)?(?:một\s+|1\s+|vài\s+)?(ảnh|hình|bức ảnh|tấm ảnh|hình ảnh|ảnh bìa|ảnh đại diện|ảnh minh họa|hình minh họa|poster|banner|thumbnail|logo)\b/i,
-  /(?:^|[\s,.;:!?])(minh họa|vẽ minh họa)\s+(?:bằng\s+)?(ảnh|hình|cho|một)\b/i,
-  // English direct creation imperatives
-  /\b(create|generate|draw|design|make|render|illustrate)\s+(?:me\s+)?(?:an?|a\s+new|some)?\s*(image|picture|photo|illustration|artwork|cover\s+image|thumbnail|banner|poster|graphic)\b/i,
+  // Vietnamese direct creation imperatives (handles "giúp anh", "cho mình", "cái ảnh bìa", "ảnh đại diện", etc.)
+  /(?<!\p{L})(?:tạo|vẽ|thiết\s+kế|làm|sinh)\s+(?:(?:giúp|hộ|cho)\s+(?:tôi|mình|anh|chị|em)\s+)?(?:một|1|vài|cái|tấm|bức)?\s*(?:ảnh\s+đại\s+diện|ảnh\s+bìa|ảnh\s+minh\s+họa|hình\s+đại\s+diện|hình\s+bìa|hình\s+minh\s+họa|hình\s+ảnh|bức\s+ảnh|tấm\s+ảnh|ảnh|hình|poster|banner|thumbnail|logo)(?!\p{L})/iu,
+  /(?<!\p{L})(?:vẽ|minh\s+họa)\s+(?:(?:giúp|hộ|cho)\s+(?:tôi|mình|anh|chị|em)\s+)?(?:một|1|con|cái|người|cảnh|bức)\s+\p{L}+/iu,
+
+  // English direct creation imperatives (including "Design a featured image...", "draw a cat")
+  /(?<!\p{L})(?:create|generate|draw|design|make|render|illustrate)\s+(?:me\s+)?(?:an?|a\s+new|some)?\s*(?:featured\s+image|cover\s+image|hero\s+image|image|picture|photo|illustration|artwork|thumbnail|banner|poster|graphic)(?!\p{L})/iu,
+  /(?<!\p{L})draw\s+(?:me\s+)?(?:an?|the)\s+\p{L}+/iu,
 ];
 
 export function matchesChatImageIntent(input: string): boolean {
-  const text = input.trim();
+  const text = input.normalize('NFC').trim();
   if (!text || text.length > 1500) return false;
 
   for (const neg of NEGATIVE_EXCLUSION_PATTERNS) {

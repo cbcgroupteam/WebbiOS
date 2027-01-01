@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [1.1.0-rc.21] — 2027-01-01 (Release Candidate Preparation — Preview Channel)
+
+### Added & Improved
+- **Chat Model Menu (`WorkspaceComposer.tsx`, shared by `/workspace` and `/`):** Limits menu height to free viewport space (`>= 12px` edge margin, auto up/down direction, live resize handling, scrollable list with pinned Default entry and Add button), displays model descriptions and shared `formatModelPrice` pricing, renames the first entry to `Mặc định ({{model}})` / `Default ({{model}})`, scrolls to and focuses the chosen model on open, fixes mobile typing layout oscillation, and stays backward-compatible with older AI Services releases.
+- **Pictures in the Chat & SVG Preview:** Adds `Tạo ảnh` / `Create image` to the `+` menu and deterministic Unicode VI/EN request detection, editable prompt drafting dialog with binding provider/model/price and free fallback option, CSP-safe `data:` image rendering with 30-day retention & truthful ledger cost, Timeline-to-`/c/:id` navigation, and isolated `data:image/svg+xml` `<img>` preview (`<= 200 KB`) with ratio-preserving PNG download and code toggle.
+- **App Manifest Descriptions, Permissions & AI Capability Filtering:** Updates `wb_permissions` names/descriptions/translations in place on App install/update while preserving `id`, `slug`, and all existing grants; hides undeclared and `system` permissions from new-grant lists without deleting or revoking them; localizes permission names/descriptions and owner-only notices on Roles, Users, and API Keys screens; adds localized `summary`, fail-closed `aiBlocked`, and `ownerOnly` filtering to `GET /v1/admin/workspace/capabilities`.
+- **Timeline Polish:** Adds dates beside non-today draft timestamps, greets by Vietnamese given name (last word) while keeping English first name, and uses shared initials for avatars across all Timeline sections.
+- **Database Migrations:** No database migration is added in this release; existing schemas and data remain unchanged.
+
+---
+
 ## [1.1.0-rc.20] — 2027-01-01 (Release Candidate Preparation — Preview Channel)
 
 ### Added & Improved

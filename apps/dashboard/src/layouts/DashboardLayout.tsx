@@ -2,6 +2,7 @@ import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'r
 import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate } from 'react-router-dom';
+import { getPersonInitials } from '../utils/personPresentation';
 import {
   Check,
   ChevronDown,
@@ -383,11 +384,7 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
     return user?.role || '';
   }, [user, i18n.resolvedLanguage, i18n.language]);
 
-  const initials = useMemo(() => {
-    const parts = displayName.trim().split(/\s+/);
-    if (parts.length >= 2) return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
-    return displayName.slice(0, 2).toUpperCase();
-  }, [displayName]);
+  const initials = useMemo(() => getPersonInitials(displayName), [displayName]);
 
   const [avatarFailed, setAvatarFailed] = useState(false);
 

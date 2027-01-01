@@ -8283,13 +8283,14 @@ export async function commitOperationReceipt(
         }
 
         // Permissions no longer declared by this App disappear from new-grant lists without deleting or revoking existing grants.
+        // G11: Guard with json_valid(translations) so legacy non-JSON strings never fail the guarded batch.
         if (activePermSlugs.length > 0) {
           const placeholders = activePermSlugs.map(() => '?').join(', ');
           stmts.push(
             db
               .prepare(
                 `UPDATE wb_permissions
-                 SET translations = json_set(COALESCE(NULLIF(translations, ''), '{}'), '$.declared', json('false'))
+                 SET translations = json_set(CASE WHEN json_valid(translations) THEN translations ELSE '{}' END, '$.declared', json('false'))
                  WHERE group_name = ? AND slug NOT IN (${placeholders}) AND ${winnerGuardSql}`
               )
               .bind(plan.targetSlug, ...activePermSlugs, ...winnerGuardArgs)
@@ -8299,7 +8300,7 @@ export async function commitOperationReceipt(
             db
               .prepare(
                 `UPDATE wb_permissions
-                 SET translations = json_set(COALESCE(NULLIF(translations, ''), '{}'), '$.declared', json('false'))
+                 SET translations = json_set(CASE WHEN json_valid(translations) THEN translations ELSE '{}' END, '$.declared', json('false'))
                  WHERE group_name = ? AND ${winnerGuardSql}`
               )
               .bind(plan.targetSlug, ...winnerGuardArgs)

@@ -41,7 +41,7 @@ flowchart TB
         Themes["Independent Themes<br/>(Astro / React / Pages)<br/>[As-Built]"]:::asbuilt
         AdminUI["Universal Dashboard<br/>(@webbios/dashboard + MFE Host)<br/>[As-Built Foundation]"]:::foundation
         ExtClients["Mobile / External Clients<br/>[As-Built]"]:::asbuilt
-        AIClients["AI / MCP Clients<br/>[Target / Planned]"]:::planned
+        AIClients["External AI / MCP Clients<br/>[Target / Planned]"]:::planned
     end
 
     subgraph Core["WebbiOS Core — Runtime Độc lập (AGPLv3 · Cloudflare Edge)"]
@@ -59,7 +59,8 @@ flowchart TB
         AppAD1[("App A D1 (Cô lập)<br/>[As-Built Foundation]")]:::foundation
         AppB["Stateful App Worker + MFE<br/>(ví dụ: Service Ops)<br/>[As-Built Foundation]"]:::foundation
         AppBD1[("App B D1 (Cô lập)<br/>[As-Built Foundation]")]:::foundation
-        AppExt["Tiện ích Mở rộng Tùy chọn<br/>AI Services · Workflows ·<br/>Event Delivery · MCP<br/>[Target / Planned]"]:::planned
+        AISvc["AI Services Độc lập<br/>5 nhà cung cấp · Chat · Ảnh · Giới hạn chi tiêu<br/>[As-Built Foundation]"]:::foundation
+        AppExt["Tiện ích Mở rộng Dự kiến<br/>AI hành động trong App · Workflows ·<br/>Event Delivery · MCP<br/>[Target / Planned]"]:::planned
         AppA --- AppAD1
         AppB --- AppBD1
     end
@@ -75,7 +76,8 @@ flowchart TB
 
     Gateway -->|"Runtime: Authenticated HTTPS +<br/>ES256 JWT ngắn hạn"| AppA
     Gateway -->|"Runtime: Authenticated HTTPS +<br/>ES256 JWT ngắn hạn"| AppB
-    Gateway -.->|"Planned: Capability Contracts<br/>& CloudEvents"| AppExt
+    Gateway -->|"Runtime: Chat & Tạo ảnh (ES256)"| AISvc
+    Gateway -.->|"Planned: AI App Actions ·<br/>Capability Contracts & CloudEvents"| AppExt
     AppA <-->|"Runtime: Brokered Contracts"| Gateway
     AppB <-->|"Runtime: Brokered Contracts"| Gateway
 

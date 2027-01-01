@@ -940,7 +940,8 @@ export function WorkspacePage() {
                       })()}
 
                       {/* Assistant message toolbar: Copy, Regenerate, overflow "..." (only for short/titleless answers without a box), Usage */}
-                      {msg.status !== 'streaming' && (
+                      {/* A17: Omit Copy and Regenerate on picture messages (they have Download and Edit & make again on the card) */}
+                      {msg.status !== 'streaming' && !msg.image_attachment && (
                         <div className="flex flex-wrap items-center gap-1.5 text-xs text-[var(--ws-muted)]">
 
                           {msg.content && (

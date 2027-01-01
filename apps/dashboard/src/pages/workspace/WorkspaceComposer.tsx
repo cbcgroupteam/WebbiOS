@@ -61,8 +61,8 @@ function getChatModelPriceLine(
   isVi: boolean,
   freeLabel: string,
   paidFallback: string
-): string {
-  if (!model) return freeLabel;
+): string | null {
+  if (!model) return null;
   const isFree =
     model.pricingTier === 'free' ||
     model.providerId === 'cloudflare-workers-ai' ||
@@ -138,6 +138,7 @@ export function WorkspaceComposer({
   const modelMenuRef = useRef<HTMLDivElement | null>(null);
   const modelMenuHeaderRef = useRef<HTMLDivElement | null>(null);
   const modelMenuFooterRef = useRef<HTMLDivElement | null>(null);
+  const hasScrolledActiveOnOpenRef = useRef(false);
   const internalTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const textareaRef = inputRef ?? internalTextareaRef;
 
@@ -200,20 +201,19 @@ export function WorkspaceComposer({
     if (!el) return;
     if (!draft) {
       el.style.height = `${SINGLE_LINE_HEIGHT_PX}px`;
-      if (isExpanded) setIsExpanded(false);
+      setIsExpanded(false);
       return;
     }
     el.style.height = 'auto';
     const nextHeight = Math.min(el.scrollHeight, MAX_TEXTAREA_HEIGHT_PX);
     el.style.height = `${Math.max(SINGLE_LINE_HEIGHT_PX, nextHeight)}px`;
 
-    const shouldExpand = draft.includes('\n') || el.scrollHeight > 38;
-    if (shouldExpand && !isExpanded) {
-      setIsExpanded(true);
-    } else if (!shouldExpand && isExpanded && draft.length < 48) {
-      setIsExpanded(false);
+    // Monotonic expand: once expanded for wrapped/multiline text, stay expanded until draft is cleared.
+    // Prevents compact <-> expanded oscillation on narrow phone viewports (React error 185).
+    if (draft.includes('\n') || el.scrollHeight > 38) {
+      setIsExpanded((prev) => (prev ? prev : true));
     }
-  }, [draft, isExpanded]);
+  }, [draft]);
 
   useEffect(() => {
     if (!isSourcesOpen && !isModelOpen) return;
@@ -257,17 +257,25 @@ export function WorkspaceComposer({
     };
   }, [isSourcesOpen, isModelOpen]);
 
-  // Focus and scroll to the chosen model when the model menu opens
+  // Focus and scroll to the chosen model ONCE after menu layout height is applied (never re-scroll on resize)
   useEffect(() => {
-    if (!isModelOpen) return;
-    const menu = modelMenuRef.current;
-    if (!menu) return;
-    const items = Array.from(menu.querySelectorAll<HTMLButtonElement>('button[data-model-menu-item="true"]'));
-    if (items.length === 0) return;
-    const activeItem = items.find((b) => b.getAttribute('aria-checked') === 'true') ?? items[0];
-    activeItem.scrollIntoView({ block: 'nearest' });
-    activeItem.focus({ preventScroll: true });
-  }, [isModelOpen]);
+    if (!isModelOpen) {
+      hasScrolledActiveOnOpenRef.current = false;
+      return;
+    }
+    if (!modelMenuLayout || hasScrolledActiveOnOpenRef.current) return;
+    hasScrolledActiveOnOpenRef.current = true;
+    const rafId = window.requestAnimationFrame(() => {
+      const menu = modelMenuRef.current;
+      if (!menu) return;
+      const items = Array.from(menu.querySelectorAll<HTMLButtonElement>('button[data-model-menu-item="true"]'));
+      if (items.length === 0) return;
+      const activeItem = items.find((b) => b.getAttribute('aria-checked') === 'true') ?? items[0];
+      activeItem.scrollIntoView({ block: 'nearest' });
+      activeItem.focus({ preventScroll: true });
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [isModelOpen, modelMenuLayout]);
 
   const handleModelMenuKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     const menu = modelMenuRef.current;
@@ -470,8 +478,8 @@ export function WorkspaceComposer({
                     }}
                     className={`w-full flex items-start justify-between gap-2 px-[10px] py-[8px] rounded-[9px] text-left transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ws-brand)] focus-visible:ring-inset ${
                       isFollowingSettings
-                        ? 'bg-[#e6ebf1] dark:bg-[#2a3441] font-medium'
-                        : 'hover:bg-[var(--ws-hover)]/65'
+                        ? 'bg-[#e2e8f0] dark:bg-[#2d3848] font-medium'
+                        : 'hover:bg-[#f2f4f7] dark:hover:bg-[#222933]'
                     }`}
                   >
                     <div className="min-w-0 flex-1">
@@ -485,9 +493,11 @@ export function WorkspaceComposer({
                           {settingsModelDescription}
                         </div>
                       )}
-                      <div className="mt-0.5 text-[11px] leading-[1.35] text-[var(--ws-muted)] whitespace-normal break-words font-normal">
-                        {settingsModelPrice}
-                      </div>
+                      {settingsModelPrice && (
+                        <div className="mt-0.5 text-[11px] leading-[1.35] text-[var(--ws-muted)] whitespace-normal break-words font-normal">
+                          {settingsModelPrice}
+                        </div>
+                      )}
                     </div>
                     {isFollowingSettings && (
                       <Check className="w-4 h-4 mt-0.5 text-[var(--ws-brand)] shrink-0" strokeWidth={UI_ICON_STROKE} />
@@ -523,8 +533,8 @@ export function WorkspaceComposer({
                         }}
                         className={`w-full flex items-start justify-between gap-2 px-[10px] py-[8px] rounded-[9px] text-left transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ws-brand)] focus-visible:ring-inset ${
                           active
-                            ? 'bg-[#e6ebf1] dark:bg-[#2a3441] font-medium'
-                            : 'hover:bg-[var(--ws-hover)]/65'
+                            ? 'bg-[#e2e8f0] dark:bg-[#2d3848] font-medium'
+                            : 'hover:bg-[#f2f4f7] dark:hover:bg-[#222933]'
                         }`}
                       >
                         <div className="min-w-0 flex-1">
@@ -534,9 +544,11 @@ export function WorkspaceComposer({
                               {desc}
                             </div>
                           )}
-                          <div className="mt-0.5 text-[11px] leading-[1.35] text-[var(--ws-muted)] whitespace-normal break-words font-normal">
-                            {priceLine}
-                          </div>
+                          {priceLine && (
+                            <div className="mt-0.5 text-[11px] leading-[1.35] text-[var(--ws-muted)] whitespace-normal break-words font-normal">
+                              {priceLine}
+                            </div>
+                          )}
                         </div>
                         {active && (
                           <Check className="w-4 h-4 mt-0.5 text-[var(--ws-brand)] shrink-0" strokeWidth={UI_ICON_STROKE} />
@@ -558,7 +570,7 @@ export function WorkspaceComposer({
                         setIsModelOpen(false);
                         onAddAiModel();
                       }}
-                      className="w-full flex items-center gap-2 px-[10px] py-[8px] rounded-[9px] text-left text-[13px] font-medium text-[var(--ws-brand)] hover:bg-[var(--ws-hover)]/65 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ws-brand)] focus-visible:ring-inset"
+                      className="w-full flex items-center gap-2 px-[10px] py-[8px] rounded-[9px] text-left text-[13px] font-medium text-[var(--ws-brand)] hover:bg-[#f2f4f7] dark:hover:bg-[#222933] transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ws-brand)] focus-visible:ring-inset"
                     >
                       <Plus className="w-4 h-4 shrink-0" strokeWidth={UI_ICON_STROKE} />
                       <span className="truncate">{t('workspace.composer.addNewModel', 'Add a new AI model')}</span>

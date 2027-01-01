@@ -245,11 +245,12 @@ export function useWorkspaceChatComposer(options: {
     ws.activeConversation?.effective_model_status === 'requires_paid_plan' ||
     ws.activeConversation?.effective_model_status === 'unavailable';
 
-  const ensureConversationId = async (): Promise<string | null> => {
+  const ensureConversationId = async (titleHint?: string): Promise<string | null> => {
     if (ws.activeConversation?.id) return ws.activeConversation.id;
     try {
+      const cleanTitle = (titleHint || '').replace(/\s+/g, ' ').trim().slice(0, 60);
       const created = await aiWorkspaceService.createConversation({
-        title: 'New chat',
+        title: cleanTitle || undefined,
         modelId: ws.selectedModel,
         modelSelectionMode: ws.isFollowingSettings ? 'follow_settings' : 'fixed',
       });

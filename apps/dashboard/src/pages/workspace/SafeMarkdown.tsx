@@ -189,6 +189,50 @@ function InlineCellMarkdown({ text }: { text: string }) {
   );
 }
 
+export function computeSvgPngDimensions(
+  rawSvg: string,
+  naturalWidth: number,
+  naturalHeight: number
+): { width: number; height: number } {
+  let srcW = 0;
+  let srcH = 0;
+  const vbMatch = rawSvg.match(/viewBox\s*=\s*["']\s*([+-]?\d*\.?\d+)[\s,]+([+-]?\d*\.?\d+)[\s,]+([+-]?\d*\.?\d+)[\s,]+([+-]?\d*\.?\d+)\s*["']/i);
+  if (vbMatch) {
+    const vbW = Number(vbMatch[3]);
+    const vbH = Number(vbMatch[4]);
+    if (Number.isFinite(vbW) && vbW > 0 && Number.isFinite(vbH) && vbH > 0) {
+      srcW = vbW;
+      srcH = vbH;
+    }
+  }
+  if (!srcW || !srcH) {
+    const openTag = rawSvg.match(/<svg\b[^>]*>/i)?.[0] ?? '';
+    const wAttr = openTag.match(/\bwidth\s*=\s*["']\s*(\d+(?:\.\d+)?)(?:px)?\s*["']/i);
+    const hAttr = openTag.match(/\bheight\s*=\s*["']\s*(\d+(?:\.\d+)?)(?:px)?\s*["']/i);
+    if (wAttr && hAttr) {
+      const wVal = Number(wAttr[1]);
+      const hVal = Number(hAttr[1]);
+      if (Number.isFinite(wVal) && wVal > 0 && Number.isFinite(hVal) && hVal > 0) {
+        srcW = wVal;
+        srcH = hVal;
+      }
+    }
+  }
+  if (!srcW || !srcH) {
+    srcW = naturalWidth > 0 ? naturalWidth : 800;
+    srcH = naturalHeight > 0 ? naturalHeight : 600;
+  }
+
+  const longest = Math.max(srcW, srcH);
+  // A15: Preserve aspect ratio, targeting longest side between 1600 and 2048 px
+  const targetLongest = longest < 1600 ? 1600 : longest > 2048 ? 2048 : longest;
+  const scale = targetLongest / longest;
+  return {
+    width: Math.max(1, Math.round(srcW * scale)),
+    height: Math.max(1, Math.round(srcH * scale)),
+  };
+}
+
 function SvgPreviewBlock({ rawCode }: { rawCode: string }) {
   const { t } = useTranslation();
   const [showCode, setShowCode] = useState(false);
@@ -204,8 +248,7 @@ function SvgPreviewBlock({ rawCode }: { rawCode: string }) {
   const handleDownloadPng = () => {
     const img = imgRef.current;
     if (!img || !img.complete || img.naturalWidth === 0) return;
-    const width = Math.min(2048, Math.max(1, img.naturalWidth || 800));
-    const height = Math.min(2048, Math.max(1, img.naturalHeight || 600));
+    const { width, height } = computeSvgPngDimensions(rawCode, img.naturalWidth, img.naturalHeight);
     const canvas = document.createElement('canvas');
     canvas.width = width;
     canvas.height = height;

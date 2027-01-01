@@ -435,15 +435,17 @@ All metadata below lives directly in `app.manifest.json` (single source of truth
    - `ownerOnly` (`boolean`, optional): Indicates the permission only works for the instance Owner; Dashboard screens display `"Chỉ chủ sở hữu dùng được"` / `"Only the owner can use this"`.
    - On App install or update, Core updates `name`, `description`, and sanitized `translations` in `wb_permissions` in place while preserving `id` and `slug` so existing role and user grants are never altered. Permissions an App no longer declares are hidden from new-grant lists without being deleted or revoked.
 
-3. **Workspace & Infrastructure Extensions (`As-Built` / Additive on `2.0.0`):**
-   - `workspace.experienceMode`: `"headless" | "shared-component" | "specialist-editor"`.
-   - `workspace.textHandoff`: `{ enabled: true, subPath, requiredPermission, maxChars? }` — fail-closed text handoff into a single-bundle SRI MFE pane.
-   - `workspace.sourceLinks`: `{ enabled: true, listRoute, openSubPathTemplate, requiredPermission }` — fail-closed conversation-to-record linking.
-   - `workspace.activityFeed`: `{ enabled: true, listRoute, openSubPathTemplate?, requiredPermission, elevatedListRoute?, elevatedPermission?, actions[] }` — fail-closed Timeline feed and bounded actions.
-   - `workspace.imageReceiver`: `{ enabled: true, routeTemplate, requiredPermission, label: { vi, en } }` — fail-closed contract allowing a picture in Workspace chat to be sent to a linked App record (reserved for Apps that accept images).
-   - `publicAddress`: `{ suggestedLabel, purpose: { vi, en } }` — optional custom public hostname hint.
-   - `resources.ai`: `{ binding: "AI", required: boolean }` — optional Cloudflare Workers AI binding declaration.
-   - `backend.adminSchemaRef` (optional): Pointer to archive-packaged OpenAPI 3.1 contract (`contracts/*.admin.openapi.json`).
+3. **Identity Presentation & Workspace / Infrastructure Extensions (`2.0.0`):**
+   - `identity.developerName` (`string`, optional): Display name of the developer/organization shown in App Store cards (never alters `identity.publisher` trust class).
+   - `identity.descriptions` (`{ vi?: string, en?: string }`, optional): Localized store descriptions shown in App Store and App details.
+   - `workspace.experienceMode` (`As-Built`): `"headless" | "shared-component" | "specialist-editor"`.
+   - `workspace.textHandoff` (`As-Built`): `{ enabled: true, subPath, requiredPermission, maxChars? }` — fail-closed text handoff into a single-bundle SRI MFE pane.
+   - `workspace.sourceLinks` (`As-Built`): `{ enabled: true, listRoute, openSubPathTemplate, requiredPermission }` — fail-closed conversation-to-record linking.
+   - `workspace.activityFeed` (`As-Built`): `{ enabled: true, listRoute, openSubPathTemplate?, requiredPermission, elevatedListRoute?, elevatedPermission?, actions[] }` — fail-closed Timeline feed and bounded actions.
+   - `workspace.imageReceiver` (`Target` — not yet implemented): `{ enabled: true, routeTemplate, requiredPermission, label: { vi, en } }` — planned fail-closed contract allowing a picture in Workspace chat to be sent to a linked App record.
+   - `publicAddress` (`As-Built`): `{ suggestedLabel, purpose: { vi, en } }` — optional custom public hostname hint.
+   - `resources.ai` (`As-Built`): `{ binding: "AI", required: boolean }` — optional Cloudflare Workers AI binding declaration.
+   - `backend.adminSchemaRef` (`Target`, optional): Pointer to archive-packaged OpenAPI 3.1 contract (`contracts/*.admin.openapi.json`).
 
 ### 9.3. Revision-Bound Approval & Optimistic Concurrency Contract (`Target`)
 For content or stateful workflows supporting AI-assisted drafting and human publication approval:

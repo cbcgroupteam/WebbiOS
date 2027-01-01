@@ -373,15 +373,17 @@ export interface AiConversation {
 
 export interface AiChatImageAttachment {
   jobId: string;
-  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled' | 'expired';
   prompt: string;
   aspectRatio: string;
   providerId: string;
   providerType: string;
   modelId: string;
   estimatedCostUsd: number;
+  billingOutcome?: 'free' | 'settled' | 'released' | 'unknown_spent' | 'reserved';
   retentionDays: number;
   expiresAt: string;
+  expired?: boolean;
   errorCode: string | null;
   errorMessage: string | null;
   mimeType: string | null;
@@ -396,6 +398,7 @@ export interface AiChatImageConfig {
   displayName: string;
   isFree: boolean;
   noPaidImageAiConfigured: boolean;
+  configuredModelUnavailable?: boolean;
   supportedAspectRatios: string[];
   maxEstimatedCostUsd: number;
   pricingModel?: 'per_token' | 'per_image' | 'image_tokens';
@@ -406,6 +409,14 @@ export interface AiChatImageConfig {
   storageFull: boolean;
   errorCode: string | null;
   errorMessage: string | null;
+  freeFallback?: {
+    providerId: string;
+    providerType: string;
+    modelId: string;
+    displayName: string;
+    supportedAspectRatios: string[];
+    maxEstimatedCostUsd: number;
+  };
 }
 
 export interface AiChatImageDraftResult {
@@ -959,6 +970,13 @@ export const aiWorkspaceService = {
     );
   },
 
+  async getGlobalChatImageConfig(): Promise<AiChatImageConfig> {
+    const res = await webbios.client.requestAppGateway('ai-services', '/v1/image-config', {
+      method: 'GET',
+    });
+    return res.data as AiChatImageConfig;
+  },
+
   async getChatImageConfig(conversationId: string): Promise<AiChatImageConfig> {
     const res = await webbios.client.requestAppGateway(
       'ai-services',
@@ -985,7 +1003,15 @@ export const aiWorkspaceService = {
 
   async createChatImage(
     conversationId: string,
-    body: { prompt: string; aspectRatio?: string; userMessageText?: string },
+    body: {
+      prompt: string;
+      aspectRatio?: string;
+      userMessageText?: string;
+      expectedProviderId?: string;
+      expectedModelId?: string;
+      expectedMaxCostUsd?: number;
+      useFreeFallback?: boolean;
+    },
     idempotencyKey: string
   ): Promise<{ job: AiImageJobView; messageId: string; userMessageId: string | null; retentionDays: number }> {
     const res = await webbios.client.requestAppGateway(
@@ -1008,13 +1034,23 @@ export const aiWorkspaceService = {
   async getChatImageJob(
     conversationId: string,
     jobId: string
-  ): Promise<AiImageJobView & { messageId: string; retentionDays: number }> {
+  ): Promise<
+    AiImageJobView & {
+      messageId: string;
+      retentionDays: number;
+      billingOutcome?: 'free' | 'settled' | 'released' | 'unknown_spent' | 'reserved';
+    }
+  > {
     const res = await webbios.client.requestAppGateway(
       'ai-services',
       `/v1/conversations/${encodeURIComponent(conversationId)}/images/${encodeURIComponent(jobId)}`,
       { method: 'GET' }
     );
-    return res.data as AiImageJobView & { messageId: string; retentionDays: number };
+    return res.data as AiImageJobView & {
+      messageId: string;
+      retentionDays: number;
+      billingOutcome?: 'free' | 'settled' | 'released' | 'unknown_spent' | 'reserved';
+    };
   },
 
   async getChatImageChunk(

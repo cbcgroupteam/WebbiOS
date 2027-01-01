@@ -18,6 +18,16 @@ function base64ToUint8Array(b64: string): Uint8Array {
   return bytes;
 }
 
+function uint8ArrayToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
 export interface ChatImageCardProps {
   conversationId: string;
   attachment: AiChatImageAttachment;
@@ -39,20 +49,44 @@ export function ChatImageCard({
   const isVi = (i18n.resolvedLanguage || i18n.language || 'vi').toLowerCase().startsWith('vi');
   const locale = isVi ? 'vi-VN' : 'en-US';
 
-  const [status, setStatus] = useState(attachment.status);
+  const isExpiredInitially =
+    attachment.status === 'expired' ||
+    attachment.expired === true ||
+    (Boolean(attachment.expiresAt) && Date.parse(attachment.expiresAt) <= Date.now());
+
+  const [status, setStatus] = useState<AiChatImageAttachment['status']>(
+    isExpiredInitially ? 'expired' : attachment.status
+  );
   const [costUsd, setCostUsd] = useState(attachment.estimatedCostUsd);
+  const [billingOutcome, setBillingOutcome] = useState<AiChatImageAttachment['billingOutcome']>(
+    attachment.billingOutcome
+  );
   const [errorCode, setErrorCode] = useState<string | null>(attachment.errorCode);
   const [errorMessage, setErrorMessage] = useState<string | null>(attachment.errorMessage);
-  const [blobUrl, setBlobUrl] = useState<string | null>(null);
+  const [dataUrl, setDataUrl] = useState<string | null>(null);
   const [mimeType, setMimeType] = useState<string>(attachment.mimeType || 'image/png');
   const [loadingImage, setLoadingImage] = useState(false);
 
   useEffect(() => {
-    setStatus(attachment.status);
+    const expiredNow =
+      attachment.status === 'expired' ||
+      attachment.expired === true ||
+      (Boolean(attachment.expiresAt) && Date.parse(attachment.expiresAt) <= Date.now());
+    setStatus(expiredNow ? 'expired' : attachment.status);
     setCostUsd(attachment.estimatedCostUsd);
+    setBillingOutcome(attachment.billingOutcome);
     setErrorCode(attachment.errorCode);
     setErrorMessage(attachment.errorMessage);
-  }, [attachment.jobId, attachment.status, attachment.estimatedCostUsd, attachment.errorCode, attachment.errorMessage]);
+  }, [
+    attachment.jobId,
+    attachment.status,
+    attachment.expired,
+    attachment.expiresAt,
+    attachment.estimatedCostUsd,
+    attachment.billingOutcome,
+    attachment.errorCode,
+    attachment.errorMessage,
+  ]);
 
   // Poll job while queued/running
   useEffect(() => {
@@ -68,6 +102,7 @@ export function ChatImageCard({
           if (cancelled) return;
           setStatus(job.status);
           setCostUsd(job.estimatedCostUsd);
+          if (job.billingOutcome) setBillingOutcome(job.billingOutcome);
           setErrorCode(job.errorCode);
           setErrorMessage(job.errorMessage);
           if (job.status !== 'queued' && job.status !== 'running') {
@@ -75,9 +110,15 @@ export function ChatImageCard({
           }
         } catch (err) {
           if (cancelled) return;
-          setStatus('failed');
-          setErrorCode((err as { errorCode?: string })?.errorCode ?? 'PROVIDER_OUTAGE');
-          setErrorMessage(err instanceof Error ? err.message : null);
+          const errStatus = (err as { status?: number })?.status;
+          const code = (err as { errorCode?: string })?.errorCode ?? 'PROVIDER_OUTAGE';
+          if (errStatus === 404 || code === 'IMAGE_JOB_NOT_FOUND') {
+            setStatus('expired');
+          } else {
+            setStatus('failed');
+            setErrorCode(code);
+            setErrorMessage(err instanceof Error ? err.message : null);
+          }
           return;
         }
         await new Promise((r) => setTimeout(r, 800));
@@ -85,6 +126,7 @@ export function ChatImageCard({
       if (!cancelled) {
         setStatus('failed');
         setErrorCode('TIMEOUT');
+        setBillingOutcome('unknown_spent');
       }
     };
 
@@ -94,16 +136,15 @@ export function ChatImageCard({
     };
   }, [conversationId, attachment.jobId, status]);
 
-  // Load image chunks once completed
+  // Load image chunks once completed — strictly using a CSP-safe `data:` URL (never `blob:`)
   useEffect(() => {
     if (status !== 'completed') return;
     let cancelled = false;
-    let objectUrl: string | null = null;
 
     const loadChunks = async () => {
       setLoadingImage(true);
       try {
-        const parts: Uint8Array[] = [];
+        const rawChunks: string[] = [];
         let chunkIdx = 0;
         let detectedMime = attachment.mimeType || 'image/png';
         while (!cancelled) {
@@ -114,19 +155,43 @@ export function ChatImageCard({
             chunkIdx
           );
           detectedMime = chunk.mimeType || detectedMime;
-          parts.push(base64ToUint8Array(chunk.dataB64));
+          rawChunks.push(chunk.dataB64);
           if (!chunk.hasMoreChunks || chunk.nextChunkIndex === null) break;
           chunkIdx = chunk.nextChunkIndex;
         }
         if (cancelled) return;
-        const blob = new Blob(parts as BlobPart[], { type: detectedMime });
-        objectUrl = URL.createObjectURL(blob);
-        setMimeType(detectedMime);
-        setBlobUrl(objectUrl);
+
+        let fullB64: string;
+        if (rawChunks.length === 1) {
+          fullB64 = rawChunks[0]!;
+        } else {
+          const parts = rawChunks.map(base64ToUint8Array);
+          const total = parts.reduce((sum, p) => sum + p.byteLength, 0);
+          const merged = new Uint8Array(total);
+          let offset = 0;
+          for (const p of parts) {
+            merged.set(p, offset);
+            offset += p.byteLength;
+          }
+          fullB64 = uint8ArrayToBase64(merged);
+        }
+
+        const safeMime =
+          detectedMime === 'image/jpeg' || detectedMime === 'image/webp' || detectedMime === 'image/png'
+            ? detectedMime
+            : 'image/png';
+        setMimeType(safeMime);
+        setDataUrl(`data:${safeMime};base64,${fullB64}`);
       } catch (err) {
         if (!cancelled) {
-          setErrorCode((err as { errorCode?: string })?.errorCode ?? 'IMAGE_LOAD_FAILED');
-          setErrorMessage(err instanceof Error ? err.message : null);
+          const errStatus = (err as { status?: number })?.status;
+          const code = (err as { errorCode?: string })?.errorCode ?? 'IMAGE_LOAD_FAILED';
+          if (errStatus === 404 || code === 'IMAGE_JOB_NOT_FOUND' || code === 'IMAGE_CHUNK_NOT_FOUND') {
+            setStatus('expired');
+          } else {
+            setErrorCode(code);
+            setErrorMessage(err instanceof Error ? err.message : null);
+          }
         }
       } finally {
         if (!cancelled) setLoadingImage(false);
@@ -136,25 +201,42 @@ export function ChatImageCard({
     void loadChunks();
     return () => {
       cancelled = true;
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
   }, [conversationId, attachment.jobId, status, attachment.mimeType]);
 
   const handleDownload = () => {
-    if (!blobUrl) return;
+    if (!dataUrl) return;
     const ext = mimeType === 'image/jpeg' ? 'jpg' : mimeType === 'image/webp' ? 'webp' : 'png';
     const a = document.createElement('a');
-    a.href = blobUrl;
+    a.href = dataUrl;
     a.download = `webbios-image-${attachment.jobId.slice(-8)}.${ext}`;
     document.body.appendChild(a);
     a.click();
     a.remove();
   };
 
-  const costLabel =
-    costUsd <= 0
-      ? t('workspace.composer.tierFree', 'Free')
-      : formatUsdAmount(costUsd, locale);
+  // A8: Truthful ledger-backed cost label
+  const getCostLabel = (): string | null => {
+    if (billingOutcome === 'released') return null;
+    if (billingOutcome === 'unknown_spent') {
+      return t('workspace.chatImage.mayHaveBeenCharged', 'May have been charged');
+    }
+    if (billingOutcome === 'free' || (status === 'completed' && costUsd <= 0)) {
+      return t('workspace.composer.tierFree', 'Free');
+    }
+    if (billingOutcome === 'settled' || status === 'completed') {
+      return costUsd <= 0
+        ? t('workspace.composer.tierFree', 'Free')
+        : formatUsdAmount(costUsd, locale);
+    }
+    if (status === 'failed' || status === 'cancelled') {
+      return null;
+    }
+    return null;
+  };
+
+  const costLabel = getCostLabel();
+  const isExpired = status === 'expired';
 
   return (
     <div
@@ -166,6 +248,13 @@ export function ChatImageCard({
           <Loader2 className="w-5 h-5 animate-spin text-[var(--ws-brand)]" />
           <span>{t('workspace.chatImage.creating', 'Creating image…')}</span>
         </div>
+      ) : isExpired ? (
+        <div className="p-4 text-[13px] text-[var(--ws-muted)]" data-testid="chat-image-expired">
+          {t(
+            'workspace.chatImage.expiredNotice',
+            'This picture has expired after 30 days and is no longer stored.'
+          )}
+        </div>
       ) : status === 'failed' || status === 'cancelled' ? (
         <div className="p-4 space-y-2 text-[13px] text-red-700 dark:text-red-300">
           <div className="flex items-start gap-2">
@@ -173,14 +262,6 @@ export function ChatImageCard({
             <span>{translateAiError(t, errorCode, errorMessage ?? undefined)}</span>
           </div>
           <div className="flex flex-wrap items-center gap-3 text-[12.5px]">
-            <button
-              type="button"
-              onClick={() => onEditAndRemake(attachment.prompt, attachment.aspectRatio)}
-              className="inline-flex items-center gap-1 underline font-medium text-[var(--ws-ink)]"
-            >
-              <Pencil className="w-3.5 h-3.5" strokeWidth={UI_ICON_STROKE} />
-              <span>{t('workspace.chatImage.editAndRemake', 'Edit and make again')}</span>
-            </button>
             {(errorCode === 'WRONG_KEY' || errorCode === 'NO_CREDIT' || errorCode === 'NO_PERMISSION') &&
               canManageAiSettings && (
                 <button type="button" onClick={onGoToAiSettings} className="underline font-medium">
@@ -194,10 +275,10 @@ export function ChatImageCard({
             )}
           </div>
         </div>
-      ) : blobUrl ? (
+      ) : dataUrl ? (
         <div className="bg-[var(--ws-bg)] flex items-center justify-center">
           <img
-            src={blobUrl}
+            src={dataUrl}
             alt={attachment.prompt.slice(0, 120)}
             className="w-full h-auto max-h-[420px] object-contain block"
           />
@@ -210,15 +291,18 @@ export function ChatImageCard({
 
       <div className="px-3.5 py-2.5 border-t border-[var(--ws-line)] space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-[var(--ws-muted)]">
-          <span>
-            {attachment.aspectRatio} · {costLabel}
+          <span data-testid="chat-image-cost-meta">
+            {attachment.aspectRatio}
+            {costLabel ? ` · ${costLabel}` : ''}
           </span>
           <span>
-            {t('workspace.chatImage.kept30Days', 'Kept for 30 days')}
+            {isExpired
+              ? t('workspace.chatImage.expiredShort', 'Expired')
+              : t('workspace.chatImage.kept30Days', 'Kept for 30 days')}
           </span>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {blobUrl && (
+          {dataUrl && !isExpired && (
             <button
               type="button"
               onClick={handleDownload}

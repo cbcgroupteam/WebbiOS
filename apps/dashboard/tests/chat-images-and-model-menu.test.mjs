@@ -7,26 +7,31 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, '..');
 
-test('[CHAT-IMAGES] chatImageIntent matches explicit creation requests and rejects analytical/editorial sentences', async () => {
-  const src = fs.readFileSync(path.join(root, 'src/pages/workspace/chatImageIntent.ts'), 'utf8');
-  assert.ok(src.includes('NEGATIVE_EXCLUSION_PATTERNS'));
-  assert.ok(src.includes('POSITIVE_REQUEST_PATTERNS'));
-
-  // Compile-free dynamic check via regex extraction or tsx import
+test('[A11] chatImageIntent matches all positive VI/EN sentences (NFC & NFD) and rejects all negative sentences', async () => {
   const mod = await import('../src/pages/workspace/chatImageIntent.ts');
   const mustMatch = [
     'thiết kế ảnh bìa cho bài viết hướng dẫn sửa máy giặt',
     'vẽ ảnh minh họa một kỹ thuật viên đang sửa điều hòa',
     'tạo hình đại diện cho bài viết công nghệ',
     'Tạo cho tôi một ảnh banner sản phẩm',
+    'Thiết kế giúp anh ảnh đại diện cho bài viết này',
+    'thiết kế cho anh cái ảnh bìa',
+    'Design a featured image for this article',
+    'draw a cat',
     'create an image of a modern minimalist desk',
     'generate a cover image for a solar energy article',
-    'draw a picture of a friendly technician',
   ];
   const mustNotMatch = [
     'phân tích ảnh này giúp tôi',
     'viết bài về thiết kế ảnh cho website bán hàng',
     'mô tả bức ảnh này có gì',
+    'Vì sao không tạo ảnh được?',
+    'đừng tạo ảnh, chỉ viết bài',
+    'do not create an image, just write',
+    'Hướng dẫn tạo ảnh bằng AI',
+    'Viết bài giới thiệu dịch vụ thiết kế logo',
+    'tạo hình thức thanh toán mới',
+    'thiết kế hình học là gì',
     'analyze this image for SEO issues',
     'write an article about image design best practices',
     'how to design an image for social media',
@@ -34,18 +39,66 @@ test('[CHAT-IMAGES] chatImageIntent matches explicit creation requests and rejec
   ];
 
   for (const s of mustMatch) {
-    assert.equal(mod.matchesChatImageIntent(s), true, `Expected MUST match: "${s}"`);
+    assert.equal(mod.matchesChatImageIntent(s), true, `Expected MUST match (NFC): "${s}"`);
+    assert.equal(mod.matchesChatImageIntent(s.normalize('NFD')), true, `Expected MUST match (NFD): "${s}"`);
   }
   for (const s of mustNotMatch) {
-    assert.equal(mod.matchesChatImageIntent(s), false, `Expected MUST NOT match: "${s}"`);
+    assert.equal(mod.matchesChatImageIntent(s), false, `Expected MUST NOT match (NFC): "${s}"`);
+    assert.equal(mod.matchesChatImageIntent(s.normalize('NFD')), false, `Expected MUST NOT match (NFD): "${s}"`);
   }
 });
 
-test('[CHAT-IMAGES] SafeMarkdown SVG renderer uses isolated data:image/svg+xml img only and caps at 200 KB', () => {
+test('[A15] SafeMarkdown SVG renderer uses isolated data:image/svg+xml img only, caps at 200 KB, and preserves viewBox ratio for PNG export', async () => {
   const src = fs.readFileSync(path.join(root, 'src/pages/workspace/SafeMarkdown.tsx'), 'utf8');
   assert.ok(src.includes('data:image/svg+xml;charset=utf-8,'));
   assert.ok(src.includes('200 * 1024'));
   assert.ok(!src.includes('dangerouslySetInnerHTML'));
+
+  const mod = await import('../src/pages/workspace/SafeMarkdown.tsx');
+  const smallVb = mod.computeSvgPngDimensions('<svg viewBox="0 0 286 150"></svg>', 286, 150);
+  assert.equal(smallVb.width, 1600);
+  assert.equal(smallVb.height, Math.round((150 * 1600) / 286));
+
+  const wideVb = mod.computeSvgPngDimensions('<svg viewBox="0 0 4000 1000"></svg>', 4000, 1000);
+  assert.equal(wideVb.width, 2048);
+  assert.equal(wideVb.height, 512);
+});
+
+test('[G1] RoleFormPage Select All / Unselect All preserve hidden system & undeclared permission grants', async () => {
+  const mod = await import('../src/utils/permissionPresentation.ts');
+  const initial = ['perm_visible_1', 'perm_system_hidden', 'perm_undeclared_hidden'];
+  const visible = ['perm_visible_1', 'perm_visible_2'];
+
+  const afterSelectAll = mod.selectAllVisiblePermissions(initial, visible);
+  assert.ok(afterSelectAll.includes('perm_system_hidden'));
+  assert.ok(afterSelectAll.includes('perm_undeclared_hidden'));
+  assert.ok(afterSelectAll.includes('perm_visible_1'));
+  assert.ok(afterSelectAll.includes('perm_visible_2'));
+
+  const afterUnselectAll = mod.unselectAllVisiblePermissions(initial, visible);
+  assert.deepEqual(afterUnselectAll, ['perm_system_hidden', 'perm_undeclared_hidden']);
+});
+
+test('[Timeline #80 P3] Draft saved date, Vietnamese given-name greeting, and shared person initials', async () => {
+  const mod = await import('../src/utils/personPresentation.ts');
+  const now = new Date(2027, 0, 1, 20, 0, 0); // 2027-01-01 20:00 local
+
+  // 1. Time alone for today; time + date for earlier day
+  const todayIso = new Date(2027, 0, 1, 19, 30, 0).toISOString();
+  const prevDayIso = new Date(2026, 11, 31, 19, 30, 0).toISOString();
+  assert.equal(mod.formatDraftSavedTime(todayIso, 'vi', now), '19:30');
+  assert.equal(mod.formatDraftSavedTime(prevDayIso, 'vi', now), '19:30, 31/12');
+  assert.equal(mod.formatDraftSavedTime(todayIso, 'en', now), '19:30');
+  assert.match(mod.formatDraftSavedTime(prevDayIso, 'en', now), /^19:30, Dec 31$/);
+
+  // 2. Greeting: VI uses last word of full name; EN keeps first name
+  const vnUser = { firstName: 'Nguyễn', lastName: 'Minh Đức' };
+  assert.equal(mod.getGreetingDisplayName(vnUser, 'vi', 'Bạn'), 'Đức');
+  assert.equal(mod.getGreetingDisplayName(vnUser, 'en', 'You'), 'Nguyễn');
+
+  // 3. Avatar initials: shared NĐ (never B for Bạn)
+  assert.equal(mod.getPersonInitials('Nguyễn Minh Đức'), 'NĐ');
+  assert.equal(mod.getPersonInitials('Lê Lan'), 'LL');
 });
 
 test('[PERMISSIONS] permissionPresentation hides system permissions, localizes VI/EN, and marks owner-only', async () => {

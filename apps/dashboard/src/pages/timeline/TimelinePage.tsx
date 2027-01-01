@@ -44,6 +44,12 @@ import {
   WorkspaceStreamErrorBanner,
 } from '../workspace/WorkspaceChatParts';
 import { translateAiError } from '../../utils/aiErrorMessages';
+import {
+  formatDraftSavedTime,
+  getGreetingDisplayName,
+  getPersonFullName,
+  getPersonInitials,
+} from '../../utils/personPresentation';
 
 const INITIAL_SECTION_LIMIT = 5;
 const INITIAL_LOOKBACK_DAYS = 7;
@@ -183,6 +189,7 @@ export function TimelinePage() {
     messages,
     isGenerating,
     startNewChat,
+    selectConversation,
     detachConversationKeepModel,
     refreshWorkspace,
     sendMessage,
@@ -621,13 +628,26 @@ export function TimelinePage() {
     [peopleById, t, user?.id]
   );
 
-  const myDisplayName = useMemo(() => {
-    const first = typeof user?.firstName === 'string' ? user.firstName.trim() : '';
-    if (first) return first;
-    const full = typeof user?.fullName === 'string' ? user.fullName.trim() : '';
-    if (full) return full.split(/\s+/)[0] || full;
-    return t('timeline.people.you', 'You');
-  }, [user, t]);
+  const myFullName = useMemo(() => getPersonFullName(user), [user]);
+
+  const myDisplayName = useMemo(
+    () => getGreetingDisplayName(user, lang, t('timeline.people.you', 'You')),
+    [user, lang, t]
+  );
+
+  const resolveActorInitials = useCallback(
+    (actorUserId: string | null | undefined, fallbackName: string): string => {
+      if (actorUserId && user?.id && actorUserId === user.id) {
+        return getPersonInitials(myFullName || myDisplayName || fallbackName);
+      }
+      if (actorUserId) {
+        const person = peopleById[actorUserId];
+        if (person?.displayName) return getPersonInitials(person.displayName);
+      }
+      return getPersonInitials(fallbackName);
+    },
+    [myFullName, myDisplayName, peopleById, user?.id]
+  );
 
   // Execute an App action (either direct or with message)
   const runFeedAction = async (
@@ -1302,7 +1322,7 @@ export function TimelinePage() {
                   const detail = pickText(item.detail, lang);
                   const reason = pickText(item.reason, lang);
                   const isOpen = openItemUid === item.uid;
-                  const initials = (actorName || item.sourceName).slice(0, 1).toUpperCase();
+                  const initials = resolveActorInitials(item.actorUserId, actorName || item.sourceName);
                   return (
                     <div
                       key={item.uid}
@@ -1331,8 +1351,8 @@ export function TimelinePage() {
                             reason ||
                               (detail && item.progress === null
                                 ? `${detail}, ${t('timeline.savedAt', {
-                                    time: formatClock(item.at),
-                                    defaultValue: `saved at ${formatClock(item.at)}`,
+                                    time: formatDraftSavedTime(item.at, lang),
+                                    defaultValue: `saved at ${formatDraftSavedTime(item.at, lang)}`,
                                   })}`
                                 : detail),
                           ]
@@ -1465,7 +1485,7 @@ export function TimelinePage() {
                           const detail = pickText(item.detail, lang);
                           const isExpanded = Boolean(expandedSteps[item.uid]);
                           const isLast = idx === items.length - 1;
-                          const initials = (actorName || item.sourceName).slice(0, 1).toUpperCase();
+                          const initials = resolveActorInitials(item.actorUserId, actorName || item.sourceName);
                           return (
                             <div
                               key={item.uid}
@@ -1778,7 +1798,8 @@ export function TimelinePage() {
         }}
         onImageStarted={(convId) => {
           composerProps.onDraftChange('');
-          navigate(`/workspace/${encodeURIComponent(convId)}`);
+          void selectConversation(convId);
+          navigate(`/c/${encodeURIComponent(convId)}`);
         }}
         onGoToAiSettings={() => navigate('/settings/ai')}
         onGoToAiUsage={() => navigate('/settings/ai?tab=usage')}
