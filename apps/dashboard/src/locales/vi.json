@@ -1662,7 +1662,10 @@
       "errors": {
         "WRONG_KEY": "Nhà cung cấp từ chối khóa API này. Hãy kiểm tra hoặc đổi khóa rồi thử lại.",
         "KEY_UNREADABLE": "Vui lòng nhập lại khóa. Khóa đã lưu không thể giải mã.",
-        "NO_PERMISSION": "Khóa API không có quyền dùng mô hình này. Hãy kiểm tra quyền khóa ở trang nhà cung cấp.",
+        "NO_PERMISSION": "Khóa này thiếu quyền. Tạo khóa có quyền dùng mô hình.",
+        "REGION_NOT_SERVED": "Nhà cung cấp không phục vụ khu vực mà máy chủ vừa gọi từ đó. Khóa có thể vẫn đúng, thử lại sau ít phút.",
+        "ORG_VERIFICATION_REQUIRED": "Mô hình tạo ảnh này yêu cầu xác minh tổ chức trong tài khoản OpenAI của bạn.",
+        "PROVIDER_ALREADY_ADDED": "Nhà cung cấp này đã được thêm rồi.",
         "NO_CREDIT": "Tài khoản nhà cung cấp đã hết hạn mức hoặc tín dụng. Hãy nạp thêm hoặc chuyển về mô hình miễn phí.",
         "TOO_MANY_REQUESTS": "Gửi quá nhiều yêu cầu tới nhà cung cấp. Hãy đợi một lát rồi thử lại.",
         "REFUSED_CONTENT": "Nhà cung cấp từ chối nội dung theo chính sách an toàn. Hãy diễn đạt lại yêu cầu.",

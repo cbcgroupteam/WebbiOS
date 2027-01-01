@@ -8,6 +8,9 @@ type TFunc = (key: string, defaultValue: string) => string;
 const KNOWN_AI_ERROR_DEFAULTS: Record<string, string> = {
   WRONG_KEY: 'Your provider API key is invalid. Check the key in Settings > AI and try again.',
   NO_PERMISSION: 'This API key does not have permission for this model. Check your key permissions with the provider.',
+  REGION_NOT_SERVED: 'This provider does not serve the region the server called from. Your key may still be valid; try again in a few minutes.',
+  ORG_VERIFICATION_REQUIRED: 'This image model requires a verified organization in your OpenAI account settings.',
+  PROVIDER_ALREADY_ADDED: 'This provider is already added.',
   NO_CREDIT: 'Your provider account has no remaining credit or billing is not enabled. Top up your provider account and retry.',
   TOO_MANY_REQUESTS: 'Too many requests were sent to the provider. Wait a moment and try again.',
   REFUSED_CONTENT: 'The provider refused this request due to safety rules. Try rephrasing your prompt.',
