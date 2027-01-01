@@ -4,8 +4,10 @@ import type { Location } from 'react-router-dom';
 import Login from './pages/Login';
 import ForgotPassword from './pages/ForgotPassword';
 import SetupOwnerPage from './pages/SetupOwnerPage';
+import TimelinePage from './pages/timeline/TimelinePage';
 import WorkspacePage from './pages/workspace/WorkspacePage';
 import { WorkspaceProvider } from './contexts/WorkspaceContext';
+import { TimelineProvider } from './contexts/TimelineContext';
 import { LifecycleProvider } from './contexts/LifecycleContext';
 import { webbios, resolveApiUrl, getRuntimeConfig, isRuntimeConfigInitialized } from './api';
 import { resolveSafeMediaUrl } from './utils/security';
@@ -166,7 +168,7 @@ function AppRoutes() {
         <Route path="/login" element={<Login />} />
         <Route path="/forgot-password" element={<ForgotPassword />} />
         <Route path="/setup-owner" element={<SetupOwnerPage />} />
-        <Route path="/" element={<ProtectedRoute><WorkspacePage /></ProtectedRoute>} />
+        <Route path="/" element={<ProtectedRoute><TimelinePage /></ProtectedRoute>} />
         <Route path="/c/:conversationId" element={<ProtectedRoute><WorkspacePage /></ProtectedRoute>} />
         <Route path="/products" element={<Navigate to="/" replace />} />
         <Route path="/settings/security" element={<Navigate to="/" replace />} />
@@ -473,6 +475,7 @@ function App() {
             : null
         }
       >
+        <TimelineProvider>
         <LifecycleProvider
           enabled={isAuthenticated && Boolean(user?.id)}
           sessionKey={
@@ -483,6 +486,7 @@ function App() {
         >
           <RouterProvider router={router} />
         </LifecycleProvider>
+        </TimelineProvider>
       </WorkspaceProvider>
     </AuthContext.Provider>
     </PublicSettingsContext.Provider>

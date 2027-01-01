@@ -7,7 +7,9 @@ import {
   ChevronDown,
   CircleArrowUp,
   HelpCircle,
+  Home,
   Images,
+  LayoutGrid,
   Link2,
   LogOut,
   Menu as MenuIcon,
@@ -35,6 +37,7 @@ import {
   useToast, UI_ICON_STROKE } from '@webbios/ui';
 import { PublicSettingsContext, useAuth } from '../App';
 import { useLifecycle } from '../contexts/LifecycleContext';
+import { useTimeline } from '../contexts/TimelineContext';
 import { useWorkspace } from '../contexts/WorkspaceContext';
 import type { AiConversation } from '../services/aiWorkspaceService';
 import { webbios, resolveApiUrl } from '../api';
@@ -58,6 +61,15 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
   const { availableUpdateCount, appChangeToken } = useLifecycle();
   const { showToast } = useToast();
   const publicSettings = useContext(PublicSettingsContext);
+  const {
+    needsYouCount,
+    staffPeople,
+    feedApps,
+    sidebarFilter,
+    togglePersonFilter,
+    toggleAppFilter,
+    clearSidebarFilter,
+  } = useTimeline();
   const {
     capabilities,
     conversations,
@@ -502,7 +514,7 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
   const renderConversationRow = (conv: AiConversation, isPinned: boolean) => {
     const isActive =
       activeConversation?.id === conv.id &&
-      (location.pathname === '/' || location.pathname.startsWith('/c/'));
+      location.pathname.startsWith('/c/');
 
     return (
       <div
@@ -652,12 +664,12 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
               } else {
                 guardNavigationAction(
                   t(
-                    'workspace.handoff.unsavedNewChat',
-                    'You have unsaved edits in the open application pane. Starting a new chat will discard them.'
+                    'workspace.handoff.unsavedNavigate',
+                    'You have unsaved edits in the open application pane. Leaving this page will discard them.'
                   ),
                   () => {
                     closeOverlays();
-                    startNewChat();
+                    clearSidebarFilter();
                     navigate('/');
                   }
                 );
@@ -724,9 +736,50 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
           aria-label={t('workspace.nav.primary', 'Primary')}
           className="ws-sidebar-nav flex-1 overflow-y-auto overflow-x-hidden min-h-0"
         >
-          {/* 1. New Chat */}
+          {/* 1. Timeline (Home) */}
           <button
             type="button"
+            data-testid="sidebar-nav-timeline"
+            onClick={() => {
+              guardNavigationAction(
+                t(
+                  'workspace.handoff.unsavedNavigate',
+                  'You have unsaved edits in the open application pane. Leaving this page will discard them.'
+                ),
+                () => {
+                  closeOverlays();
+                  clearSidebarFilter();
+                  navigate('/');
+                }
+              );
+            }}
+            title={isCollapsedDesktop ? t('timeline.navTitle', 'Timeline') : undefined}
+            aria-label={t('timeline.navTitle', 'Timeline')}
+            aria-current={location.pathname === '/' ? 'page' : undefined}
+            className={`w-full min-h-[32px] ws-touch-target px-[8px] py-[5px] mb-[2px] rounded-[8px] flex items-center gap-[12px] text-[14px] font-normal text-[var(--ws-ink)] hover:bg-[var(--ws-hover)] transition-colors ${
+              isCollapsedDesktop ? 'justify-center px-0' : ''
+            } ${location.pathname === '/' ? 'bg-[var(--ws-selected)]' : ''}`}
+          >
+            <Home className="flex-none text-[var(--ws-ink)]" {...uiIconProps('menu')} />
+            {!isCollapsedDesktop && (
+              <>
+                <span className="truncate flex-1 text-left">{t('timeline.navTitle', 'Timeline')}</span>
+                {needsYouCount > 0 && (
+                  <span
+                    data-testid="sidebar-timeline-badge"
+                    className="text-[12.5px] text-[var(--ws-muted)] tabular-nums"
+                  >
+                    {needsYouCount}
+                  </span>
+                )}
+              </>
+            )}
+          </button>
+
+          {/* 2. New Chat */}
+          <button
+            type="button"
+            data-testid="sidebar-nav-new-chat"
             onClick={() => {
               guardNavigationAction(
                 t(
@@ -736,16 +789,16 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
                 () => {
                   closeOverlays();
                   startNewChat();
-                  navigate('/');
+                  navigate('/workspace');
                 }
               );
             }}
             title={isCollapsedDesktop ? t('workspace.nav.newChat', 'New Chat') : undefined}
             aria-label={t('workspace.nav.newChat', 'New Chat')}
-            aria-current={location.pathname === '/' && !activeConversation ? 'page' : undefined}
+            aria-current={location.pathname === '/workspace' && !activeConversation ? 'page' : undefined}
             className={`w-full min-h-[32px] ws-touch-target px-[8px] py-[5px] mb-[2px] rounded-[8px] flex items-center gap-[12px] text-[14px] font-normal text-[var(--ws-ink)] hover:bg-[var(--ws-hover)] transition-colors ${
               isCollapsedDesktop ? 'justify-center px-0' : ''
-            } ${location.pathname === '/' && !activeConversation ? 'bg-[var(--ws-selected)]' : ''}`}
+            } ${location.pathname === '/workspace' && !activeConversation ? 'bg-[var(--ws-selected)]' : ''}`}
           >
             <MessageCirclePlus className="flex-none text-[var(--ws-ink)]" {...uiIconProps('menu')} />
             {!isCollapsedDesktop && <span className="truncate">{t('workspace.nav.newChat', 'New Chat')}</span>}
@@ -816,6 +869,86 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
                 </MenuItem>
               )}
             </Menu>
+          )}
+
+          {/* Team / Apps Timeline Filter Group */}
+          {!isCollapsedDesktop && ((user?.role === 'owner' && staffPeople.length > 0) || feedApps.length > 0) && (
+            <div className="mt-[16px]" data-testid="sidebar-timeline-group">
+              <div className="px-[8px] py-[4px] text-[13px] font-medium text-[var(--ws-muted)]">
+                {user?.role === 'owner'
+                  ? t('timeline.navTeam', 'Your team')
+                  : t('timeline.navApps', 'Apps')}
+              </div>
+              {user?.role === 'owner' &&
+                staffPeople.map((person) => {
+                  const pressed =
+                    location.pathname === '/' &&
+                    sidebarFilter.kind === 'person' &&
+                    sidebarFilter.id === person.id;
+                  return (
+                    <button
+                      key={person.id}
+                      type="button"
+                      aria-pressed={pressed}
+                      onClick={() => {
+                        guardNavigationAction(
+                          t(
+                            'workspace.handoff.unsavedNavigate',
+                            'You have unsaved edits in the open application pane. Leaving this page will discard them.'
+                          ),
+                          () => {
+                            closeOverlays();
+                            togglePersonFilter(person.id);
+                            if (location.pathname !== '/') navigate('/');
+                          }
+                        );
+                      }}
+                      className={`w-full min-h-[32px] ws-touch-target px-[8px] py-[4px] mb-[2px] rounded-[8px] flex items-center gap-[10px] text-[14px] text-[var(--ws-ink)] hover:bg-[var(--ws-hover)] transition-colors ${
+                        pressed ? 'bg-[var(--ws-selected)]' : ''
+                      }`}
+                    >
+                      <span className="w-[22px] h-[22px] rounded-full bg-[var(--ws-tint)] text-[var(--ws-brand)] text-[11px] font-semibold flex items-center justify-center flex-none">
+                        {person.displayName.slice(0, 1).toUpperCase()}
+                      </span>
+                      <span className="truncate flex-1 text-left">{person.displayName}</span>
+                    </button>
+                  );
+                })}
+              {feedApps.map((app) => {
+                const pressed =
+                  location.pathname === '/' &&
+                  sidebarFilter.kind === 'app' &&
+                  sidebarFilter.slug === app.slug;
+                return (
+                  <button
+                    key={app.slug}
+                    type="button"
+                    aria-pressed={pressed}
+                    onClick={() => {
+                      guardNavigationAction(
+                        t(
+                          'workspace.handoff.unsavedNavigate',
+                          'You have unsaved edits in the open application pane. Leaving this page will discard them.'
+                        ),
+                        () => {
+                          closeOverlays();
+                          toggleAppFilter(app.slug);
+                          if (location.pathname !== '/') navigate('/');
+                        }
+                      );
+                    }}
+                    className={`w-full min-h-[32px] ws-touch-target px-[8px] py-[4px] mb-[2px] rounded-[8px] flex items-center gap-[10px] text-[14px] text-[var(--ws-ink)] hover:bg-[var(--ws-hover)] transition-colors ${
+                      pressed ? 'bg-[var(--ws-selected)]' : ''
+                    }`}
+                  >
+                    <span className="w-[22px] h-[22px] rounded-[7px] bg-[var(--ws-tint)] text-[var(--ws-brand)] flex items-center justify-center flex-none">
+                      <LayoutGrid className="w-[13px] h-[13px]" strokeWidth={UI_ICON_STROKE} />
+                    </span>
+                    <span className="truncate flex-1 text-left">{app.name}</span>
+                  </button>
+                );
+              })}
+            </div>
           )}
 
           {/* Pinned & Recent Conversations */}

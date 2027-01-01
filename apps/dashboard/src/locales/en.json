@@ -1715,5 +1715,82 @@
     "defaultTitlePlaceholder": "Enter meta title",
     "defaultDescPlaceholder": "Enter meta description",
     "chars": "characters"
+  },
+  "timeline": {
+    "navTitle": "Timeline",
+    "navTeam": "Your team",
+    "navApps": "Apps",
+    "greetingMorning": "Good morning",
+    "greetingAfternoon": "Good afternoon",
+    "greetingEvening": "Good evening",
+    "summaryLoading": "Loading your timeline…",
+    "summaryPartial": "Some sources could not be loaded.",
+    "summaryPartialWithNeeds": "{{need}} waiting for you, {{run}} in progress. Some sources could not be loaded.",
+    "savedAt": "saved at {{time}}",
+    "summaryEmpty": "Nothing here yet. Pick an action to start, or type what you need.",
+    "summaryWithNeeds": "{{need}} waiting for you, {{run}} in progress.",
+    "summaryNoNeeds": "Nothing waiting for you. {{run}} in progress.",
+    "composerPlaceholder": "What would you like to do today?",
+    "actionContextPrefix": "Regarding: {{title}}",
+    "actionMessagePlaceholder": "What would you like changed?",
+    "sendActionMessage": "Send message",
+    "cancelActionContext": "Cancel change request",
+    "inlineChatTitle": "AI Workspace",
+    "expandChat": "Expand conversation",
+    "closeChat": "Close",
+    "sections": {
+      "needsYou": "Needs your attention",
+      "inProgress": "In progress",
+      "done": "Completed"
+    },
+    "filters": {
+      "byPersonAria": "Filter by person",
+      "byAppAria": "Filter by app",
+      "all": "All",
+      "me": "Mine",
+      "staff": "Team",
+      "ai": "AI",
+      "allApps": "All apps",
+      "coreSystem": "System",
+      "noMatches": "No items match the current filter.",
+      "viewAll": "View all"
+    },
+    "days": {
+      "today": "Today",
+      "yesterday": "Yesterday"
+    },
+    "emptyCards": {
+      "askAiTitle": "Ask AI",
+      "askAiDesc": "Draft content, brainstorm, or get quick answers right here",
+      "installAppTitle": "Install an app",
+      "installAppDesc": "Add business apps from the App Store",
+      "addStaffTitle": "Add team members",
+      "addStaffDesc": "See your team's work together in one place"
+    },
+    "actions": {
+      "showMore": "Show more",
+      "loadEarlier": "Load earlier days",
+      "openInApp": "Open in app",
+      "retry": "Retry",
+      "stepsCount": "{{count}} steps",
+      "whoDidWhat": "Activity history",
+      "detailPaneAria": "Item details",
+      "closeDetail": "Close details"
+    },
+    "people": {
+      "you": "You",
+      "youLower": "you",
+      "otherUser": "Another user"
+    },
+    "errors": {
+      "sourceFailed": "Could not load items from {{source}}.",
+      "capabilitiesFailed": "Could not load the list of apps.",
+      "conflict409": "This item was just changed. Review the latest version before approving.",
+      "actionFailed": "Action could not be completed. Please try again."
+    },
+    "disclosure": {
+      "summary": "What does the Timeline record?",
+      "body": "Only completed or active work with concrete outcomes: articles submitted, edited, approved, published or unpublished, media uploads and deletions, system settings, and app updates. It never counts working hours or clicks, and never shows private chats. Owners see team activity; other accounts see only their own work."
+    }
   }
 }

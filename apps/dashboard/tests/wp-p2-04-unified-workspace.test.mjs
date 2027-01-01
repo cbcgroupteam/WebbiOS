@@ -99,10 +99,10 @@ test('[WP-P2-04] Public Workspace source contains zero prototype personal data, 
   assert.ok(safeMd.includes('skipHtml'));
   assert.ok(safeMd.includes("startsWith('https://')"));
 
-  // Verify App.tsx routes both / and /workspace to WorkspacePage and preserves existing admin/app routes
+  // Verify App.tsx routes / to TimelinePage and /workspace to WorkspacePage and preserves existing admin/app routes
   const appTsx = fs.readFileSync(path.join(root, 'src/App.tsx'), 'utf8');
-  assert.ok(appTsx.includes('path="/"') && appTsx.includes('<WorkspacePage />'));
-  assert.ok(appTsx.includes('path="/workspace"'));
+  assert.ok(appTsx.includes('path="/"') && appTsx.includes('<TimelinePage />'));
+  assert.ok(appTsx.includes('path="/workspace"') && appTsx.includes('<WorkspacePage />'));
   assert.ok(appTsx.includes('path="/apps/store"'));
   assert.ok(appTsx.includes('path="/apps/:appSlug/*"'));
   assert.ok(appTsx.includes('path="/webbios/updates"'));

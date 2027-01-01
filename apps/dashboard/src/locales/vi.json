@@ -1734,5 +1734,82 @@
     "defaultTitlePlaceholder": "Nhập tiêu đề SEO",
     "defaultDescPlaceholder": "Nhập mô tả SEO",
     "chars": "ký tự"
+  },
+  "timeline": {
+    "navTitle": "Timeline",
+    "navTeam": "Nhóm của bạn",
+    "navApps": "Ứng dụng",
+    "greetingMorning": "Chào buổi sáng",
+    "greetingAfternoon": "Chào buổi chiều",
+    "greetingEvening": "Chào buổi tối",
+    "summaryLoading": "Đang tải dữ liệu Timeline…",
+    "summaryPartial": "Chưa tải được dữ liệu từ một số nguồn.",
+    "summaryPartialWithNeeds": "Có {{need}} việc cần bạn xử lý, {{run}} việc đang làm. Một số nguồn chưa tải được.",
+    "savedAt": "lưu lúc {{time}}",
+    "summaryEmpty": "Chưa có việc nào. Chọn một việc để bắt đầu, hoặc gõ điều bạn cần.",
+    "summaryWithNeeds": "Có {{need}} việc cần bạn xử lý, {{run}} việc đang làm.",
+    "summaryNoNeeds": "Không có việc nào chờ bạn. {{run}} việc đang làm.",
+    "composerPlaceholder": "Hôm nay bạn muốn làm gì?",
+    "actionContextPrefix": "Đang nói về: {{title}}",
+    "actionMessagePlaceholder": "Bạn muốn sửa gì?",
+    "sendActionMessage": "Gửi lời nhắn",
+    "cancelActionContext": "Bỏ việc này khỏi ô nhập",
+    "inlineChatTitle": "AI Workspace",
+    "expandChat": "Mở rộng cuộc chat",
+    "closeChat": "Đóng",
+    "sections": {
+      "needsYou": "Cần bạn xử lý",
+      "inProgress": "Đang làm",
+      "done": "Đã xong"
+    },
+    "filters": {
+      "byPersonAria": "Lọc theo người",
+      "byAppAria": "Lọc theo ứng dụng",
+      "all": "Tất cả",
+      "me": "Của tôi",
+      "staff": "Nhân viên",
+      "ai": "AI",
+      "allApps": "Mọi ứng dụng",
+      "coreSystem": "Hệ thống",
+      "noMatches": "Không có việc nào khớp bộ lọc.",
+      "viewAll": "Xem tất cả"
+    },
+    "days": {
+      "today": "Hôm nay",
+      "yesterday": "Hôm qua"
+    },
+    "emptyCards": {
+      "askAiTitle": "Hỏi AI",
+      "askAiDesc": "Viết nháp nội dung, gợi ý ý tưởng hoặc hỏi nhanh ngay tại đây",
+      "installAppTitle": "Cài ứng dụng",
+      "installAppDesc": "Cài thêm ứng dụng từ Kho ứng dụng",
+      "addStaffTitle": "Thêm nhân viên",
+      "addStaffDesc": "Thấy việc của cả nhóm ở một nơi"
+    },
+    "actions": {
+      "showMore": "Xem thêm",
+      "loadEarlier": "Xem thêm ngày cũ hơn",
+      "openInApp": "Mở trong ứng dụng",
+      "retry": "Thử lại",
+      "stepsCount": "{{count}} bước",
+      "whoDidWhat": "Ai đã làm gì",
+      "detailPaneAria": "Chi tiết việc",
+      "closeDetail": "Đóng chi tiết"
+    },
+    "people": {
+      "you": "Bạn",
+      "youLower": "bạn",
+      "otherUser": "Người dùng khác"
+    },
+    "errors": {
+      "sourceFailed": "Chưa lấy được việc từ {{source}}.",
+      "capabilitiesFailed": "Chưa tải được danh sách ứng dụng.",
+      "conflict409": "Bài này vừa được thay đổi. Xem lại bản mới rồi duyệt.",
+      "actionFailed": "Không thực hiện được thao tác này. Vui lòng thử lại."
+    },
+    "disclosure": {
+      "summary": "Timeline ghi lại những gì?",
+      "body": "Chỉ ghi việc có kết quả: bài viết gửi duyệt, sửa, duyệt, đăng, gỡ bài, tải lên hoặc xóa Media, đổi cài đặt và cập nhật ứng dụng. Không đếm giờ làm hay số lần bấm, không hiện nội dung chat riêng. Chủ sở hữu thấy việc của cả nhóm; các tài khoản khác chỉ thấy việc của mình."
+    }
   }
 }

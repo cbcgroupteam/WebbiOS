@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [1.1.0-rc.20] — 2027-01-01 (Release Candidate Preparation — Preview Channel)
+
+### Added & Improved
+- **Timeline Home Page (`/`):** Makes the Timeline the default landing page for signed-in users, grouping work across Core and installed Apps into **Needs you**, **In progress**, and **Done** with in-place actions, request-changes notes, undo/reverse toasts, per-source error isolation, and cursor-based older-day loading up to 90 days.
+- **Inline AI Chat Bar on Timeline:** Places the shared AI composer at the bottom of the Timeline so users can pick a model and start a fresh inline conversation without leaving `/`, while keeping `/workspace` available in full.
+- **Core Timeline & People Endpoints:** Adds `GET /v1/admin/timeline` (bounded audit timeline with `since`, `before`, `limit`, and `truncated`) and `GET /v1/admin/timeline/people` (staff display names and avatars, with zero email exposure) plus optional signed manifest `workspace.activityFeed` capability validation.
+- **Database Migrations:** No database migration is added in this release; existing schemas and data remain unchanged (migration `0020` stays in the incremental upgrade set so upgrades from `1.1.0-rc.17` continue to work).
+
+### Verification
+- Verified full monorepo `pnpm typecheck`, `pnpm build`, and `pnpm test`, plus real-package upgrade and browser end-to-end verification.
+
+---
+
 ## [1.1.0-rc.19] — 2027-01-01 (Release Candidate Preparation — Preview Channel)
 
 ### Added & Improved

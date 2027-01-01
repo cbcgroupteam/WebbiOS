@@ -1,5 +1,5 @@
 import { UI_ICON_STROKE } from '@webbios/ui';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   AlertCircle,
@@ -32,6 +32,13 @@ interface WorkspaceComposerProps {
   onSend: () => void;
   onStop: () => void;
   onPreviewNotice: (title: string) => void;
+  placeholder?: string;
+  ariaLabel?: string;
+  headerSlot?: ReactNode;
+  submitLabel?: string;
+  hideSourcesButton?: boolean;
+  hideModelSelector?: boolean;
+  inputRef?: RefObject<HTMLTextAreaElement | null>;
 }
 
 const SINGLE_LINE_HEIGHT_PX = 24;
@@ -61,6 +68,13 @@ export function WorkspaceComposer({
   onSend,
   onStop,
   onPreviewNotice,
+  placeholder,
+  ariaLabel,
+  headerSlot,
+  submitLabel,
+  hideSourcesButton = false,
+  hideModelSelector = false,
+  inputRef,
 }: WorkspaceComposerProps) {
   const { t } = useTranslation();
   const [isSourcesOpen, setIsSourcesOpen] = useState(false);
@@ -70,7 +84,8 @@ export function WorkspaceComposer({
   const sourcesRef = useRef<HTMLDivElement | null>(null);
   const modelBtnRef = useRef<HTMLButtonElement | null>(null);
   const modelMenuRef = useRef<HTMLDivElement | null>(null);
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const internalTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const textareaRef = inputRef ?? internalTextareaRef;
 
   useLayoutEffect(() => {
     const el = textareaRef.current;
@@ -233,12 +248,19 @@ export function WorkspaceComposer({
     <div className="relative w-full max-w-[760px] mx-auto">
       <form
         onSubmit={handleSubmit}
-        className={`grid grid-cols-[auto_1fr_auto] bg-[var(--ws-surface)] border border-[var(--ws-line)] rounded-[26px] shadow-[0_2px_12px_rgba(0,0,0,0.06)] dark:shadow-[0_2px_12px_rgba(0,0,0,0.28)] focus-within:border-[#d0d7de] dark:focus-within:border-[#4b5563] transition-colors ${
-          isExpanded
-            ? 'items-end gap-y-2 gap-x-1.5 px-[12px] pt-[12px] pb-[8px]'
-            : 'items-center gap-x-1.5 px-[10px] py-[8px]'
+        className={`bg-[var(--ws-surface)] border border-[var(--ws-line)] rounded-[26px] shadow-[0_2px_12px_rgba(0,0,0,0.06)] dark:shadow-[0_2px_12px_rgba(0,0,0,0.28)] focus-within:border-[#d0d7de] dark:focus-within:border-[#4b5563] transition-colors ${
+          headerSlot ? 'px-[12px] pt-[10px] pb-[8px]' : ''
         }`}
       >
+        {headerSlot && <div className="mb-1.5">{headerSlot}</div>}
+        <div
+          className={`grid grid-cols-[auto_1fr_auto] ${
+            isExpanded
+              ? `items-end gap-y-2 gap-x-1.5 ${headerSlot ? '' : 'px-[12px] pt-[12px] pb-[8px]'}`
+              : `items-center gap-x-1.5 ${headerSlot ? '' : 'px-[10px] py-[8px]'}`
+          }`}
+        >
+        {!hideSourcesButton ? (
         <button
           ref={plusBtnRef}
           type="button"
@@ -254,6 +276,9 @@ export function WorkspaceComposer({
         >
           <Plus className="w-[19px] h-[19px]" strokeWidth={UI_ICON_STROKE} />
         </button>
+        ) : (
+          <span className="col-start-1" />
+        )}
 
         <textarea
           ref={textareaRef}
@@ -261,8 +286,8 @@ export function WorkspaceComposer({
           value={draft}
           onChange={(e) => onDraftChange(e.target.value)}
           onKeyDown={handleKeyDown}
-          placeholder={t('workspace.composer.placeholder', 'Type a message…')}
-          aria-label={t('workspace.composer.ariaLabel', 'Message')}
+          placeholder={placeholder ?? t('workspace.composer.placeholder', 'Type a message…')}
+          aria-label={ariaLabel ?? t('workspace.composer.ariaLabel', 'Message')}
           style={{ maxHeight: `${MAX_TEXTAREA_HEIGHT_PX}px` }}
           className={`${
             isExpanded ? 'col-span-3 row-start-1 px-[6px]' : 'col-start-2 row-start-1 px-[4px]'
@@ -274,6 +299,7 @@ export function WorkspaceComposer({
             isExpanded ? 'row-start-2 justify-self-end' : 'row-start-1'
           } flex items-center flex-nowrap gap-[6px]`}
         >
+          {!hideModelSelector && (
           <div className="relative">
             <button
               ref={modelBtnRef}
@@ -397,6 +423,7 @@ export function WorkspaceComposer({
               </div>
             )}
           </div>
+          )}
 
           {isGenerating ? (
             <button
@@ -407,6 +434,14 @@ export function WorkspaceComposer({
               className="w-[34px] h-[34px] rounded-full flex items-center justify-center flex-none bg-red-600 hover:bg-red-700 text-white transition-colors"
             >
               <Square className="w-3.5 h-3.5 fill-current" />
+            </button>
+          ) : submitLabel ? (
+            <button
+              type="submit"
+              disabled={disabled || !draft.trim()}
+              className="h-[34px] px-3.5 rounded-full inline-flex items-center justify-center flex-none bg-[var(--ws-brand)] hover:brightness-95 disabled:opacity-35 disabled:cursor-not-allowed text-[var(--ws-on-primary)] text-[13.5px] font-medium whitespace-nowrap transition-colors"
+            >
+              {submitLabel}
             </button>
           ) : (
             <button
@@ -419,6 +454,7 @@ export function WorkspaceComposer({
               <ArrowUp className="w-[17px] h-[17px]" strokeWidth={UI_ICON_STROKE} />
             </button>
           )}
+        </div>
         </div>
       </form>
 

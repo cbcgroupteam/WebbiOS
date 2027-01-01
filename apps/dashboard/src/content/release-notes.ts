@@ -20,6 +20,30 @@ export interface VersionedReleaseNoteEntry {
  * notes for unknown versions and never includes pilot/private/infrastructure details.
  */
 const TEMPORARY_RELEASE_NOTES_INDEX: Readonly<Record<string, VersionedReleaseNoteEntry>> = {
+  'webbios-core@1.1.0-rc.20': {
+    productSlug: 'webbios-core',
+    version: '1.1.0-rc.20',
+    locales: {
+      vi: {
+        summary: 'Mở trang chủ Timeline làm màn hình mặc định sau khi đăng nhập, gom việc cần xử lý, đang làm và đã xong từ hệ thống cùng các ứng dụng tương thích, kèm khung chat AI ngay trên trang và giữ nguyên toàn bộ màn hình Workspace và Cài đặt AI.',
+        highlights: [
+          'Hiển thị rõ ba nhóm Cần bạn xử lý, Đang làm và Đã xong theo từng ngày, cho phép thực hiện thao tác nhanh hoặc gửi lời nhắn ngay tại chỗ.',
+          'Hỗ trợ tải thêm các ngày cũ hơn tối đa 90 ngày, giữ nguyên các ngày đã tải khi làm mới và cô lập lỗi theo từng nguồn dữ liệu.',
+          'Tích hợp thanh chat AI ngay phía dưới Timeline để mở cuộc trò chuyện mới với mô hình đã chọn mà không ảnh hưởng luồng làm việc tại /workspace.',
+          'Không thêm migration cơ sở dữ liệu; toàn bộ dữ liệu hiện có và cấu hình từ phiên bản trước được giữ nguyên.',
+        ],
+      },
+      en: {
+        summary: 'Introduces the Timeline home page as the default landing screen after sign-in, organizing items into Needs you, In progress, and Done across Core and compatible Apps, with an inline AI chat bar while keeping /workspace and AI Settings intact.',
+        highlights: [
+          'Groups work into Needs you, In progress, and Done by day with in-place actions, feedback notes, and quick undo notices.',
+          'Supports loading earlier days up to 90 days with cursor pagination, preserves loaded history on refresh, and isolates errors per source.',
+          'Adds the shared AI chat bar at the bottom of the Timeline to start a fresh inline conversation with your chosen model while preserving /workspace.',
+          'No database migration is added; all existing data and settings remain unchanged.',
+        ],
+      },
+    },
+  },
   'webbios-core@1.1.0-rc.19': {
     productSlug: 'webbios-core',
     version: '1.1.0-rc.19',
