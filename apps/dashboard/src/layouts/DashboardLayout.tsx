@@ -10,13 +10,11 @@ import {
   HelpCircle,
   Home,
   Images,
-  LayoutGrid,
   Link2,
   LogOut,
   Menu as MenuIcon,
   MessageCirclePlus,
   MoreHorizontal,
-  Palette,
   PanelLeft,
   Pencil,
   Pin,
@@ -48,6 +46,10 @@ import { LifecycleActivityBar } from '../components/lifecycle/LifecycleActivityB
 import { buildSafeSupportUrl, resolveSafeMediaUrl } from '../utils/security';
 import { decodeSettingValue } from '../utils/settings-codec';
 import { isSettingsDialogPath } from '../utils/settings-routing';
+import {
+  extractAccessibleAppMenuEntries,
+  type AccessibleAppMenuEntry,
+} from '../utils/app-store-view-model';
 
 interface LayoutProps {
   children: ReactNode;
@@ -65,10 +67,8 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
   const {
     needsYouCount,
     staffPeople,
-    feedApps,
     sidebarFilter,
     togglePersonFilter,
-    toggleAppFilter,
     clearSidebarFilter,
   } = useTimeline();
   const {
@@ -99,10 +99,7 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
   const [isSupportOpen, setIsSupportOpen] = useState(false);
   const [supportUrl, setSupportUrl] = useState('https://wiki.webbios.dev');
   const [supportDocId, setSupportDocId] = useState<string | undefined>();
-  const [installedApps, setInstalledApps] = useState<Array<{ slug: string; name: string; path: string }>>([]);
-  const [appSubMenus, setAppSubMenus] = useState<
-    Array<{ id: string; slug: string; label: string; path: string; translations?: Record<string, string> }>
-  >([]);
+  const [installedApps, setInstalledApps] = useState<AccessibleAppMenuEntry[]>([]);
   const [cdnUrl, setCdnUrl] = useState('https://cdn.webbios.dev');
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState('');
@@ -174,38 +171,7 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
       .getMenus()
       .then((res) => {
         const rows = Array.isArray(res?.data) ? res.data : [];
-        const seen = new Set<string>();
-        const appItems: Array<{ slug: string; name: string; path: string }> = [];
-        const subItems: Array<{
-          id: string;
-          slug: string;
-          label: string;
-          path: string;
-          translations?: Record<string, string>;
-        }> = [];
-        const collect = (items: any[]) => {
-          for (const r of items) {
-            const p = typeof r?.path === 'string' ? r.path : '';
-            if (p.startsWith('/apps/') && p !== '/apps/store' && p !== '/apps/installed' && p !== '/apps/updates') {
-              const slug = p.split('/')[2] || '';
-              if (slug) {
-                const tr = r?.translations && typeof r.translations === 'object' ? r.translations : undefined;
-                const label = r?.label || slug;
-                if (!seen.has(slug)) {
-                  seen.add(slug);
-                  appItems.push({ slug, name: label, path: p });
-                }
-                subItems.push({ id: String(r.id || p), slug, label, path: p, translations: tr });
-              }
-            }
-            if (Array.isArray(r?.children) && r.children.length > 0) {
-              collect(r.children);
-            }
-          }
-        };
-        collect(rows);
-        setInstalledApps(appItems);
-        setAppSubMenus(subItems);
+        setInstalledApps(extractAccessibleAppMenuEntries(rows));
       })
       .catch(() => undefined);
   }, [user]);
@@ -430,10 +396,21 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
   };
   const canShowMedia = hasPerm('media:view');
   const canShowThemes = hasPerm('apps:view');
-  const canShowMore = canShowMedia || canShowThemes;
+
+  const capabilityNameBySlug = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const app of capabilities?.apps ?? []) {
+      const cleanName = typeof app?.name === 'string' ? app.name.trim() : '';
+      if (app?.slug && cleanName) {
+        map.set(app.slug, cleanName);
+      }
+    }
+    return map;
+  }, [capabilities?.apps]);
 
   const searchResults = useMemo(() => {
     const q = normalizeTypeahead(searchQuery);
+    const langKey = (i18n.resolvedLanguage || i18n.language || 'en').toLowerCase().startsWith('vi') ? 'vi' : 'en';
     const matches: Array<{ id: string; label: string; group: string; onSelect: () => void }> = [];
 
     for (const c of conversations) {
@@ -460,11 +437,21 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
     }
 
     for (const app of installedApps) {
-      if (!q || normalizeTypeahead(app.name).includes(q)) {
+      const localizedMenuLabel = app.translations?.[langKey] || app.label;
+      const appDisplayName = capabilityNameBySlug.get(app.slug) || localizedMenuLabel;
+      const searchableText = [
+        appDisplayName,
+        app.label,
+        app.translations?.vi,
+        app.translations?.en,
+      ]
+        .filter(Boolean)
+        .join(' ');
+      if (!q || normalizeTypeahead(searchableText).includes(q)) {
         matches.push({
           id: `app-${app.slug}`,
-          label: app.name,
-          group: t('workspace.nav.appStore', 'App Store'),
+          label: appDisplayName,
+          group: t('workspace.search.appsGroup', 'Apps'),
           onSelect: () => go(app.path),
         });
       }
@@ -481,7 +468,7 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
       { id: 'nav-api-keys', label: t('settingsModal.links.apiKeys', 'API Keys'), onSelect: () => go('/api-keys'), show: hasPerm('api_keys:view') },
       { id: 'nav-domains', label: t('settingsModal.links.domains', 'Domains'), onSelect: () => go('/settings/domains'), show: hasPerm('settings:view') },
       { id: 'nav-media', label: t('workspace.admin.media', 'Media Library'), onSelect: () => go('/media'), show: canShowMedia },
-      { id: 'nav-themes', label: t('workspace.admin.themes', 'Website Themes'), onSelect: () => go('/themes'), show: canShowThemes },
+      { id: 'nav-themes', label: t('settingsModal.links.themes', 'Website themes'), onSelect: () => go('/themes'), show: canShowThemes },
       { id: 'nav-updates', label: t('workspace.admin.updates', 'Updates'), onSelect: () => openSettings('/settings/updates'), show: hasPerm('settings:view') },
       { id: 'nav-audit', label: t('settingsModal.auditLog', 'Audit log'), onSelect: () => go('/audit'), show: hasPerm('audit:view') },
     ];
@@ -498,13 +485,19 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
     }
 
     return matches.slice(0, 20);
-  }, [canShowMedia, canShowThemes, conversations, installedApps, navigate, searchQuery, selectConversation, t, user?.role, permissions]);
+  }, [canShowMedia, canShowThemes, capabilityNameBySlug, conversations, i18n.language, i18n.resolvedLanguage, installedApps, navigate, searchQuery, selectConversation, t, user?.role, permissions]);
 
   const effectivePath = backgroundPathname || location.pathname;
   const isWorkspaceRoute =
     effectivePath === '/' ||
     effectivePath === '/workspace' ||
     effectivePath.startsWith('/c/');
+  const isAppScreenRoute =
+    effectivePath.startsWith('/apps/') &&
+    effectivePath !== '/apps/store' &&
+    !effectivePath.startsWith('/apps/store/') &&
+    effectivePath !== '/apps/installed' &&
+    effectivePath !== '/apps/updates';
 
   const isCollapsedDesktop = isMini && !isSmallScreen;
 
@@ -636,7 +629,7 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
       {/* Sidebar: 264px expanded / 55px collapsed rail / mobile drawer */}
       <aside
         aria-label={t('workspace.nav.sidebar', 'Sidebar')}
-        className={`flex-none flex flex-col bg-[var(--ws-sidebar-bg)] border-r border-[var(--ws-line)] px-[8px] pt-[10px] pb-[8px] z-40 transition-[width] duration-150 ${
+        className={`flex-none flex flex-col bg-[var(--ws-sidebar-bg)] border-r border-[var(--ws-line)] pt-[10px] pb-[8px] z-40 transition-[width] duration-150 ${
           isSmallScreen
             ? isMobileOpen
               ? 'fixed inset-y-0 left-0 w-[min(290px,86vw)] flex shadow-[var(--ws-shadow-modal)]'
@@ -648,7 +641,7 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
       >
         {/* Brand Header */}
         <header
-          className={`flex items-center mb-[10px] ${
+          className={`flex items-center mx-[8px] mb-[10px] ${
             isCollapsedDesktop ? 'flex-col gap-2 px-0' : 'gap-[2px] pl-[8px]'
           }`}
         >
@@ -731,9 +724,9 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
         {/* Primary Nav + Conversations */}
         <nav
           aria-label={t('workspace.nav.primary', 'Primary')}
-          className="ws-sidebar-nav flex-1 overflow-y-auto overflow-x-hidden min-h-0"
+          className="ws-sidebar-nav flex-1 overflow-y-auto overflow-x-hidden min-h-0 px-[8px]"
         >
-          {/* 1. Timeline (Home) */}
+          {/* 1. Home */}
           <button
             type="button"
             data-testid="sidebar-nav-timeline"
@@ -750,8 +743,8 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
                 }
               );
             }}
-            title={isCollapsedDesktop ? t('timeline.navTitle', 'Timeline') : undefined}
-            aria-label={t('timeline.navTitle', 'Timeline')}
+            title={isCollapsedDesktop ? t('timeline.navTitle', 'Home') : undefined}
+            aria-label={t('timeline.navTitle', 'Home')}
             aria-current={location.pathname === '/' ? 'page' : undefined}
             className={`w-full min-h-[32px] ws-touch-target px-[8px] py-[5px] mb-[2px] rounded-[8px] flex items-center gap-[12px] text-[14px] font-normal text-[var(--ws-ink)] hover:bg-[var(--ws-hover)] transition-colors ${
               isCollapsedDesktop ? 'justify-center px-0' : ''
@@ -760,7 +753,7 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
             <Home className="flex-none text-[var(--ws-ink)]" {...uiIconProps('menu')} />
             {!isCollapsedDesktop && (
               <>
-                <span className="truncate flex-1 text-left">{t('timeline.navTitle', 'Timeline')}</span>
+                <span className="truncate flex-1 text-left">{t('timeline.navTitle', 'Home')}</span>
                 {needsYouCount > 0 && (
                   <span
                     data-testid="sidebar-timeline-badge"
@@ -801,7 +794,7 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
             {!isCollapsedDesktop && <span className="truncate">{t('workspace.nav.newChat', 'New Chat')}</span>}
           </button>
 
-          {/* 2. App Store */}
+          {/* 3. App Store */}
           {hasPerm('apps:view') && (
             <button
               type="button"
@@ -820,105 +813,48 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
             </button>
           )}
 
-          {/* 3. More (Media Library, Website Themes) */}
-          {canShowMore && (
-            <Menu
-              align="left"
-              matchTriggerWidth={!isCollapsedDesktop}
-              ariaLabel={t('workspace.nav.more', 'More')}
-              trigger={
-                <button
-                  type="button"
-                  title={isCollapsedDesktop ? t('workspace.nav.more', 'More') : undefined}
-                  aria-label={t('workspace.nav.more', 'More')}
-                  aria-current={
-                    location.pathname === '/media' || location.pathname === '/themes' ? 'page' : undefined
-                  }
-                  className={`w-full min-h-[32px] ws-touch-target px-[8px] py-[5px] mb-[2px] rounded-[8px] flex items-center gap-[12px] text-[14px] font-normal text-[var(--ws-ink)] hover:bg-[var(--ws-hover)] transition-colors ${
-                    isCollapsedDesktop ? 'justify-center px-0' : ''
-                  } ${
-                    location.pathname === '/media' || location.pathname === '/themes'
-                      ? 'bg-[var(--ws-selected)]'
-                      : ''
-                  }`}
-                >
-                  <MoreHorizontal className="flex-none text-[var(--ws-ink)]" {...uiIconProps('menu')} />
-                  {!isCollapsedDesktop && (
-                    <span className="truncate">{t('workspace.nav.more', 'More')}</span>
-                  )}
-                </button>
+          {/* 4. Media Library */}
+          {canShowMedia && (
+            <button
+              type="button"
+              data-testid="sidebar-nav-media"
+              onClick={() => go('/media')}
+              title={isCollapsedDesktop ? t('workspace.admin.media', 'Media Library') : undefined}
+              aria-label={t('workspace.admin.media', 'Media Library')}
+              aria-current={
+                location.pathname === '/media' || location.pathname.startsWith('/media/')
+                  ? 'page'
+                  : undefined
               }
+              className={`w-full min-h-[32px] ws-touch-target px-[8px] py-[5px] mb-[2px] rounded-[8px] flex items-center gap-[12px] text-[14px] font-normal text-[var(--ws-ink)] hover:bg-[var(--ws-hover)] transition-colors ${
+                isCollapsedDesktop ? 'justify-center px-0' : ''
+              } ${
+                location.pathname === '/media' || location.pathname.startsWith('/media/')
+                  ? 'bg-[var(--ws-selected)]'
+                  : ''
+              }`}
             >
-              {canShowMedia && (
-                <MenuItem
-                  icon={<Images {...uiIconProps('small')} />}
-                  onClick={() => go('/media')}
-                >
-                  {t('workspace.admin.media', 'Media Library')}
-                </MenuItem>
+              <Images className="flex-none text-[var(--ws-ink)]" {...uiIconProps('menu')} />
+              {!isCollapsedDesktop && (
+                <span className="truncate">{t('workspace.admin.media', 'Media Library')}</span>
               )}
-              {canShowThemes && (
-                <MenuItem
-                  icon={<Palette {...uiIconProps('small')} />}
-                  onClick={() => go('/themes')}
-                >
-                  {t('workspace.admin.themes', 'Website Themes')}
-                </MenuItem>
-              )}
-            </Menu>
+            </button>
           )}
 
-          {/* Team / Apps Timeline Filter Group */}
-          {!isCollapsedDesktop && ((user?.role === 'owner' && staffPeople.length > 0) || feedApps.length > 0) && (
+          {/* Your team (Owner with staff only) */}
+          {!isCollapsedDesktop && user?.role === 'owner' && staffPeople.length > 0 && (
             <div className="mt-[16px]" data-testid="sidebar-timeline-group">
               <div className="px-[8px] py-[4px] text-[13px] font-medium text-[var(--ws-muted)]">
-                {user?.role === 'owner'
-                  ? t('timeline.navTeam', 'Your team')
-                  : t('timeline.navApps', 'Apps')}
+                {t('timeline.navTeam', 'Your team')}
               </div>
-              {user?.role === 'owner' &&
-                staffPeople.map((person) => {
-                  const pressed =
-                    location.pathname === '/' &&
-                    sidebarFilter.kind === 'person' &&
-                    sidebarFilter.id === person.id;
-                  return (
-                    <button
-                      key={person.id}
-                      type="button"
-                      aria-pressed={pressed}
-                      onClick={() => {
-                        guardNavigationAction(
-                          t(
-                            'workspace.handoff.unsavedNavigate',
-                            'You have unsaved edits in the open application pane. Leaving this page will discard them.'
-                          ),
-                          () => {
-                            closeOverlays();
-                            togglePersonFilter(person.id);
-                            if (location.pathname !== '/') navigate('/');
-                          }
-                        );
-                      }}
-                      className={`w-full min-h-[32px] ws-touch-target px-[8px] py-[4px] mb-[2px] rounded-[8px] flex items-center gap-[10px] text-[14px] text-[var(--ws-ink)] hover:bg-[var(--ws-hover)] transition-colors ${
-                        pressed ? 'bg-[var(--ws-selected)]' : ''
-                      }`}
-                    >
-                      <span className="w-[22px] h-[22px] rounded-full bg-[var(--ws-tint)] text-[var(--ws-brand)] text-[11px] font-semibold flex items-center justify-center flex-none">
-                        {person.displayName.slice(0, 1).toUpperCase()}
-                      </span>
-                      <span className="truncate flex-1 text-left">{person.displayName}</span>
-                    </button>
-                  );
-                })}
-              {feedApps.map((app) => {
+              {staffPeople.map((person) => {
                 const pressed =
                   location.pathname === '/' &&
-                  sidebarFilter.kind === 'app' &&
-                  sidebarFilter.slug === app.slug;
+                  sidebarFilter.kind === 'person' &&
+                  sidebarFilter.id === person.id;
                 return (
                   <button
-                    key={app.slug}
+                    key={person.id}
                     type="button"
                     aria-pressed={pressed}
                     onClick={() => {
@@ -929,7 +865,7 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
                         ),
                         () => {
                           closeOverlays();
-                          toggleAppFilter(app.slug);
+                          togglePersonFilter(person.id);
                           if (location.pathname !== '/') navigate('/');
                         }
                       );
@@ -938,10 +874,10 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
                       pressed ? 'bg-[var(--ws-selected)]' : ''
                     }`}
                   >
-                    <span className="w-[22px] h-[22px] rounded-[7px] bg-[var(--ws-tint)] text-[var(--ws-brand)] flex items-center justify-center flex-none">
-                      <LayoutGrid className="w-[13px] h-[13px]" strokeWidth={UI_ICON_STROKE} />
+                    <span className="w-[22px] h-[22px] rounded-full bg-[var(--ws-tint)] text-[var(--ws-brand)] text-[11px] font-semibold flex items-center justify-center flex-none">
+                      {person.displayName.slice(0, 1).toUpperCase()}
                     </span>
-                    <span className="truncate flex-1 text-left">{app.name}</span>
+                    <span className="truncate flex-1 text-left">{person.displayName}</span>
                   </button>
                 );
               })}
@@ -1001,7 +937,7 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
         </nav>
 
         {/* Account Footer Menu */}
-        <footer className="border-t border-[var(--ws-line)] pt-[8px] mt-1">
+        <footer className="border-t border-[var(--ws-line)] pt-[8px] mt-1 mx-[8px]">
           <Menu
             align="left"
             preferUp
@@ -1105,7 +1041,9 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
         className={`flex-1 min-w-0 relative flex flex-col ${
           isWorkspaceRoute
             ? 'overflow-hidden p-0 bg-[var(--ws-bg)]'
-            : 'overflow-y-auto p-4 sm:p-6 bg-[var(--ws-bg)]'
+            : isAppScreenRoute
+              ? 'overflow-y-auto ws-app-scroll p-4 sm:p-0 bg-[var(--ws-bg)]'
+              : 'overflow-y-auto p-4 sm:p-6 bg-[var(--ws-bg)]'
         }`}
       >
         {/* Mobile Top Bar (<= 760px) */}
@@ -1125,37 +1063,6 @@ export const DashboardLayout = ({ children, backgroundPathname }: LayoutProps) =
 
         <DomainModeBanner />
         <LifecycleActivityBar />
-
-        {location.pathname.startsWith('/apps/') &&
-          !location.pathname.startsWith('/apps/store') &&
-          (() => {
-            const activeSlug = location.pathname.split('/')[2] || '';
-            const items = appSubMenus.filter((m) => m.slug === activeSlug);
-            if (items.length === 0) return null;
-            const langKey = i18n.language?.startsWith('vi') ? 'vi' : 'en';
-            return (
-              <div className="mb-4 flex flex-wrap items-center gap-1.5 border-b border-[var(--ws-line)] pb-2.5">
-                {items.map((item) => {
-                  const localizedLabel = item.translations?.[langKey] || item.label;
-                  const active = location.pathname === item.path;
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => go(item.path)}
-                      className={`px-3 py-1.5 rounded-[8px] text-[13.5px] transition-colors ${
-                        active
-                          ? 'bg-[var(--ws-selected)] text-[var(--ws-ink)] font-medium'
-                          : 'text-[var(--ws-muted)] hover:bg-[var(--ws-hover)] hover:text-[var(--ws-ink)]'
-                      }`}
-                    >
-                      {localizedLabel}
-                    </button>
-                  );
-                })}
-              </div>
-            );
-          })()}
 
         {children}
       </main>

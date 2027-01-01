@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [1.1.0-rc.22] — 2027-01-01 (Release Candidate Preparation — Preview Channel)
+
+### Added & Improved
+- **Streamlined Sidebar Navigation & Home Naming:** Replaces the `More` menu with direct sidebar entries in a unified order (`Home`, `New Chat`, `App Store`, `Media Library`), renames user-visible "Timeline" labels to **Home** / **Trang chủ**, keeps **Your team** scoped to staff members only (hidden when empty or for non-owner roles), and aligns the sidebar scrollbar flush against the right edge without shifting entry positions.
+- **App Store Direct Launch & Action Matrix:** Updates App Store cards so active installed Apps with an accessible screen open directly via **Open app** / **Vào ứng dụng** (paired with **Update** / **Cập nhật** when an update is available, omitting the redundant update badge), adds **AI settings** / **Cài đặt AI** for the Workspace AI provider App for owners, keeps **Details** in the card menu, and refreshes accessible menus automatically after lifecycle changes.
+- **Website Themes in Settings & Improved Global Search:** Adds **Website themes** / **Giao diện website** directly after **Domains** in Settings navigation and search (permission `apps:view`), and updates global search (`Ctrl+K` / mobile drawer) to list accessible Apps by their workspace display name under the **Apps** / **Ứng dụng** group while still matching menu labels (case- and accent-insensitive).
+- **Unified Full-Page App Frame:** Removes the redundant Core top sub-menu bar above `/apps/<slug>/*` screens and introduces a single centred `1120px` frame (`--ws-app-frame-width`) with stable scrollbar gutter for full App pages (including loading, error, and new-version states) while keeping the side-by-side chat App pane and mobile padding unchanged.
+- **Database Migrations & API:** Dashboard-only release; no Core API runtime changes, database migrations, or manifest contract changes.
+
+---
+
 ## [1.1.0-rc.21] — 2027-01-01 (Release Candidate Preparation — Preview Channel)
 
 ### Added & Improved

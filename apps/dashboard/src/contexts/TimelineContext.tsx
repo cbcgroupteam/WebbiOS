@@ -9,8 +9,7 @@ import {
 
 export type TimelineSidebarFilter =
   | { kind: 'all' }
-  | { kind: 'person'; id: string }
-  | { kind: 'app'; slug: string };
+  | { kind: 'person'; id: string };
 
 interface TimelineContextValue {
   needsYouCount: number;
@@ -20,7 +19,6 @@ interface TimelineContextValue {
   sidebarFilter: TimelineSidebarFilter;
   setSidebarFilter: (next: TimelineSidebarFilter) => void;
   togglePersonFilter: (personId: string) => void;
-  toggleAppFilter: (appSlug: string) => void;
   clearSidebarFilter: () => void;
 }
 
@@ -94,12 +92,6 @@ export function TimelineProvider({ children }: { children: ReactNode }) {
           prev.kind === 'person' && prev.id === personId
             ? { kind: 'all' }
             : { kind: 'person', id: personId }
-        ),
-      toggleAppFilter: (appSlug: string) =>
-        setSidebarFilter((prev) =>
-          prev.kind === 'app' && prev.slug === appSlug
-            ? { kind: 'all' }
-            : { kind: 'app', slug: appSlug }
         ),
       clearSidebarFilter: () => setSidebarFilter({ kind: 'all' }),
     }),

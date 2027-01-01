@@ -5,6 +5,7 @@ import { AlertTriangle, RefreshCw } from 'lucide-react';
 import { Button, UI_ICON_STROKE } from '@webbios/ui';
 import { useWorkspace } from '../../contexts/WorkspaceContext';
 import {
+  WORKSPACE_AI_PROVIDER_APP_SLUG,
   aiWorkspaceService,
   type AiAppUseCatalogEntry,
 } from '../../services/aiWorkspaceService';
@@ -110,7 +111,7 @@ export function AiUsageSection(_props: AiUsageSectionProps) {
     monthUsd === 0 && byApp.length === 0 && usage.requestCount === 0 && usage.localEstimatedNeuronsUsed === 0;
 
   const resolveAppLabel = (slug: string): string => {
-    if (slug === 'ai-services') return isVi ? 'Trò chuyện và viết bài' : 'Chat and writing';
+    if (slug === WORKSPACE_AI_PROVIDER_APP_SLUG) return isVi ? 'Trò chuyện và viết bài' : 'Chat and writing';
     const known = appNamesBySlug[slug];
     if (known) return isVi ? known.vi : known.en;
     return slug;

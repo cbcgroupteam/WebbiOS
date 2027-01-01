@@ -1,6 +1,7 @@
 import { Loader2, MoreHorizontal } from 'lucide-react';
 import { Badge, Button, Menu, MenuItem, MenuSeparator, UI_ICON_STROKE } from '@webbios/ui';
 import { useTranslation } from 'react-i18next';
+import { WORKSPACE_AI_PROVIDER_APP_SLUG } from '../../services/aiWorkspaceService';
 import type { SecondaryActionKind, UnifiedAppItem } from '../../utils/app-store-view-model';
 import {
   getLifecycleViewCopy,
@@ -20,6 +21,11 @@ export interface AppStoreCardProps {
   readonly unapprovedPlan?: boolean;
   readonly dispatchRefused?: boolean;
   readonly blockedReason?: string | null;
+  readonly openAppPath?: string | null;
+  readonly menusReady?: boolean;
+  readonly isOwner?: boolean;
+  readonly onOpenApp?: (path: string) => void;
+  readonly onOpenAiSettings?: () => void;
   readonly onOpenDetails: (slug: string) => void;
   readonly onOpenOperation: (slug: string, opId: string) => void;
   readonly onInstall: (item: UnifiedAppItem) => void;
@@ -40,6 +46,11 @@ export function AppStoreCard({
   unapprovedPlan = false,
   dispatchRefused = false,
   blockedReason = null,
+  openAppPath = null,
+  menusReady = false,
+  isOwner = false,
+  onOpenApp,
+  onOpenAiSettings,
   onOpenDetails,
   onOpenOperation,
   onInstall,
@@ -88,6 +99,18 @@ export function AppStoreCard({
     }
   };
 
+  const hasOpenableScreen =
+    item.installedState === 'installed' &&
+    item.enabledState === 'active' &&
+    menusReady &&
+    Boolean(openAppPath);
+
+  const isUpdateButtonShown =
+    item.updateAvailable &&
+    !isSnapOpen &&
+    !isSnapProblem &&
+    !(recoveryForbidden && item.latestOp && !snapshot);
+
   const statusBadge = (() => {
     if (recoveryForbidden && item.latestOp && item.installedState !== 'installed') {
       return {
@@ -106,6 +129,9 @@ export function AppStoreCard({
         label: lang === 'vi' ? 'Đã tắt' : 'Off',
         variant: 'warning' as const,
       };
+    }
+    if (isUpdateButtonShown) {
+      return null;
     }
     if (item.updateAvailable) {
       return {
@@ -197,17 +223,31 @@ export function AppStoreCard({
 
     if (item.updateAvailable) {
       return (
-        <Button
-          type="button"
-          size="sm"
-          variant="primary"
-          className="min-h-[42px] min-[761px]:min-h-0"
-          disabled={!canInstallOrUpdate}
-          data-testid={`app-store-card-primary-${item.slug}`}
-          onClick={() => onUpdate(item)}
-        >
-          {lang === 'vi' ? 'Xem và cập nhật' : 'Review and update'}
-        </Button>
+        <>
+          <Button
+            type="button"
+            size="sm"
+            variant="primary"
+            className="min-h-[42px] min-[761px]:min-h-0"
+            disabled={!canInstallOrUpdate}
+            data-testid={`app-store-card-primary-${item.slug}`}
+            onClick={() => onUpdate(item)}
+          >
+            {lang === 'vi' ? 'Cập nhật' : 'Update'}
+          </Button>
+          {hasOpenableScreen && openAppPath && onOpenApp && (
+            <Button
+              type="button"
+              size="sm"
+              variant="secondary"
+              className="min-h-[42px] min-[761px]:min-h-0"
+              data-testid={`app-store-card-open-${item.slug}`}
+              onClick={() => onOpenApp(openAppPath)}
+            >
+              {lang === 'vi' ? 'Vào ứng dụng' : 'Open app'}
+            </Button>
+          )}
+        </>
       );
     }
 
@@ -242,6 +282,40 @@ export function AppStoreCard({
     }
 
     if (item.installedState === 'installed' && item.enabledState === 'active') {
+      if (hasOpenableScreen && openAppPath && onOpenApp) {
+        return (
+          <Button
+            type="button"
+            size="sm"
+            variant="secondary"
+            className="min-h-[42px] min-[761px]:min-h-0"
+            data-testid={`app-store-card-open-${item.slug}`}
+            onClick={() => onOpenApp(openAppPath)}
+          >
+            {lang === 'vi' ? 'Vào ứng dụng' : 'Open app'}
+          </Button>
+        );
+      }
+      if (
+        menusReady &&
+        !openAppPath &&
+        item.slug === WORKSPACE_AI_PROVIDER_APP_SLUG &&
+        isOwner &&
+        onOpenAiSettings
+      ) {
+        return (
+          <Button
+            type="button"
+            size="sm"
+            variant="secondary"
+            className="min-h-[42px] min-[761px]:min-h-0"
+            data-testid={`app-store-card-ai-settings-${item.slug}`}
+            onClick={onOpenAiSettings}
+          >
+            {lang === 'vi' ? 'Cài đặt AI' : 'AI settings'}
+          </Button>
+        );
+      }
       return (
         <Button
           type="button"
@@ -277,6 +351,7 @@ export function AppStoreCard({
         type="button"
         size="sm"
         variant="primary"
+        className="min-h-[42px] min-[761px]:min-h-0"
         disabled={!canInstallOrUpdate}
         data-testid={`app-store-card-primary-${item.slug}`}
         onClick={() => onInstall(item)}
@@ -370,13 +445,17 @@ export function AppStoreCard({
         )}
       </div>
 
-      <div className="pt-3 border-t border-[var(--ws-line-soft)] flex items-center justify-between gap-2">
-        <div className="min-w-0">
-          <Badge variant={statusBadge.variant} data-testid={`app-store-card-badge-${item.slug}`}>
-            {statusBadge.label}
-          </Badge>
+      <div className="pt-3 border-t border-[var(--ws-line-soft)] flex flex-wrap items-center justify-between gap-2">
+        {statusBadge && (
+          <div className="min-w-0">
+            <Badge variant={statusBadge.variant} data-testid={`app-store-card-badge-${item.slug}`}>
+              {statusBadge.label}
+            </Badge>
+          </div>
+        )}
+        <div className={`flex flex-wrap items-center gap-2 ${statusBadge ? 'ml-auto justify-end' : 'w-full justify-end'}`}>
+          {renderPrimaryAction()}
         </div>
-        <div className="flex-shrink-0">{renderPrimaryAction()}</div>
       </div>
     </article>
   );

@@ -768,21 +768,21 @@ test('[REAL-BROWSER-E2E] Built Dashboard + Core API/Gateway + Strict CSP + Chrom
     await cdp.waitFor('document.readyState === "complete"');
     await cdp.evalExpr(`localStorage.setItem("webbios_token", ${JSON.stringify(staffJwt)}); localStorage.setItem("webbios_language", "vi"); true;`);
 
-    // 1 & 2. Navigate to /apps/sample-app -> verify real built Dashboard + strict CSP + Chrome native SRI + host.request + VI menu
+    // 1 & 2. Navigate to /apps/sample-app -> verify real built Dashboard + strict CSP + Chrome native SRI + host.request + unified App frame (no top sub-menu bar)
     await cdp.send('Page.navigate', { url: `${adminOrigin}/apps/sample-app` });
     await cdp.waitFor(
-      'document.querySelector("[data-testid=\\"sample-mfe-api\\"]")?.textContent?.includes("items=2") && document.body.innerText.includes("Danh sách mẫu")'
+      'document.querySelector("[data-testid=\\"sample-mfe-api\\"]")?.textContent?.includes("items=2") && document.querySelector("[data-testid=\\"app-screen-frame\\"]") !== null'
     );
     const state1 = await cdp.evalExpr(`({
       title: document.querySelector("[data-testid='sample-mfe-title']")?.textContent,
       meta: document.querySelector("[data-testid='sample-mfe-meta']")?.textContent,
       api: document.querySelector("[data-testid='sample-mfe-api']")?.textContent,
-      sidebarHasViMenu: document.body.innerText.includes("Danh sách mẫu"),
+      hasTopMenuBarText: document.body.innerText.includes("Danh sách mẫu"),
       computedPadding: getComputedStyle(document.querySelector("[data-testid='sample-mfe-root']")).paddingTop
     })`);
     assert.equal(state1.title, 'Ứng dụng mẫu 1.0.0');
     assert.equal(state1.api, 'items=2|hasTokenProp=false');
-    assert.equal(state1.sidebarHasViMenu, true);
+    assert.equal(state1.hasTopMenuBarText, false, 'Top sub-menu bar above App screens must be removed');
     assert.equal(state1.computedPadding, '24px', 'Built host Tailwind p-6 class must apply in real browser CSS');
 
     // 3. In-app sub-route navigation via host.navigate()
@@ -795,15 +795,15 @@ test('[REAL-BROWSER-E2E] Built Dashboard + Core API/Gateway + Strict CSP + Chrom
     await cdp.evalExpr('window.history.pushState({}, "", "/apps/sample-app"); window.dispatchEvent(new PopStateEvent("popstate")); true;');
     await cdp.waitFor('document.querySelector("[data-testid=\\"sample-mfe-title\\"]")?.textContent === "Ứng dụng mẫu 1.0.0"');
 
-    // 5. Locale switch VI -> EN (verified module cache remounts in EN + sidebar updates)
+    // 5. Locale switch VI -> EN (verified module cache remounts in EN)
     activeSiteLanguage = 'en';
     await cdp.evalExpr('localStorage.setItem("webbios_language", "en"); true;');
     await cdp.send('Page.navigate', { url: `${adminOrigin}/apps/sample-app` });
     await cdp.waitFor(
-      'document.querySelector("[data-testid=\\"sample-mfe-title\\"]")?.textContent === "Sample App 1.0.0" && document.body.innerText.includes("Sample Items")'
+      'document.querySelector("[data-testid=\\"sample-mfe-title\\"]")?.textContent === "Sample App 1.0.0"'
     );
-    const enMenu = await cdp.evalExpr('document.body.innerText.includes("Sample Items")');
-    assert.equal(enMenu, true);
+    const enTopBar = await cdp.evalExpr('document.body.innerText.includes("Sample Items")');
+    assert.equal(enTopBar, false);
 
     // 6. Tampered upstream MFE -> fail-closed 502 MFE_INTEGRITY_MISMATCH, then restore & click Retry -> recovers cleanly
     activeWorker = createFixtureAppWorker(mfeV1 + '\n// tampered');

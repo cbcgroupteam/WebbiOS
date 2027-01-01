@@ -1288,13 +1288,12 @@
       "noPinned": "No pinned items yet",
       "recent": "Recent",
       "noRecent": "No conversations yet",
-      "more": "More",
       "sidebar": "Sidebar",
       "primary": "Primary"
     },
     "admin": {
       "appStore": "App Store",
-      "themes": "Themes",
+      "themes": "Website themes",
       "media": "Media Library",
       "security": "Security & Permissions",
       "systemSettings": "System Settings",
@@ -1320,7 +1319,8 @@
     },
     "search": {
       "placeholder": "Search conversations, apps, and settings…",
-      "empty": "No matching results"
+      "empty": "No matching results",
+      "appsGroup": "Apps"
     },
     "composer": {
       "placeholder": "Type a message…",
@@ -1731,7 +1731,8 @@
       "users": "Users",
       "roles": "Roles & permissions",
       "apiKeys": "API Keys",
-      "domains": "Domains"
+      "domains": "Domains",
+      "themes": "Website themes"
     },
     "errors": {
       "incorrectCurrentPassword": "Incorrect current password.",
@@ -1750,13 +1751,13 @@
     "chars": "characters"
   },
   "timeline": {
-    "navTitle": "Timeline",
+    "navTitle": "Home",
     "navTeam": "Your team",
     "navApps": "Apps",
     "greetingMorning": "Good morning",
     "greetingAfternoon": "Good afternoon",
     "greetingEvening": "Good evening",
-    "summaryLoading": "Loading your timeline…",
+    "summaryLoading": "Loading…",
     "summaryPartial": "Some sources could not be loaded.",
     "summaryPartialWithNeeds": "{{need}} waiting for you, {{run}} in progress. Some sources could not be loaded.",
     "savedAt": "saved at {{time}}",
@@ -1822,7 +1823,7 @@
       "actionFailed": "Action could not be completed. Please try again."
     },
     "disclosure": {
-      "summary": "What does the Timeline record?",
+      "summary": "What does Home record?",
       "body": "Only completed or active work with concrete outcomes: articles submitted, edited, approved, published or unpublished, media uploads and deletions, system settings, and app updates. It never counts working hours or clicks, and never shows private chats. Owners see team activity; other accounts see only their own work."
     }
   }

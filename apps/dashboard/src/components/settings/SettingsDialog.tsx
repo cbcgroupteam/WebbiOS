@@ -87,6 +87,7 @@ export function SettingsDialog({ backgroundLocation }: SettingsDialogProps) {
   const canViewRoles = hasPerm('roles:view');
   const canViewApiKeys = hasPerm('api_keys:view');
   const canViewDomains = hasPerm('settings:view');
+  const canViewThemes = hasPerm('apps:view');
   const canViewAudit = hasPerm('audit:view');
   const canViewAi = user?.role === 'owner';
 
@@ -282,6 +283,13 @@ export function SettingsDialog({ backgroundLocation }: SettingsDialogProps) {
         visible: canViewDomains,
       },
       {
+        id: 'themes',
+        label: t('settingsModal.links.themes', 'Website themes'),
+        path: '/themes',
+        icon: <Palette className="flex-none" {...uiIconProps('small')} />,
+        visible: canViewThemes,
+      },
+      {
         id: 'audit',
         label: t('settingsModal.auditLog', 'Audit log'),
         path: '/audit',
@@ -289,7 +297,7 @@ export function SettingsDialog({ backgroundLocation }: SettingsDialogProps) {
         visible: canViewAudit,
       },
     ],
-    [canViewApiKeys, canViewAudit, canViewDomains, canViewRoles, canViewUsers, t]
+    [canViewApiKeys, canViewAudit, canViewDomains, canViewRoles, canViewThemes, canViewUsers, t]
   );
 
   const visibleExternalLinks = useMemo(

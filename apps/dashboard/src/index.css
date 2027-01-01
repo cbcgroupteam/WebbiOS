@@ -62,6 +62,7 @@
   --ws-shadow-modal: 0 20px 60px rgb(0 0 0 / 0.2), 0 2px 8px rgb(0 0 0 / 0.06);
   --ws-shadow-menu: 0 8px 28px rgb(0 0 0 / 0.13), 0 1px 3px rgb(0 0 0 / 0.06);
   --ws-focus-ring: rgb(23 106 196 / 0.16);
+  --ws-app-frame-width: 1120px;
 }
 
 .dark {
@@ -156,6 +157,16 @@
 
 /* Flush 5px sidebar scrollbar matching approved Workspace prototype */
 .ws-sidebar-nav {
+  scrollbar-gutter: stable;
+}
+
+/* Shared centred 1120px frame for full-page App screens */
+.ws-app-frame {
+  width: 100%;
+  max-width: var(--ws-app-frame-width);
+  margin-inline: auto;
+}
+.ws-app-scroll {
   scrollbar-gutter: stable;
 }
 .ws-sidebar-nav::-webkit-scrollbar {

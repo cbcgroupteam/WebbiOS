@@ -365,3 +365,53 @@ export function parseAppStoreFilterParam(raw: string | null | undefined): AppSto
   if (clean === 'updates') return 'updates';
   return 'all';
 }
+
+export interface AccessibleAppMenuEntry {
+  readonly slug: string;
+  readonly label: string;
+  readonly path: string;
+  readonly translations?: Record<string, string>;
+}
+
+const RESERVED_APP_MENU_PATHS = new Set(['/apps/store', '/apps/installed', '/apps/updates']);
+
+/**
+ * Extracts the first accessible page per App slug from `webbios.menus.getMenus()` rows.
+ * Never constructs paths from slugs and never hardcodes App lists.
+ */
+export function extractAccessibleAppMenuEntries(rows: unknown): AccessibleAppMenuEntry[] {
+  if (!Array.isArray(rows)) return [];
+  const seen = new Set<string>();
+  const entries: AccessibleAppMenuEntry[] = [];
+
+  const collect = (items: unknown[]) => {
+    for (const raw of items) {
+      if (!raw || typeof raw !== 'object') continue;
+      const r = raw as {
+        path?: unknown;
+        label?: unknown;
+        translations?: unknown;
+        children?: unknown;
+      };
+      const p = typeof r.path === 'string' ? r.path.trim() : '';
+      if (p.startsWith('/apps/') && !RESERVED_APP_MENU_PATHS.has(p)) {
+        const slug = p.split('/')[2] || '';
+        if (slug && !seen.has(slug)) {
+          seen.add(slug);
+          const translations =
+            r.translations && typeof r.translations === 'object' && !Array.isArray(r.translations)
+              ? (r.translations as Record<string, string>)
+              : undefined;
+          const label = typeof r.label === 'string' && r.label.trim() ? r.label.trim() : slug;
+          entries.push({ slug, label, path: p, translations });
+        }
+      }
+      if (Array.isArray(r.children) && r.children.length > 0) {
+        collect(r.children);
+      }
+    }
+  };
+
+  collect(rows);
+  return entries;
+}
