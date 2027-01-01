@@ -527,6 +527,11 @@ export default function AppsStorePage() {
         ? 'WebbiOS Core'
         : productNameBySlug[blockedBy.subject.targetSlug] ||
           getProductDisplayName(blockedBy.subject.targetSlug, 'app');
+    if (blockedBy.subject.operationType === 'attach_address') {
+      return lang === 'vi'
+        ? `Tạm khóa vì đang thiết lập địa chỉ công khai cho ${subjectLabel}.`
+        : `Unavailable while the public address for ${subjectLabel} is being set up.`;
+    }
     const viewCopy = getLifecycleViewCopy(
       {
         schemaVersion: '1.0.0',

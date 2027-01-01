@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [1.1.0-rc.18] — 2026-12-31 (Release Candidate Preparation — Preview Channel)
+
+### Added & Improved
+- **Public Address Setup for Apps Inside WebbiOS:** Apps can declare an optional public address (`publicAddress`) in their manifest with a suggested label and plain Vietnamese/English purpose. Site owners confirm and set up the address directly inside a Core confirmation screen without opening Cloudflare.
+- **Additive Database Schema (`0020_app_public_addresses.sql`):** Adds `wb_app_public_addresses` (one public address per App, unique hostname across all Apps) and nullable `operation_subtype` on `wb_operation_journal` so the existing single-operation-per-site lock covers Core updates, App updates, and public address setups together.
+- **Separate HTTPS Reachability Check & Recovery:** Separates DNS/certificate preparation (`being_prepared`) from active operation errors, probes reachability over HTTPS without following redirects or reading response bodies, surfaces clear recovery actions (check again, close, start again), and checks Executor compatibility (`0.2.0-rc.6`) before starting.
+- **Optional Host Bridge Extension (`MfeHostBridgeV1`):** Adds backwards-compatible `getAppPublicAddressStatus?()` and `openAppPublicAddressSetup?()` so older Apps continue working unchanged and newer Apps can open the Core confirmation flow.
+
+### Verification
+- Verified `@webbios/api` typecheck, build, and tests, plus `@webbios/dashboard` typecheck, build, and tests.
+
+---
+
 ## [1.1.0-rc.17] — 2026-12-31 (Release Candidate Preparation — Preview Channel)
 
 ### Added & Improved

@@ -21,6 +21,10 @@
 
 import { compareSemverRc, probeExecutorHealth } from './executor-prerequisite';
 import {
+  type PublicAddressConflictKind,
+  validateAppPublicAddress,
+} from './public-address';
+import {
   Es256PublicJwk,
   importEs256PublicKey,
   parseCompactJwtUnverified,
@@ -1375,6 +1379,7 @@ export interface OperationJournalRow {
   op_id: string;
   instance_lock_key: string;
   operation_type: JournalOperationType;
+  operation_subtype?: string | null;
   target_slug: string;
   plan_hash: string;
   state: JournalOperationState;
@@ -1642,7 +1647,7 @@ export interface ImmutableOperationPlanPayload {
   opId: string;
   instanceId: string;
   instanceLockKey: string;
-  operationType: Exclude<JournalOperationType, 'rollback'>;
+  operationType: Exclude<JournalOperationType, 'rollback'> | 'attach_address';
   artifactType: 'core' | 'app';
   targetSlug: string;
   targetReleaseId: string;
@@ -1655,6 +1660,9 @@ export interface ImmutableOperationPlanPayload {
   assetIntegrityJson: string | null;
   descriptorJwt: string;
   targetOriginHost: string | null;
+  publicAddressHostname?: string | null;
+  publicAddressLabel?: string | null;
+  targetWorkerScriptId?: string | null;
   resourceRefs: Array<{ logicalName: string; resourceType: 'd1' | 'r2' | 'kv'; physicalRef: string }>;
   coreApiVersion: string | null;
   coreApiReleaseDigest: string | null;
@@ -1786,6 +1794,9 @@ export interface OperationReceiptPayload {
   observedApiOrigin?: string | null;
   observedApiBaseUrl?: string | null;
   signedAdapterPlanJwt?: string | null;
+  publicAddressHostname?: string | null;
+  publicAddressAlreadyAttached?: boolean;
+  publicAddressConflictKind?: PublicAddressConflictKind | null;
   provisionedResources?: ReceiptProvisionedResource[] | null;
   appliedMigrations?: ReceiptAppliedMigration[] | null;
   appClientPublicKey?: ReceiptAppClientPublicKey | null;
@@ -1884,6 +1895,9 @@ export interface OperationJournalEnvelope {
     receivedAt: string;
     failureCode: string | null;
     failureMessage: string | null;
+    publicAddressHostname?: string | null;
+    publicAddressAlreadyAttached?: boolean;
+    publicAddressConflictKind?: PublicAddressConflictKind | null;
   } | null;
   historicalReceipts?: Array<{
     kid: string;
@@ -4392,6 +4406,41 @@ export async function claimOperationPlan(
       const slugP = nextBind(plan.targetSlug);
       extraClauses.push(`AND NOT EXISTS (SELECT 1 FROM wb_local_installations i WHERE i.slug = ${slugP})`);
       effectiveInstallationEpoch = 1;
+    } else if (plan.operationType === 'attach_address') {
+      if (!liveApp || liveApp.status !== 'active') {
+        return {
+          ok: false,
+          status: 409,
+          code: 'STALE_PLAN_STATE_DRIFT',
+          error: `Public address attach requires App "${plan.targetSlug}" to be active (found "${liveApp?.status ?? 'missing'}").`,
+        };
+      }
+      if (!manifest.publicAddress) {
+        return {
+          ok: false,
+          status: 409,
+          code: 'APP_PUBLIC_ADDRESS_NOT_DECLARED',
+          error: `App "${plan.targetSlug}" manifest does not declare publicAddress support.`,
+        };
+      }
+      if (
+        liveApp.observed_version !== plan.targetVersion ||
+        liveApp.observed_digest !== plan.targetDigest
+      ) {
+        return {
+          ok: false,
+          status: 409,
+          code: 'STALE_PLAN_STATE_DRIFT',
+          error: `Installed App "${plan.targetSlug}" version/digest changed since attach_address plan creation.`,
+        };
+      }
+      const slugP = nextBind(plan.targetSlug);
+      const ovP = nextBind(plan.targetVersion);
+      const odP = nextBind(plan.targetDigest);
+      extraClauses.push(
+        `AND EXISTS (SELECT 1 FROM wb_local_installations i WHERE i.slug = ${slugP} AND i.status = 'active' AND i.observed_version = ${ovP} AND i.observed_digest = ${odP})`
+      );
+      effectiveInstallationEpoch = liveApp.revocation_epoch;
     } else if (plan.operationType === 'update' || plan.operationType === 'reinstall') {
       if (!liveApp) {
         return {
@@ -5531,7 +5580,7 @@ export interface ApprovedOperationPlanForSigner {
   instanceId: string;
   planHash: string;
   state: 'approved';
-  operationType: 'core_update' | 'install' | 'update' | 'reinstall';
+  operationType: 'core_update' | 'install' | 'update' | 'reinstall' | 'attach_address';
   artifactType: 'core' | 'app';
   targetSlug: string;
   targetReleaseId: string | null;
@@ -5541,6 +5590,9 @@ export interface ApprovedOperationPlanForSigner {
   manifestJson: string | null;
   manifestSha256: string | null;
   targetOriginHost: string | null;
+  publicAddressHostname?: string | null;
+  publicAddressLabel?: string | null;
+  targetWorkerScriptId?: string | null;
   resourceRefs: Array<{ logicalName: string; resourceType: 'd1' | 'r2' | 'kv'; physicalRef: string }>;
   coreApiVersion: string | null;
   coreApiReleaseDigest: string | null;
@@ -5645,7 +5697,8 @@ export async function readApprovedOperationPlanForSigner(
     envelope.plan.operationType !== 'core_update' &&
     envelope.plan.operationType !== 'install' &&
     envelope.plan.operationType !== 'update' &&
-    envelope.plan.operationType !== 'reinstall'
+    envelope.plan.operationType !== 'reinstall' &&
+    envelope.plan.operationType !== 'attach_address'
   ) {
     return { ok: false, status: 409, code: 'UNSUPPORTED_OPERATION_TYPE', error: 'Operation type is not eligible for manifest signing.' };
   }
@@ -5667,6 +5720,9 @@ export async function readApprovedOperationPlanForSigner(
       manifestJson: envelope.plan.manifestJson ?? null,
       manifestSha256: envelope.plan.manifestSha256 ?? null,
       targetOriginHost: envelope.plan.targetOriginHost ?? null,
+      publicAddressHostname: envelope.plan.publicAddressHostname ?? null,
+      publicAddressLabel: envelope.plan.publicAddressLabel ?? null,
+      targetWorkerScriptId: envelope.plan.targetWorkerScriptId ?? null,
       resourceRefs: Array.isArray(envelope.plan.resourceRefs) ? envelope.plan.resourceRefs : [],
       coreApiVersion: envelope.plan.coreApiVersion ?? null,
       coreApiReleaseDigest: envelope.plan.coreApiReleaseDigest ?? null,
@@ -7192,6 +7248,11 @@ export async function commitOperationReceipt(
         receivedAt: atIso,
         failureCode: resolvedDiagnostics.failureCode,
         failureMessage: resolvedDiagnostics.failureMessage ?? (note || null),
+        ...(receipt.publicAddressHostname ? { publicAddressHostname: receipt.publicAddressHostname } : {}),
+        ...(typeof receipt.publicAddressAlreadyAttached === 'boolean'
+          ? { publicAddressAlreadyAttached: receipt.publicAddressAlreadyAttached }
+          : {}),
+        ...(receipt.publicAddressConflictKind ? { publicAddressConflictKind: receipt.publicAddressConflictKind } : {}),
       },
       steps: [...reservedEnvelope.steps, { at: atIso, state: targetState, event, detail: note }],
     };
@@ -7347,6 +7408,100 @@ export async function commitOperationReceipt(
       .first()) as OperationJournalRow;
     return { ok: true, finalState: 'recovery_required', row: updated, detail: note };
   };
+
+  // Phase 2A: Isolated commit path for `attach_address`:
+  // NEVER touches `wb_local_installations` or `wb_provisioned_hosts` (App is never marked broken, Core routing unchanged).
+  if (plan.operationType === 'attach_address') {
+    const targetHostname = (plan.publicAddressHostname || '').trim().toLowerCase();
+    const targetLabel = (plan.publicAddressLabel || '').trim().toLowerCase();
+    const targetWorker = (plan.targetWorkerScriptId || '').trim();
+    const receiptConflictKind: PublicAddressConflictKind | null =
+      receipt.publicAddressConflictKind === 'another_app' ||
+      receipt.publicAddressConflictKind === 'another_worker' ||
+      receipt.publicAddressConflictKind === 'dns_record'
+        ? receipt.publicAddressConflictKind
+        : null;
+
+    if (receipt.outcome === 'succeeded' && receipt.readinessVerified) {
+      if (
+        !targetHostname ||
+        (receipt.publicAddressHostname && receipt.publicAddressHostname.trim().toLowerCase() !== targetHostname)
+      ) {
+        const failDetail = 'Receipt publicAddressHostname does not match planned address.';
+        const failRes = await db.batch([buildFinalizeJournalStmt('failed', 'ATTACH_ADDRESS_HOST_MISMATCH', failDetail, commitIso)]);
+        if (Number(failRes[0]?.meta?.changes ?? 0) !== 1) {
+          return { ok: false, status: 409, code: 'OPERATION_FENCED_OR_RECONCILED', error: 'Operation was concurrently fenced or finalized.' };
+        }
+        const updated = (await db.prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`).bind(row.op_id).first()) as OperationJournalRow;
+        return { ok: true, finalState: 'failed', row: updated, detail: failDetail };
+      }
+      const addrId = `pa_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+      const okNote = receipt.publicAddressAlreadyAttached
+        ? `Public address "${targetHostname}" recognized on App Worker without changes.`
+        : `Public address "${targetHostname}" attached to App Worker.`;
+      const batchRes = await db.batch([
+        db
+          .prepare(
+            `INSERT INTO wb_app_public_addresses
+              (id, slug, hostname, label, worker_script_id, instance_id, status, attached_at, last_op_id, last_error_code, last_error_detail, conflict_kind, created_at, updated_at)
+             SELECT ?, ?, ?, ?, ?, ?, 'being_prepared', ?, ?, NULL, NULL, NULL, ?, ?
+             WHERE ${winnerGuardSql}
+             ON CONFLICT(slug) DO UPDATE SET
+              hostname = excluded.hostname,
+              label = excluded.label,
+              worker_script_id = excluded.worker_script_id,
+              status = 'being_prepared',
+              attached_at = excluded.attached_at,
+              last_op_id = excluded.last_op_id,
+              last_error_code = NULL,
+              last_error_detail = NULL,
+              conflict_kind = NULL,
+              updated_at = excluded.updated_at
+             WHERE ${winnerGuardSql}`
+          )
+          .bind(
+            addrId,
+            plan.targetSlug,
+            targetHostname,
+            targetLabel,
+            targetWorker,
+            plan.instanceId,
+            commitIso,
+            row.op_id,
+            commitIso,
+            commitIso,
+            ...winnerGuardArgs,
+            ...winnerGuardArgs
+          ),
+        buildFinalizeJournalStmt('succeeded', 'ATTACH_ADDRESS_COMMITTED', okNote, commitIso),
+      ]);
+      const journalChanges = Number(batchRes[batchRes.length - 1]?.meta?.changes ?? 0);
+      if (journalChanges !== 1) {
+        return { ok: false, status: 409, code: 'OPERATION_FENCED_OR_RECONCILED', error: 'Operation was concurrently fenced or finalized.' };
+      }
+      const updated = (await db.prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`).bind(row.op_id).first()) as OperationJournalRow;
+      return { ok: true, finalState: 'succeeded', row: updated, detail: okNote };
+    }
+
+    const finalState: 'failed' | 'recovery_required' =
+      receipt.outcome === 'recovery_required' ? 'recovery_required' : 'failed';
+    const note =
+      resolvedDiagnostics.failureMessage ||
+      (receiptConflictKind ? `Public address conflict (${receiptConflictKind}).` : 'Public address setup did not complete.');
+    const failRes = await db.batch([
+      buildFinalizeJournalStmt(
+        finalState,
+        finalState === 'recovery_required' ? 'ATTACH_ADDRESS_RECOVERY_REQUIRED' : 'ATTACH_ADDRESS_FAILED',
+        note,
+        commitIso
+      ),
+    ]);
+    if (Number(failRes[0]?.meta?.changes ?? 0) !== 1) {
+      return { ok: false, status: 409, code: 'OPERATION_FENCED_OR_RECONCILED', error: 'Operation was concurrently fenced or finalized.' };
+    }
+    const updated = (await db.prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`).bind(row.op_id).first()) as OperationJournalRow;
+    return { ok: true, finalState, row: updated, detail: note };
+  }
 
   // Phase 2: Execute ALL domain writes and journal finalization inside ONE atomic db.batch(),
   // guarded on the durable winner reservation token. Any exception transitions fail-closed to recovery_required
@@ -9278,7 +9433,8 @@ export function sanitizeOperationForAdmin(row: OperationJournalRow) {
   return {
     opId: row.op_id,
     instanceLockKey: row.instance_lock_key,
-    operationType: row.operation_type,
+    operationType: envelope?.plan.operationType ?? row.operation_type,
+    operationSubtype: row.operation_subtype ?? null,
     targetSlug: row.target_slug,
     planHash: row.plan_hash,
     state: row.state,
@@ -9286,6 +9442,8 @@ export function sanitizeOperationForAdmin(row: OperationJournalRow) {
     targetVersion: envelope?.plan.targetVersion ?? null,
     targetDigest: envelope?.plan.targetDigest ?? null,
     targetOriginHost: envelope?.plan.targetOriginHost ?? null,
+    publicAddressHostname: envelope?.plan.publicAddressHostname ?? null,
+    publicAddressLabel: envelope?.plan.publicAddressLabel ?? null,
     materialSummary: buildSanitizedMaterialSummaryFromPlan(envelope?.plan),
     createdBySub: envelope?.plan.createdBySub ?? null,
     expiresAt: envelope?.plan.expiresAt ?? null,
@@ -9301,4 +9459,825 @@ export function sanitizeOperationForAdmin(row: OperationJournalRow) {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
+}
+
+export interface AppPublicAddressRecord {
+  id: string;
+  slug: string;
+  hostname: string;
+  label: string;
+  worker_script_id: string;
+  instance_id: string;
+  status: 'creating' | 'being_prepared' | 'working' | 'needs_attention';
+  attached_at: string | null;
+  last_checked_at: string | null;
+  reachable_at: string | null;
+  consecutive_failures: number;
+  first_failed_at: string | null;
+  last_op_id: string | null;
+  last_error_code: string | null;
+  last_error_detail: string | null;
+  conflict_kind: PublicAddressConflictKind | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export async function getAppPublicAddressRecord(
+  db: D1Database,
+  slug: string
+): Promise<AppPublicAddressRecord | null> {
+  try {
+    const row = (await db
+      .prepare(`SELECT * FROM wb_app_public_addresses WHERE slug = ?1 LIMIT 1`)
+      .bind(slug.trim())
+      .first()) as AppPublicAddressRecord | null;
+    return row ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function createAttachAddressPlan(
+  db: D1Database,
+  params: {
+    instanceId: string;
+    instanceLockKey: string;
+    slug: string;
+    label: string;
+    siteDomain: string;
+    forbiddenHosts: readonly (string | null | undefined)[];
+    extraKnownAppSlugs?: readonly string[];
+    actorSub: string;
+    actorSid: string;
+    coreEnv: CoreRuntimeEnvInput;
+    resolvePublisherKey: (kid: string) => Promise<Es256PublicJwk | null>;
+    descriptorJwtOverride?: string | null;
+    expiresInSeconds?: number;
+    nowIso?: string;
+  }
+): Promise<
+  | {
+      ok: true;
+      row: OperationJournalRow;
+      envelope: OperationJournalEnvelope;
+      hostname: string;
+      label: string;
+    }
+  | { ok: false; status: 400 | 403 | 404 | 409 | 500 | 503; code: string; error: string; conflictKind?: PublicAddressConflictKind }
+> {
+  const slug = params.slug.trim().toLowerCase();
+  if (!SLUG_RE.test(slug)) {
+    return { ok: false, status: 400, code: 'INVALID_APP_SLUG', error: 'Invalid App slug.' };
+  }
+
+  const inst = (await db
+    .prepare(`SELECT * FROM wb_local_installations WHERE slug = ?1 LIMIT 1`)
+    .bind(slug)
+    .first()) as LocalInstallationRecord | null;
+  if (!inst || inst.status !== 'active' || !inst.observed_version || !inst.observed_digest) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'APP_NOT_ACTIVE',
+      error: `App "${slug}" must be installed and active before setting up a public address.`,
+    };
+  }
+
+  let parsedManifest: Record<string, unknown>;
+  try {
+    parsedManifest = JSON.parse(inst.manifest_json) as Record<string, unknown>;
+  } catch {
+    return { ok: false, status: 500, code: 'MANIFEST_PARSE_ERROR', error: 'Stored App manifest is unreadable.' };
+  }
+  const validatedMan = validateAppManifestV2(parsedManifest);
+  if (!validatedMan.ok || !validatedMan.manifest.publicAddress) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'APP_PUBLIC_ADDRESS_NOT_DECLARED',
+      error: `App "${slug}" does not declare publicAddress support in its manifest.`,
+    };
+  }
+
+  // C-4: Once an App has an attached address (`attached_at` is set), refuse ANY different label!
+  // The same label may be repeated only if not yet `working` (e.g. re-checking/re-confirming).
+  const normalizedRequestedLabel = (params.label || '').trim().toLowerCase();
+  const existingForApp = await getAppPublicAddressRecord(db, slug);
+  if (existingForApp && existingForApp.attached_at) {
+    if (existingForApp.label !== normalizedRequestedLabel) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'APP_PUBLIC_ADDRESS_ALREADY_CONFIGURED',
+        error: `App "${slug}" already has an attached public address (${existingForApp.hostname}); changing to another label is not supported.`,
+      };
+    }
+    if (existingForApp.status === 'working') {
+      return {
+        ok: false,
+        status: 409,
+        code: 'APP_PUBLIC_ADDRESS_ALREADY_CONFIGURED',
+        error: `App "${slug}" already has a working public address (${existingForApp.hostname}).`,
+      };
+    }
+  }
+
+  const provHost = (await db
+    .prepare(`SELECT * FROM wb_provisioned_hosts WHERE slug = ?1 AND status = 'provisioned' LIMIT 1`)
+    .bind(slug)
+    .first()) as ProvisionedHostRecord | null;
+  if (!provHost || !provHost.worker_script_id) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'APP_WORKER_NOT_PROVISIONED',
+      error: `App "${slug}" does not have an active provisioned Worker.`,
+    };
+  }
+
+  // Collect all installed AND known catalog App slugs (C-6) + provisioned hosts for Section 4 collision check
+  const allAppsRes = await db.prepare(`SELECT slug FROM wb_local_installations`).all();
+  const knownAppSlugs = Array.from(
+    new Set([
+      ...((allAppsRes.results ?? []) as Array<{ slug?: string }>)
+        .map((r) => String(r.slug ?? '').trim().toLowerCase())
+        .filter(Boolean),
+      ...(params.extraKnownAppSlugs ?? []).map((s) => s.trim().toLowerCase()).filter(Boolean),
+    ])
+  );
+  const allProvRes = await db.prepare(`SELECT origin_host FROM wb_provisioned_hosts`).all();
+  const allProvHosts = ((allProvRes.results ?? []) as Array<{ origin_host?: string }>)
+    .map((r) => String(r.origin_host ?? ''))
+    .filter(Boolean);
+
+  const addrCheck = validateAppPublicAddress({
+    candidateLabel: params.label,
+    siteDomain: params.siteDomain,
+    forbiddenHosts: [...params.forbiddenHosts, ...allProvHosts],
+    knownAppSlugs,
+  });
+  if (!addrCheck.ok) {
+    const err = addrCheck as { ok: false; code: string; error: string };
+    return { ok: false, status: 400, code: err.code, error: err.error };
+  }
+
+  // Check if another App on this site already has this public address recorded
+  const conflictAppRow = (await db
+    .prepare(`SELECT slug FROM wb_app_public_addresses WHERE hostname = ?1 AND slug != ?2 LIMIT 1`)
+    .bind(addrCheck.hostname, slug)
+    .first()) as { slug?: string } | null;
+  if (conflictAppRow) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'ADDRESS_IN_USE',
+      conflictKind: 'another_app',
+      error: `Address "${addrCheck.hostname}" is already used by another App on this site.`,
+    };
+  }
+
+  // Resolve signed Layer 2A release descriptor for the installed App version
+  let descriptorJwt = (params.descriptorJwtOverride || '').trim();
+  if (!descriptorJwt) {
+    const prevRows = await db
+      .prepare(
+        `SELECT steps_json FROM wb_operation_journal
+         WHERE target_slug = ?1
+           AND operation_type IN ('install', 'update', 'reinstall')
+           AND COALESCE(operation_subtype, '') != 'attach_address'
+           AND state = 'succeeded'
+         ORDER BY created_at DESC LIMIT 5`
+      )
+      .bind(slug)
+      .all();
+    for (const r of (prevRows.results ?? []) as Array<{ steps_json?: string }>) {
+      const envObj = r.steps_json ? parseOperationEnvelope(r.steps_json) : null;
+      if (
+        envObj?.plan?.descriptorJwt &&
+        envObj.plan.targetVersion === inst.observed_version &&
+        envObj.plan.targetDigest === inst.observed_digest
+      ) {
+        descriptorJwt = envObj.plan.descriptorJwt;
+        break;
+      }
+    }
+  }
+  if (!descriptorJwt) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'APP_DESCRIPTOR_UNAVAILABLE',
+      error: 'Signed release descriptor for the installed App version was not found in the operation journal.',
+    };
+  }
+
+  const descRes = await verifySignedReleaseDescriptor({
+    descriptorJwt,
+    resolvePublisherKey: params.resolvePublisherKey,
+  });
+  if (!descRes.ok) {
+    const err = descRes as { ok: false; code: string; error: string };
+    return { ok: false, status: 409, code: err.code, error: err.error };
+  }
+  if (
+    descRes.descriptor.artifactType !== 'app' ||
+    descRes.descriptor.slug !== slug ||
+    descRes.descriptor.version !== inst.observed_version ||
+    descRes.descriptor.bundleSha256 !== inst.observed_digest
+  ) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'APP_DESCRIPTOR_MISMATCH',
+      error: 'Signed release descriptor does not match the currently installed App version/digest.',
+    };
+  }
+
+  const nowIso = params.nowIso ?? new Date().toISOString();
+  const nowMs = Date.parse(nowIso);
+  const ttlSec = Math.max(60, Math.min(1800, params.expiresInSeconds ?? 600));
+  const expiresAt = new Date(nowMs + ttlSec * 1000).toISOString();
+  const opId = `op_${crypto.randomUUID().replace(/-/g, '').slice(0, 20)}`;
+  const manifestSha256 = await sha256HexString(inst.manifest_json);
+  const liveCore = await getObservedCoreState(db, params.coreEnv);
+  const liveCoreVersion = liveCore.coreReleaseVersion || liveCore.apiVersion;
+
+  const plan: ImmutableOperationPlanPayload = {
+    schemaVersion: '1.0.0',
+    opId,
+    instanceId: params.instanceId,
+    instanceLockKey: params.instanceLockKey,
+    operationType: 'attach_address',
+    artifactType: 'app',
+    targetSlug: slug,
+    targetReleaseId: inst.release_id,
+    targetVersion: inst.observed_version,
+    targetDigest: inst.observed_digest,
+    manifestSha256,
+    manifestJson: inst.manifest_json,
+    routesAllowlistJson: canonicalJsonSerialize(validatedMan.manifest.backend?.routes ?? { public: [], admin: [] }),
+    dependenciesJson: canonicalJsonSerialize(validatedMan.manifest.dependencies),
+    assetIntegrityJson: inst.asset_integrity_json,
+    descriptorJwt,
+    targetOriginHost: provHost.origin_host,
+    publicAddressHostname: addrCheck.hostname,
+    publicAddressLabel: addrCheck.label,
+    targetWorkerScriptId: provHost.worker_script_id,
+    resourceRefs: [],
+    coreApiVersion: null,
+    coreApiReleaseDigest: null,
+    coreDashboardVersion: null,
+    coreDashboardReleaseDigest: null,
+    expectedOverlayConfigVersion: null,
+    expectedStatus: inst.status,
+    expectedRevocationEpoch: inst.revocation_epoch,
+    expectedDesiredVersion: inst.desired_version,
+    expectedObservedVersion: inst.observed_version,
+    expectedObservedDigest: inst.observed_digest,
+    expectedCoreReleaseVersion: liveCoreVersion ?? null,
+    expectedInstanceBinding: resolveInstanceBindingSnapshot(params.coreEnv as Record<string, string | undefined>),
+    quiesceOnDeploy: false,
+    createdBySub: params.actorSub,
+    createdBySid: params.actorSid,
+    nonce: crypto.randomUUID(),
+    createdAt: nowIso,
+    expiresAt,
+  };
+
+  const planHash = await sha256HexString(canonicalJsonSerialize(plan));
+  const envelope: OperationJournalEnvelope = {
+    envelopeVersion: '1.0.0',
+    plan,
+    approval: null,
+    approvalHash: null,
+    dispatch: null,
+    claim: null,
+    receipt: null,
+    reconciliation: null,
+    steps: [
+      {
+        at: nowIso,
+        state: 'planned',
+        event: 'ATTACH_ADDRESS_PLANNED',
+        detail: `Planned public address ${addrCheck.hostname} for ${slug}`,
+      },
+    ],
+  };
+
+  // C-7: Refuse to store a plan that cannot be approved (active lock, recovery_required, or live approved op).
+  const blockingRows = (await db
+    .prepare(
+      `SELECT op_id, operation_type, operation_subtype, target_slug, state, steps_json
+       FROM wb_operation_journal
+       WHERE instance_lock_key = ?1
+         AND state IN ('locked_executing', 'verifying', 'recovery_required', 'approved')
+       ORDER BY created_at DESC LIMIT 20`
+    )
+    .bind(params.instanceLockKey)
+    .all()) as { results?: OperationJournalRow[] };
+  const nowMsCheck = Date.parse(nowIso);
+  for (const bRow of blockingRows.results ?? []) {
+    if (bRow.state === 'locked_executing' || bRow.state === 'verifying') {
+      return {
+        ok: false,
+        status: 409,
+        code: 'OPERATION_LOCK_ACTIVE',
+        error: 'Another operation is currently running on this site. Wait for it to finish before setting up a public address.',
+      };
+    }
+    if (bRow.state === 'recovery_required' && (bRow.target_slug === 'webbios-core' || bRow.target_slug === slug)) {
+      const isAddrRecovery = bRow.operation_subtype === 'attach_address';
+      return {
+        ok: false,
+        status: 409,
+        code: isAddrRecovery ? 'ATTACH_ADDRESS_RECOVERY_REQUIRED' : 'APPROVAL_CONFLICT',
+        error: isAddrRecovery
+          ? 'A previous public address setup needs attention. Check again or Close it before starting a new request.'
+          : 'A previous operation requires recovery before a new public address plan can be created.',
+      };
+    }
+    if (bRow.state === 'approved') {
+      const bEnv = parseOperationEnvelope(bRow.steps_json);
+      const bPlanExp = bEnv?.plan?.expiresAt ? Date.parse(bEnv.plan.expiresAt) : NaN;
+      const bAppExp = bEnv?.approval?.approvalExpiresAt ? Date.parse(bEnv.approval.approvalExpiresAt) : NaN;
+      const bExpired =
+        (Number.isFinite(bPlanExp) && nowMsCheck >= bPlanExp) ||
+        (Number.isFinite(bAppExp) && nowMsCheck >= bAppExp);
+      if (!bExpired && bEnv?.dispatch?.accepted === true) {
+        return {
+          ok: false,
+          status: 409,
+          code: 'OPERATION_LOCK_ACTIVE',
+          error: 'An approved operation is already awaiting execution on this site.',
+        };
+      }
+    }
+  }
+
+  // Atomic insert guarded against active locks or unresolved recovery_required (Core, App, or another attach_address)
+  const insertRes = await db
+    .prepare(
+      `INSERT INTO wb_operation_journal
+        (op_id, instance_lock_key, operation_type, operation_subtype, target_slug, plan_hash, state, steps_json, created_at, updated_at)
+       SELECT ?1, ?2, 'update', 'attach_address', ?3, ?4, 'planned', ?5, ?6, ?6
+       WHERE NOT EXISTS (
+         SELECT 1 FROM wb_operation_journal
+         WHERE instance_lock_key = ?2
+           AND (
+             state IN ('locked_executing', 'verifying')
+             OR (state = 'recovery_required' AND (target_slug = 'webbios-core' OR target_slug = ?3))
+           )
+       )`
+    )
+    .bind(opId, params.instanceLockKey, slug, planHash, JSON.stringify(envelope), nowIso)
+    .run();
+
+  if (Number(insertRes.meta?.changes ?? 0) !== 1) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'OPERATION_LOCK_ACTIVE',
+      error: 'Another operation is currently running on this site. Wait for it to finish before setting up a public address.',
+    };
+  }
+
+  const row = (await db
+    .prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
+    .bind(opId)
+    .first()) as OperationJournalRow;
+
+  return {
+    ok: true,
+    row,
+    envelope,
+    hostname: addrCheck.hostname,
+    label: addrCheck.label,
+  };
+}
+
+export async function closeAttachAddressOperation(
+  db: D1Database,
+  params: {
+    opId: string;
+    slug: string;
+    actorSub: string;
+    actorSid: string;
+    note?: string;
+    executorObservation?: {
+      readonly execution: 'running' | 'stopped' | 'unknown';
+      readonly chainStatus?: string;
+    } | null;
+    executorUnreachable?: boolean;
+    nowIso?: string;
+  }
+): Promise<
+  | { ok: true; row: OperationJournalRow }
+  | { ok: false; status: 404 | 409; code: string; error: string }
+> {
+  const row = (await db
+    .prepare(
+      `SELECT * FROM wb_operation_journal
+       WHERE op_id = ?1 AND target_slug = ?2 AND operation_subtype = 'attach_address'
+       LIMIT 1`
+    )
+    .bind(params.opId.trim(), params.slug.trim().toLowerCase())
+    .first()) as OperationJournalRow | null;
+  if (!row) {
+    return { ok: false, status: 404, code: 'OPERATION_NOT_FOUND', error: 'Public address operation not found.' };
+  }
+  if (row.state === 'succeeded' || row.state === 'compensated') {
+    return {
+      ok: false,
+      status: 409,
+      code: 'OPERATION_ALREADY_FINALIZED',
+      error: `Operation is already in terminal state "${row.state}".`,
+    };
+  }
+  const envelope = parseOperationEnvelope(row.steps_json);
+  if (!envelope) {
+    return { ok: false, status: 409, code: 'MALFORMED_OPERATION_ENVELOPE', error: 'Operation envelope is unreadable.' };
+  }
+  const wallNowIso = params.nowIso ?? new Date().toISOString();
+  const nowMs = Date.parse(wallNowIso);
+
+  // C-2: Never allow closing while Executor is still running or while a live claim lease has not expired without stop confirmation!
+  const execRunning = params.executorObservation?.execution === 'running';
+  const execStopped = params.executorObservation?.execution === 'stopped';
+  if (execRunning) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'OPERATION_STILL_RUNNING',
+      error: 'The operation is still running in the Executor. Wait for it to finish before closing.',
+    };
+  }
+
+  if (row.state === 'approved') {
+    const planExpMs = Date.parse(envelope.plan.expiresAt);
+    const appExpMs = envelope.approval?.approvalExpiresAt ? Date.parse(envelope.approval.approvalExpiresAt) : NaN;
+    const isExpired =
+      (Number.isFinite(planExpMs) && nowMs >= planExpMs) ||
+      (Number.isFinite(appExpMs) && nowMs >= appExpMs);
+    const dispatchAccepted = envelope.dispatch?.accepted === true;
+    if (dispatchAccepted && !isExpired && !execStopped) {
+      return {
+        ok: false,
+        status: 409,
+        code: params.executorUnreachable ? 'EXECUTOR_STATUS_UNCONFIRMED' : 'OPERATION_STILL_RUNNING',
+        error: 'Cannot close an approved operation until the Executor confirms it stopped or the approval window expires.',
+      };
+    }
+  } else if (row.state === 'locked_executing' || row.state === 'verifying' || row.state === 'recovery_required') {
+    const leaseExpMs = envelope.claim?.leaseExpiresAt ? Date.parse(envelope.claim.leaseExpiresAt) : NaN;
+    const leaseExpired = Number.isFinite(leaseExpMs) && nowMs >= leaseExpMs;
+    if (!execStopped && !leaseExpired) {
+      return {
+        ok: false,
+        status: 409,
+        code: params.executorUnreachable ? 'EXECUTOR_STATUS_UNCONFIRMED' : 'OPERATION_STILL_RUNNING',
+        error: 'Cannot close an active operation while the claim lease is active and Executor stop is not confirmed.',
+      };
+    }
+  }
+
+  const nowIso = nextMonotonicIso(wallNowIso, row.updated_at);
+  const updatedEnv: OperationJournalEnvelope = {
+    ...envelope,
+    interruptionFence: {
+      claimId: envelope.claim?.claimId ?? `close_${row.op_id}`,
+      fencedBySub: params.actorSub,
+      fencedBySid: params.actorSid,
+      fencedAt: nowIso,
+      reason: params.note || 'Owner closed public address operation.',
+      hadReceiptReservation: Boolean(envelope.receiptReservation),
+    },
+    reconciliation: {
+      reconciledBySub: params.actorSub,
+      reconciledBySid: params.actorSid,
+      reconciledAt: nowIso,
+      resolutionNote: params.note || 'Owner closed public address operation.',
+      appResetToDisabled: false,
+    },
+    steps: [
+      ...envelope.steps,
+      {
+        at: nowIso,
+        state: 'compensated',
+        event: 'ATTACH_ADDRESS_CLOSED_BY_OWNER',
+        detail: params.note || 'Closed by owner; App remains active and unchanged.',
+      },
+    ],
+  };
+
+  const upd = await db
+    .prepare(
+      `UPDATE wb_operation_journal
+       SET state = 'compensated', steps_json = ?1, updated_at = ?2
+       WHERE op_id = ?3 AND updated_at = ?4 AND state NOT IN ('succeeded', 'compensated')`
+    )
+    .bind(JSON.stringify(updatedEnv), nowIso, row.op_id, row.updated_at)
+    .run();
+
+  if (Number(upd.meta?.changes ?? 0) !== 1) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'OPERATION_STATE_CONFLICT',
+      error: 'Operation state changed concurrently; refresh and try again.',
+    };
+  }
+
+  const refreshed = (await db
+    .prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
+    .bind(row.op_id)
+    .first()) as OperationJournalRow;
+  return { ok: true, row: refreshed };
+}
+
+/**
+ * C-2: Reconciles a stuck/lost-receipt `attach_address` operation directly from verified Executor observation
+ * (`addressIntent`) when the owner presses "Check again". Never modifies `wb_local_installations` or `wb_provisioned_hosts`.
+ */
+export async function reconcileAttachAddressFromExecutorObservation(
+  db: D1Database,
+  params: {
+    row: OperationJournalRow;
+    observation: {
+      readonly execution: 'running' | 'stopped' | 'unknown';
+      readonly chainStatus: string;
+      readonly addressIntent?: {
+        readonly hostname: string;
+        readonly state: string;
+        readonly conflictKind: string | null;
+        readonly failureCode: string | null;
+        readonly updatedAt: string;
+      } | null;
+    };
+    nowIso?: string;
+  }
+): Promise<{ readonly changed: boolean; readonly row: OperationJournalRow }> {
+  const { row, observation } = params;
+  if (row.state === 'succeeded' || row.state === 'compensated') {
+    return { changed: false, row };
+  }
+  const envelope = parseOperationEnvelope(row.steps_json);
+  if (!envelope || envelope.plan.operationType !== 'attach_address') {
+    return { changed: false, row };
+  }
+  if (observation.execution !== 'stopped') {
+    return { changed: false, row };
+  }
+
+  const plan = envelope.plan;
+  const targetHostname = (plan.publicAddressHostname || '').trim().toLowerCase();
+  const targetLabel = (plan.publicAddressLabel || '').trim().toLowerCase();
+  const targetWorker = (plan.targetWorkerScriptId || '').trim();
+  const intent = observation.addressIntent;
+  const nowIso = nextMonotonicIso(params.nowIso ?? new Date().toISOString(), row.updated_at);
+
+  // Case 1: Executor confirmed the address is attached (`state === 'verified'`) -> finish operation as succeeded & record wb_app_public_addresses!
+  if (intent && intent.state === 'verified' && intent.hostname.trim().toLowerCase() === targetHostname) {
+    const addrId = `pa_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+    const nextEnv: OperationJournalEnvelope = {
+      ...envelope,
+      receipt: envelope.receipt ?? {
+        kid: 'executor-observed',
+        receiptNonce: `obs_${row.op_id}`,
+        outcome: 'succeeded',
+        sideEffectsStarted: true,
+        readinessVerified: true,
+        readinessCheckedAt: nowIso,
+        deploymentId: null,
+        receivedAt: nowIso,
+        failureCode: null,
+        failureMessage: 'Confirmed from Executor durable record on check again.',
+        publicAddressHostname: targetHostname,
+      },
+      steps: [
+        ...envelope.steps,
+        {
+          at: nowIso,
+          state: 'succeeded',
+          event: 'ATTACH_ADDRESS_RECONCILED_FROM_EXECUTOR',
+          detail: `Confirmed ${targetHostname} attached via Executor observation.`,
+        },
+      ],
+    };
+    const batchRes = await db.batch([
+      db
+        .prepare(
+          `INSERT INTO wb_app_public_addresses
+            (id, slug, hostname, label, worker_script_id, instance_id, status, attached_at, last_op_id, last_error_code, last_error_detail, conflict_kind, created_at, updated_at)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'being_prepared', ?7, ?8, NULL, NULL, NULL, ?7, ?7)
+           ON CONFLICT(slug) DO UPDATE SET
+            hostname = excluded.hostname,
+            label = excluded.label,
+            worker_script_id = excluded.worker_script_id,
+            status = CASE WHEN wb_app_public_addresses.status = 'working' THEN 'working' ELSE 'being_prepared' END,
+            attached_at = COALESCE(wb_app_public_addresses.attached_at, excluded.attached_at),
+            last_op_id = excluded.last_op_id,
+            last_error_code = NULL,
+            last_error_detail = NULL,
+            conflict_kind = NULL,
+            updated_at = excluded.updated_at`
+        )
+        .bind(addrId, plan.targetSlug, targetHostname, targetLabel, targetWorker, plan.instanceId, nowIso, row.op_id),
+      db
+        .prepare(
+          `UPDATE wb_operation_journal
+           SET state = 'succeeded', steps_json = ?1, updated_at = ?2
+           WHERE op_id = ?3 AND updated_at = ?4 AND state NOT IN ('succeeded', 'compensated')`
+        )
+        .bind(JSON.stringify(nextEnv), nowIso, row.op_id, row.updated_at),
+    ]);
+    if (Number(batchRes[batchRes.length - 1]?.meta?.changes ?? 0) === 1) {
+      const refreshed = (await db.prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`).bind(row.op_id).first()) as OperationJournalRow;
+      return { changed: true, row: refreshed };
+    }
+    return { changed: false, row };
+  }
+
+  // Case 2: Executor refused (`state === 'refused'`) or failed (`state === 'failed'`)
+  if (intent && (intent.state === 'refused' || intent.state === 'failed')) {
+    const conflictKind: PublicAddressConflictKind | null =
+      intent.conflictKind === 'another_app' ||
+      intent.conflictKind === 'another_worker' ||
+      intent.conflictKind === 'dns_record'
+        ? intent.conflictKind
+        : null;
+    const failureCode = intent.failureCode || (intent.state === 'refused' ? 'ADDRESS_IN_USE' : 'ATTACH_ADDRESS_FAILED');
+    const nextEnv: OperationJournalEnvelope = {
+      ...envelope,
+      receipt: envelope.receipt ?? {
+        kid: 'executor-observed',
+        receiptNonce: `obs_${row.op_id}`,
+        outcome: 'failed',
+        sideEffectsStarted: false,
+        readinessVerified: false,
+        readinessCheckedAt: nowIso,
+        deploymentId: null,
+        receivedAt: nowIso,
+        failureCode,
+        failureMessage: failureCode === 'ADDRESS_IN_USE' ? 'Address is already in use.' : 'Address setup failed.',
+        publicAddressHostname: targetHostname,
+        ...(conflictKind ? { publicAddressConflictKind: conflictKind } : {}),
+      },
+      steps: [
+        ...envelope.steps,
+        { at: nowIso, state: 'failed', event: 'ATTACH_ADDRESS_FAILED_RECONCILED', detail: failureCode },
+      ],
+    };
+    const upd = await db
+      .prepare(
+        `UPDATE wb_operation_journal
+         SET state = 'failed', steps_json = ?1, updated_at = ?2
+         WHERE op_id = ?3 AND updated_at = ?4 AND state NOT IN ('succeeded', 'failed', 'compensated')`
+      )
+      .bind(JSON.stringify(nextEnv), nowIso, row.op_id, row.updated_at)
+      .run();
+    if (Number(upd.meta?.changes ?? 0) === 1) {
+      const refreshed = (await db.prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`).bind(row.op_id).first()) as OperationJournalRow;
+      return { changed: true, row: refreshed };
+    }
+    return { changed: false, row };
+  }
+
+  // Case 3: Executor stopped before claim (`approved` with `not_found` / `stopped`) -> fail so owner can start again
+  if (row.state === 'approved' && !envelope.claim) {
+    const nextEnv: OperationJournalEnvelope = {
+      ...envelope,
+      steps: [
+        ...envelope.steps,
+        { at: nowIso, state: 'failed', event: 'ATTACH_ADDRESS_NEVER_STARTED', detail: observation.chainStatus },
+      ],
+    };
+    const upd = await db
+      .prepare(
+        `UPDATE wb_operation_journal
+         SET state = 'failed', steps_json = ?1, updated_at = ?2
+         WHERE op_id = ?3 AND updated_at = ?4 AND state = 'approved'`
+      )
+      .bind(JSON.stringify(nextEnv), nowIso, row.op_id, row.updated_at)
+      .run();
+    if (Number(upd.meta?.changes ?? 0) === 1) {
+      const refreshed = (await db.prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`).bind(row.op_id).first()) as OperationJournalRow;
+      return { changed: true, row: refreshed };
+    }
+  }
+
+  // Case 4: Executor stopped mid-execution (`locked_executing` / `verifying`) -> transition to `recovery_required` (App stays active!)
+  if (row.state === 'locked_executing' || row.state === 'verifying') {
+    const nextEnv: OperationJournalEnvelope = {
+      ...envelope,
+      steps: [
+        ...envelope.steps,
+        {
+          at: nowIso,
+          state: 'recovery_required',
+          event: 'ATTACH_ADDRESS_STOPPED_OBSERVED',
+          detail: 'Executor stopped before confirming attachment.',
+        },
+      ],
+    };
+    const upd = await db
+      .prepare(
+        `UPDATE wb_operation_journal
+         SET state = 'recovery_required', steps_json = ?1, updated_at = ?2
+         WHERE op_id = ?3 AND updated_at = ?4 AND state IN ('locked_executing', 'verifying')`
+      )
+      .bind(JSON.stringify(nextEnv), nowIso, row.op_id, row.updated_at)
+      .run();
+    if (Number(upd.meta?.changes ?? 0) === 1) {
+      const refreshed = (await db.prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`).bind(row.op_id).first()) as OperationJournalRow;
+      return { changed: true, row: refreshed };
+    }
+  }
+
+  return { changed: false, row };
+}
+
+export const WORKING_ADDRESS_FAILURE_THRESHOLD = 3;
+export const WORKING_ADDRESS_FAILURE_WINDOW_MS = 3 * 60 * 1000; // 3 minutes
+
+export async function updateAppPublicAddressProbeResult(
+  db: D1Database,
+  params: {
+    slug: string;
+    reachable: boolean;
+    reasonCode: string | null;
+    checkedAt: string;
+    preparationTimeoutMs?: number;
+  }
+): Promise<AppPublicAddressRecord | null> {
+  const rec = await getAppPublicAddressRecord(db, params.slug);
+  if (!rec) return null;
+  const timeoutMs = params.preparationTimeoutMs ?? 30 * 60 * 1000;
+  const checkedMs = Date.parse(params.checkedAt);
+
+  let nextStatus: AppPublicAddressRecord['status'];
+  let reachableAt = rec.reachable_at;
+  let consecutiveFailures = Number(rec.consecutive_failures ?? 0);
+  let firstFailedAt = rec.first_failed_at ?? null;
+  let lastErrorCode: string | null = null;
+  let lastErrorDetail: string | null = null;
+
+  if (params.reachable) {
+    nextStatus = 'working';
+    reachableAt = rec.reachable_at ?? params.checkedAt;
+    consecutiveFailures = 0;
+    firstFailedAt = null;
+  } else if (rec.reachable_at !== null) {
+    // C-4: A previously working address NEVER flips to needs_attention on a single failed reading!
+    // Require repeated failures (>= 3) spanning at least 3 minutes before reporting temporarily unreachable.
+    consecutiveFailures += 1;
+    firstFailedAt = firstFailedAt ?? params.checkedAt;
+    const failStartMs = Date.parse(firstFailedAt);
+    const failSpanMs = Number.isFinite(failStartMs) && Number.isFinite(checkedMs) ? checkedMs - failStartMs : 0;
+    if (consecutiveFailures >= WORKING_ADDRESS_FAILURE_THRESHOLD && failSpanMs >= WORKING_ADDRESS_FAILURE_WINDOW_MS) {
+      nextStatus = 'needs_attention';
+      lastErrorCode = 'PUBLIC_ADDRESS_TEMPORARILY_UNREACHABLE';
+      lastErrorDetail = 'Address is not reachable at the moment after repeated checks.';
+    } else {
+      nextStatus = 'working';
+      lastErrorCode = params.reasonCode;
+    }
+  } else {
+    const attachedMs = rec.attached_at ? Date.parse(rec.attached_at) : Date.parse(rec.created_at);
+    const elapsed = Number.isFinite(attachedMs) && Number.isFinite(checkedMs) ? checkedMs - attachedMs : 0;
+    if (elapsed >= timeoutMs) {
+      nextStatus = 'needs_attention';
+      lastErrorCode = params.reasonCode || 'PUBLIC_ADDRESS_UNREACHABLE_TIMEOUT';
+      lastErrorDetail = 'Address is still not reachable over HTTPS after 30 minutes.';
+    } else {
+      nextStatus = 'being_prepared';
+      lastErrorCode = params.reasonCode;
+    }
+  }
+
+  await db
+    .prepare(
+      `UPDATE wb_app_public_addresses
+       SET status = ?1,
+           last_checked_at = ?2,
+           reachable_at = ?3,
+           consecutive_failures = ?4,
+           first_failed_at = ?5,
+           last_error_code = ?6,
+           last_error_detail = ?7,
+           updated_at = ?2
+       WHERE slug = ?8`
+    )
+    .bind(
+      nextStatus,
+      params.checkedAt,
+      reachableAt,
+      consecutiveFailures,
+      firstFailedAt,
+      lastErrorCode,
+      lastErrorDetail,
+      rec.slug
+    )
+    .run();
+
+  return getAppPublicAddressRecord(db, rec.slug);
 }

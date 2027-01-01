@@ -9,6 +9,7 @@
  *   contain a mutable channel field (channel promotion lives in Layer 2B).
  */
 
+import { isValidPublicAddressSuggestedLabel } from './public-address';
 import {
   Es256PublicJwk,
   importEs256PublicKey,
@@ -344,6 +345,14 @@ export function extractVerifiedAppPresentationMetadata(
   };
 }
 
+export interface AppPublicAddressDeclaration {
+  suggestedLabel: string;
+  purpose: {
+    vi: string;
+    en: string;
+  };
+}
+
 export interface AppManifestV2 {
   schemaVersion: '2.0.0';
   identity: AppIdentityMetadataV2;
@@ -366,6 +375,7 @@ export interface AppManifestV2 {
   migrations: AppManifestV1['migrations'];
   lifecycle: AppManifestV1['lifecycle'];
   exports: AppManifestV1['exports'];
+  publicAddress?: AppPublicAddressDeclaration;
 }
 
 export type ParsedRoutePatternSegment =
@@ -529,6 +539,44 @@ export function validateAppManifestV1(
   }
   if (!Array.isArray(m.exports)) {
     errors.push('exports must be an array');
+  }
+
+  if (m.publicAddress !== undefined && m.publicAddress !== null) {
+    if (typeof m.publicAddress !== 'object' || Array.isArray(m.publicAddress)) {
+      errors.push('publicAddress must be an object when declared');
+    } else {
+      const pa = m.publicAddress as Record<string, unknown>;
+      const allowedPaKeys = new Set(['suggestedLabel', 'purpose']);
+      for (const k of Object.keys(pa)) {
+        if (!allowedPaKeys.has(k)) {
+          errors.push(`publicAddress contains unsupported property "${k}"`);
+        }
+      }
+      if (typeof pa.suggestedLabel !== 'string' || !isValidPublicAddressSuggestedLabel(pa.suggestedLabel)) {
+        errors.push('publicAddress.suggestedLabel must be a valid non-reserved single DNS label (a-z, 0-9, -)');
+      }
+      if (!pa.purpose || typeof pa.purpose !== 'object' || Array.isArray(pa.purpose)) {
+        errors.push('publicAddress.purpose must be an object with "vi" and "en" plain text sentences');
+      } else {
+        const purpose = pa.purpose as Record<string, unknown>;
+        for (const k of Object.keys(purpose)) {
+          if (k !== 'vi' && k !== 'en') {
+            errors.push(`publicAddress.purpose contains unsupported locale "${k}" (allowed: vi, en)`);
+          }
+        }
+        for (const lang of ['vi', 'en'] as const) {
+          const text = purpose[lang];
+          if (
+            typeof text !== 'string' ||
+            !text.trim() ||
+            text.trim().length > 240 ||
+            /[\u0000-\u001f\u007f<>]/.test(text)
+          ) {
+            errors.push(`publicAddress.purpose.${lang} must be a plain non-empty sentence (<= 240 chars, no HTML/control chars)`);
+          }
+        }
+      }
+    }
   }
 
   if (errors.length > 0) {
@@ -1290,6 +1338,44 @@ export function validateAppManifestV2(
   }
   if (!Array.isArray(m.exports)) {
     errors.push('exports must be an array');
+  }
+
+  if (m.publicAddress !== undefined && m.publicAddress !== null) {
+    if (typeof m.publicAddress !== 'object' || Array.isArray(m.publicAddress)) {
+      errors.push('publicAddress must be an object when declared');
+    } else {
+      const pa = m.publicAddress as Record<string, unknown>;
+      const allowedPaKeys = new Set(['suggestedLabel', 'purpose']);
+      for (const k of Object.keys(pa)) {
+        if (!allowedPaKeys.has(k)) {
+          errors.push(`publicAddress contains unsupported property "${k}"`);
+        }
+      }
+      if (typeof pa.suggestedLabel !== 'string' || !isValidPublicAddressSuggestedLabel(pa.suggestedLabel)) {
+        errors.push('publicAddress.suggestedLabel must be a valid non-reserved single DNS label (a-z, 0-9, -)');
+      }
+      if (!pa.purpose || typeof pa.purpose !== 'object' || Array.isArray(pa.purpose)) {
+        errors.push('publicAddress.purpose must be an object with "vi" and "en" plain text sentences');
+      } else {
+        const purpose = pa.purpose as Record<string, unknown>;
+        for (const k of Object.keys(purpose)) {
+          if (k !== 'vi' && k !== 'en') {
+            errors.push(`publicAddress.purpose contains unsupported locale "${k}" (allowed: vi, en)`);
+          }
+        }
+        for (const lang of ['vi', 'en'] as const) {
+          const text = purpose[lang];
+          if (
+            typeof text !== 'string' ||
+            !text.trim() ||
+            text.trim().length > 240 ||
+            /[\u0000-\u001f\u007f<>]/.test(text)
+          ) {
+            errors.push(`publicAddress.purpose.${lang} must be a plain non-empty sentence (<= 240 chars, no HTML/control chars)`);
+          }
+        }
+      }
+    }
   }
 
   if (errors.length > 0) {

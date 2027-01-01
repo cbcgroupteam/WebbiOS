@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 import { RefreshCw, AlertTriangle } from 'lucide-react';
 import { Button, ConfirmDialog, MediaManager } from '@webbios/ui';
 import { RemoteErrorBoundary } from './RemoteErrorBoundary';
+import AppPublicAddressModal from './AppPublicAddressModal';
 import { webbios } from '../api';
 import { useAuth } from '../App';
 import { useOptionalLifecycle } from '../contexts/LifecycleContext';
@@ -13,6 +14,8 @@ import {
   verifyRemoteMfeEntryFailClosed,
 } from '../utils/security';
 import {
+  type MfeAppPublicAddressSetupResult,
+  type MfeAppPublicAddressStatus,
   type MfeMediaAssetMetadata,
   type MfeMediaPickerOptions,
   type MfeMediaPickerResult,
@@ -166,6 +169,12 @@ export default function RemoteAppLoader({
   const mediaPickerSessionRef = useRef<{
     options: MfeMediaPickerOptions;
     resolve: (result: MfeMediaPickerResult) => void;
+  } | null>(null);
+  const [publicAddressSession, setPublicAddressSession] = useState<{
+    resolve: (result: MfeAppPublicAddressSetupResult) => void;
+  } | null>(null);
+  const publicAddressSessionRef = useRef<{
+    resolve: (result: MfeAppPublicAddressSetupResult) => void;
   } | null>(null);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -545,6 +554,76 @@ export default function RemoteAppLoader({
                 mediaPickerSessionRef.current = session;
                 setMediaPickerSession(session);
               }),
+            getAppPublicAddressStatusImpl: async (reqSignal) => {
+              if (reqSignal.aborted || isUnmountedRef.current) return null;
+              try {
+                const res = (await webbios.client.get(
+                  `/apps/${encodeURIComponent(validated.descriptor.slug)}/public-address`
+                )) as {
+                  success?: boolean;
+                  supported?: boolean;
+                  data?: MfeAppPublicAddressStatus | null;
+                };
+                if (!res?.supported || !res.data) return null;
+                return { ...res.data, supported: true };
+              } catch {
+                return null;
+              }
+            },
+            checkAppPublicAddressStatusImpl: async (reqSignal) => {
+              if (reqSignal.aborted || isUnmountedRef.current) return null;
+              const slugEnc = encodeURIComponent(validated.descriptor.slug);
+              const readStatus = async () => {
+                const res = (await webbios.client.get(`/apps/${slugEnc}/public-address`)) as {
+                  success?: boolean;
+                  supported?: boolean;
+                  data?: (MfeAppPublicAddressStatus & { latestOperation?: { opId?: string } | null }) | null;
+                };
+                if (!res?.supported || !res.data) return null;
+                return { ...res.data, supported: true };
+              };
+              try {
+                const cur = await readStatus();
+                if (!cur || reqSignal.aborted || isUnmountedRef.current) return cur;
+                if (cur.state === 'being_prepared') {
+                  try {
+                    await webbios.client.post(`/apps/${slugEnc}/public-address/check`, {});
+                  } catch {
+                    // Best-effort reachability probe; re-read status below
+                  }
+                  if (reqSignal.aborted || isUnmountedRef.current) return null;
+                  return await readStatus();
+                }
+                if (cur.state === 'being_created' && cur.latestOperation?.opId) {
+                  try {
+                    await webbios.client.post(`/apps/${slugEnc}/public-address/recover`, {
+                      opId: cur.latestOperation.opId,
+                      action: 'check',
+                    });
+                  } catch {
+                    // Best-effort check; re-read status below
+                  }
+                  if (reqSignal.aborted || isUnmountedRef.current) return null;
+                  return await readStatus();
+                }
+                return cur;
+              } catch {
+                return null;
+              }
+            },
+            openAppPublicAddressSetupImpl: (setupSignal) =>
+              new Promise<MfeAppPublicAddressSetupResult>((resolve) => {
+                if (setupSignal.aborted || isUnmountedRef.current) {
+                  resolve({ status: 'unavailable', code: 'MFE_SESSION_ABORTED' });
+                  return;
+                }
+                if (publicAddressSessionRef.current) {
+                  publicAddressSessionRef.current.resolve({ status: 'closed', data: null });
+                }
+                const session = { resolve };
+                publicAddressSessionRef.current = session;
+                setPublicAddressSession(session);
+              }),
             initialTextHandoff: currentHandoff,
             onContentSaved: () => {
               onContentSavedRef.current?.();
@@ -881,6 +960,21 @@ export default function RemoteAppLoader({
               items.length > 0 ? { status: 'selected', items } : { status: 'cancelled' }
             );
           }}
+        />
+      )}
+      {publicAddressSession && (
+        <AppPublicAddressModal
+          open={true}
+          appSlug={appSlug}
+          onClose={(latest) => {
+            const active = publicAddressSessionRef.current;
+            publicAddressSessionRef.current = null;
+            setPublicAddressSession(null);
+            active?.resolve(
+              latest ? { status: 'updated', data: latest } : { status: 'closed', data: null }
+            );
+          }}
+          onNavigateUpdates={() => navigateRef.current('/webbios/updates')}
         />
       )}
     </RemoteErrorBoundary>
