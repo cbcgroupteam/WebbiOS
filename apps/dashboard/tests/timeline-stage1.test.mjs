@@ -188,6 +188,22 @@ test('[TIMELINE-T6] Picking a model on Timeline before first message preserves m
 
   // Verify TimelinePage.tsx does NOT call startNewChat inside onBeforeSend
   const tlSrc = fs.readFileSync(path.join(root, 'src/pages/timeline/TimelinePage.tsx'), 'utf8');
-  const onBeforeSendBlock = tlSrc.slice(tlSrc.indexOf('onBeforeSend:'), tlSrc.indexOf('onBeforeSend:') + 220);
+  const onBeforeSendBlock = tlSrc.slice(tlSrc.indexOf('onBeforeSend:'), tlSrc.indexOf('onBeforeSend:') + 260);
   assert.ok(!onBeforeSendBlock.includes('startNewChat'), 'TimelinePage onBeforeSend must not call startNewChat()');
+  assert.ok(onBeforeSendBlock.includes('detachConversationKeepModel'), 'U3: TimelinePage onBeforeSend must detach old conversation while keeping model');
+
+  // U3: After an existing conversation finishes streaming in background, detachConversationKeepModel()
+  // starts a brand-new conversation while preserving the model chosen on Timeline!
+  store.setSelectedModel('model_chosen');
+  store.detachConversationKeepModel();
+  assert.equal(store.getState().activeConversation, null);
+  assert.equal(store.getState().isFollowingSettings, false);
+  assert.equal(store.getState().selectedModel, 'model_chosen');
+
+  createdPayload = null;
+  store.setDraft('Brand new chat on Timeline after previous finished');
+  await store.sendMessage();
+  assert.ok(createdPayload, 'U3: must create a NEW conversation rather than appending to old one');
+  assert.equal(createdPayload.modelSelectionMode, 'fixed');
+  assert.equal(createdPayload.modelId, 'model_chosen');
 });

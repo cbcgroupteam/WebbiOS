@@ -726,6 +726,28 @@ export class WorkspaceStore {
     }));
   }
 
+  /**
+   * U3 + T6: Detach any previously active conversation so the next message starts a brand-new
+   * conversation, while preserving the user's chosen model (`selectedModel` / `isFollowingSettings`
+   * / `pendingNewChatModel`).
+   */
+  detachConversationKeepModel(): void {
+    this.threadEpoch += 1;
+    this.generationSeq += 1;
+    this.pendingSelectionEpoch = null;
+    this.pendingModelSave = null;
+    this.abortActiveGeneration();
+    const chosenModel = !this.state.isFollowingSettings ? this.state.selectedModel : null;
+    this.pendingNewChatModel = chosenModel;
+    this.setState((prev) => ({
+      ...prev,
+      isGenerating: false,
+      activeConversation: null,
+      messages: [],
+      lastStreamError: null,
+    }));
+  }
+
   async selectConversation(conversationId: string): Promise<void> {
     if (!this.enabled || !this.sessionKey) return;
     const mySessionEpoch = this.sessionEpoch;

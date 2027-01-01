@@ -43,8 +43,17 @@ import { translateAiError } from '../../utils/aiErrorMessages';
 
 const INITIAL_SECTION_LIMIT = 5;
 const INITIAL_LOOKBACK_DAYS = 7;
+const MAX_LOOKBACK_DAYS = 90;
+const DAY_MS = 24 * 60 * 60 * 1000;
 const FOCUS_RELOAD_MIN_MS = 60_000;
 const REVERSE_TOAST_DURATION_MS = 10_000;
+
+interface SourceCursorState {
+  oldestDoneAt: string | null;
+  windowSinceIso: string;
+  truncated: boolean;
+  reachedMaxLookback: boolean;
+}
 
 interface ActionMessageContext {
   item: TimelineFeedItem;
@@ -170,37 +179,48 @@ export function TimelinePage() {
     messages,
     isGenerating,
     startNewChat,
+    detachConversationKeepModel,
+    refreshWorkspace,
     previewModal,
     setPreviewModal,
     composerProps,
   } = useWorkspaceChatComposer({
     onAddAiModel: (focus) => navigate(`/settings/ai?focus=${focus}`),
-    // T6: Never call startNewChat() here — doing so would wipe the user's chosen model before sending!
+    // U3 + T6: Always start a brand-new conversation when sending from Timeline with inline chat
+    // closed (even if an older conversation finished streaming in the background), while keeping
+    // the user's chosen model!
     onBeforeSend: () => {
       if (!showInlineChat) {
+        if (activeConversation) {
+          detachConversationKeepModel();
+        }
         setShowInlineChat(true);
       }
     },
   });
 
-  // T6: Detach any previously open conversation once when landing on `/` without inline chat open,
-  // so subsequent model selection on `/` applies to the new conversation without being overwritten.
+  // U3 + T6: Detach any previously open conversation once when landing on `/` without inline chat open
   const detachedOnMountRef = useRef(false);
   useEffect(() => {
     if (detachedOnMountRef.current) return;
     detachedOnMountRef.current = true;
     if (!showInlineChat && activeConversation && !isGenerating) {
-      startNewChat();
+      detachConversationKeepModel();
     }
-  }, [activeConversation, isGenerating, showInlineChat, startNewChat]);
+  }, [activeConversation, detachConversationKeepModel, isGenerating, showInlineChat]);
 
-  // Per-source items & loading/error state (so Core and each App render independently)
+  // Per-source items, per-source cursors (U1), & loading/error state
   const [sourceItems, setSourceItems] = useState<Record<string, TimelineFeedItem[]>>({});
   const [sourceErrors, setSourceErrors] = useState<Record<string, string>>({});
-  const [sourceTruncated, setSourceTruncated] = useState<Record<string, boolean>>({});
+  const [sourceCursors, setSourceCursors] = useState<Record<string, SourceCursorState>>({});
+  const sourceCursorsRef = useRef<Record<string, SourceCursorState>>({});
   const [loadedSources, setLoadedSources] = useState<Record<string, boolean>>({});
-  const [earlierCursorIso, setEarlierCursorIso] = useState<string | null>(null);
   const [isLoadingEarlier, setIsLoadingEarlier] = useState(false);
+
+  const updateSourceCursor = useCallback((slug: string, next: SourceCursorState) => {
+    sourceCursorsRef.current = { ...sourceCursorsRef.current, [slug]: next };
+    setSourceCursors((prev) => ({ ...prev, [slug]: next }));
+  }, []);
 
   // Resolved people map (userId -> TimelinePerson)
   const [peopleById, setPeopleById] = useState<Record<string, TimelinePerson>>({});
@@ -237,11 +257,34 @@ export function TimelinePage() {
   const coreLabel = t('timeline.filters.coreSystem', 'System');
 
   const capabilitiesReady = capabilities !== null;
+  const capabilitiesFailed = capabilities === null && availability !== 'loading';
+
+  const mergeRefreshPreservingOlderPages = (
+    prevItems: TimelineFeedItem[],
+    freshItems: TimelineFeedItem[],
+    freshSinceIso: string
+  ): TimelineFeedItem[] => {
+    // U1.3: Keep already-loaded older `done` items (< freshSinceIso) when reloading newest items
+    const freshUids = new Set(freshItems.map((i) => i.uid));
+    const retainedOlder = prevItems.filter(
+      (i) => i.state === 'done' && i.at < freshSinceIso && !freshUids.has(i.uid)
+    );
+    return [...freshItems, ...retainedOlder];
+  };
+
+  const findOldestDoneAt = (items: TimelineFeedItem[]): string | null => {
+    let oldest: string | null = null;
+    for (const item of items) {
+      if (item.state !== 'done') continue;
+      if (!oldest || item.at < oldest) oldest = item.at;
+    }
+    return oldest;
+  };
 
   const fetchCoreSource = useCallback(
     async (opts?: { since?: string; before?: string; append?: boolean }) => {
       const since =
-        opts?.since ?? new Date(Date.now() - INITIAL_LOOKBACK_DAYS * 24 * 60 * 60 * 1000).toISOString();
+        opts?.since ?? new Date(Date.now() - INITIAL_LOOKBACK_DAYS * DAY_MS).toISOString();
       try {
         const res = await timelineService.fetchCoreTimeline({
           since,
@@ -250,12 +293,35 @@ export function TimelinePage() {
           coreLabel,
         });
         setSourceItems((prev) => {
-          if (!opts?.append) return { ...prev, core: res.items };
           const existing = prev.core ?? [];
-          const seen = new Set(existing.map((i) => i.uid));
-          return { ...prev, core: [...existing, ...res.items.filter((i) => !seen.has(i.uid))] };
+          if (opts?.append) {
+            const seen = new Set(existing.map((i) => i.uid));
+            return { ...prev, core: [...existing, ...res.items.filter((i) => !seen.has(i.uid))] };
+          }
+          return {
+            ...prev,
+            core: mergeRefreshPreservingOlderPages(existing, res.items, since),
+          };
         });
-        setSourceTruncated((prev) => ({ ...prev, core: res.truncated }));
+        const prevCursor = sourceCursorsRef.current.core;
+        const pageOldestDone = findOldestDoneAt(res.items);
+        if (opts?.append) {
+          const maxFloorMs = Date.now() - MAX_LOOKBACK_DAYS * DAY_MS;
+          const reachedMax = !res.truncated && Date.parse(since) <= maxFloorMs + 60_000;
+          updateSourceCursor('core', {
+            oldestDoneAt: pageOldestDone ?? prevCursor?.oldestDoneAt ?? null,
+            windowSinceIso: since,
+            truncated: res.truncated,
+            reachedMaxLookback: reachedMax,
+          });
+        } else if (!prevCursor) {
+          updateSourceCursor('core', {
+            oldestDoneAt: pageOldestDone,
+            windowSinceIso: since,
+            truncated: res.truncated,
+            reachedMaxLookback: false,
+          });
+        }
         setSourceErrors((prev) => {
           if (!prev.core) return prev;
           const next = { ...prev };
@@ -268,13 +334,13 @@ export function TimelinePage() {
         setLoadedSources((prev) => (prev.core ? prev : { ...prev, core: true }));
       }
     },
-    [coreLabel]
+    [coreLabel, updateSourceCursor]
   );
 
   const fetchAppSource = useCallback(
     async (app: AppFeedDescriptor, opts?: { since?: string; before?: string; append?: boolean }) => {
       const since =
-        opts?.since ?? new Date(Date.now() - INITIAL_LOOKBACK_DAYS * 24 * 60 * 60 * 1000).toISOString();
+        opts?.since ?? new Date(Date.now() - INITIAL_LOOKBACK_DAYS * DAY_MS).toISOString();
       try {
         const res = await timelineService.fetchAppActivityFeed(app, {
           since,
@@ -282,12 +348,35 @@ export function TimelinePage() {
           limit: 100,
         });
         setSourceItems((prev) => {
-          if (!opts?.append) return { ...prev, [app.slug]: res.items };
           const existing = prev[app.slug] ?? [];
-          const seen = new Set(existing.map((i) => i.uid));
-          return { ...prev, [app.slug]: [...existing, ...res.items.filter((i) => !seen.has(i.uid))] };
+          if (opts?.append) {
+            const seen = new Set(existing.map((i) => i.uid));
+            return { ...prev, [app.slug]: [...existing, ...res.items.filter((i) => !seen.has(i.uid))] };
+          }
+          return {
+            ...prev,
+            [app.slug]: mergeRefreshPreservingOlderPages(existing, res.items, since),
+          };
         });
-        setSourceTruncated((prev) => ({ ...prev, [app.slug]: res.truncated }));
+        const prevCursor = sourceCursorsRef.current[app.slug];
+        const pageOldestDone = findOldestDoneAt(res.items);
+        if (opts?.append) {
+          const maxFloorMs = Date.now() - MAX_LOOKBACK_DAYS * DAY_MS;
+          const reachedMax = !res.truncated && Date.parse(since) <= maxFloorMs + 60_000;
+          updateSourceCursor(app.slug, {
+            oldestDoneAt: pageOldestDone ?? prevCursor?.oldestDoneAt ?? null,
+            windowSinceIso: since,
+            truncated: res.truncated,
+            reachedMaxLookback: reachedMax,
+          });
+        } else if (!prevCursor) {
+          updateSourceCursor(app.slug, {
+            oldestDoneAt: pageOldestDone,
+            windowSinceIso: since,
+            truncated: res.truncated,
+            reachedMaxLookback: false,
+          });
+        }
         setSourceErrors((prev) => {
           if (!prev[app.slug]) return prev;
           const next = { ...prev };
@@ -300,7 +389,7 @@ export function TimelinePage() {
         setLoadedSources((prev) => (prev[app.slug] ? prev : { ...prev, [app.slug]: true }));
       }
     },
-    []
+    [updateSourceCursor]
   );
 
   const reloadAllSources = useCallback(async () => {
@@ -311,11 +400,16 @@ export function TimelinePage() {
     await Promise.allSettled(tasks);
   }, [feedApps, fetchAppSource, fetchCoreSource]);
 
-  // Initial load once capabilities arrive (T2: never flash empty state before capabilities load)
+  // U2: Always load Core events immediately (even if capabilities fails!)
   useEffect(() => {
-    if (!capabilitiesReady) return;
-    void reloadAllSources();
-  }, [capabilitiesReady, reloadAllSources]);
+    void fetchCoreSource();
+  }, [fetchCoreSource]);
+
+  // Load App feeds once capabilities arrive
+  useEffect(() => {
+    if (!capabilitiesReady || feedApps.length === 0) return;
+    void Promise.allSettled(feedApps.map((app) => fetchAppSource(app)));
+  }, [capabilitiesReady, feedApps, fetchAppSource]);
 
   // Reload when window regains focus after > 60s away (no polling timer!)
   useEffect(() => {
@@ -684,37 +778,69 @@ export function TimelinePage() {
   };
 
   const expectedSourceSlugs = useMemo(
-    () => ['core', ...feedApps.map((a) => a.slug)],
-    [feedApps]
+    () => (capabilitiesReady ? ['core', ...feedApps.map((a) => a.slug)] : ['core']),
+    [capabilitiesReady, feedApps]
   );
+  const capabilitiesSettled = capabilitiesReady || capabilitiesFailed;
   const allSourcesSettled =
-    capabilitiesReady && expectedSourceSlugs.every((slug) => Boolean(loadedSources[slug]));
+    capabilitiesSettled && expectedSourceSlugs.every((slug) => Boolean(loadedSources[slug]));
   const failedSources = Object.entries(sourceErrors);
-  const hasAnyError = failedSources.length > 0;
+  const hasAnyError = failedSources.length > 0 || capabilitiesFailed;
   const isFirstLoad = !allSourcesSettled;
   const isEmptyInstance = allSourcesSettled && !hasAnyError && allItems.length === 0;
-  const anyTruncated = Object.values(sourceTruncated).some(Boolean);
+  const canLoadMoreDays =
+    allSourcesSettled &&
+    expectedSourceSlugs.some((slug) => !sourceCursors[slug]?.reachedMaxLookback);
 
-  // T11: Load earlier days using `before` cursor, firing exactly ONCE per click and merging results
+  // U1: Per-source cursor pagination up to 90 days.
+  // - If a source's last page was truncated, continue from its oldest `done` item (no gap, no duplicate).
+  // - Otherwise continue from the start of the period that was just asked for.
   const handleLoadEarlier = async () => {
     if (isLoadingEarlier) return;
     setIsLoadingEarlier(true);
     try {
-      const oldestDoneAt =
-        doneItemsAll.length > 0 ? doneItemsAll[doneItemsAll.length - 1]!.at : null;
-      const defaultBeforeMs = Date.now() - INITIAL_LOOKBACK_DAYS * 24 * 60 * 60 * 1000;
-      const cursorMs = earlierCursorIso
-        ? Date.parse(earlierCursorIso)
-        : oldestDoneAt
-          ? Math.min(Date.parse(oldestDoneAt) - 1000, defaultBeforeMs)
-          : defaultBeforeMs;
-      const beforeIso = new Date(cursorMs).toISOString();
-      const sinceIso = new Date(cursorMs - INITIAL_LOOKBACK_DAYS * 24 * 60 * 60 * 1000).toISOString();
-      await Promise.allSettled([
-        fetchCoreSource({ since: sinceIso, before: beforeIso, append: true }),
-        ...feedApps.map((app) => fetchAppSource(app, { since: sinceIso, before: beforeIso, append: true })),
-      ]);
-      setEarlierCursorIso(sinceIso);
+      const nowMs = Date.now();
+      const maxFloorMs = nowMs - MAX_LOOKBACK_DAYS * DAY_MS;
+      const tasks: Promise<void>[] = [];
+
+      const computeNextWindow = (slug: string): { since: string; before: string } | null => {
+        const cur = sourceCursorsRef.current[slug];
+        if (cur?.reachedMaxLookback) return null;
+        let nextBeforeMs: number;
+        if (cur?.truncated && cur.oldestDoneAt) {
+          nextBeforeMs = Date.parse(cur.oldestDoneAt) - 1;
+        } else if (cur?.windowSinceIso) {
+          nextBeforeMs = Date.parse(cur.windowSinceIso) - 1;
+        } else {
+          nextBeforeMs = nowMs - INITIAL_LOOKBACK_DAYS * DAY_MS - 1;
+        }
+        if (!Number.isFinite(nextBeforeMs) || nextBeforeMs <= maxFloorMs) {
+          updateSourceCursor(slug, {
+            oldestDoneAt: cur?.oldestDoneAt ?? null,
+            windowSinceIso: new Date(maxFloorMs).toISOString(),
+            truncated: false,
+            reachedMaxLookback: true,
+          });
+          return null;
+        }
+        const nextSinceMs = Math.max(maxFloorMs, nextBeforeMs - INITIAL_LOOKBACK_DAYS * DAY_MS);
+        return {
+          since: new Date(nextSinceMs).toISOString(),
+          before: new Date(nextBeforeMs).toISOString(),
+        };
+      };
+
+      const coreWin = computeNextWindow('core');
+      if (coreWin) {
+        tasks.push(fetchCoreSource({ since: coreWin.since, before: coreWin.before, append: true }));
+      }
+      for (const app of feedApps) {
+        const appWin = computeNextWindow(app.slug);
+        if (appWin) {
+          tasks.push(fetchAppSource(app, { since: appWin.since, before: appWin.before, append: true }));
+        }
+      }
+      await Promise.allSettled(tasks);
     } finally {
       setIsLoadingEarlier(false);
     }
@@ -942,9 +1068,28 @@ export function TimelinePage() {
             </div>
           )}
 
-          {/* Source Error Notices (isolated per source; never blocks other sources) */}
-          {failedSources.length > 0 && (
+          {/* Source Error Notices (isolated per source + capabilities failure U2; never blocks other sources) */}
+          {(failedSources.length > 0 || capabilitiesFailed) && (
             <div className="mt-4 space-y-2" data-testid="timeline-source-errors">
+              {capabilitiesFailed && (
+                <div
+                  role="status"
+                  data-testid="timeline-capabilities-error"
+                  className="flex items-center justify-between gap-3 rounded-[12px] border border-amber-300/70 dark:border-amber-700/60 bg-amber-50/70 dark:bg-amber-950/30 px-3.5 py-2 text-[13.5px] text-amber-900 dark:text-amber-200"
+                >
+                  <span>
+                    {t('timeline.errors.capabilitiesFailed', 'Could not load the list of apps.')}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void refreshWorkspace()}
+                    className="inline-flex items-center gap-1 font-medium underline whitespace-nowrap"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" strokeWidth={UI_ICON_STROKE} />
+                    <span>{t('timeline.actions.retry', 'Retry')}</span>
+                  </button>
+                </div>
+              )}
               {failedSources.map(([slug, label]) => (
                 <div
                   key={slug}
@@ -1281,6 +1426,7 @@ export function TimelinePage() {
               </div>
 
               {groupedDoneByDay.length === 0 ? (
+                !isFirstLoad && (
                 <p className="text-[13.5px] text-[var(--ws-muted)] py-3">
                   {t('timeline.filters.noMatches', 'No items match the current filter.')}{' '}
                   {(personFilter !== 'all' || appFilter || sidebarFilter.kind !== 'all') && (
@@ -1297,6 +1443,7 @@ export function TimelinePage() {
                     </button>
                   )}
                 </p>
+                )
               ) : (
                 <div>
                   {groupedDoneByDay.map(([dayKey, items]) => (
@@ -1444,7 +1591,7 @@ export function TimelinePage() {
                 </div>
               )}
 
-              {(anyTruncated || !earlierCursorIso) && (
+              {canLoadMoreDays && (
                 <div className="mt-4">
                   <button
                     type="button"

@@ -37,6 +37,7 @@ export interface WorkspaceContextValue {
   refreshWorkspace: () => Promise<void>;
   refreshCapabilitiesOnly: () => Promise<void>;
   startNewChat: () => void;
+  detachConversationKeepModel: () => void;
   selectConversation: (conversationId: string) => Promise<void>;
   sendMessage: (contentOverride?: string) => Promise<void>;
   stopGeneration: () => void;
@@ -115,6 +116,7 @@ export function WorkspaceProvider({
       refreshWorkspace,
       refreshCapabilitiesOnly,
       startNewChat: () => store.startNewChat(),
+      detachConversationKeepModel: () => store.detachConversationKeepModel(),
       selectConversation: (id) => store.selectConversation(id),
       sendMessage: (override) => store.sendMessage(override),
       stopGeneration: () => store.stopGeneration(),

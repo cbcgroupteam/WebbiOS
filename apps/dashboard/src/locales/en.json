@@ -1780,6 +1780,7 @@
     },
     "errors": {
       "sourceFailed": "Could not load items from {{source}}.",
+      "capabilitiesFailed": "Could not load the list of apps.",
       "conflict409": "This item was just changed. Review the latest version before approving.",
       "actionFailed": "Action could not be completed. Please try again."
     },
