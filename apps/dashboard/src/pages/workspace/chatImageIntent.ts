@@ -15,20 +15,23 @@ const NEGATIVE_EXCLUSION_PATTERNS: readonly RegExp[] = [
   /(?<!\p{L})(?:do\s+not|don['’]t|never|stop|cannot|can['’]t|why\s+can['’]t)\s+(?:create|generate|draw|design|make)\s+(?:an?\s+)?(?:image|picture|photo|illustration|graphic)/iu,
 
   // Questions / definitions / tutorials / lists of mistakes ("hướng dẫn tạo ảnh", "5 lỗi khi tạo ảnh", "là gì", "cách thiết kế ảnh")
-  /(?<!\p{L})(?:hướng\s+dẫn|cách|làm\s+sao|làm\s+thế\s+nào|kinh\s+nghiệm|mẹo|nguyên\s+tắc|lỗi\s+khi|sai\s+lầm\s+khi)\s+(?:để\s+)?(?:thiết\s+kế|tạo|vẽ|chụp|chỉnh\s+sửa)\s*(?:ảnh|hình|logo|poster|banner)/iu,
+  // Note (C2): "lỗi khi tạo ảnh" excludes only when it is the topic/start ("lỗi khi tạo ảnh", "Viết bài: 5 lỗi khi tạo ảnh"),
+  // NOT when creating a cover/picture FOR an article about it ("tạo ảnh bìa cho bài viết về lỗi khi tạo ảnh").
+  /(?<!\p{L})(?:hướng\s+dẫn|cách|làm\s+sao|làm\s+thế\s+nào|kinh\s+nghiệm|mẹo|nguyên\s+tắc)\s+(?:để\s+)?(?:thiết\s+kế|tạo|vẽ|chụp|chỉnh\s+sửa)\s*(?:ảnh|hình|logo|poster|banner)/iu,
+  /^\s*(?:(?:\d+\s+)?(?:lỗi|sai\s+lầm)|(?:viết\s+bài|soạn\s+bài|bài\s+viết|chủ\s+đề|nội\s+dung)\b.*?(?:lỗi|sai\s+lầm))\s+khi\s+(?:để\s+)?(?:thiết\s+kế|tạo|vẽ|chụp|chỉnh\s+sửa)\s*(?:ảnh|hình|logo|poster|banner)/iu,
   /(?<!\p{L})(?:là\s+gì|nghĩa\s+là\s+gì)(?!\p{L})/iu,
 
-  // Unrelated Vietnamese compound phrases ("hình thức", "hình học", "hình phạt", "hình sự", "hình ảnh thương hiệu")
-  /(?<!\p{L})(?:hình\s+(?:thức|học|phạt|sự|thành|dung|như|vuông\s+là|tròn\s+là)|hình\s+ảnh\s+thương\s+hiệu)(?!\p{L})/iu,
+  // Unrelated Vietnamese compound phrases ("hình thức", "hình học", "hình phạt", "hình sự")
+  /(?<!\p{L})(?:hình\s+(?:thức|học|phạt|sự|thành|dung|như|vuông\s+là|tròn\s+là))(?!\p{L})/iu,
 
   // Vietnamese exclusions: analyzing, describing, comparing, writing articles/content ABOUT images/design/logo
   /(?<!\p{L})(?:phân\s+tích|mô\s+tả|giải\s+thích|so\s+sánh|đánh\s+giá|nhận\s+xét|kiểm\s+tra|đọc|dịch|tóm\s+tắt)\s+(?:ảnh|hình|bức\s+ảnh|tấm\s+ảnh|hình\s+ảnh)(?!\p{L})/iu,
-  /(?<!\p{L})(?:viết\s+bài|soạn\s+bài|lập\s+dàn\s+ý|tư\s+vấn|chia\s+sẻ|bài\s+viết|nội\s+dung)\s*(?::|về|giới\s+thiệu|cho\s+chủ\s+đề|chủ\s+đề)\s*.*?(?:thiết\s+kế|tạo|vẽ)\s*(?:ảnh|hình|đồ\s+họa|poster|banner|logo)/iu,
+  /^\s*(?:viết\s+bài|soạn\s+bài|lập\s+dàn\s+ý|tư\s+vấn|chia\s+sẻ|bài\s+viết|nội\s+dung)\s*(?::|về|giới\s+thiệu|cho\s+chủ\s+đề|chủ\s+đề)\s*.*?(?:thiết\s+kế|tạo|vẽ)\s*(?:ảnh|hình|đồ\s+họa|poster|banner|logo)/iu,
 
-  // English exclusions: analyzing, explaining, writing articles or outlines about image design/creation
+  // English exclusions: analyzing, explaining, writing articles or outlines (only when outline/script/slides is the artifact being made)
   /(?<!\p{L})(?:analy[sz]e|describe|explain|compare|review|inspect|read|transcribe|summarize)\s+(?:this|the|that|my|an?)?\s*(?:image|picture|photo|illustration|graphic)(?!\p{L})/iu,
   /(?<!\p{L})(?:write\s+an?\s+(?:article|blog|post|essay|guide)|how\s+to|tips\s+(?:for|on)|guide\s+to)\s+.*?(?:image|picture|photo|graphic|design)(?!\p{L})/iu,
-  /(?<!\p{L})(?:presentation\s+outline|outline|agenda|script|slides?)(?!\p{L})/iu,
+  /(?<!\p{L})(?:create|generate|make|write|draft|design)\s+(?:me\s+)?(?:an?|a\s+new|my)?\s*(?:(?:poster|banner|image|picture|photo|video|blog|article|presentation)\s+)*(?:outline|agenda|script|slide\s+deck|slides)(?!\p{L})/iu,
   /(?<!\p{L})about\s+(?:image|picture|photo|graphic)\s+(?:design|creation|generation|editing)(?!\p{L})/iu,
 ];
 

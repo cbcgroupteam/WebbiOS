@@ -1354,6 +1354,7 @@
       "shapeLabel": "Shape",
       "imageAiLabel": "Picture AI",
       "priceLabel": "Highest price",
+      "modelUnavailableInSettings": "The chosen picture AI is currently unavailable. Check or choose another picture AI in Settings > AI.",
       "maxPrice": "Up to {{price}}",
       "retentionNote": "Pictures in chat are kept for 30 days. Deleting a conversation deletes its pictures.",
       "kept30Days": "Kept for 30 days",

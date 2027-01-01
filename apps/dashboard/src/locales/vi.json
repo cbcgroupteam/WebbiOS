@@ -1373,6 +1373,7 @@
       "shapeLabel": "Khung hình",
       "imageAiLabel": "AI tạo ảnh",
       "priceLabel": "Giá tối đa",
+      "modelUnavailableInSettings": "AI tạo ảnh đã chọn hiện không dùng được. Hãy kiểm tra hoặc chọn AI tạo ảnh khác trong Cài đặt > AI.",
       "maxPrice": "Tối đa {{price}}",
       "retentionNote": "Ảnh trong khung chat được lưu 30 ngày. Xóa hội thoại sẽ xóa luôn ảnh của hội thoại đó.",
       "kept30Days": "Lưu trong 30 ngày",

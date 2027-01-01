@@ -20,6 +20,11 @@ test('[A11] chatImageIntent matches all positive VI/EN sentences (NFC & NFD) and
     'draw a cat',
     'create an image of a modern minimalist desk',
     'generate a cover image for a solar energy article',
+    // C2: clear picture requests containing outline/script/slide/hình ảnh thương hiệu/lỗi khi tạo ảnh as context
+    'Create an image for my slides',
+    'Design a banner for the script launch',
+    'Vẽ hình ảnh thương hiệu cho shop',
+    'tạo ảnh bìa cho bài viết về lỗi khi tạo ảnh',
   ];
   const mustNotMatch = [
     'phân tích ảnh này giúp tôi',
@@ -121,11 +126,15 @@ test('[G1 & B2] RoleFormPage filters system permissions, shows localized names/d
   assert.deepEqual(afterUnselectAll, ['perm_system_hidden', 'perm_undeclared_hidden']);
 });
 
-test('[B3] Model menu first entry uses "Default ({{model}})" in EN and "Mặc định ({{model}})" in VI', () => {
+test('[B3 & C3] Model menu first entry uses "Default ({{model}})" in EN and "Mặc định ({{model}})" in VI; picture dialog MODEL_UNAVAILABLE names Settings > AI only', () => {
   const en = JSON.parse(fs.readFileSync(path.join(root, 'src/locales/en.json'), 'utf8'));
   const vi = JSON.parse(fs.readFileSync(path.join(root, 'src/locales/vi.json'), 'utf8'));
   assert.equal(en.workspace.composer.followSettings, 'Default ({{model}})');
   assert.equal(vi.workspace.composer.followSettings, 'Mặc định ({{model}})');
+  assert.match(en.workspace.chatImage.modelUnavailableInSettings, /Settings > AI/);
+  assert.ok(!/chat menu/i.test(en.workspace.chatImage.modelUnavailableInSettings));
+  assert.match(vi.workspace.chatImage.modelUnavailableInSettings, /Cài đặt > AI/);
+  assert.ok(!/menu trò chuyện/i.test(vi.workspace.chatImage.modelUnavailableInSettings));
 });
 
 test('[Timeline #80 P3] Draft saved date, Vietnamese given-name greeting, and shared person initials', async () => {

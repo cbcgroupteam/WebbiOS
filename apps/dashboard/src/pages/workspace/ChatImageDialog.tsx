@@ -69,6 +69,17 @@ export function ChatImageDialog({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   // A17: Escape closes the dialog (when not submitting)
+  // C3: Picture-specific MODEL_UNAVAILABLE copy names Settings > AI only (never "in the chat menu").
+  const translatePictureDialogError = (code?: string | null, fallback?: string): string => {
+    if (code === 'MODEL_UNAVAILABLE') {
+      return t(
+        'workspace.chatImage.modelUnavailableInSettings',
+        'The chosen picture AI is currently unavailable. Check or choose another picture AI in Settings > AI.'
+      );
+    }
+    return translateAiError(t, code, fallback);
+  };
+
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -155,7 +166,7 @@ export function ChatImageDialog({
         if (cancelled) return;
         const code = (err as { errorCode?: string })?.errorCode ?? null;
         setErrorCode(code);
-        setErrorMsg(translateAiError(t, code, err instanceof Error ? err.message : undefined));
+        setErrorMsg(translatePictureDialogError(code, err instanceof Error ? err.message : undefined));
         // A7: On failed draft, show the user's own request sentence (never previous picture's description)
         setPrompt(initialRequestText.trim());
         // Still attempt to load image config so picture AI / price / ratios are visible
@@ -283,7 +294,7 @@ export function ChatImageDialog({
           )
         );
       } else {
-        setErrorMsg(translateAiError(t, code, err instanceof Error ? err.message : undefined));
+        setErrorMsg(translatePictureDialogError(code, err instanceof Error ? err.message : undefined));
       }
       setSubmitting(false);
     }
@@ -424,7 +435,7 @@ export function ChatImageDialog({
               <div className="flex items-start gap-1.5">
                 <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0" strokeWidth={UI_ICON_STROKE} />
                 <span>
-                  {translateAiError(t, config.errorCode, config.errorMessage ?? undefined)}
+                  {translatePictureDialogError(config.errorCode, config.errorMessage ?? undefined)}
                 </span>
               </div>
               <div className="flex flex-wrap items-center gap-3">
