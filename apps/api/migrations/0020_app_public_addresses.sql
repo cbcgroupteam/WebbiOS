@@ -2,6 +2,10 @@
 -- 1. Nullable subtype marker on wb_operation_journal so existing uq_wb_op_journal_active_lock
 --    enforces one active operation at a time per site across Core updates, App updates, and public address attaches.
 ALTER TABLE `wb_operation_journal` ADD COLUMN `operation_subtype` text;
+-- Restate the older indexes of this table unchanged: the Executor accepts only indexes declared in the signed set.
+CREATE INDEX IF NOT EXISTS `idx_wb_op_journal_lock` ON `wb_operation_journal` (`instance_lock_key`, `state`);
+CREATE INDEX IF NOT EXISTS `idx_wb_op_journal_target` ON `wb_operation_journal` (`target_slug`, `created_at`);
+CREATE UNIQUE INDEX IF NOT EXISTS `uq_wb_op_journal_active_lock` ON `wb_operation_journal` (`instance_lock_key`) WHERE `state` IN ('locked_executing', 'verifying');
 CREATE INDEX IF NOT EXISTS `idx_wb_op_journal_subtype` ON `wb_operation_journal` (`operation_subtype`, `target_slug`, `created_at`);
 
 -- 2. Generic App Public Addresses registry (one address per App, unique hostname across all Apps)
