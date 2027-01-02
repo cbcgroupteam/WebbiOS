@@ -80,9 +80,9 @@ const SettingsPage = () => {
 
   useEffect(() => {
     webbios.settings.getSettings().then(st => {
-      let url = st['system.cdn_url'] || 'https://cdn.webbios.dev';
+      let url = st['system.cdn_url'] || '';
       if (url.startsWith('"')) url = JSON.parse(url);
-      if (url === 'https://cdn.webbios.dev') {
+      if (!url) {
         url = resolveApiUrl().replace('/v1/admin', '/v1/public');
       }
       setCdnUrl(url);

@@ -1701,6 +1701,8 @@ export interface ImmutableOperationPlanPayload {
     sourceOpId: string;
     sourcePlanHash: string;
   };
+  /** L2 (Issue #81): Same-version Core Worker R2 storage bind (no migrations, no Dashboard change). */
+  r2StorageBind?: boolean;
 }
 
 export interface OperationApprovalPayload {
@@ -4934,7 +4936,13 @@ export async function claimOperationPlan(
           error: 'Observed Core API, Dashboard, or overlay snapshot drifted since plan creation.',
         };
       }
-      if (compareSemVer(plan.targetVersion, liveCoreVersion) <= 0) {
+      const semverCmp = compareSemVer(plan.targetVersion, liveCoreVersion);
+      const isValidSameVersionR2Bind =
+        plan.r2StorageBind === true &&
+        semverCmp === 0 &&
+        plan.coreApiReleaseDigest === liveCore.apiReleaseDigest &&
+        plan.coreDashboardReleaseDigest === liveCore.dashboardReleaseDigest;
+      if (semverCmp <= 0 && !isValidSameVersionR2Bind) {
         return {
           ok: false,
           status: 409,
@@ -5616,6 +5624,7 @@ export interface ApprovedOperationPlanForSigner {
     sourceOpId: string;
     sourcePlanHash: string;
   } | null;
+  r2StorageBind?: boolean;
   planExpiresAt: string;
   approval: {
     expectedPlanHash: string;
@@ -5740,6 +5749,7 @@ export async function readApprovedOperationPlanForSigner(
         : null,
       repair: envelope.plan.repair ?? null,
       returnToPrevious: envelope.plan.returnToPrevious ?? null,
+      ...(envelope.plan.r2StorageBind === true ? { r2StorageBind: true } : {}),
       planExpiresAt: envelope.plan.expiresAt,
       approval: {
         expectedPlanHash: envelope.approval.expectedPlanHash,

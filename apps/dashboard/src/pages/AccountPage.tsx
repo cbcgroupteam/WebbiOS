@@ -26,11 +26,9 @@ const AccountPage = () => {
 
   useEffect(() => {
     webbios.settings.getSettings().then(settings => {
-      let url = settings['system.cdn_url'] || 'https://cdn.webbios.dev';
+      let url = settings['system.cdn_url'] || '';
       if (url.startsWith('"')) url = JSON.parse(url);
-      
-      // Fallback: If no real CDN is configured, use the Core API to serve media
-      if (url === 'https://cdn.webbios.dev') {
+      if (!url) {
         url = resolveApiUrl().replace('/v1/admin', '/v1/public');
       }
       setCdnUrl(url);

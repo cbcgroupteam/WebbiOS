@@ -234,6 +234,73 @@ async function evaluateInstalledAppsCoreCompatibility(
   return report;
 }
 
+// K15: Verify bound R2 buckets with 1 retry and distinguish missing bucket vs transient Cloudflare error
+export async function verifyBoundR2BucketsForUpdate(
+  env: Pick<Env, 'STORAGE' | 'PUBLIC_STORAGE'>
+): Promise<
+  | { ok: true }
+  | {
+      ok: false;
+      kind: 'missing' | 'transient';
+      missingBinding: 'STORAGE' | 'PUBLIC_STORAGE';
+      status: 409 | 503;
+      error_code: 'R2_BUCKET_MISSING' | 'R2_STORAGE_TEMPORARILY_UNAVAILABLE';
+      error: string;
+    }
+> {
+  const isMissingBucketError = (err: unknown): boolean => {
+    const msg = (err instanceof Error ? err.message : String(err ?? '')).toLowerCase();
+    return (
+      msg.includes('no such bucket') ||
+      msg.includes('bucket not found') ||
+      msg.includes('does not exist') ||
+      msg.includes('10006') ||
+      msg.includes('not found') ||
+      msg.includes('404')
+    );
+  };
+
+  for (const bindingName of ['STORAGE', 'PUBLIC_STORAGE'] as const) {
+    const bucket = env[bindingName];
+    if (!bucket || typeof bucket.list !== 'function') continue;
+    let lastErr: unknown = null;
+    let ok = false;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        await bucket.list({ limit: 1 });
+        ok = true;
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, isMissingBucketError(err) ? 50 : 80));
+        }
+      }
+    }
+    if (!ok) {
+      if (isMissingBucketError(lastErr)) {
+        return {
+          ok: false,
+          kind: 'missing',
+          missingBinding: bindingName,
+          status: 409,
+          error_code: 'R2_BUCKET_MISSING',
+          error: `Image storage bucket (${bindingName}) is missing in Cloudflare. Recreate or restore the bucket before updating Core.`,
+        };
+      }
+      return {
+        ok: false,
+        kind: 'transient',
+        missingBinding: bindingName,
+        status: 503,
+        error_code: 'R2_STORAGE_TEMPORARILY_UNAVAILABLE',
+        error: `Cloudflare image storage (${bindingName}) did not respond after retrying. Wait a moment and try again.`,
+      };
+    }
+  }
+  return { ok: true };
+}
+
 const app = new Hono<{ Bindings: Env }>();
 
 app.onError((_err, _c) => {
@@ -263,12 +330,24 @@ app.get('/status', authMiddleware, checkPermission('settings:view'), async (c) =
         resolveNormalizedHttpsBaseUrl(c.env.EXECUTOR_DISPATCH_URL) &&
         (c.env.EXECUTOR_DISPATCH_TOKEN || '').trim()
     );
+    // M6: Probe Executor health & capabilities ONLY when explicitly requested (e.g. ?probeStorage=1 from the turn-on button),
+    // never on routine 60s idle or 3.5s update status polls.
+    const shouldProbeStorage = c.req.query('probeStorage') === '1';
+    const executorHealth =
+      shouldProbeStorage && c.env.EXECUTOR_DISPATCH_URL
+        ? await probeExecutorHealth(c.env.EXECUTOR_DISPATCH_URL).catch(() => null)
+        : null;
+    const executorCapabilities =
+      executorHealth && executorHealth.ok && Array.isArray(executorHealth.capabilities)
+        ? [...executorHealth.capabilities]
+        : null;
 
     return jsonResponse(200, {
       success: true,
       data: {
         releaseSlug: DEFAULT_CORE_RELEASE_SLUG,
         instanceId: identity?.instanceId ?? null,
+        platformControlPlaneUrl: resolveNormalizedHttpsBaseUrl(c.env.PLATFORM_CONTROL_PLANE_URL) ?? null,
         ...observed,
         ...schema,
         domainMode: c.env.CORE_DOMAIN_MODE === 'custom_domain' ? 'custom_domain' : 'free_domain',
@@ -278,6 +357,11 @@ app.get('/status', authMiddleware, checkPermission('settings:view'), async (c) =
             : 'basic_t2',
         controlPlaneConfigured,
         executorDispatchConfigured,
+        executorVersion: executorHealth?.ok ? executorHealth.version : null,
+        executorCapabilities,
+        storageConfigured: Boolean(c.env.STORAGE),
+        publicStorageConfigured: Boolean(c.env.PUBLIC_STORAGE),
+        publicCdnUrl: (c.env.CORE_PUBLIC_CDN_URL || '').trim() || null,
         activeBlockingOperation: blocking.blocked ? { opId: blocking.opId, state: blocking.state } : null,
       },
     });
@@ -441,6 +525,21 @@ app.get('/check', authMiddleware, checkPermission('settings:view'), async (c) =>
     } catch {
       comparison = null;
     }
+  }
+
+  // Issue #81 Part C item 2 & K15: Verify bound R2 buckets before update check
+  const r2Check = await verifyBoundR2BucketsForUpdate(c.env);
+  if (r2Check.ok === false) {
+    const r2Err = r2Check as Extract<typeof r2Check, { ok: false }>;
+    return c.json(
+      {
+        success: false,
+        error_code: r2Err.error_code,
+        missingBinding: r2Err.missingBinding,
+        error: r2Err.error,
+      },
+      r2Err.status
+    );
   }
 
   const appCompatibility = await evaluateInstalledAppsCoreCompatibility(c.env.DB, candidateVersion);
@@ -746,7 +845,7 @@ app.post('/executor/prerequisite-upgrade', authMiddleware, checkPermission('sett
   }
 
   // Expire any stale unclaimed `approved` operation on this instance before checking concurrency
-  const nowIso = new Date().toISOString();
+  const nowIso = new Date(Date.now()).toISOString();
   await reconcileStuckExecutorUpgradeLocks(c.env.DB, {
     lockKey: identity.lockKey,
     executorDispatchUrl: c.env.EXECUTOR_DISPATCH_URL,
@@ -1036,8 +1135,9 @@ async function createVerifiedCoreUpdatePlan(params: {
   descriptorJwt: string;
   expectedTargetVersion?: string;
   expiresInSeconds?: number;
+  r2StorageBind?: boolean;
 }): Promise<Response> {
-  const { env, actor, identity, publisherKeys, descriptorJwt, expectedTargetVersion, expiresInSeconds } = params;
+  const { env, actor, identity, publisherKeys, descriptorJwt, expectedTargetVersion, expiresInSeconds, r2StorageBind } = params;
   const descRes = await verifySignedReleaseDescriptor({
     descriptorJwt,
     resolvePublisherKey: async (kid) => publisherKeys.get(kid) ?? null,
@@ -1114,7 +1214,16 @@ async function createVerifiedCoreUpdatePlan(params: {
         'Authoritative aligned baseline Core API, Dashboard, and overlay identity (versions, 64-hex digests, overlayConfigVersion) is required before planning a Core update.',
     });
   }
-  if (compareSemVer(descriptor.version, currentVersion) <= 0) {
+  const semverCmp = compareSemVer(descriptor.version, currentVersion);
+  // L2: Allow same-version Core operation ONLY for r2StorageBind with identical API & Dashboard digests
+  // when STORAGE or PUBLIC_STORAGE is not yet bound on Core. Every other same-version or older plan is refused.
+  const isAllowedSameVersionR2Bind =
+    r2StorageBind === true &&
+    semverCmp === 0 &&
+    coreApiDigest === observed.apiReleaseDigest &&
+    coreDashDigest === observed.dashboardReleaseDigest &&
+    (!env.STORAGE || !env.PUBLIC_STORAGE);
+  if (semverCmp <= 0 && !isAllowedSameVersionR2Bind) {
     return jsonResponse(409, {
       success: false,
       error_code: 'DOWNGRADE_BLOCKED',
@@ -1156,6 +1265,7 @@ async function createVerifiedCoreUpdatePlan(params: {
     targetReleaseId: descriptor.releaseId,
     targetVersion: descriptor.version,
     targetDigest: descriptor.bundleSha256,
+    ...(r2StorageBind === true ? { r2StorageBind: true } : {}),
     manifestSha256: null,
     manifestJson: null,
     routesAllowlistJson: null,
@@ -1262,6 +1372,16 @@ app.post(
     }
 
     const descriptorJwt = typeof body.signedDescriptorJwt === 'string' ? body.signedDescriptorJwt.trim() : '';
+    const r2PlanCheck = await verifyBoundR2BucketsForUpdate(c.env);
+    if (r2PlanCheck.ok === false) {
+      const r2Err = r2PlanCheck as Extract<typeof r2PlanCheck, { ok: false }>;
+      return jsonResponse(r2Err.status, {
+        success: false,
+        error_code: r2Err.error_code,
+        missingBinding: r2Err.missingBinding,
+        error: r2Err.error,
+      });
+    }
     return createVerifiedCoreUpdatePlan({
       env: c.env,
       actor,
@@ -1272,6 +1392,71 @@ app.post(
     });
   }
 );
+
+/**
+ * M1: Shared signed Core descriptor lookup against the real Control Plane channel route
+ * (`/api/v1/control-plane/channels/core/{slug}/{channel}`), enforcing bounded JSON fetch,
+ * exact version match, and refusal of revoked releases. Used by both `plans/from-catalog` and `storage-bind`.
+ */
+async function resolveSignedCoreDescriptorFromControlPlane(params: {
+  baseUrl: string;
+  readToken: string;
+  channel: string;
+  targetVersion: string;
+}): Promise<
+  | { ok: true; descriptorJwt: string }
+  | { ok: false; status: 404 | 409 | 502 | 503 | 504; code: string; error: string }
+> {
+  const res = await fetchBoundedControlPlaneJson({
+    baseUrl: params.baseUrl,
+    pathWithQuery: `/api/v1/control-plane/channels/core/${DEFAULT_CORE_RELEASE_SLUG}/${encodeURIComponent(params.channel)}`,
+    bearerToken: params.readToken,
+  });
+  if (!res.ok) {
+    const status = (res.status === 404 || res.status === 502 || res.status === 503 || res.status === 504 ? res.status : 502) as
+      | 404
+      | 502
+      | 503
+      | 504;
+    const err = res as { ok: false; code: string; error: string };
+    return { ok: false, status, code: err.code, error: err.error };
+  }
+  const payload = (isPlainObject(res.data.data) ? res.data.data : res.data) as Record<string, unknown>;
+  const candidates: Record<string, unknown>[] = [];
+  if (Array.isArray(payload.availableReleases)) {
+    for (const item of payload.availableReleases.slice(0, 25)) {
+      if (isPlainObject(item)) candidates.push(item);
+    }
+  }
+  candidates.push(payload);
+  const matched = candidates.find((entry) => typeof entry.version === 'string' && entry.version.trim() === params.targetVersion);
+  if (!matched) {
+    return {
+      ok: false,
+      status: 404,
+      code: 'RELEASE_VERSION_NOT_FOUND',
+      error: `Core release version "${params.targetVersion}" was not found on channel "${params.channel}".`,
+    };
+  }
+  if (matched.status === 'revoked') {
+    return {
+      ok: false,
+      status: 409,
+      code: 'RELEASE_REVOKED',
+      error: `Core release version "${params.targetVersion}" has been revoked.`,
+    };
+  }
+  const descriptorJwt = typeof matched.descriptorJwt === 'string' ? matched.descriptorJwt.trim() : '';
+  if (!descriptorJwt) {
+    return {
+      ok: false,
+      status: 502,
+      code: 'MISSING_DESCRIPTOR_JWT',
+      error: 'Matched release record is missing signed descriptorJwt.',
+    };
+  }
+  return { ok: true, descriptorJwt };
+}
 
 /**
  * Server-side catalog-backed Core update plan creation (`POST /v1/admin/updates/plans/from-catalog`).
@@ -1321,6 +1506,16 @@ app.post(
         error: 'Control Plane URL or release:read token is not configured for this instance.',
       });
     }
+    const r2CatalogPlanCheck = await verifyBoundR2BucketsForUpdate(c.env);
+    if (r2CatalogPlanCheck.ok === false) {
+      const r2Err = r2CatalogPlanCheck as Extract<typeof r2CatalogPlanCheck, { ok: false }>;
+      return jsonResponse(r2Err.status, {
+        success: false,
+        error_code: r2Err.error_code,
+        missingBinding: r2Err.missingBinding,
+        error: r2Err.error,
+      });
+    }
 
     let body: unknown;
     try {
@@ -1348,49 +1543,18 @@ app.post(
       return jsonResponse(400, { success: false, error_code: 'INVALID_TARGET_VERSION', error: 'A valid targetVersion SemVer string is required.' });
     }
 
-    const res = await fetchBoundedControlPlaneJson({
+    const resolved = await resolveSignedCoreDescriptorFromControlPlane({
       baseUrl,
-      pathWithQuery: `/api/v1/control-plane/channels/core/${DEFAULT_CORE_RELEASE_SLUG}/${encodeURIComponent(rawChannel)}`,
-      bearerToken: readToken,
+      readToken,
+      channel: rawChannel,
+      targetVersion,
     });
-    if (!res.ok) {
-      const status = (res.status === 404 || res.status === 502 || res.status === 503 || res.status === 504 ? res.status : 502) as
-        | 404
-        | 502
-        | 503
-        | 504;
-      const err = res as { ok: false; code: string; error: string };
-      return jsonResponse(status, { success: false, error_code: err.code, error: err.error });
-    }
-    const payload = (isPlainObject(res.data.data) ? res.data.data : res.data) as Record<string, unknown>;
-    const candidates: Record<string, unknown>[] = [];
-    if (Array.isArray(payload.availableReleases)) {
-      for (const item of payload.availableReleases.slice(0, 25)) {
-        if (isPlainObject(item)) candidates.push(item);
-      }
-    }
-    candidates.push(payload);
-    const matched = candidates.find((entry) => typeof entry.version === 'string' && entry.version.trim() === targetVersion);
-    if (!matched) {
-      return jsonResponse(404, {
+    if (!resolved.ok) {
+      const err = resolved as { ok: false; status: 404 | 409 | 502 | 503 | 504; code: string; error: string };
+      return jsonResponse(err.status, {
         success: false,
-        error_code: 'RELEASE_VERSION_NOT_FOUND',
-        error: `Core release version "${targetVersion}" was not found on channel "${rawChannel}".`,
-      });
-    }
-    if (matched.status === 'revoked') {
-      return jsonResponse(409, {
-        success: false,
-        error_code: 'RELEASE_REVOKED',
-        error: `Core release version "${targetVersion}" has been revoked.`,
-      });
-    }
-    const descriptorJwt = typeof matched.descriptorJwt === 'string' ? matched.descriptorJwt.trim() : '';
-    if (!descriptorJwt) {
-      return jsonResponse(502, {
-        success: false,
-        error_code: 'MISSING_DESCRIPTOR_JWT',
-        error: 'Matched release record is missing signed descriptorJwt.',
+        error_code: err.code,
+        error: err.error,
       });
     }
 
@@ -1399,7 +1563,7 @@ app.post(
       actor,
       identity,
       publisherKeys,
-      descriptorJwt,
+      descriptorJwt: resolved.descriptorJwt,
       expectedTargetVersion: targetVersion,
       expiresInSeconds: typeof body.expiresInSeconds === 'number' ? body.expiresInSeconds : undefined,
     });
@@ -1459,6 +1623,18 @@ app.post(
     }
     expectedPlanHash = parsed.expectedPlanHash.trim();
     if (typeof parsed.approvalTtlSeconds === 'number') approvalTtlSeconds = parsed.approvalTtlSeconds;
+
+    // K15: Re-verify bound R2 buckets right before approving Core update
+    const r2ApproveCheck = await verifyBoundR2BucketsForUpdate(c.env);
+    if (r2ApproveCheck.ok === false) {
+      const r2Err = r2ApproveCheck as Extract<typeof r2ApproveCheck, { ok: false }>;
+      return jsonResponse(r2Err.status, {
+        success: false,
+        error_code: r2Err.error_code,
+        missingBinding: r2Err.missingBinding,
+        error: r2Err.error,
+      });
+    }
 
     const appRes = await approveOperationPlan(c.env.DB, {
       opId: c.req.param('opId'),
@@ -2123,5 +2299,371 @@ app.post(
     }
   }
 );
+
+// ─────────────────────────────────────────────────────────────────────────────
+// L2 / M1 / M4 / M6: Signed same-version Core R2 storage bind (Dashboard-driven)
+// ─────────────────────────────────────────────────────────────────────────────
+app.get('/storage-bind/status', authMiddleware, checkPermission('settings:view'), async (c) => {
+  try {
+    const identity = getInstanceIdentity(c.env);
+    const storageConfigured = Boolean(c.env.STORAGE);
+    const publicStorageConfigured = Boolean(c.env.PUBLIC_STORAGE);
+    const publicCdnUrl = (c.env.CORE_PUBLIC_CDN_URL || '').trim() || null;
+
+    let activeOperation: Record<string, unknown> | null = null;
+    let latestOperation: Record<string, unknown> | null = null;
+    if (identity) {
+      const nowIso = new Date(Date.now()).toISOString();
+      // Read only the exact columns and at most 2 storage-bind rows needed.
+      const rows = (await c.env.DB.prepare(
+        `SELECT op_id, instance_lock_key, operation_type, operation_subtype, target_slug, plan_hash, state, steps_json, created_at, updated_at
+         FROM wb_operation_journal
+         WHERE instance_lock_key = ?1
+           AND operation_type = 'core_update'
+           AND (
+             json_extract(steps_json, '$.plan.r2StorageBind') IN (1, 'true')
+             OR json_extract(steps_json, '$.r2StorageBind') IN (1, 'true')
+           )
+         ORDER BY created_at DESC
+         LIMIT 2`
+      )
+        .bind(identity.lockKey)
+        .all()) as { results?: OperationJournalRow[] };
+      for (const rawRow of rows.results ?? []) {
+        // M4(b): Expire stale unclaimed approved storage-bind operations immediately
+        const row =
+          rawRow.state === 'approved'
+            ? (await expireUnclaimedApprovedOperationIfNeeded(c.env.DB, rawRow, nowIso)).row
+            : rawRow;
+        const sanitized = sanitizeOperationForAdmin(row);
+        const dispatchAccepted =
+          sanitized.dispatch && typeof sanitized.dispatch.accepted === 'boolean'
+            ? sanitized.dispatch.accepted
+            : null;
+        const errorCode =
+          (sanitized.receipt as { errorCode?: string | null } | null)?.errorCode ??
+          (dispatchAccepted === false ? sanitized.dispatch?.errorCode ?? 'EXECUTOR_DISPATCH_FAILED' : null);
+        const summary: Record<string, unknown> = {
+          opId: sanitized.opId,
+          state: sanitized.state,
+          dispatchAccepted,
+          errorCode,
+          updatedAt: sanitized.updatedAt,
+        };
+        if (!latestOperation) latestOperation = summary;
+        const isActivelyRunning =
+          row.state === 'locked_executing' ||
+          row.state === 'verifying' ||
+          (row.state === 'approved' && dispatchAccepted !== false);
+        if (!activeOperation && isActivelyRunning) {
+          activeOperation = summary;
+        }
+      }
+    }
+
+    return jsonResponse(200, {
+      success: true,
+      data: {
+        storageConfigured,
+        publicStorageConfigured,
+        publicCdnUrl,
+        bound: storageConfigured && (c.env.CORE_DOMAIN_MODE !== 'custom_domain' || publicStorageConfigured),
+        activeOperation,
+        latestOperation,
+      },
+    });
+  } catch {
+    return jsonResponse(500, {
+      success: false,
+      error_code: 'STORAGE_BIND_STATUS_FAILED',
+      error: 'Failed to read image storage bind status.',
+    });
+  }
+});
+
+app.post('/storage-bind', authMiddleware, checkPermission('settings:edit'), async (c) => {
+  const originCheck = verifyAdminMutationOrigin(c.req.header('origin'), c.env.CORE_ADMIN_ORIGIN, c.req.url);
+  if (!originCheck.ok) {
+    const err = originCheck as { ok: false; status: 403; code: string; error: string };
+    return jsonResponse(err.status, { success: false, error_code: err.code, error: err.error });
+  }
+  const actor = getHumanPrincipal(c);
+  if (!actor) {
+    return jsonResponse(403, {
+      success: false,
+      error_code: 'HUMAN_SESSION_REQUIRED',
+      error: 'Binding image storage requires a human session JWT.',
+    });
+  }
+  const identity = getInstanceIdentity(c.env);
+  if (!identity) {
+    return jsonResponse(503, {
+      success: false,
+      error_code: 'INSTANCE_UNCONFIGURED',
+      error: 'CORE_INSTANCE_ID must be configured.',
+    });
+  }
+
+  // Already bound -> idempotent 200
+  if (c.env.STORAGE && (c.env.CORE_DOMAIN_MODE !== 'custom_domain' || c.env.PUBLIC_STORAGE)) {
+    return jsonResponse(200, {
+      success: true,
+      data: {
+        alreadyBound: true,
+        storageConfigured: true,
+        publicStorageConfigured: Boolean(c.env.PUBLIC_STORAGE),
+        publicCdnUrl: (c.env.CORE_PUBLIC_CDN_URL || '').trim() || null,
+      },
+    });
+  }
+
+  const nowIso = new Date(Date.now()).toISOString();
+  await reconcileStuckExecutorUpgradeLocks(c.env.DB, {
+    lockKey: identity.lockKey,
+    executorDispatchUrl: c.env.EXECUTOR_DISPATCH_URL,
+    nowIso,
+  }).catch(() => {});
+
+  // M4(b): Inspect existing active storage-bind operations.
+  // - Expire stale unclaimed `approved` operations so they are closed and replaced.
+  // - Re-dispatch an unexpired `approved` operation whose previous dispatch was refused/not accepted.
+  // - Cancel an expired `planned` operation so it does not block a fresh bind.
+  const existingRows = (await c.env.DB.prepare(
+    `SELECT op_id, instance_lock_key, operation_type, operation_subtype, target_slug, plan_hash, state, steps_json, created_at, updated_at
+     FROM wb_operation_journal
+     WHERE instance_lock_key = ?1
+       AND operation_type = 'core_update'
+       AND state IN ('planned', 'approved', 'locked_executing', 'verifying')
+       AND (
+         json_extract(steps_json, '$.plan.r2StorageBind') IN (1, 'true')
+         OR json_extract(steps_json, '$.r2StorageBind') IN (1, 'true')
+       )
+     ORDER BY created_at DESC
+     LIMIT 5`
+  )
+    .bind(identity.lockKey)
+    .all()) as { results?: OperationJournalRow[] };
+
+  for (const rawRow of existingRows.results ?? []) {
+    if (rawRow.state === 'approved') {
+      const expCheck = await expireUnclaimedApprovedOperationIfNeeded(c.env.DB, rawRow, nowIso);
+      if (expCheck.expired) {
+        continue;
+      }
+      const envObj = parseOperationEnvelope(rawRow.steps_json);
+      if (envObj?.dispatch?.accepted !== true) {
+        const redispatch = await dispatchApprovedOperation({
+          enabled: c.env.EXECUTOR_DISPATCH_ENABLED === 'true',
+          dispatchUrl: c.env.EXECUTOR_DISPATCH_URL,
+          dispatchToken: c.env.EXECUTOR_DISPATCH_TOKEN,
+          instanceId: identity.instanceId,
+          opId: rawRow.op_id,
+          planHash: rawRow.plan_hash,
+          nowIso,
+        });
+        await recordOperationDispatch(c.env.DB, {
+          opId: rawRow.op_id,
+          expectedPlanHash: rawRow.plan_hash,
+          dispatch: redispatch,
+        });
+        const refreshed = (await c.env.DB.prepare(
+          `SELECT op_id, instance_lock_key, operation_type, operation_subtype, target_slug, plan_hash, state, steps_json, created_at, updated_at
+           FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`
+        )
+          .bind(rawRow.op_id)
+          .first()) as OperationJournalRow;
+        if (!redispatch.accepted) {
+          return jsonResponse(502, {
+            success: false,
+            error_code: redispatch.errorCode || 'EXECUTOR_DISPATCH_FAILED',
+            error: redispatch.note || 'Executor refused the storage-bind dispatch.',
+            data: {
+              operation: sanitizeOperationForAdmin(refreshed),
+              dispatch: redispatch,
+            },
+          });
+        }
+        return jsonResponse(200, {
+          success: true,
+          data: {
+            redispatched: true,
+            operation: sanitizeOperationForAdmin(refreshed),
+            dispatch: redispatch,
+          },
+        });
+      }
+      return jsonResponse(200, {
+        success: true,
+        data: {
+          alreadyInProgress: true,
+          operation: sanitizeOperationForAdmin(rawRow),
+        },
+      });
+    }
+    if (rawRow.state === 'planned') {
+      const envObj = parseOperationEnvelope(rawRow.steps_json);
+      const planExp = envObj?.plan?.expiresAt;
+      if (typeof planExp === 'string' && Number.isFinite(Date.parse(planExp)) && Date.parse(planExp) <= Date.parse(nowIso)) {
+        await cancelUnclaimedOperationPlan(c.env.DB, rawRow, actor.sub, nowIso).catch(() => {});
+        continue;
+      }
+      return jsonResponse(200, {
+        success: true,
+        data: {
+          alreadyInProgress: true,
+          operation: sanitizeOperationForAdmin(rawRow),
+        },
+      });
+    }
+    return jsonResponse(200, {
+      success: true,
+      data: {
+        alreadyInProgress: true,
+        operation: sanitizeOperationForAdmin(rawRow),
+      },
+    });
+  }
+
+  const publisherKeys = parseTrustedJwksJson(c.env.RELEASE_PUBLISHER_JWKS_JSON);
+  if (!publisherKeys) {
+    return jsonResponse(503, {
+      success: false,
+      error_code: 'PUBLISHER_JWKS_UNCONFIGURED',
+      error: 'RELEASE_PUBLISHER_JWKS_JSON is not configured.',
+    });
+  }
+  const baseUrl = resolveNormalizedHttpsBaseUrl(c.env.PLATFORM_CONTROL_PLANE_URL);
+  const readToken = (c.env.PLATFORM_RELEASE_READ_TOKEN || '').trim();
+  if (!baseUrl || !readToken) {
+    return jsonResponse(503, {
+      success: false,
+      error_code: 'CONTROL_PLANE_UNCONFIGURED',
+      error: 'Control Plane URL or release:read token is not configured.',
+    });
+  }
+
+  const observed = await getObservedCoreState(c.env.DB, c.env);
+  const currentVersion = observed.coreReleaseVersion || observed.apiVersion;
+  if (!currentVersion) {
+    return jsonResponse(503, {
+      success: false,
+      error_code: 'INSTANCE_CONFIG_INCOMPLETE',
+      error: 'Current Core version is unavailable.',
+    });
+  }
+
+  // M1: Reuse the exact same Control Plane channel lookup (`plans/from-catalog` helper)
+  // against `/api/v1/control-plane/channels/core/{slug}/{channel}` reading `descriptorJwt`.
+  let signedDescriptorJwt = '';
+  for (const ch of ['preview', 'dev'] as const) {
+    const resolved = await resolveSignedCoreDescriptorFromControlPlane({
+      baseUrl,
+      readToken,
+      channel: ch,
+      targetVersion: currentVersion,
+    });
+    if (resolved.ok) {
+      signedDescriptorJwt = resolved.descriptorJwt;
+      break;
+    }
+    const resolvedErr = resolved as { ok: false; status: 404 | 409 | 502 | 503 | 504; code: string; error: string };
+    if (resolvedErr.code === 'RELEASE_REVOKED') {
+      return jsonResponse(409, {
+        success: false,
+        error_code: resolvedErr.code,
+        error: resolvedErr.error,
+      });
+    }
+  }
+  if (!signedDescriptorJwt) {
+    return jsonResponse(502, {
+      success: false,
+      error_code: 'CORE_DESCRIPTOR_UNAVAILABLE',
+      error: `Could not fetch signed Core descriptor for current version "${currentVersion}".`,
+    });
+  }
+
+  // 1. Create verified same-version r2StorageBind plan
+  const planRes = await createVerifiedCoreUpdatePlan({
+    env: c.env,
+    actor,
+    identity,
+    publisherKeys,
+    descriptorJwt: signedDescriptorJwt,
+    expectedTargetVersion: currentVersion,
+    r2StorageBind: true,
+  });
+  if (!planRes.ok) {
+    return planRes;
+  }
+  const planJson = (await planRes.json()) as { data?: { opId?: string; planHash?: string } };
+  const opId = planJson.data?.opId || '';
+  const planHash = planJson.data?.planHash || '';
+  if (!opId || !planHash) {
+    return jsonResponse(500, {
+      success: false,
+      error_code: 'STORAGE_BIND_PLAN_MALFORMED',
+      error: 'Created storage-bind plan missing opId or planHash.',
+    });
+  }
+
+  // 2. Approve plan atomically
+  const appRes = await approveOperationPlan(c.env.DB, {
+    opId,
+    expectedInstanceId: identity.instanceId,
+    expectedPlanHash: planHash,
+    expectedArtifactType: 'core',
+    approvedBySub: actor.sub,
+    approvedBySid: actor.sid,
+    approvalNonce: generateToken(16),
+  });
+  if (!appRes.ok) {
+    const err = appRes as { ok: false; status: 400 | 403 | 404 | 409 | 500; code: string; error: string };
+    return jsonResponse(err.status, { success: false, error_code: err.code, error: err.error });
+  }
+
+  // 3. Dispatch to Executor
+  const dispatch = await dispatchApprovedOperation({
+    enabled: c.env.EXECUTOR_DISPATCH_ENABLED === 'true',
+    dispatchUrl: c.env.EXECUTOR_DISPATCH_URL,
+    dispatchToken: c.env.EXECUTOR_DISPATCH_TOKEN,
+    instanceId: identity.instanceId,
+    opId: appRes.row.op_id,
+    planHash: appRes.row.plan_hash,
+    nowIso: new Date().toISOString(),
+  });
+  await recordOperationDispatch(c.env.DB, {
+    opId: appRes.row.op_id,
+    expectedPlanHash: appRes.row.plan_hash,
+    dispatch,
+  });
+
+  const refreshed = (await c.env.DB.prepare(
+    `SELECT op_id, instance_lock_key, operation_type, operation_subtype, target_slug, plan_hash, state, steps_json, created_at, updated_at
+     FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`
+  )
+    .bind(appRes.row.op_id)
+    .first()) as OperationJournalRow;
+
+  if (!dispatch.accepted) {
+    return jsonResponse(502, {
+      success: false,
+      error_code: dispatch.errorCode || 'EXECUTOR_DISPATCH_FAILED',
+      error: dispatch.note || 'Executor refused the storage-bind dispatch.',
+      data: {
+        operation: sanitizeOperationForAdmin(refreshed),
+        dispatch,
+      },
+    });
+  }
+
+  return jsonResponse(200, {
+    success: true,
+    data: {
+      operation: sanitizeOperationForAdmin(refreshed),
+      dispatch,
+    },
+  });
+});
 
 export default app;

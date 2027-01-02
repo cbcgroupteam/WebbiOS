@@ -1,6 +1,6 @@
 import { Hono } from 'hono'
 import { getDb } from '../../db'
-import { wbMedia, wbStats } from '@webbios/db/src/schema'
+import { wbMedia, wbSettings, wbStats } from '@webbios/db/src/schema'
 import { eq, desc, like, and, asc, sql, inArray, ne, isNull, gte, lte } from 'drizzle-orm'
 import { authMiddleware } from '../../middlewares/auth'
 import { checkPermission } from '../../middlewares/rbac'
@@ -358,8 +358,62 @@ function buildRetainedUploadReconciliation(params: {
 type Bindings = {
   DB: D1Database
   JWT_SECRET: string
-  STORAGE: R2Bucket
+  STORAGE?: R2Bucket
+  PUBLIC_STORAGE?: R2Bucket
+  CORE_PUBLIC_CDN_URL?: string
 }
+
+function normalizeHttpsOrigin(raw: string | null | undefined): string | null {
+  const trimmed = (raw ?? '').trim().replace(/\/+$/, '')
+  if (!trimmed || !trimmed.startsWith('https://')) return null
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.hostname === 'cdn.webbios.dev') return null
+    return parsed.origin
+  } catch {
+    return null
+  }
+}
+
+async function readConfiguredPublicCdnUrl(env: Bindings, db: ReturnType<typeof getDb>): Promise<string | null> {
+  // K16(a): Prefer signed CORE_PUBLIC_CDN_URL env binding as single source of truth
+  const fromEnv = normalizeHttpsOrigin(env.CORE_PUBLIC_CDN_URL)
+  if (fromEnv) return fromEnv
+  try {
+    const rows = await db
+      .select({ value: wbSettings.value })
+      .from(wbSettings)
+      .where(eq(wbSettings.key, 'system.cdn_url'))
+      .limit(1)
+    const rawVal = rows[0]?.value
+    const unwrapped =
+      typeof rawVal === 'string' && rawVal.startsWith('"') && rawVal.endsWith('"')
+        ? (JSON.parse(rawVal) as string)
+        : rawVal
+    return normalizeHttpsOrigin(typeof unwrapped === 'string' ? unwrapped : null)
+  } catch {
+    return null
+  }
+}
+
+async function sha256Hex(input: string): Promise<string> {
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(input))
+  return Array.from(new Uint8Array(buf))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('')
+}
+
+async function sha256BytesHex(bytes: Uint8Array): Promise<string> {
+  const copy = new Uint8Array(bytes.byteLength)
+  copy.set(bytes)
+  const buf = await crypto.subtle.digest('SHA-256', copy.buffer)
+  return Array.from(new Uint8Array(buf))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('')
+}
+
+const PUBLIC_STORAGE_DISALLOWED_MIME_TYPES = new Set(['image/svg+xml', 'text/html', 'application/xhtml+xml'])
+const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9_.:-]{8,128}$/
 
 type MediaAuthUser = {
   sub: string
@@ -547,10 +601,13 @@ mediaApp.get('/', checkPermission('media:view'), async (c) => {
       query = query.where(whereClause) as any
     }
     const items = await query.orderBy(orderBy).limit(limitNum).offset(offset)
+    const publicCdnUrl = await readConfiguredPublicCdnUrl(c.env, db)
 
     return c.json({
       success: true,
       storageConfigured: Boolean(c.env.STORAGE),
+      publicStorageConfigured: Boolean(c.env.PUBLIC_STORAGE),
+      publicCdnUrl,
       data: items,
       pagination: {
         page: pageNum,
@@ -561,6 +618,92 @@ mediaApp.get('/', checkPermission('media:view'), async (c) => {
     })
   } catch {
     return c.json({ success: false, error_code: 'MEDIA_LIST_FAILED', error: 'Failed to list media items' }, 500)
+  }
+})
+
+// ──────────────────────────────────────────────
+// POST /media/public-storage-probe — K8: Core writes, fetches via https://{cdn}/..., and deletes a probe file
+// ──────────────────────────────────────────────
+mediaApp.post('/public-storage-probe', checkPermission('settings:edit'), async (c) => {
+  const db = getDb(c.env.DB)
+  const publicCdnUrl = await readConfiguredPublicCdnUrl(c.env, db)
+  // L10(c): If private STORAGE is bound but PUBLIC_STORAGE / CDN URL is off (e.g. free_domain), report privateOnly cleanly
+  if (c.env.STORAGE && (!c.env.PUBLIC_STORAGE || !publicCdnUrl)) {
+    return c.json({
+      success: true,
+      data: {
+        ready: true,
+        privateOnly: true,
+        publicCdnUrl: null,
+        httpStatus: 200,
+      },
+    })
+  }
+  if (!c.env.PUBLIC_STORAGE || typeof c.env.PUBLIC_STORAGE.put !== 'function') {
+    return c.json(
+      {
+        success: false,
+        error_code: 'PUBLIC_STORAGE_NOT_CONFIGURED',
+        error: 'Public image storage binding is not configured on Core.',
+      },
+      503
+    )
+  }
+  if (!publicCdnUrl) {
+    return c.json(
+      {
+        success: false,
+        error_code: 'PUBLIC_CDN_NOT_CONFIGURED',
+        error: 'Public image CDN address is not configured on Core.',
+      },
+      503
+    )
+  }
+
+  const probeKey = `pub/__wb_probe_${ulid().toLowerCase()}.txt`
+  const probeBody = `webbios-public-probe-${ulid()}`
+  try {
+    await c.env.PUBLIC_STORAGE.put(probeKey, probeBody, {
+      httpMetadata: { contentType: 'text/plain; charset=utf-8', cacheControl: 'no-store' },
+    })
+    let httpStatus = 0
+    let ready = false
+    try {
+      const probeRes = await fetch(`${publicCdnUrl}/${probeKey}`, {
+        method: 'GET',
+        headers: { 'Cache-Control': 'no-cache' },
+      })
+      httpStatus = probeRes.status
+      if (probeRes.ok) {
+        const text = (await probeRes.text()).trim()
+        ready = text === probeBody
+      }
+    } catch {
+      ready = false
+    }
+    return c.json({
+      success: true,
+      data: {
+        ready,
+        publicCdnUrl,
+        httpStatus,
+      },
+    })
+  } catch {
+    return c.json(
+      {
+        success: false,
+        error_code: 'PUBLIC_STORAGE_PROBE_FAILED',
+        error: 'Failed to write probe object to PUBLIC_STORAGE.',
+      },
+      502
+    )
+  } finally {
+    try {
+      await c.env.PUBLIC_STORAGE.delete(probeKey)
+    } catch {
+      // Best-effort cleanup of probe object
+    }
   }
 })
 
@@ -582,6 +725,7 @@ mediaApp.get('/:id/content', checkPermission('media:view'), async (c) => {
         r2Key: wbMedia.r2Key,
         mimeType: wbMedia.mimeType,
         visibility: wbMedia.visibility,
+        storageBucket: wbMedia.storageBucket,
       })
       .from(wbMedia)
       .where(and(eq(wbMedia.id, id), ne(wbMedia.mimeType, 'folder')))
@@ -592,7 +736,15 @@ mediaApp.get('/:id/content', checkPermission('media:view'), async (c) => {
     }
 
     const media = rows[0]
-    const object = await c.env.STORAGE.get(media.r2Key)
+    const targetBucket =
+      media.storageBucket === 'PUBLIC_STORAGE' && c.env.PUBLIC_STORAGE ? c.env.PUBLIC_STORAGE : c.env.STORAGE
+    if (!targetBucket) {
+      return c.json(
+        { success: false, error_code: 'MEDIA_STORAGE_NOT_CONFIGURED', error: 'Image storage is not configured on this instance.' },
+        503
+      )
+    }
+    const object = await targetBucket.get(media.r2Key)
     if (object === null) {
       return c.json({ success: false, error_code: 'MEDIA_OBJECT_NOT_FOUND', error: 'Media object not found in storage' }, 404)
     }
@@ -736,12 +888,54 @@ mediaApp.post('/upload', checkPermission('media:upload'), uploadBodyLimit, async
     }
 
     const safeSub = String(userPayload.sub).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32) || 'user'
-    // Preserve existing R2 key layout; generate unique ownership markers per upload attempt (F-R12-02)
-    const r2Key = `${folder}/${safeSub}-${Date.now()}-${ulid().slice(-6)}.${validation.extension}`
+    const db = getDb(c.env.DB)
+    const isPublicRequest = visibility === 'public'
+    const usePublicBucket = isPublicRequest && Boolean(c.env.PUBLIC_STORAGE && typeof c.env.PUBLIC_STORAGE.put === 'function')
+    const rawIdemKey = (c.req.header('x-idempotency-key') ?? '').trim()
+    const idemKey = IDEMPOTENCY_KEY_RE.test(rawIdemKey) ? rawIdemKey : null
+    const fileSha256 = await sha256BytesHex(fileBytes)
+
+    // K16(a): Public uploads require PUBLIC_STORAGE + configured public CDN URL (never fall back to broken /pub/... URL)
+    const publicCdnUrl = isPublicRequest ? await readConfiguredPublicCdnUrl(c.env, db) : null
+    if (isPublicRequest && usePublicBucket && !publicCdnUrl) {
+      return c.json(
+        {
+          success: false,
+          error_code: 'PUBLIC_CDN_NOT_CONFIGURED',
+          error: 'Public image address is not configured; cannot upload public image.',
+        },
+        503
+      )
+    }
+
+    if (usePublicBucket && PUBLIC_STORAGE_DISALLOWED_MIME_TYPES.has(validation.mimeType.toLowerCase())) {
+      return c.json(
+        {
+          success: false,
+          error_code: 'PUBLIC_STORAGE_DISALLOWED_TYPE',
+          error: 'SVG and HTML files are not allowed in public image storage.',
+        },
+        400
+      )
+    }
+
+    let r2Key: string
+    if (usePublicBucket) {
+      // Public files use random unguessable names (or deterministic hash when X-Idempotency-Key is supplied for repeatable retries)
+      const tokenPart = idemKey
+        ? (await sha256Hex(`${safeSub}:${idemKey}`)).slice(0, 32)
+        : crypto.randomUUID().replace(/-/g, '')
+      r2Key = `pub/${tokenPart}.${validation.extension}`
+    } else {
+      r2Key = `${folder}/${safeSub}-${Date.now()}-${ulid().slice(-6)}.${validation.extension}`
+    }
+
     const mediaId = ulid()
     const uploadToken = ulid()
+    const targetBucket = usePublicBucket ? c.env.PUBLIC_STORAGE : c.env.STORAGE
+    const storageBucketName: 'STORAGE' | 'PUBLIC_STORAGE' = usePublicBucket ? 'PUBLIC_STORAGE' : 'STORAGE'
 
-    if (!c.env.STORAGE || typeof c.env.STORAGE.put !== 'function') {
+    if (!targetBucket || typeof targetBucket.put !== 'function') {
       return c.json(
         {
           success: false,
@@ -752,17 +946,39 @@ mediaApp.post('/upload', checkPermission('media:upload'), uploadBodyLimit, async
       )
     }
 
-    // Single Private Bucket (STORAGE) — atomic conditional create (no HEAD-then-unconditional PUT)
+    // K11: On idempotent repeat, verify content hash matches — refuse 409 if same key is reused with different bytes!
+    if (idemKey && usePublicBucket) {
+      const existing = await db.select().from(wbMedia).where(eq(wbMedia.r2Key, r2Key)).limit(1)
+      if (existing.length > 0) {
+        const head = typeof targetBucket.head === 'function' ? await targetBucket.head(r2Key) : null
+        const storedSha = head?.customMetadata?.sha256
+        if ((storedSha && storedSha !== fileSha256) || (!storedSha && existing[0].size !== fileBytes.byteLength)) {
+          return c.json(
+            {
+              success: false,
+              error_code: 'IDEMPOTENCY_CONFLICT',
+              error: 'Idempotency key was already used with a different file.',
+            },
+            409
+          )
+        }
+        return c.json({ success: true, idempotent: true, data: existing[0] }, 200)
+      }
+    }
+
+    // Atomic conditional create (no HEAD-then-unconditional PUT; never overwrite existing public file)
     let createdObject: R2Object | null
     try {
-      createdObject = await c.env.STORAGE.put(r2Key, fileBytes, {
+      createdObject = await targetBucket.put(r2Key, fileBytes, {
         onlyIf: { etagDoesNotMatch: '*' },
         httpMetadata: {
           contentType: validation.mimeType,
+          ...(usePublicBucket ? { cacheControl: 'public, max-age=86400' } : {}),
         },
         customMetadata: {
           uploadId: mediaId,
           uploadToken,
+          sha256: fileSha256,
         },
       })
     } catch {
@@ -778,7 +994,65 @@ mediaApp.post('/upload', checkPermission('media:upload'), uploadBodyLimit, async
       )
     }
 
+    const url = usePublicBucket && publicCdnUrl ? `${publicCdnUrl}/${r2Key}` : `/${r2Key}`
+    const uploadedByUserId = userPayload?.authType === 'jwt' ? userPayload.sub : null
+
     if (createdObject === null) {
+      if (idemKey && usePublicBucket) {
+        const existing = await db.select().from(wbMedia).where(eq(wbMedia.r2Key, r2Key)).limit(1)
+        const head = typeof targetBucket.head === 'function' ? await targetBucket.head(r2Key) : null
+        const storedSha = head?.customMetadata?.sha256
+        if (storedSha && storedSha !== fileSha256) {
+          return c.json(
+            {
+              success: false,
+              error_code: 'IDEMPOTENCY_CONFLICT',
+              error: 'Idempotency key was already used with a different file.',
+            },
+            409
+          )
+        }
+        if (existing.length > 0) {
+          if (!storedSha && existing[0].size !== fileBytes.byteLength) {
+            return c.json(
+              {
+                success: false,
+                error_code: 'IDEMPOTENCY_CONFLICT',
+                error: 'Idempotency key was already used with a different file.',
+              },
+              409
+            )
+          }
+          return c.json({ success: true, idempotent: true, data: existing[0] }, 200)
+        }
+        // K11: R2 object exists with matching sha256 but D1 metadata row was lost — REPAIR the missing D1 row!
+        if (head && storedSha === fileSha256) {
+          const repairId = head.customMetadata?.uploadId && MEDIA_ID_RE.test(head.customMetadata.uploadId)
+            ? head.customMetadata.uploadId
+            : mediaId
+          try {
+            await db.insert(wbMedia).values({
+              id: repairId,
+              parentId,
+              filename: filenameCheck.value,
+              r2Key,
+              url,
+              mimeType: validation.mimeType,
+              size: fileBytes.byteLength,
+              visibility,
+              storageBucket: storageBucketName,
+              uploadedBy: uploadedByUserId,
+            })
+            const repaired = await db.select().from(wbMedia).where(eq(wbMedia.id, repairId)).limit(1)
+            return c.json({ success: true, idempotent: true, repaired: true, data: repaired[0] }, 200)
+          } catch {
+            const raceRow = await db.select().from(wbMedia).where(eq(wbMedia.r2Key, r2Key)).limit(1)
+            if (raceRow.length > 0) {
+              return c.json({ success: true, idempotent: true, data: raceRow[0] }, 200)
+            }
+          }
+        }
+      }
       // Precondition failed (existing object at r2Key): never overwrite, insert metadata, or delete
       return c.json(
         {
@@ -791,11 +1065,6 @@ mediaApp.post('/upload', checkPermission('media:upload'), uploadBodyLimit, async
       )
     }
 
-    const db = getDb(c.env.DB)
-    const url = `/${r2Key}`
-
-    const uploadedByUserId = userPayload?.authType === 'jwt' ? userPayload.sub : null
-
     try {
       await db.insert(wbMedia).values({
         id: mediaId,
@@ -806,6 +1075,7 @@ mediaApp.post('/upload', checkPermission('media:upload'), uploadBodyLimit, async
         mimeType: validation.mimeType,
         size: fileBytes.byteLength,
         visibility,
+        storageBucket: storageBucketName,
         uploadedBy: uploadedByUserId,
       })
     } catch {
@@ -908,12 +1178,29 @@ mediaApp.delete('/:id', checkPermission('media:delete'), async (c) => {
     const media = mediaRecord[0]
 
     // F-R11-01: Delete R2 object FIRST; if R2 delete fails, preserve D1 metadata so caller can retry
+    let removedFromPublicStorage = false
     if (media.mimeType !== 'folder') {
       if (!media.r2Key || media.r2Key.startsWith('folders/')) {
         return c.json({ success: false, error_code: 'INVALID_STORAGE_KEY', error: 'Invalid media storage key' }, 500)
       }
+      // K2: Never fall back to STORAGE when deleting a PUBLIC_STORAGE item; refuse 503 if PUBLIC_STORAGE is missing
+      const isPublicItem = media.storageBucket === 'PUBLIC_STORAGE'
+      const deleteBucket = isPublicItem ? c.env.PUBLIC_STORAGE : c.env.STORAGE
+      if (!deleteBucket) {
+        return c.json(
+          {
+            success: false,
+            error_code: isPublicItem ? 'PUBLIC_STORAGE_NOT_CONFIGURED' : 'MEDIA_STORAGE_NOT_CONFIGURED',
+            error: isPublicItem
+              ? 'Public image storage binding is unavailable; cannot delete public image.'
+              : 'Image storage is not configured',
+          },
+          503
+        )
+      }
       try {
-        await c.env.STORAGE.delete(media.r2Key)
+        await deleteBucket.delete(media.r2Key)
+        removedFromPublicStorage = media.storageBucket === 'PUBLIC_STORAGE'
       } catch {
         return c.json(
           {
@@ -935,7 +1222,11 @@ mediaApp.delete('/:id', checkPermission('media:delete'), async (c) => {
       resourceId: media.id,
       resourceTitle: media.filename,
     })
-    return c.json({ success: true, message: 'Media deleted successfully' })
+    return c.json({
+      success: true,
+      message: 'Media deleted successfully',
+      ...(removedFromPublicStorage ? { cacheNotice: 'public_cache_24h' } : {}),
+    })
   } catch {
     return c.json({ success: false, error_code: 'MEDIA_DELETE_FAILED', error: 'Failed to delete media' }, 500)
   }
@@ -991,8 +1282,18 @@ mediaApp.post('/bulk-delete', checkPermission('media:delete'), bulkDeleteBodyLim
         if (!record.r2Key || record.r2Key.startsWith('folders/')) {
           return { id: record.id, ok: false, code: 'INVALID_STORAGE_KEY' }
         }
+        // K2: Delete from PUBLIC_STORAGE for public-bucket items; NEVER fall back to STORAGE!
+        const isPublicItem = record.storageBucket === 'PUBLIC_STORAGE'
+        const deleteBucket = isPublicItem ? c.env.PUBLIC_STORAGE : c.env.STORAGE
+        if (!deleteBucket || typeof deleteBucket.delete !== 'function') {
+          return {
+            id: record.id,
+            ok: false,
+            code: isPublicItem ? 'PUBLIC_STORAGE_NOT_CONFIGURED' : 'MEDIA_STORAGE_NOT_CONFIGURED',
+          }
+        }
         try {
-          await c.env.STORAGE.delete(record.r2Key)
+          await deleteBucket.delete(record.r2Key)
           return { id: record.id, ok: true }
         } catch {
           return { id: record.id, ok: false, code: 'STORAGE_DELETE_FAILED' }
@@ -1151,11 +1452,12 @@ mediaApp.put('/:id', checkPermission('media:upload'), mediaJsonBodyLimit, async 
         )
       }
       const existingVis: MediaVisibility = existing.visibility
+      const needsPublicToPrivateMove =
+        requestedVisibility === 'private' && existing.storageBucket === 'PUBLIC_STORAGE'
+      const needsPrivateToPublicMove =
+        requestedVisibility === 'public' && existing.storageBucket !== 'PUBLIC_STORAGE'
 
-      if (requestedVisibility !== existingVis) {
-        // Atomic CAS visibility transition + fail-closed audit record in ONE D1 SQLite transaction:
-        // - If audit INSERT fails -> entire batch rolls back (visibility unchanged, fail-closed!).
-        // - If concurrent request changed visibility -> both statements affect 0 rows -> 409 Conflict!
+      if (requestedVisibility !== existingVis || needsPublicToPrivateMove || needsPrivateToPublicMove) {
         const userPayload = c.get('user')
         if (!userPayload || typeof userPayload.sub !== 'string' || !userPayload.sub) {
           return c.json({ success: false, error_code: 'UNAUTHORIZED', error: 'Unauthorized' }, 401)
@@ -1165,6 +1467,324 @@ mediaApp.put('/:id', checkPermission('media:upload'), mediaJsonBodyLimit, async 
         const ipAddress = c.req.header('cf-connecting-ip') || c.req.header('x-forwarded-for') || 'unknown'
         const userAgent = (c.req.header('user-agent') || 'unknown').slice(0, 256)
         const auditId = ulid()
+
+        // K3: Safe Public -> Private transition:
+        // Strict order: require BOTH buckets -> read -> copy to STORAGE -> prove copy (head) -> update D1 -> delete from PUBLIC_STORAGE.
+        // On any failure, return non-200 error and keep state retryable so a second press finishes cleanly!
+        if (needsPublicToPrivateMove) {
+          if (!c.env.STORAGE || !c.env.PUBLIC_STORAGE) {
+            return c.json(
+              {
+                success: false,
+                error_code: 'MEDIA_STORAGE_NOT_CONFIGURED',
+                error: 'Both STORAGE and PUBLIC_STORAGE bindings are required to move a public image back to private.',
+              },
+              503
+            )
+          }
+          // 1. Ensure copy exists in STORAGE (copy + prove)
+          let copiedInPrivate = typeof c.env.STORAGE.head === 'function' ? await c.env.STORAGE.head(existing.r2Key) : null
+          if (!copiedInPrivate) {
+            const pubObj = await c.env.PUBLIC_STORAGE.get(existing.r2Key)
+            if (!pubObj) {
+              return c.json(
+                {
+                  success: false,
+                  error_code: 'MEDIA_OBJECT_NOT_FOUND',
+                  error: 'Public media object not found in PUBLIC_STORAGE.',
+                },
+                404
+              )
+            }
+            const bytes =
+              typeof pubObj.arrayBuffer === 'function'
+                ? await pubObj.arrayBuffer()
+                : await new Response(pubObj.body).arrayBuffer()
+            try {
+              await c.env.STORAGE.put(existing.r2Key, bytes, {
+                httpMetadata: { contentType: existing.mimeType || 'application/octet-stream' },
+              })
+              copiedInPrivate = typeof c.env.STORAGE.head === 'function'
+                ? await c.env.STORAGE.head(existing.r2Key)
+                : ({ key: existing.r2Key } as R2Object)
+            } catch {
+              return c.json(
+                {
+                  success: false,
+                  error_code: 'STORAGE_COPY_FAILED',
+                  error: 'Failed to copy image into private storage; public image left unchanged for retry.',
+                  retryable: true,
+                },
+                502
+              )
+            }
+            if (!copiedInPrivate) {
+              return c.json(
+                {
+                  success: false,
+                  error_code: 'STORAGE_COPY_UNVERIFIED',
+                  error: 'Could not verify copied image in private storage; public image left unchanged for retry.',
+                  retryable: true,
+                },
+                502
+              )
+            }
+          }
+
+          // 2. Delete from PUBLIC_STORAGE ONLY AFTER private copy is proven!
+          // First update D1 visibility to private while keeping storage_bucket='PUBLIC_STORAGE' until delete succeeds,
+          // OR delete from PUBLIC_STORAGE after private copy is proven and then commit D1 atomically.
+          // Order required by K3: copy -> prove copy -> change record -> remove public file.
+          const nextPrivateUrl = `/${existing.r2Key}`
+          const auditChanges = JSON.stringify({
+            previousVisibility: existingVis,
+            nextVisibility: 'private',
+            r2Key: existing.r2Key,
+            actorSub: userPayload?.sub ?? null,
+            authType: userPayload?.authType ?? null,
+          })
+
+          if (existingVis !== 'private') {
+            const batchResults = await c.env.DB.batch([
+              c.env.DB
+                .prepare(
+                  `INSERT INTO wb_audit_logs
+                    (id, user_id, action, resource_type, resource_id, resource_title, changes, route, method, ip_address, user_agent)
+                   SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
+                   WHERE EXISTS (SELECT 1 FROM wb_media WHERE id = ?5 AND visibility = ?12)`
+                )
+                .bind(
+                  auditId,
+                  auditUserId,
+                  'media.visibility_updated',
+                  'media',
+                  id,
+                  finalFilename,
+                  auditChanges,
+                  routePath,
+                  'PUT',
+                  ipAddress,
+                  userAgent,
+                  existingVis
+                ),
+              c.env.DB
+                .prepare(
+                  `UPDATE wb_media
+                   SET filename = ?1, alt = ?2, visibility = 'private', url = ?3
+                   WHERE id = ?4 AND visibility = ?5`
+                )
+                .bind(finalFilename, finalAlt, nextPrivateUrl, id, existingVis),
+            ])
+            const auditChangesCount = Number(batchResults[0]?.meta?.changes ?? 0)
+            const updatedChanges = Number(batchResults[1]?.meta?.changes ?? 0)
+            if (auditChangesCount !== 1 || updatedChanges !== 1) {
+              return c.json(
+                {
+                  success: false,
+                  error_code: 'VISIBILITY_CONFLICT',
+                  error: 'Media visibility was modified concurrently; please retry',
+                },
+                409
+              )
+            }
+          }
+
+          // 3. Remove public file; only mark storageBucket='STORAGE' once public object is deleted
+          try {
+            await c.env.PUBLIC_STORAGE.delete(existing.r2Key)
+          } catch {
+            return c.json(
+              {
+                success: false,
+                error_code: 'PUBLIC_STORAGE_DELETE_FAILED',
+                error: 'Image was copied to private storage, but removing the public copy failed. Press again to finish.',
+                retryable: true,
+              },
+              502
+            )
+          }
+
+          await db
+            .update(wbMedia)
+            .set({ filename: finalFilename, alt: finalAlt, visibility: 'private', storageBucket: 'STORAGE', url: nextPrivateUrl })
+            .where(eq(wbMedia.id, id))
+          const updatedMediaAfterMove = await db.select().from(wbMedia).where(eq(wbMedia.id, id)).limit(1)
+          return c.json({
+            success: true,
+            cacheNotice: 'public_cache_24h',
+            data: updatedMediaAfterMove[0],
+          })
+        }
+
+        // K10: Safe Private -> Public transition: copy verified bytes into PUBLIC_STORAGE with random key + CDN URL
+        if (needsPrivateToPublicMove) {
+          if (!c.env.STORAGE || !c.env.PUBLIC_STORAGE) {
+            return c.json(
+              {
+                success: false,
+                error_code: 'PUBLIC_STORAGE_NOT_CONFIGURED',
+                error: 'Public image storage is not configured on this instance.',
+              },
+              503
+            )
+          }
+          const publicCdnUrl = await readConfiguredPublicCdnUrl(c.env, db)
+          if (!publicCdnUrl) {
+            return c.json(
+              {
+                success: false,
+                error_code: 'PUBLIC_CDN_NOT_CONFIGURED',
+                error: 'Public image address is not configured.',
+              },
+              503
+            )
+          }
+          const normalizedMime = (existing.mimeType || '').toLowerCase().trim()
+          if (
+            PUBLIC_STORAGE_DISALLOWED_MIME_TYPES.has(normalizedMime) ||
+            !SAFE_INLINE_MEDIA_TYPES.has(normalizedMime)
+          ) {
+            return c.json(
+              {
+                success: false,
+                error_code: 'PUBLIC_STORAGE_DISALLOWED_TYPE',
+                error: 'This file type (such as SVG, HTML, or non-media files) cannot be published to public image storage.',
+              },
+              400
+            )
+          }
+          const privObj = await c.env.STORAGE.get(existing.r2Key)
+          if (!privObj) {
+            return c.json(
+              {
+                success: false,
+                error_code: 'MEDIA_OBJECT_NOT_FOUND',
+                error: 'Source private media object not found in STORAGE.',
+              },
+              404
+            )
+          }
+          const rawBytes = new Uint8Array(
+            typeof privObj.arrayBuffer === 'function'
+              ? await privObj.arrayBuffer()
+              : await new Response(privObj.body).arrayBuffer()
+          )
+          const magicCheck = verifyFileMagicBytes(normalizedMime, rawBytes)
+          if (!magicCheck.ok) {
+            return c.json(
+              {
+                success: false,
+                error_code: 'INVALID_FILE_SIGNATURE',
+                error: (magicCheck as { error: string }).error,
+              },
+              400
+            )
+          }
+          const allowedExts = MIME_TO_EXTENSIONS[normalizedMime] ?? ['bin']
+          const ext = allowedExts[0]
+          const newPublicKey = `pub/${crypto.randomUUID().replace(/-/g, '')}.${ext}`
+          const fileSha = await sha256BytesHex(rawBytes)
+          try {
+            const putObj = await c.env.PUBLIC_STORAGE.put(newPublicKey, rawBytes, {
+              onlyIf: { etagDoesNotMatch: '*' },
+              httpMetadata: { contentType: normalizedMime, cacheControl: 'public, max-age=86400' },
+              customMetadata: { uploadId: id, sha256: fileSha },
+            })
+            if (!putObj) {
+              return c.json(
+                { success: false, error_code: 'STORAGE_KEY_COLLISION', error: 'Key collision; please retry' },
+                409
+              )
+            }
+            if (typeof c.env.PUBLIC_STORAGE.head === 'function') {
+              const verified = await c.env.PUBLIC_STORAGE.head(newPublicKey)
+              if (!verified) {
+                return c.json(
+                  { success: false, error_code: 'STORAGE_COPY_UNVERIFIED', error: 'Could not verify public copy' },
+                  502
+                )
+              }
+            }
+          } catch {
+            return c.json(
+              {
+                success: false,
+                error_code: 'STORAGE_COPY_FAILED',
+                error: 'Failed to copy image to public storage; private image left unchanged.',
+                retryable: true,
+              },
+              502
+            )
+          }
+
+          const newPublicUrl = `${publicCdnUrl}/${newPublicKey}`
+          const auditChanges = JSON.stringify({
+            previousVisibility: existingVis,
+            nextVisibility: 'public',
+            previousR2Key: existing.r2Key,
+            r2Key: newPublicKey,
+            actorSub: userPayload?.sub ?? null,
+            authType: userPayload?.authType ?? null,
+          })
+
+          const batchResults = await c.env.DB.batch([
+            c.env.DB
+              .prepare(
+                `INSERT INTO wb_audit_logs
+                  (id, user_id, action, resource_type, resource_id, resource_title, changes, route, method, ip_address, user_agent)
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
+                 WHERE EXISTS (SELECT 1 FROM wb_media WHERE id = ?5 AND visibility = ?12)`
+              )
+              .bind(
+                auditId,
+                auditUserId,
+                'media.visibility_updated',
+                'media',
+                id,
+                finalFilename,
+                auditChanges,
+                routePath,
+                'PUT',
+                ipAddress,
+                userAgent,
+                existingVis
+              ),
+            c.env.DB
+              .prepare(
+                `UPDATE wb_media
+                 SET filename = ?1, alt = ?2, visibility = 'public', storage_bucket = 'PUBLIC_STORAGE', r2_key = ?3, url = ?4
+                 WHERE id = ?5 AND visibility = ?6`
+              )
+              .bind(finalFilename, finalAlt, newPublicKey, newPublicUrl, id, existingVis),
+          ])
+          const auditChangesCount = Number(batchResults[0]?.meta?.changes ?? 0)
+          const updatedChanges = Number(batchResults[1]?.meta?.changes ?? 0)
+          if (auditChangesCount !== 1 || updatedChanges !== 1) {
+            try {
+              await c.env.PUBLIC_STORAGE.delete(newPublicKey)
+            } catch {
+              // best-effort cleanup of unused public copy on CAS conflict
+            }
+            return c.json(
+              {
+                success: false,
+                error_code: 'VISIBILITY_CONFLICT',
+                error: 'Media visibility was modified concurrently; please retry',
+              },
+              409
+            )
+          }
+
+          try {
+            await c.env.STORAGE.delete(existing.r2Key)
+          } catch {
+            // Best-effort cleanup of old private object after public copy + D1 commit succeeded
+          }
+          const updatedMediaAfterPub = await db.select().from(wbMedia).where(eq(wbMedia.id, id)).limit(1)
+          return c.json({ success: true, data: updatedMediaAfterPub[0] })
+        }
+
+        // Standard metadata-only visibility toggle when storageBucket does not change
         const auditChanges = JSON.stringify({
           previousVisibility: existingVis,
           nextVisibility: requestedVisibility,

@@ -225,6 +225,8 @@ export interface ComputeViewInput {
   readonly envelope: OperationJournalEnvelope | null;
   readonly observedCore: ObservedCoreRuntimeRecord;
   readonly liveApiDigest: string | null;
+  readonly liveOverlayConfigVersion?: number | null;
+  readonly liveOverlayDigest?: string | null;
   readonly observation: ServerExecutorObservation | null;
   readonly nowMs: number;
   readonly releaseCheck?: ReleaseCheckSummary;
@@ -465,6 +467,29 @@ export function computeLifecycleView(input: ComputeViewInput): LifecycleRecovery
     const apiIsTarget = Boolean(targetApiDig) && liveApiDig === targetApiDig;
     const dashIsOld = Boolean(oldDashDig) && liveDashDig === oldDashDig;
     const dashIsTarget = Boolean(targetDashDig) && liveDashDig === targetDashDig;
+
+    // M3: Same-version Core operation (e.g. r2StorageBind where oldApiDig === targetApiDig and oldDashDig === targetDashDig):
+    // distinguish old vs target vs mixed strictly by overlay configVersion and overlayDigest!
+    if (plan.r2StorageBind === true || (oldApiDig && oldApiDig === targetApiDig && oldDashDig && oldDashDig === targetDashDig)) {
+      const prevOvVer = typeof plan.expectedPrevOverlayConfigVersion === 'number' ? plan.expectedPrevOverlayConfigVersion : null;
+      const targetOvVer = typeof plan.expectedOverlayConfigVersion === 'number' ? plan.expectedOverlayConfigVersion : null;
+      const workerOvVer = typeof input.liveOverlayConfigVersion === 'number' ? input.liveOverlayConfigVersion : null;
+      const pagesOvVer = typeof dash.configVersion === 'number' ? dash.configVersion : null;
+      const workerOvDig = (input.liveOverlayDigest ?? '').trim().toLowerCase();
+      const pagesOvDig = (dash.overlayDigest ?? '').trim().toLowerCase();
+      if (prevOvVer !== null && targetOvVer !== null && workerOvVer !== null && pagesOvVer !== null) {
+        const workerIsOld = workerOvVer === prevOvVer;
+        const workerIsNew = workerOvVer === targetOvVer;
+        const pagesIsOld = pagesOvVer === prevOvVer;
+        const pagesIsNew = pagesOvVer === targetOvVer;
+        if (workerIsOld && pagesIsOld) return 'recovery_old';
+        if (workerIsNew && pagesIsNew && (!workerOvDig || !pagesOvDig || workerOvDig === pagesOvDig)) {
+          return 'recovery_new';
+        }
+        if ((workerIsNew && pagesIsOld) || (workerIsOld && pagesIsNew)) return 'recovery_mixed';
+        return 'recovery_unknown';
+      }
+    }
 
     if (apiIsOld && dashIsOld) return 'recovery_old';
     if (apiIsTarget && dashIsTarget) return 'recovery_new';
@@ -990,6 +1015,8 @@ export async function getRecoverySnapshot(
     envelope,
     observedCore,
     liveApiDigest: env.CORE_API_RELEASE_DIGEST ?? null,
+    liveOverlayConfigVersion: env.CORE_OVERLAY_CONFIG_VERSION ? Number(env.CORE_OVERLAY_CONFIG_VERSION) : null,
+    liveOverlayDigest: env.CORE_OVERLAY_DIGEST ?? null,
     observation: storedObs,
     nowMs,
     releaseCheck,
@@ -1086,6 +1113,8 @@ export async function checkRecoveryOperation(
     envelope: nextEnvelope as unknown as OperationJournalEnvelope,
     observedCore,
     liveApiDigest: env.CORE_API_RELEASE_DIGEST ?? null,
+    liveOverlayConfigVersion: env.CORE_OVERLAY_CONFIG_VERSION ? Number(env.CORE_OVERLAY_CONFIG_VERSION) : null,
+    liveOverlayDigest: env.CORE_OVERLAY_DIGEST ?? null,
     observation: obsRes.observation,
     nowMs,
     releaseCheck,
@@ -1144,6 +1173,8 @@ export async function checkRecoveryOperation(
     envelope: nextEnvelope as unknown as OperationJournalEnvelope,
     observedCore,
     liveApiDigest: env.CORE_API_RELEASE_DIGEST ?? null,
+    liveOverlayConfigVersion: env.CORE_OVERLAY_CONFIG_VERSION ? Number(env.CORE_OVERLAY_CONFIG_VERSION) : null,
+    liveOverlayDigest: env.CORE_OVERLAY_DIGEST ?? null,
     observation: obsRes.observation,
     nowMs,
     releaseCheck,
@@ -1242,6 +1273,8 @@ export async function resolveRecoveryOperation(
     envelope: envelopeWithObs as OperationJournalEnvelope,
     observedCore,
     liveApiDigest: env.CORE_API_RELEASE_DIGEST ?? null,
+    liveOverlayConfigVersion: env.CORE_OVERLAY_CONFIG_VERSION ? Number(env.CORE_OVERLAY_CONFIG_VERSION) : null,
+    liveOverlayDigest: env.CORE_OVERLAY_DIGEST ?? null,
     observation: obsRes.observation,
     nowMs,
   });
@@ -1572,9 +1605,9 @@ export async function resolveRecoveryOperation(
     const createdAtIso = new Date(createdAtMs).toISOString();
     const expiresAtIso = new Date(createdAtMs + 15 * 60 * 1000).toISOString();
 
-    // R-5: Explicitly strip `returnToPrevious` when building a `repair` ("Finish the update") plan
-    // so a failed owner return can always proceed cleanly to Finish the update.
-    const { returnToPrevious: _omitReturn, ...basePlanWithoutReturn } = plan;
+    // R-5 & M3: Explicitly strip `returnToPrevious` and `r2StorageBind` when building a `repair` ("Finish the update") plan
+    // so an interrupted r2StorageBind or failed owner return can always proceed cleanly to Finish the update.
+    const { returnToPrevious: _omitReturn, r2StorageBind: _omitR2Bind, ...basePlanWithoutReturn } = plan;
     const repairPlanPayload: ImmutableOperationPlanPayload & {
       repair: {
         sourceOpId: string;

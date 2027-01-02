@@ -146,7 +146,13 @@ export class MediaModule {
   /**
    * Uploads a new media file. Defaults to Core's `'private'` visibility unless explicitly requested.
    */
-  async upload(file: File, folder?: string, parentId?: string, visibility?: MediaVisibility) {
+  async upload(
+    file: File,
+    folder?: string,
+    parentId?: string,
+    visibility?: MediaVisibility,
+    options?: { idempotencyKey?: string }
+  ) {
     if (visibility !== undefined && visibility !== 'private' && visibility !== 'public') {
       throw new Error('Invalid media visibility (expected "private" or "public")');
     }
@@ -156,7 +162,11 @@ export class MediaModule {
     if (parentId) formData.append('parentId', parentId);
     if (visibility) formData.append('visibility', visibility);
 
-    return this.client.post('/media/upload', formData);
+    const headers: Record<string, string> = {};
+    if (options?.idempotencyKey) {
+      headers['X-Idempotency-Key'] = options.idempotencyKey;
+    }
+    return this.client.post('/media/upload', formData, Object.keys(headers).length > 0 ? { headers } : undefined);
   }
 
   /**

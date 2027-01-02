@@ -2053,6 +2053,21 @@ export function UpdatesSection({ highlightedRow }: UpdatesSectionProps) {
                     : 'Not checked yet'}
               </h3>
               <div className="space-y-2">{checkStatusRows.map(renderProductRow)}</div>
+              {(coreCheckError?.code === 'R2_BUCKET_MISSING' ||
+                coreCheckError?.code === 'R2_STORAGE_TEMPORARILY_UNAVAILABLE') && (
+                <div
+                  data-testid="updates-r2-bucket-guidance"
+                  className="rounded-[10px] border border-amber-300 bg-amber-50 dark:bg-amber-950/40 dark:border-amber-800 px-3.5 py-2.5 text-[13px] text-amber-900 dark:text-amber-200"
+                >
+                  {coreCheckError.code === 'R2_BUCKET_MISSING'
+                    ? lang === 'vi'
+                      ? 'Một kho ảnh R2 trên Cloudflare đã bị xóa hoặc không còn truy cập được. Hệ thống đã dừng cập nhật trước khi thay đổi gì — hãy tạo lại đúng kho ảnh trên Cloudflare rồi kiểm tra lại.'
+                      : 'An R2 image storage bucket in Cloudflare is missing or inaccessible. Updates were stopped before making any changes — recreate the bucket in Cloudflare, then check again.'
+                    : lang === 'vi'
+                      ? 'Kho ảnh trên Cloudflare tạm thời không phản hồi. Hãy đợi một lát rồi bấm kiểm tra lại.'
+                      : 'Cloudflare image storage is temporarily unavailable. Wait a moment and try checking again.'}
+                </div>
+              )}
               {(coreCheckError || appUpdatesError) && (
                 <details
                   className="rounded-[10px] border border-[var(--ws-line)] bg-[var(--ws-surface)] px-3.5 py-2.5 text-[13px] text-[var(--ws-muted)]"

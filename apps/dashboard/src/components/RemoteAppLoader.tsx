@@ -6,6 +6,7 @@ import { Button, ConfirmDialog, MediaManager } from '@webbios/ui';
 import { RemoteErrorBoundary } from './RemoteErrorBoundary';
 import AppPublicAddressModal from './AppPublicAddressModal';
 import { webbios } from '../api';
+import { launchTurnOnImageStorageFlow } from '../utils/r2-storage-action';
 import { useAuth } from '../App';
 import { useOptionalLifecycle } from '../contexts/LifecycleContext';
 import {
@@ -925,35 +926,45 @@ export default function RemoteAppLoader({
           client={webbios}
           isOpen={true}
           multiple={Boolean(mediaPickerSession.options.multiple)}
+          allowPrivate={mediaPickerSession.options.allowPrivate !== false}
           title={mediaPickerSession.options.title}
+          canManageStorage={Boolean(
+            user?.role === 'owner' ||
+              (Array.isArray(permissions) && permissions.includes('settings:edit'))
+          )}
+          onTurnOnStorage={async () => {
+            const isVi = (i18n.resolvedLanguage || i18n.language || 'vi').toLowerCase().startsWith('vi');
+            const res = await launchTurnOnImageStorageFlow(isVi);
+            if (res.ok && res.action === 'executor_upgrade_required') {
+              closeMediaPickerSession({ status: 'cancelled' });
+              navigate(res.updatesPath);
+            }
+          }}
           onClose={() => closeMediaPickerSession({ status: 'cancelled' })}
-          onSelect={(selected: string | string[]) => {
+          onSelect={(selected: string | string[], selectedItems?: Array<{ id?: string; url: string; filename?: string; mimeType?: string; visibility?: 'public' | 'private' }>) => {
             const rawList = Array.isArray(selected) ? selected : typeof selected === 'string' ? [selected] : [];
+            const itemByUrl = new Map((selectedItems ?? []).map((it) => [it.url, it]));
             const items: MfeMediaAssetMetadata[] = rawList
               .filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
               .map((rawUrl) => {
                 const trimmed = rawUrl.trim();
-                let filename: string | null = null;
-                let visibility: MfeMediaAssetMetadata['visibility'] = 'public';
-                try {
-                  const parsed = new URL(trimmed, 'https://placeholder.local');
-                  const seg = parsed.pathname.split('/').filter(Boolean).pop();
-                  filename = seg ? decodeURIComponent(seg) : null;
-                  if (
-                    parsed.pathname.includes('/private/') ||
-                    parsed.searchParams.get('visibility') === 'private'
-                  ) {
-                    visibility = 'private';
+                const realRecord = itemByUrl.get(trimmed);
+                let filename: string | null = realRecord?.filename ?? null;
+                if (!filename) {
+                  try {
+                    const parsed = new URL(trimmed, 'https://placeholder.local');
+                    const seg = parsed.pathname.split('/').filter(Boolean).pop();
+                    filename = seg ? decodeURIComponent(seg) : null;
+                  } catch {
+                    filename = null;
                   }
-                } catch {
-                  filename = null;
                 }
                 return {
-                  id: null,
+                  id: realRecord?.id ?? null,
                   url: trimmed,
                   filename,
-                  mimeType: null,
-                  visibility,
+                  mimeType: realRecord?.mimeType ?? null,
+                  visibility: realRecord?.visibility ?? (mediaPickerSession.options.allowPrivate === false ? 'public' : 'private'),
                 };
               });
             closeMediaPickerSession(

@@ -2,6 +2,8 @@ export interface Env {
   DB: D1Database;
   JWT_SECRET: string;
   STORAGE?: R2Bucket;
+  PUBLIC_STORAGE?: R2Bucket;
+  CORE_PUBLIC_CDN_URL?: string;
   CACHE_KV?: KVNamespace;
   CLOUDFLARE_API_TOKEN?: string;
   CLOUDFLARE_ACCOUNT_ID?: string;

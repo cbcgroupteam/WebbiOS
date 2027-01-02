@@ -28,6 +28,14 @@ function uint8ArrayToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
+export interface ChatImageCoverStatus {
+  phase: 'idle' | 'saving' | 'attaching' | 'done_published' | 'done_draft' | 'undone' | 'error' | 'storage_needed';
+  message?: string;
+  itemUrl?: string;
+  canUndo?: boolean;
+  canManageStorage?: boolean;
+}
+
 export interface ChatImageCardProps {
   conversationId: string;
   attachment: AiChatImageAttachment;
@@ -35,6 +43,13 @@ export interface ChatImageCardProps {
   onEditAndRemake: (prompt: string, aspectRatio: string) => void;
   onGoToAiSettings: () => void;
   onGoToAiUsage: () => void;
+  hasLinkedImageTarget?: boolean;
+  coverButtonLabel?: string;
+  coverStatus?: ChatImageCoverStatus;
+  onUseAsCover?: (params: { dataUrl: string; alt: string; jobId: string }) => void;
+  onUndoCover?: () => void;
+  onOpenLinkedItem?: (url: string) => void;
+  onTurnOnStorage?: () => void;
 }
 
 export function ChatImageCard({
@@ -44,6 +59,13 @@ export function ChatImageCard({
   onEditAndRemake,
   onGoToAiSettings,
   onGoToAiUsage,
+  hasLinkedImageTarget,
+  coverButtonLabel,
+  coverStatus,
+  onUseAsCover,
+  onUndoCover,
+  onOpenLinkedItem,
+  onTurnOnStorage,
 }: ChatImageCardProps) {
   const { t, i18n } = useTranslation();
   const isVi = (i18n.resolvedLanguage || i18n.language || 'vi').toLowerCase().startsWith('vi');
@@ -322,7 +344,105 @@ export function ChatImageCard({
             <Pencil className="w-3.5 h-3.5" strokeWidth={UI_ICON_STROKE} />
             <span>{t('workspace.chatImage.editAndRemake', 'Edit and make again')}</span>
           </button>
+          {dataUrl && !isExpired && hasLinkedImageTarget && onUseAsCover && (
+            <button
+              type="button"
+              disabled={coverStatus?.phase === 'saving' || coverStatus?.phase === 'attaching'}
+              onClick={() =>
+                onUseAsCover({
+                  dataUrl,
+                  alt: attachment.prompt.slice(0, 200),
+                  jobId: attachment.jobId,
+                })
+              }
+              data-testid="chat-image-use-cover-btn"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[8px] bg-[var(--ws-brand)] text-white text-[12.5px] font-medium hover:opacity-90 disabled:opacity-50"
+            >
+              <span>
+                {coverStatus?.phase === 'saving'
+                  ? t('workspace.chatImage.savingPicture', 'Saving picture...')
+                  : coverStatus?.phase === 'attaching'
+                    ? t('workspace.chatImage.attachingToArticle', 'Attaching to the article...')
+                    : coverButtonLabel || t('workspace.chatImage.useAsCover', 'Use as cover')}
+              </span>
+            </button>
+          )}
         </div>
+        {dataUrl && !isExpired && hasLinkedImageTarget === false && (
+          <div className="text-[11.5px] text-[var(--ws-muted)]" data-testid="chat-image-no-linked-item-hint">
+            {t(
+              'workspace.chatImage.linkArticleFirstHint',
+              'Put the article into the app first to use this picture as its cover.'
+            )}
+          </div>
+        )}
+        {coverStatus?.phase === 'done_published' || coverStatus?.phase === 'done_draft' ? (
+          <div
+            data-testid="chat-image-cover-success"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-[8px] bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 px-2.5 py-2 text-[12px] text-emerald-800 dark:text-emerald-200"
+          >
+            <span>
+              {coverStatus.phase === 'done_published'
+                ? t('workspace.chatImage.coverChangedPublished', 'Cover changed, visible on the website.')
+                : t('workspace.chatImage.coverSavedDraft', 'Cover saved in the draft.')}
+            </span>
+            <div className="flex items-center gap-2">
+              {coverStatus.itemUrl && onOpenLinkedItem && (
+                <button
+                  type="button"
+                  onClick={() => onOpenLinkedItem(coverStatus.itemUrl!)}
+                  className="underline font-medium"
+                >
+                  {t('workspace.chatImage.viewArticle', 'View article')}
+                </button>
+              )}
+              {coverStatus.canUndo && onUndoCover && (
+                <button
+                  type="button"
+                  onClick={onUndoCover}
+                  data-testid="chat-image-cover-undo-btn"
+                  className="underline font-medium"
+                >
+                  {t('workspace.chatImage.undoCover', 'Undo')}
+                </button>
+              )}
+            </div>
+          </div>
+        ) : null}
+        {coverStatus?.phase === 'storage_needed' && (
+          <div
+            data-testid="chat-image-storage-needed"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-[8px] bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 px-2.5 py-2 text-[12px] text-amber-900 dark:text-amber-200"
+          >
+            <span>
+              {coverStatus.canManageStorage
+                ? t('workspace.chatImage.storageNeededAdmin', 'Image storage is not turned on yet.')
+                : t('workspace.chatImage.storageNeededAskOwner', 'Ask the site owner to turn on image storage first.')}
+            </span>
+            {coverStatus.canManageStorage && onTurnOnStorage && (
+              <button
+                type="button"
+                onClick={onTurnOnStorage}
+                className="px-2 py-1 rounded bg-amber-900 text-white text-[11.5px] font-medium"
+              >
+                {t('workspace.chatImage.turnOnStorage', 'Turn on image storage')}
+              </button>
+            )}
+          </div>
+        )}
+        {coverStatus?.phase === 'undone' && coverStatus.message && (
+          <div
+            data-testid="chat-image-cover-undone"
+            className="rounded-[8px] bg-slate-50 dark:bg-slate-900/50 border border-[var(--ws-line)] px-2.5 py-2 text-[12px] text-[var(--ws-muted)]"
+          >
+            {coverStatus.message}
+          </div>
+        )}
+        {coverStatus?.phase === 'error' && coverStatus.message && (
+          <div role="alert" data-testid="chat-image-cover-error" className="text-[12px] text-red-600 dark:text-red-400">
+            {coverStatus.message}
+          </div>
+        )}
       </div>
     </div>
   );

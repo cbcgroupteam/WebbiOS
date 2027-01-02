@@ -63,6 +63,15 @@ export interface WorkspaceActivityFeedCapability {
   actions: WorkspaceActivityFeedAction[];
 }
 
+export interface WorkspaceImageReceiverCapability {
+  enabled: true;
+  routeTemplate: string;
+  requiredPermission: string;
+  publishRouteTemplate?: string | null;
+  publishPermission?: string | null;
+  label: { vi: string; en: string };
+}
+
 export interface WorkspaceCapabilitiesPayload {
   instanceId: string;
   advisoryOnly: boolean;
@@ -77,6 +86,7 @@ export interface WorkspaceCapabilitiesPayload {
     textHandoff?: WorkspaceTextHandoffCapability | null;
     sourceLinks?: WorkspaceSourceLinksCapability | null;
     activityFeed?: WorkspaceActivityFeedCapability | null;
+    imageReceiver?: WorkspaceImageReceiverCapability | null;
   }>;
 }
 

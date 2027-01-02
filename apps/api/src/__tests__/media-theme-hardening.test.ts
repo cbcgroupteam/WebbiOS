@@ -157,6 +157,7 @@ function createMediaTestSqliteD1(): { db: D1Database; raw: DatabaseSync } {
       width integer,
       height integer,
       alt text,
+      storage_bucket text NOT NULL DEFAULT 'STORAGE',
       file_count integer DEFAULT 0,
       folder_count integer DEFAULT 0,
       uploaded_by text REFERENCES wb_users(id),
@@ -553,6 +554,9 @@ test('Batch A (F-R5-04 PA-B): public media requires visibility===public AND expl
 // ============================================================================
 test('Batch A: authenticated GET /:id/content enforces auth+media:view & private,no-store; PUT /:id visibility enforces media:upload, fail-closed audit & CAS concurrency', async () => {
   const fix = await setupMediaFixture();
+  const pubR2 = createMockR2Bucket();
+  fix.env.PUBLIC_STORAGE = pubR2.bucket;
+  fix.env.CORE_PUBLIC_CDN_URL = 'https://cdn.example.com';
   await fix.r2.bucket.put('Uploads/private-img.png', VALID_PNG_BYTES, { httpMetadata: { contentType: 'image/png' } });
   await fix.r2.bucket.put('Uploads/private-doc.pdf', VALID_PDF_BYTES, { httpMetadata: { contentType: 'application/pdf' } });
 
@@ -4651,7 +4655,7 @@ test('DH4 (Drizzle ORM 0.45.4): applies all 21 Core SQL migrations cleanly on is
     .readdirSync(migrationsDir)
     .filter((f) => f.endsWith('.sql'))
     .sort();
-  assert.equal(migrationFiles.length, 22, 'Expected all 22 Core SQL migration files (0000..0020)');
+  assert.equal(migrationFiles.length, 23, 'Expected all 23 Core SQL migration files (0000..0021)');
 
   const raw = new DatabaseSync(':memory:');
   for (const file of migrationFiles) {

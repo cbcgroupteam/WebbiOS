@@ -4,11 +4,10 @@ import { cn } from '../lib/utils';
 
 export function resolveMediaUrl(url?: string): string {
   if (!url) return '';
-  if (url.startsWith('http://') || url.startsWith('https://') || url.startsWith('data:')) {
+  if (url.startsWith('http://') || url.startsWith('https://') || url.startsWith('data:') || url.startsWith('blob:')) {
     return url;
   }
-  const cdnUrl = 'https://cdn.webbios.dev';
-  return `${cdnUrl.replace(/\/$/, '')}${url.startsWith('/') ? '' : '/'}${url}`;
+  return url;
 }
 
 export interface ImageProps extends React.ImgHTMLAttributes<HTMLImageElement> {
