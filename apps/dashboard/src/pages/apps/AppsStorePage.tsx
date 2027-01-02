@@ -1836,7 +1836,7 @@ export default function AppsStorePage() {
             type="button"
             variant="secondary"
             size="sm"
-            className="min-h-[42px] min-[761px]:min-h-0"
+            className="min-h-[42px] min-[761px]:min-h-[28px]"
             data-testid="app-store-history-btn"
             onClick={() => setHistoryOpen(true)}
           >
@@ -1847,7 +1847,7 @@ export default function AppsStorePage() {
             type="button"
             variant="secondary"
             size="sm"
-            className="min-h-[42px] min-w-[42px] min-[761px]:min-h-0 min-[761px]:min-w-0"
+            className="min-h-[42px] min-w-[42px] min-[761px]:min-h-[28px] min-[761px]:min-w-[28px]"
             disabled={catalogLoading}
             data-testid="app-store-refresh-btn"
             aria-label={t('common.refresh', 'Refresh')}

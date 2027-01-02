@@ -164,7 +164,7 @@ export function AppStoreCard({
           type="button"
           size="sm"
           variant="secondary"
-          className="min-h-[42px] min-[761px]:min-h-0"
+          className="min-h-[42px] min-[761px]:min-h-[28px]"
           data-testid={`app-store-card-primary-${item.slug}`}
           onClick={() => onOpenDetails(item.slug)}
         >
@@ -180,7 +180,7 @@ export function AppStoreCard({
           type="button"
           size="sm"
           variant={showProblem ? 'danger' : 'secondary'}
-          className="min-h-[42px] min-[761px]:min-h-0"
+          className="min-h-[42px] min-[761px]:min-h-[28px]"
           data-testid={`app-store-card-primary-${item.slug}`}
           onClick={() => onOpenOperation(item.slug, snapOpId)}
         >
@@ -204,7 +204,7 @@ export function AppStoreCard({
           type="button"
           size="sm"
           variant={snapCopy?.variant === 'error' ? 'danger' : 'secondary'}
-          className="min-h-[42px] min-[761px]:min-h-0"
+          className="min-h-[42px] min-[761px]:min-h-[28px]"
           data-testid={`app-store-card-primary-${item.slug}`}
           onClick={() => onOpenOperation(item.slug, snapOpId)}
         >
@@ -228,7 +228,7 @@ export function AppStoreCard({
             type="button"
             size="sm"
             variant="primary"
-            className="min-h-[42px] min-[761px]:min-h-0"
+            className="min-h-[42px] min-[761px]:min-h-[28px]"
             disabled={!canInstallOrUpdate}
             data-testid={`app-store-card-primary-${item.slug}`}
             onClick={() => onUpdate(item)}
@@ -240,7 +240,7 @@ export function AppStoreCard({
               type="button"
               size="sm"
               variant="secondary"
-              className="min-h-[42px] min-[761px]:min-h-0"
+              className="min-h-[42px] min-[761px]:min-h-[28px]"
               data-testid={`app-store-card-open-${item.slug}`}
               onClick={() => onOpenApp(openAppPath)}
             >
@@ -258,7 +258,7 @@ export function AppStoreCard({
             type="button"
             size="sm"
             variant="primary"
-            className="min-h-[42px] min-[761px]:min-h-0"
+            className="min-h-[42px] min-[761px]:min-h-[28px]"
             disabled={busy || isBlocked}
             data-testid={`app-store-card-primary-${item.slug}`}
             onClick={() => onEnable(item)}
@@ -272,7 +272,7 @@ export function AppStoreCard({
           type="button"
           size="sm"
           variant="secondary"
-          className="min-h-[42px] min-[761px]:min-h-0"
+          className="min-h-[42px] min-[761px]:min-h-[28px]"
           data-testid={`app-store-card-primary-${item.slug}`}
           onClick={() => onOpenDetails(item.slug)}
         >
@@ -288,7 +288,7 @@ export function AppStoreCard({
             type="button"
             size="sm"
             variant="secondary"
-            className="min-h-[42px] min-[761px]:min-h-0"
+            className="min-h-[42px] min-[761px]:min-h-[28px]"
             data-testid={`app-store-card-open-${item.slug}`}
             onClick={() => onOpenApp(openAppPath)}
           >
@@ -308,7 +308,7 @@ export function AppStoreCard({
             type="button"
             size="sm"
             variant="secondary"
-            className="min-h-[42px] min-[761px]:min-h-0"
+            className="min-h-[42px] min-[761px]:min-h-[28px]"
             data-testid={`app-store-card-ai-settings-${item.slug}`}
             onClick={onOpenAiSettings}
           >
@@ -321,7 +321,7 @@ export function AppStoreCard({
           type="button"
           size="sm"
           variant="secondary"
-          className="min-h-[42px] min-[761px]:min-h-0"
+          className="min-h-[42px] min-[761px]:min-h-[28px]"
           data-testid={`app-store-card-primary-${item.slug}`}
           onClick={() => onOpenDetails(item.slug)}
         >
@@ -336,7 +336,7 @@ export function AppStoreCard({
           type="button"
           size="sm"
           variant="primary"
-          className="min-h-[42px] min-[761px]:min-h-0"
+          className="min-h-[42px] min-[761px]:min-h-[28px]"
           disabled={!canInstallOrUpdate}
           data-testid={`app-store-card-primary-${item.slug}`}
           onClick={() => onReinstall(item)}
@@ -351,7 +351,7 @@ export function AppStoreCard({
         type="button"
         size="sm"
         variant="primary"
-        className="min-h-[42px] min-[761px]:min-h-0"
+        className="min-h-[42px] min-[761px]:min-h-[28px]"
         disabled={!canInstallOrUpdate}
         data-testid={`app-store-card-primary-${item.slug}`}
         onClick={() => onInstall(item)}
