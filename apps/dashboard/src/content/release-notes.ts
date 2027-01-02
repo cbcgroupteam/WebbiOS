@@ -20,6 +20,32 @@ export interface VersionedReleaseNoteEntry {
  * notes for unknown versions and never includes pilot/private/infrastructure details.
  */
 const TEMPORARY_RELEASE_NOTES_INDEX: Readonly<Record<string, VersionedReleaseNoteEntry>> = {
+  'webbios-core@1.1.0-rc.22': {
+    productSlug: 'webbios-core',
+    version: '1.1.0-rc.22',
+    locales: {
+      vi: {
+        summary: 'Sắp xếp lại thanh bên gọn gàng hơn, mở ứng dụng trực tiếp từ Kho ứng dụng và thống nhất khung hiển thị chung cho mọi màn hình ứng dụng.',
+        highlights: [
+          'Đổi tên hiển thị trang mặc định thành Trang chủ, bỏ nút Thêm và đưa Thư viện Media lên trực tiếp trên thanh bên; Giao diện website được chuyển vào mục Cài đặt (ngay sau Tên miền) và vẫn tìm được qua ô tìm kiếm.',
+          'Nhóm "Nhóm của bạn" trên thanh bên chỉ hiển thị nhân viên; thanh cuộn thanh bên nằm sát mép phải và không làm xê dịch vị trí các mục.',
+          'Thẻ ứng dụng trong Kho ứng dụng có nút Vào ứng dụng (kèm nút Cập nhật khi có bản mới) và nút Cài đặt AI cho ứng dụng cung cấp AI; nút Chi tiết vẫn nằm trong menu của thẻ.',
+          'Tìm kiếm toàn cục (Ctrl+K) tìm ứng dụng theo tên hiển thị dưới nhóm Ứng dụng, đồng thời vẫn khớp nhãn menu cũ.',
+          'Bỏ thanh phụ phía trên màn hình ứng dụng và dùng chung một khung căn giữa rộng 1120 px ổn định cho mọi trang ứng dụng. Không thay đổi cơ sở dữ liệu hay API Core.',
+        ],
+      },
+      en: {
+        summary: 'Streamlines sidebar navigation, adds direct App launch buttons on App Store cards, and introduces one common frame for all full-page App screens.',
+        highlights: [
+          'Renames user-visible Timeline labels to Home, removes the More menu, and places Media Library directly in the sidebar; Website themes has moved into Settings (right after Domains) and remains searchable.',
+          'Keeps "Your team" in the sidebar for staff members only, and aligns the sidebar scrollbar flush against the right edge without shifting entries.',
+          'App Store cards now show Open app (alongside Update when a new version is available) and AI settings for the Workspace AI provider App; Details remains in each card menu.',
+          'Global search (Ctrl+K) lists accessible Apps by display name under the Apps group while still matching existing menu labels.',
+          'Removes the top sub-menu bar above App screens and wraps full-page App screens in a shared centred 1120 px frame. No Core API or database changes.',
+        ],
+      },
+    },
+  },
   'webbios-core@1.1.0-rc.20': {
     productSlug: 'webbios-core',
     version: '1.1.0-rc.20',

@@ -1307,14 +1307,13 @@
       "noPinned": "Chưa có mục ghim",
       "recent": "Gần đây",
       "noRecent": "Chưa có cuộc trò chuyện nào",
-      "more": "Thêm",
       "sidebar": "Thanh bên",
       "primary": "Chính"
     },
     "admin": {
       "appStore": "Kho ứng dụng",
-      "themes": "Giao diện",
-      "media": "Thư viện media",
+      "themes": "Giao diện website",
+      "media": "Thư viện Media",
       "security": "Bảo mật & Phân quyền",
       "systemSettings": "Cài đặt hệ thống",
       "generalSettings": "Cài đặt chung",
@@ -1339,7 +1338,8 @@
     },
     "search": {
       "placeholder": "Tìm hội thoại, ứng dụng và cài đặt…",
-      "empty": "Không tìm thấy kết quả"
+      "empty": "Không tìm thấy kết quả",
+      "appsGroup": "Ứng dụng"
     },
     "composer": {
       "placeholder": "Nhập tin nhắn…",
@@ -1347,7 +1347,7 @@
       "addSources": "Thêm tệp hoặc kết nối dịch vụ",
       "sourcesMenu": "Tệp và dịch vụ",
       "attachFiles": "Đính kèm ảnh và tệp",
-      "mediaLibrary": "Thư viện media",
+      "mediaLibrary": "Thư viện Media",
       "googleDrive": "Kết nối Google Drive",
       "otherServices": "Dịch vụ khác",
       "previewNote": "Bản xem trước · Chưa hỗ trợ đính kèm",
@@ -1750,7 +1750,8 @@
       "users": "Người dùng",
       "roles": "Vai trò và quyền",
       "apiKeys": "API Keys",
-      "domains": "Tên miền"
+      "domains": "Tên miền",
+      "themes": "Giao diện website"
     },
     "errors": {
       "incorrectCurrentPassword": "Mật khẩu hiện tại không đúng.",
@@ -1769,13 +1770,13 @@
     "chars": "ký tự"
   },
   "timeline": {
-    "navTitle": "Timeline",
+    "navTitle": "Trang chủ",
     "navTeam": "Nhóm của bạn",
     "navApps": "Ứng dụng",
     "greetingMorning": "Chào buổi sáng",
     "greetingAfternoon": "Chào buổi chiều",
     "greetingEvening": "Chào buổi tối",
-    "summaryLoading": "Đang tải dữ liệu Timeline…",
+    "summaryLoading": "Đang tải dữ liệu…",
     "summaryPartial": "Chưa tải được dữ liệu từ một số nguồn.",
     "summaryPartialWithNeeds": "Có {{need}} việc cần bạn xử lý, {{run}} việc đang làm. Một số nguồn chưa tải được.",
     "savedAt": "lưu lúc {{time}}",
@@ -1841,7 +1842,7 @@
       "actionFailed": "Không thực hiện được thao tác này. Vui lòng thử lại."
     },
     "disclosure": {
-      "summary": "Timeline ghi lại những gì?",
+      "summary": "Trang chủ ghi lại những gì?",
       "body": "Chỉ ghi việc có kết quả: bài viết gửi duyệt, sửa, duyệt, đăng, gỡ bài, tải lên hoặc xóa Media, đổi cài đặt và cập nhật ứng dụng. Không đếm giờ làm hay số lần bấm, không hiện nội dung chat riêng. Chủ sở hữu thấy việc của cả nhóm; các tài khoản khác chỉ thấy việc của mình."
     }
   }

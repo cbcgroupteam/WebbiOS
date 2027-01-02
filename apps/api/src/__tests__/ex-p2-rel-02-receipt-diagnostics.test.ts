@@ -69,13 +69,13 @@ async function signEs256Jwt(
   return `${signingInput}.${Buffer.from(sig).toString('base64url')}`;
 }
 
-test('Release version metadata across root, api, and dashboard is aligned to 1.1.0-rc.21', async () => {
+test('Release version metadata across root, api, and dashboard is aligned to 1.1.0-rc.22', async () => {
   const rootPkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
   const apiPkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'apps/api/package.json'), 'utf8'));
   const dashPkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'apps/dashboard/package.json'), 'utf8'));
-  assert.equal(rootPkg.version, '1.1.0-rc.21');
-  assert.equal(apiPkg.version, '1.1.0-rc.21');
-  assert.equal(dashPkg.version, '1.1.0-rc.21');
+  assert.equal(rootPkg.version, '1.1.0-rc.22');
+  assert.equal(apiPkg.version, '1.1.0-rc.22');
+  assert.equal(dashPkg.version, '1.1.0-rc.22');
 
   // Verify actual Core SemVer compatibility enforcement for >=1.1.0-rc.9 <2.0.0-0
   const { satisfiesSemVerRange } = await import('../foundation/manifest-validator');

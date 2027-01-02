@@ -12,6 +12,7 @@
 import { webbios } from '../api';
 import type { AppGatewaySseEvent, AppGatewaySseResult } from '@webbios/sdk';
 
+export const WORKSPACE_AI_PROVIDER_APP_SLUG = 'ai-services';
 export const DEFAULT_AI_MODEL_ID = '@cf/google/gemma-4-26b-a4b-it';
 
 export type AiAvailabilityState =

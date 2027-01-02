@@ -11,7 +11,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import {
   AlertTriangle,
@@ -45,6 +45,7 @@ import {
 } from '../../utils/lifecycle-policy';
 import {
   computeAppStoreCounts,
+  extractAccessibleAppMenuEntries,
   parseAppStoreFilterParam,
   reconcileUnifiedApps,
   type AppStoreFilter,
@@ -162,6 +163,8 @@ export default function AppsStorePage() {
   const lang: 'en' | 'vi' = i18n.language?.toLowerCase().startsWith('vi') ? 'vi' : 'en';
   const locale = i18n.resolvedLanguage || i18n.language || 'en';
   const { user } = useAuth();
+  const navigate = useNavigate();
+  const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
 
   const channelResolution = resolveAuthorizedDiscoveryChannel();
@@ -177,6 +180,7 @@ export default function AppsStorePage() {
     executorUpgradeActive,
     appOperations,
     installedApps,
+    appChangeToken,
     actionBusy,
     lastActionError,
     clearLastActionError,
@@ -207,6 +211,8 @@ export default function AppsStorePage() {
   const [storeApps, setStoreApps] = useState<CatalogAppRecord[]>([]);
   const [catalogLoading, setCatalogLoading] = useState(true);
   const [catalogError, setCatalogError] = useState<string | null>(null);
+  const [appEntryPathBySlug, setAppEntryPathBySlug] = useState<Record<string, string>>({});
+  const [menusReady, setMenusReady] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [activeFilter, setActiveFilter] = useState<AppStoreFilter>(() =>
     parseAppStoreFilterParam(searchParams.get('filter'))
@@ -314,6 +320,44 @@ export default function AppsStorePage() {
   useEffect(() => {
     void fetchCatalog(false);
   }, [fetchCatalog]);
+
+  const fetchAccessibleAppMenus = useCallback(async () => {
+    if (!user) {
+      setAppEntryPathBySlug({});
+      setMenusReady(false);
+      return;
+    }
+    try {
+      const res = await webbios.menus.getMenus();
+      const entries = extractAccessibleAppMenuEntries(res?.data);
+      const map: Record<string, string> = {};
+      for (const entry of entries) {
+        map[entry.slug] = entry.path;
+      }
+      setAppEntryPathBySlug(map);
+      setMenusReady(true);
+    } catch {
+      setAppEntryPathBySlug({});
+      setMenusReady(false);
+    }
+  }, [user]);
+
+  useEffect(() => {
+    void fetchAccessibleAppMenus();
+  }, [fetchAccessibleAppMenus]);
+
+  useEffect(() => {
+    if (appChangeToken <= 0) return;
+    void fetchAccessibleAppMenus();
+  }, [appChangeToken, fetchAccessibleAppMenus]);
+
+  useEffect(() => {
+    const onMenusUpdated = () => {
+      void fetchAccessibleAppMenus();
+    };
+    window.addEventListener('menusUpdated', onMenusUpdated);
+    return () => window.removeEventListener('menusUpdated', onMenusUpdated);
+  }, [fetchAccessibleAppMenus]);
 
   const navigateStore = useCallback(
     (next: Record<string, string | null>) => {
@@ -1792,7 +1836,7 @@ export default function AppsStorePage() {
             type="button"
             variant="secondary"
             size="sm"
-            className="min-h-[42px] min-[761px]:min-h-0"
+            className="min-h-[42px] min-[761px]:min-h-[28px]"
             data-testid="app-store-history-btn"
             onClick={() => setHistoryOpen(true)}
           >
@@ -1803,12 +1847,13 @@ export default function AppsStorePage() {
             type="button"
             variant="secondary"
             size="sm"
-            className="min-h-[42px] min-w-[42px] min-[761px]:min-h-0 min-[761px]:min-w-0"
+            className="min-h-[42px] min-w-[42px] min-[761px]:min-h-[28px] min-[761px]:min-w-[28px]"
             disabled={catalogLoading}
             data-testid="app-store-refresh-btn"
             aria-label={t('common.refresh', 'Refresh')}
             onClick={() => {
               void fetchCatalog(false);
+              void fetchAccessibleAppMenus();
               void refreshNow();
               void checkForUpdates();
             }}
@@ -1933,6 +1978,11 @@ export default function AppsStorePage() {
                 unapprovedPlan={unapproved}
                 dispatchRefused={refused}
                 blockedReason={blockedReasonForSlug(item.slug)}
+                openAppPath={menusReady ? appEntryPathBySlug[item.slug] ?? null : null}
+                menusReady={menusReady}
+                isOwner={user?.role === 'owner'}
+                onOpenApp={(path) => navigate(path)}
+                onOpenAiSettings={() => navigate('/settings/ai', { state: { backgroundLocation: location } })}
                 onOpenDetails={openDetailModal}
                 onOpenOperation={openOperationPage}
                 onInstall={(it) => openReviewPage(it.slug, 'install')}

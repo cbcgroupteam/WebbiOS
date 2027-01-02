@@ -173,7 +173,6 @@ export function TimelinePage() {
     setNeedsYouCount,
     feedApps,
     sidebarFilter,
-    setSidebarFilter,
     clearSidebarFilter,
   } = useTimeline();
 
@@ -564,8 +563,6 @@ export function TimelinePage() {
         if (item.actorUserId !== sidebarFilter.id && item.onBehalfOfUserId !== sidebarFilter.id) {
           return false;
         }
-      } else if (sidebarFilter.kind === 'app') {
-        if (item.sourceSlug !== sidebarFilter.slug) return false;
       }
 
       if (appFilter) {
@@ -866,16 +863,13 @@ export function TimelinePage() {
     if (sidebarFilter.kind === 'person') {
       return `: ${resolveActorName(sidebarFilter.id)}`;
     }
-    if (sidebarFilter.kind === 'app') {
-      return `: ${feedAppsBySlug.get(sidebarFilter.slug)?.name || sidebarFilter.slug}`;
-    }
     return '';
-  }, [feedAppsBySlug, resolveActorName, sidebarFilter]);
+  }, [resolveActorName, sidebarFilter]);
 
   // T2: Never say "nothing waiting" while loading, slow, or when any source failed
   const summaryLine = useMemo(() => {
     if (isFirstLoad) {
-      return t('timeline.summaryLoading', 'Loading your timeline…');
+      return t('timeline.summaryLoading', 'Loading…');
     }
     if (hasAnyError) {
       if (needsYouItems.length > 0 || inProgressItems.length > 0) {
@@ -1434,14 +1428,10 @@ export function TimelinePage() {
                 <div className="w-[155px]">
                   <Select
                     aria-label={t('timeline.filters.byAppAria', 'Filter by app')}
-                    value={sidebarFilter.kind === 'app' ? sidebarFilter.slug : appFilter}
+                    value={appFilter}
                     options={appFilterOptions}
                     onChange={(e) => {
-                      const val = e.target.value;
-                      setAppFilter(val);
-                      if (sidebarFilter.kind === 'app') {
-                        setSidebarFilter(val ? { kind: 'app', slug: val } : { kind: 'all' });
-                      }
+                      setAppFilter(e.target.value);
                     }}
                   />
                 </div>
@@ -1630,7 +1620,7 @@ export function TimelinePage() {
               {/* 6. Disclosure */}
               <details className="mt-6 pt-3 border-t border-[var(--ws-line)] text-[13px] text-[var(--ws-muted)]">
                 <summary className="cursor-pointer font-medium hover:text-[var(--ws-ink)]">
-                  {t('timeline.disclosure.summary', 'What does the Timeline record?')}
+                  {t('timeline.disclosure.summary', 'What does Home record?')}
                 </summary>
                 <p className="mt-1.5 max-w-[62ch] leading-relaxed">
                   {t(

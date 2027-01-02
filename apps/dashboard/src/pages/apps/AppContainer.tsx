@@ -77,32 +77,33 @@ export default function AppContainer() {
     };
   }, [appSlug, apiOrigin, expectedInstanceId, t]);
 
-  if (loading) {
-    return <div className="p-6 text-gray-500">{t('apps.container.checking', 'Checking app...')}</div>;
-  }
-
-  if (error || !descriptor) {
-    return (
-      <div className="p-6 text-red-600 dark:text-red-400" role="alert">
-        <p className="text-sm font-medium">{error || t('apps.container.notFound', 'App not found or not installed.')}</p>
-        {errorCode && <p className="mt-1 text-xs font-mono opacity-75">Code: {errorCode}</p>}
-      </div>
-    );
-  }
-
   return (
-    <div className="h-full w-full">
-      <RemoteErrorBoundary appSlug={descriptor.slug} resetKey={`${descriptor.slug}-${descriptor.observedDigest}`}>
-        <RemoteAppLoader
-          key={`${descriptor.slug}-${descriptor.observedDigest}`}
-          appSlug={descriptor.slug}
-          runtimeDescriptor={descriptor}
-          apiOrigin={apiOrigin}
-          instanceId={expectedInstanceId}
-          subPath={subPath}
-          onRefreshRuntime={fetchRuntimeDescriptor}
-        />
-      </RemoteErrorBoundary>
+    <div
+      data-testid="app-screen-frame"
+      className="ws-app-frame flex-1 flex flex-col min-h-0"
+    >
+      {loading ? (
+        <div className="p-6 text-gray-500">{t('apps.container.checking', 'Checking app...')}</div>
+      ) : error || !descriptor ? (
+        <div className="p-6 text-red-600 dark:text-red-400" role="alert">
+          <p className="text-sm font-medium">{error || t('apps.container.notFound', 'App not found or not installed.')}</p>
+          {errorCode && <p className="mt-1 text-xs font-mono opacity-75">Code: {errorCode}</p>}
+        </div>
+      ) : (
+        <div className="flex-1 flex flex-col min-h-0 w-full">
+          <RemoteErrorBoundary appSlug={descriptor.slug} resetKey={`${descriptor.slug}-${descriptor.observedDigest}`}>
+            <RemoteAppLoader
+              key={`${descriptor.slug}-${descriptor.observedDigest}`}
+              appSlug={descriptor.slug}
+              runtimeDescriptor={descriptor}
+              apiOrigin={apiOrigin}
+              instanceId={expectedInstanceId}
+              subPath={subPath}
+              onRefreshRuntime={fetchRuntimeDescriptor}
+            />
+          </RemoteErrorBoundary>
+        </div>
+      )}
     </div>
   );
 }
