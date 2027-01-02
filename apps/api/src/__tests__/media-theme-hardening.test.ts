@@ -554,6 +554,9 @@ test('Batch A (F-R5-04 PA-B): public media requires visibility===public AND expl
 // ============================================================================
 test('Batch A: authenticated GET /:id/content enforces auth+media:view & private,no-store; PUT /:id visibility enforces media:upload, fail-closed audit & CAS concurrency', async () => {
   const fix = await setupMediaFixture();
+  const pubR2 = createMockR2Bucket();
+  fix.env.PUBLIC_STORAGE = pubR2.bucket;
+  fix.env.CORE_PUBLIC_CDN_URL = 'https://cdn.example.com';
   await fix.r2.bucket.put('Uploads/private-img.png', VALID_PNG_BYTES, { httpMetadata: { contentType: 'image/png' } });
   await fix.r2.bucket.put('Uploads/private-doc.pdf', VALID_PDF_BYTES, { httpMetadata: { contentType: 'application/pdf' } });
 

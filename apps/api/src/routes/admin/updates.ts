@@ -234,6 +234,73 @@ async function evaluateInstalledAppsCoreCompatibility(
   return report;
 }
 
+// K15: Verify bound R2 buckets with 1 retry and distinguish missing bucket vs transient Cloudflare error
+export async function verifyBoundR2BucketsForUpdate(
+  env: Pick<Env, 'STORAGE' | 'PUBLIC_STORAGE'>
+): Promise<
+  | { ok: true }
+  | {
+      ok: false;
+      kind: 'missing' | 'transient';
+      missingBinding: 'STORAGE' | 'PUBLIC_STORAGE';
+      status: 409 | 503;
+      error_code: 'R2_BUCKET_MISSING' | 'R2_STORAGE_TEMPORARILY_UNAVAILABLE';
+      error: string;
+    }
+> {
+  const isMissingBucketError = (err: unknown): boolean => {
+    const msg = (err instanceof Error ? err.message : String(err ?? '')).toLowerCase();
+    return (
+      msg.includes('no such bucket') ||
+      msg.includes('bucket not found') ||
+      msg.includes('does not exist') ||
+      msg.includes('10006') ||
+      msg.includes('not found') ||
+      msg.includes('404')
+    );
+  };
+
+  for (const bindingName of ['STORAGE', 'PUBLIC_STORAGE'] as const) {
+    const bucket = env[bindingName];
+    if (!bucket || typeof bucket.list !== 'function') continue;
+    let lastErr: unknown = null;
+    let ok = false;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        await bucket.list({ limit: 1 });
+        ok = true;
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, isMissingBucketError(err) ? 50 : 80));
+        }
+      }
+    }
+    if (!ok) {
+      if (isMissingBucketError(lastErr)) {
+        return {
+          ok: false,
+          kind: 'missing',
+          missingBinding: bindingName,
+          status: 409,
+          error_code: 'R2_BUCKET_MISSING',
+          error: `Image storage bucket (${bindingName}) is missing in Cloudflare. Recreate or restore the bucket before updating Core.`,
+        };
+      }
+      return {
+        ok: false,
+        kind: 'transient',
+        missingBinding: bindingName,
+        status: 503,
+        error_code: 'R2_STORAGE_TEMPORARILY_UNAVAILABLE',
+        error: `Cloudflare image storage (${bindingName}) did not respond after retrying. Wait a moment and try again.`,
+      };
+    }
+  }
+  return { ok: true };
+}
+
 const app = new Hono<{ Bindings: Env }>();
 
 app.onError((_err, _c) => {
@@ -443,28 +510,18 @@ app.get('/check', authMiddleware, checkPermission('settings:view'), async (c) =>
     }
   }
 
-  // Issue #81 Part C item 2: Cheap read on bound R2 buckets so a deleted bucket stops updates before any change
-  let r2BucketHealth: { ok: boolean; missingBinding?: 'STORAGE' | 'PUBLIC_STORAGE' } = { ok: true };
-  for (const bindingName of ['STORAGE', 'PUBLIC_STORAGE'] as const) {
-    const bucket = c.env[bindingName];
-    if (bucket && typeof bucket.list === 'function') {
-      try {
-        await bucket.list({ limit: 1 });
-      } catch {
-        r2BucketHealth = { ok: false, missingBinding: bindingName };
-        break;
-      }
-    }
-  }
-  if (!r2BucketHealth.ok) {
+  // Issue #81 Part C item 2 & K15: Verify bound R2 buckets before update check
+  const r2Check = await verifyBoundR2BucketsForUpdate(c.env);
+  if (r2Check.ok === false) {
+    const r2Err = r2Check as Extract<typeof r2Check, { ok: false }>;
     return c.json(
       {
         success: false,
-        error_code: 'R2_BUCKET_MISSING',
-        missingBinding: r2BucketHealth.missingBinding,
-        error: `Image storage bucket (${r2BucketHealth.missingBinding}) is missing or inaccessible in Cloudflare. Update stopped before any change.`,
+        error_code: r2Err.error_code,
+        missingBinding: r2Err.missingBinding,
+        error: r2Err.error,
       },
-      409
+      r2Err.status
     );
   }
 
@@ -1287,6 +1344,16 @@ app.post(
     }
 
     const descriptorJwt = typeof body.signedDescriptorJwt === 'string' ? body.signedDescriptorJwt.trim() : '';
+    const r2PlanCheck = await verifyBoundR2BucketsForUpdate(c.env);
+    if (r2PlanCheck.ok === false) {
+      const r2Err = r2PlanCheck as Extract<typeof r2PlanCheck, { ok: false }>;
+      return jsonResponse(r2Err.status, {
+        success: false,
+        error_code: r2Err.error_code,
+        missingBinding: r2Err.missingBinding,
+        error: r2Err.error,
+      });
+    }
     return createVerifiedCoreUpdatePlan({
       env: c.env,
       actor,
@@ -1344,6 +1411,16 @@ app.post(
         deferred: true,
         error_code: 'CONTROL_PLANE_UNCONFIGURED',
         error: 'Control Plane URL or release:read token is not configured for this instance.',
+      });
+    }
+    const r2CatalogPlanCheck = await verifyBoundR2BucketsForUpdate(c.env);
+    if (r2CatalogPlanCheck.ok === false) {
+      const r2Err = r2CatalogPlanCheck as Extract<typeof r2CatalogPlanCheck, { ok: false }>;
+      return jsonResponse(r2Err.status, {
+        success: false,
+        error_code: r2Err.error_code,
+        missingBinding: r2Err.missingBinding,
+        error: r2Err.error,
       });
     }
 
@@ -1484,6 +1561,18 @@ app.post(
     }
     expectedPlanHash = parsed.expectedPlanHash.trim();
     if (typeof parsed.approvalTtlSeconds === 'number') approvalTtlSeconds = parsed.approvalTtlSeconds;
+
+    // K15: Re-verify bound R2 buckets right before approving Core update
+    const r2ApproveCheck = await verifyBoundR2BucketsForUpdate(c.env);
+    if (r2ApproveCheck.ok === false) {
+      const r2Err = r2ApproveCheck as Extract<typeof r2ApproveCheck, { ok: false }>;
+      return jsonResponse(r2Err.status, {
+        success: false,
+        error_code: r2Err.error_code,
+        missingBinding: r2Err.missingBinding,
+        error: r2Err.error,
+      });
+    }
 
     const appRes = await approveOperationPlan(c.env.DB, {
       opId: c.req.param('opId'),

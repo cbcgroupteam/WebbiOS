@@ -67,6 +67,8 @@ export interface WorkspaceImageReceiverCapability {
   enabled: true;
   routeTemplate: string;
   requiredPermission: string;
+  publishRouteTemplate?: string | null;
+  publishPermission?: string | null;
   label: { vi: string; en: string };
 }
 

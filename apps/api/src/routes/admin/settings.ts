@@ -375,6 +375,18 @@ settingsApp.put(
           NO_STORE_HEADERS
         )
       }
+      // K16(a): Do not allow settings API to overwrite system.cdn_url while PUBLIC_STORAGE is bound
+      if (rawKey === 'system.cdn_url' && c.env.PUBLIC_STORAGE) {
+        return c.json(
+          {
+            success: false,
+            error_code: 'CDN_URL_MANAGED_BY_STORAGE',
+            error: 'Public image address is managed by image storage while storage is on.',
+          },
+          409,
+          NO_STORE_HEADERS
+        )
+      }
       let serializedValue: string
       try {
         serializedValue = JSON.stringify(val === undefined ? null : val)

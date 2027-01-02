@@ -16,6 +16,7 @@ import {
 } from '@webbios/sdk';
 import { resolveSafeMediaUrl, sanitizeSafeExternalUrl } from '../../utils/security';
 import { sanitizeAdminError } from '../../utils/admin-i18n';
+import { launchTurnOnImageStorageFlow } from '../../utils/r2-storage-action';
 import { Button, ConfirmDialog, DropdownMenu, DropdownMenuItem, Select, SearchInput, SegmentedControl, Drawer, FormField, Input, uiIconProps, useToast, PageHeader, Modal } from '@webbios/ui';
 
 const isPublicMedia = (media: any): boolean => media?.visibility === 'public';
@@ -851,19 +852,42 @@ const MediaPage = () => {
         }
       />
 
-      {/* Storage not configured notice (N-4: read from server on page open, never guessed from a failed upload) */}
+      {/* Storage not configured notice (N-4 & Part 1.1: Turn on image storage button) */}
       {storageConfigured === false && (
         <div
           role="status"
           data-testid="media-storage-not-configured-banner"
-          className="rounded-[12px] border border-[var(--ws-warn-border)] bg-[var(--ws-warn-bg)] px-4 py-3 text-[14px] text-[var(--ws-ink)] flex items-start gap-2.5"
+          className="rounded-[12px] border border-[var(--ws-warn-border)] bg-[var(--ws-warn-bg)] px-4 py-3 text-[14px] text-[var(--ws-ink)] flex flex-wrap items-center justify-between gap-3"
         >
-          <AlertTriangle {...uiIconProps('small')} className="mt-0.5 flex-none text-[var(--ws-warn)]" />
-          <span>
-            {isVi
-              ? 'Kho lưu trữ hình ảnh chưa được thiết lập. Bạn chưa thể tải tệp lên cho đến khi kho lưu trữ được bật.'
-              : 'Image storage is not set up yet. Files cannot be uploaded until image storage is enabled.'}
-          </span>
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle {...uiIconProps('small')} className="mt-0.5 flex-none text-[var(--ws-warn)]" />
+            <span>
+              {isVi
+                ? 'Kho lưu trữ hình ảnh chưa được thiết lập. Bạn chưa thể tải tệp lên cho đến khi kho lưu trữ được bật.'
+                : 'Image storage is not set up yet. Files cannot be uploaded until image storage is enabled.'}
+            </span>
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            data-testid="media-turn-on-storage-btn"
+            onClick={async () => {
+              const res = await launchTurnOnImageStorageFlow(isVi);
+              if (res.ok && res.action === 'executor_upgrade_required') {
+                showToast(
+                  'info',
+                  isVi
+                    ? 'Cần cập nhật Executor trước khi bật kho ảnh. Đang chuyển sang trang Cập nhật.'
+                    : 'Update the Executor before turning on image storage. Opening Updates.'
+                );
+                window.location.assign(res.updatesPath);
+              } else if (!res.ok) {
+                showToast('error', res.message);
+              }
+            }}
+          >
+            {isVi ? 'Bật kho ảnh' : 'Turn on image storage'}
+          </Button>
         </div>
       )}
 

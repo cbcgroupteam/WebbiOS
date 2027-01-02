@@ -77,6 +77,8 @@ export interface WorkspaceImageReceiverCapability {
   enabled: true;
   routeTemplate: string;
   requiredPermission: string;
+  publishRouteTemplate?: string | null;
+  publishPermission?: string | null;
   label: WorkspaceActivityFeedLocalizedText;
 }
 
@@ -384,10 +386,44 @@ export function extractVerifiedWorkspaceImageReceiver(params: {
   const en = typeof labelRec.en === 'string' ? labelRec.en.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 80) : '';
   if (!vi || !en) return null;
 
+  // K1: Optional publishRouteTemplate + publishPermission must be declared and validated fail-closed as a pair
+  const rawPubRoute = rec.publishRouteTemplate;
+  const rawPubPerm = rec.publishPermission;
+  const hasPubRoute = rawPubRoute !== undefined && rawPubRoute !== null && rawPubRoute !== '';
+  const hasPubPerm = rawPubPerm !== undefined && rawPubPerm !== null && rawPubPerm !== '';
+  let publishRouteTemplate: string | null = null;
+  let publishPermission: string | null = null;
+  if (hasPubRoute !== hasPubPerm) {
+    return null;
+  }
+  if (hasPubRoute && hasPubPerm) {
+    const pubRoute = typeof rawPubRoute === 'string' ? rawPubRoute.trim() : '';
+    const pubPerm = typeof rawPubPerm === 'string' ? rawPubPerm.trim() : '';
+    if (
+      !SAFE_IMAGE_RECEIVER_ROUTE_RE.test(pubRoute) ||
+      !pubRoute.includes(':id') ||
+      pubRoute.includes('..') ||
+      pubRoute.includes('//')
+    ) {
+      return null;
+    }
+    const matchesPubRoute = declaredAdminRoutes.some(
+      (r) => r.method === 'POST' && r.path === pubRoute
+    );
+    if (!matchesPubRoute) return null;
+    if (!pubPerm || !declaredPermissions.has(pubPerm)) return null;
+    // Expose publish route to caller only if caller holds the publish permission (or is Owner)
+    if (isOwner || callerPermissions.has(pubPerm)) {
+      publishRouteTemplate = pubRoute;
+      publishPermission = pubPerm;
+    }
+  }
+
   return {
     enabled: true,
     routeTemplate,
     requiredPermission,
+    ...(publishRouteTemplate && publishPermission ? { publishRouteTemplate, publishPermission } : {}),
     label: { vi, en },
   };
 }

@@ -52,6 +52,48 @@ export function MediaManager({
   const [pasteUrl, setPasteUrl] = useState('');
   const [selectedUrls, setSelectedUrls] = useState<string[]>([]);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const blobUrlsRef = useRef<string[]>([]);
+
+  const translateMediaError = (code: string | undefined): string => {
+    switch (code) {
+      case 'MEDIA_STORAGE_NOT_CONFIGURED':
+      case 'PUBLIC_STORAGE_NOT_CONFIGURED':
+        return isVi
+          ? 'Kho ảnh chưa được bật trên trang web này.'
+          : 'Image storage is not configured on this instance.';
+      case 'PUBLIC_CDN_NOT_CONFIGURED':
+        return isVi
+          ? 'Địa chỉ ảnh công khai chưa được cấu hình.'
+          : 'Public image address is not configured.';
+      case 'PUBLIC_STORAGE_DISALLOWED_TYPE':
+        return isVi
+          ? 'Định dạng tệp này (như SVG hoặc HTML) không được phép lưu trong kho ảnh công khai.'
+          : 'This file type (such as SVG or HTML) cannot be uploaded to public image storage.';
+      case 'INVALID_FILE_SIGNATURE':
+      case 'INVALID_UPLOAD':
+        return isVi
+          ? 'Định dạng hoặc nội dung tệp không hợp lệ.'
+          : 'The file format or contents are not valid.';
+      case 'PAYLOAD_TOO_LARGE':
+        return isVi
+          ? 'Tệp quá lớn so với giới hạn cho phép (tối đa 10 MB).'
+          : 'The file exceeds the maximum allowed size (10 MB).';
+      case 'IDEMPOTENCY_CONFLICT':
+      case 'STORAGE_KEY_COLLISION':
+        return isVi
+          ? 'Tệp bị trùng khóa tải lên. Vui lòng thử lại.'
+          : 'Upload key conflict detected. Please try again.';
+      case 'MEDIA_STORAGE_WRITE_FAILED':
+      case 'MEDIA_METADATA_WRITE_FAILED':
+        return isVi
+          ? 'Không thể lưu tệp vào kho ảnh. Vui lòng thử lại.'
+          : 'Could not save the file to image storage. Please try again.';
+      default:
+        return isVi
+          ? 'Tải ảnh lên thất bại. Vui lòng thử lại.'
+          : 'Image upload failed. Please try again.';
+    }
+  };
 
   useEffect(() => {
     if (isOpen) {
@@ -69,18 +111,19 @@ export function MediaManager({
     };
   }, [isOpen]);
 
-  // Revoke blob preview URLs on unmount
+  // K16(b): Revoke blob preview URLs ONLY on unmount so new previews never break earlier loading images
   useEffect(() => {
     return () => {
-      Object.values(blobPreviews).forEach((u) => {
+      blobUrlsRef.current.forEach((u) => {
         try {
           URL.revokeObjectURL(u);
         } catch {
           // ignore
         }
       });
+      blobUrlsRef.current = [];
     };
-  }, [blobPreviews]);
+  }, []);
 
   const fetchMedia = async (searchQuery: string = '') => {
     setIsLoading(true);
@@ -100,6 +143,7 @@ export function MediaManager({
               .fetchContentBlob(item.id)
               .then((res) => {
                 const objUrl = URL.createObjectURL(res.blob);
+                blobUrlsRef.current.push(objUrl);
                 setBlobPreviews((prev) => ({ ...prev, [item.id!]: objUrl }));
               })
               .catch(() => undefined);
@@ -151,20 +195,12 @@ export function MediaManager({
           setFiles((prev) => [res.data as MediaManagerFileItem, ...prev]);
           if (res.data.url) uploadedUrls.push(res.data.url);
         } else {
-          const code = (res as any)?.error_code;
-          if (code === 'MEDIA_STORAGE_NOT_CONFIGURED') {
+          const code = (res as any)?.error_code as string | undefined;
+          if (code === 'MEDIA_STORAGE_NOT_CONFIGURED' || code === 'PUBLIC_STORAGE_NOT_CONFIGURED') {
             setStorageConfigured(false);
-            setActionMessage(
-              isVi
-                ? 'Kho ảnh chưa được bật trên trang web này.'
-                : 'Image storage is not configured on this instance.'
-            );
-          } else {
-            setActionMessage(
-              (res as any)?.error ||
-                (isVi ? 'Tải ảnh lên thất bại. Vui lòng thử lại.' : 'Image upload failed. Please try again.')
-            );
           }
+          // K16(c): Always show localized VI/EN error text instead of raw English server errors
+          setActionMessage(translateMediaError(code));
         }
       }
       if (uploadedUrls.length > 0) {
@@ -175,10 +211,11 @@ export function MediaManager({
         }
       }
       if (fileInputRef.current) fileInputRef.current.value = '';
-    } catch (error: any) {
+    } catch {
       setActionMessage(
-        error?.message ||
-          (isVi ? 'Lỗi kết nối khi tải ảnh lên. Vui lòng thử lại.' : 'Connection error while uploading image. Please try again.')
+        isVi
+          ? 'Lỗi kết nối khi tải ảnh lên. Vui lòng thử lại.'
+          : 'Connection error while uploading image. Please try again.'
       );
     } finally {
       setIsUploading(false);
