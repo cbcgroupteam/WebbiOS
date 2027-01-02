@@ -50,15 +50,15 @@
 - Several items at once: a checkbox on each row. After the first tick, a bar shows "3 selected", "Select all", the actions and "Clear". "Select all" takes only the rows loaded on the screen, and says so. Changing the tab or the search clears the selection. The result is reported per item when some fail.
 
 **UX-06 Search and filters.**
-- Search runs while typing, after a pause of about 0.3 seconds. There is no search button. An "x" clears it.
+- Search runs while typing, after a pause of about 0.5 seconds and from two characters. The same search is not sent twice in a row. There is no search button. An "x" clears it.
 - The placeholder names what can be searched ("Search by name or phone").
 - Status filters are tabs when there are up to five, and otherwise a select box.
 
-**UX-07 Long lists** use "Load more" and say how many of the total are shown. No page numbers.
+**UX-07 Long lists** use "Load more". Show a total only when it is already known without counting. The same goes for numbers beside tabs. No page numbers.
 
 **UX-08 Saving.**
 - Switches and select boxes save at once and say so. Text fields have a Save button.
-- Long writing saves itself and shows its state: "Saving", "Saved 10:42", "Not saved".
+- Long writing saves itself and shows its state: "Saving", "Saved 10:42", "Not saved". It saves after a pause of about 3 seconds in typing, only when the text has changed, and at most once every 10 seconds.
 - Leaving with unsaved edits always asks first. The App reports them to Core with `reportUnsavedChanges`, so that Core also warns on its own links and before an update.
 - When somebody else changed the same item, nobody's text is overwritten. The screen says what happened and keeps what the user typed.
 
