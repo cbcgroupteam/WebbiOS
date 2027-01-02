@@ -72,10 +72,11 @@ const MediaPage = () => {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [storageConfigured, setStorageConfigured] = useState<boolean | null>(null);
   const [storageSetupPhase, setStorageSetupPhase] = useState<
-    'idle' | 'binding' | 'probing' | 'ready' | 'private_only' | 'timeout' | 'error'
+    'idle' | 'binding' | 'probing' | 'ready' | 'private_only' | 'timeout' | 'error' | 'recovery_required'
   >('idle');
   const [storageSetupMessage, setStorageSetupMessage] = useState<string | null>(null);
   const [storagePublicCdnUrl, setStoragePublicCdnUrl] = useState<string | null>(null);
+  const storageBindStartRef = useRef<number>(0);
   const storageProbeStartRef = useRef<number>(0);
   const storagePollTimerRef = useRef<number | null>(null);
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
@@ -177,7 +178,8 @@ const MediaPage = () => {
       }
       return;
     }
-    if (Date.now() - storageProbeStartRef.current >= 10 * 60 * 1000) {
+    const probeElapsed = Date.now() - storageProbeStartRef.current;
+    if (probeElapsed >= 10 * 60 * 1000) {
       setStorageSetupPhase('timeout');
       setStorageSetupMessage(
         isVi
@@ -186,66 +188,131 @@ const MediaPage = () => {
       );
       return;
     }
+    // M6: Slow polling down after the first minute (3s -> 10s)
+    const nextProbeDelayMs = probeElapsed < 60_000 ? 3000 : 10_000;
     storagePollTimerRef.current = window.setTimeout(() => {
       void runStorageProbeLoop();
-    }, 3000);
+    }, nextProbeDelayMs);
   }, [isVi]);
 
-  const pollStorageBindUntilBound = useCallback(async () => {
-    const st = await fetchStorageBindStatus();
-    if (!st) {
-      setStorageSetupPhase('error');
-      setStorageSetupMessage(
-        isVi
-          ? 'Không thể kiểm tra trạng thái gắn kho ảnh. Hãy bấm "Thử lại".'
-          : 'Could not check image storage bind status. Please press "Try again".'
-      );
-      return;
-    }
-    if (st.bound) {
-      setStorageConfigured(true);
-      storageProbeStartRef.current = Date.now();
-      await runStorageProbeLoop();
-      return;
-    }
-    if (st.activeOperation) {
+  const pollStorageBindUntilBound = useCallback(
+    async (opts?: { forceStartNew?: boolean }) => {
+      if (storagePollTimerRef.current !== null) {
+        window.clearTimeout(storagePollTimerRef.current);
+        storagePollTimerRef.current = null;
+      }
+      if (!storageBindStartRef.current || opts?.forceStartNew) {
+        storageBindStartRef.current = Date.now();
+      }
+
+      const scheduleNextPoll = () => {
+        const elapsed = Date.now() - storageBindStartRef.current;
+        if (elapsed >= 5 * 60 * 1000) {
+          setStorageSetupPhase('error');
+          setStorageSetupMessage(
+            isVi
+              ? 'Quá trình gắn kho ảnh mất quá lâu (hơn 5 phút). Vui lòng kiểm tra trạng thái hoặc bấm "Thử lại".'
+              : 'Binding image storage took longer than 5 minutes. Check status or press "Try again".'
+          );
+          return;
+        }
+        // M6: Poll every 2.5s for the first minute, then slow down to 10s
+        const nextDelayMs = elapsed < 60_000 ? 2500 : 10_000;
+        storagePollTimerRef.current = window.setTimeout(() => {
+          void pollStorageBindUntilBound();
+        }, nextDelayMs);
+      };
+
+      // M4(a): "Thử lại" after `failed` must send a new POST /storage-bind instead of stopping on the old failed op!
+      if (opts?.forceStartNew) {
+        setStorageSetupPhase('binding');
+        setStorageSetupMessage(null);
+        const bindRes = await triggerCoreStorageBind();
+        if (!bindRes.ok) {
+          setStorageSetupPhase('error');
+          setStorageSetupMessage(
+            isVi
+              ? 'Không thể khởi chạy tác vụ gắn kho ảnh vào hệ thống. Hãy bấm "Thử lại".'
+              : 'Could not start binding image storage to Core. Please press "Try again".'
+          );
+          return;
+        }
+        if (bindRes.alreadyBound) {
+          setStorageConfigured(true);
+          storageProbeStartRef.current = Date.now();
+          await runStorageProbeLoop();
+          return;
+        }
+        scheduleNextPoll();
+        return;
+      }
+
+      const st = await fetchStorageBindStatus();
+      if (!st) {
+        setStorageSetupPhase('error');
+        setStorageSetupMessage(
+          isVi
+            ? 'Không thể kiểm tra trạng thái gắn kho ảnh. Hãy bấm "Thử lại".'
+            : 'Could not check image storage bind status. Please press "Try again".'
+        );
+        return;
+      }
+      if (st.bound) {
+        setStorageConfigured(true);
+        storageProbeStartRef.current = Date.now();
+        await runStorageProbeLoop();
+        return;
+      }
+      if (st.activeOperation) {
+        setStorageSetupPhase('binding');
+        scheduleNextPoll();
+        return;
+      }
+      if (st.latestOperation?.state === 'recovery_required') {
+        // M4(a): After recovery_required, lead directly to the normal repair screen on /webbios/updates
+        setStorageSetupPhase('recovery_required');
+        setStorageSetupMessage(
+          isVi
+            ? 'Quá trình gắn kho ảnh bị gián đoạn và cần khôi phục. Hãy mở trang Cập nhật để hoàn tất khôi phục.'
+            : 'Binding image storage was interrupted and needs recovery. Open Updates to complete the repair.'
+        );
+        return;
+      }
+      if (
+        st.latestOperation &&
+        (st.latestOperation.state === 'failed' ||
+          (st.latestOperation.state === 'approved' && st.latestOperation.dispatchAccepted === false))
+      ) {
+        setStorageSetupPhase('error');
+        setStorageSetupMessage(
+          isVi
+            ? 'Quá trình gắn kho ảnh vào hệ thống bị gián đoạn. Không có dữ liệu nào bị mất — hãy bấm "Thử lại".'
+            : 'Binding image storage to Core was interrupted. No data was lost — please press "Try again".'
+        );
+        return;
+      }
+      // Not bound and no active op yet -> start bind
       setStorageSetupPhase('binding');
-      storagePollTimerRef.current = window.setTimeout(() => {
-        void pollStorageBindUntilBound();
-      }, 2500);
-      return;
-    }
-    if (st.latestOperation && (st.latestOperation.state === 'failed' || st.latestOperation.state === 'recovery_required')) {
-      setStorageSetupPhase('error');
-      setStorageSetupMessage(
-        isVi
-          ? 'Quá trình gắn kho ảnh vào hệ thống bị gián đoạn. Không có dữ liệu nào bị mất — hãy bấm "Thử lại".'
-          : 'Binding image storage to Core was interrupted. No data was lost — please press "Try again".'
-      );
-      return;
-    }
-    // Not bound and no active op yet -> start bind
-    setStorageSetupPhase('binding');
-    const bindRes = await triggerCoreStorageBind();
-    if (!bindRes.ok) {
-      setStorageSetupPhase('error');
-      setStorageSetupMessage(
-        isVi
-          ? 'Không thể khởi chạy tác vụ gắn kho ảnh vào hệ thống. Hãy bấm "Thử lại".'
-          : 'Could not start binding image storage to Core. Please press "Try again".'
-      );
-      return;
-    }
-    if (bindRes.alreadyBound) {
-      setStorageConfigured(true);
-      storageProbeStartRef.current = Date.now();
-      await runStorageProbeLoop();
-      return;
-    }
-    storagePollTimerRef.current = window.setTimeout(() => {
-      void pollStorageBindUntilBound();
-    }, 2500);
-  }, [isVi, runStorageProbeLoop]);
+      const bindRes = await triggerCoreStorageBind();
+      if (!bindRes.ok) {
+        setStorageSetupPhase('error');
+        setStorageSetupMessage(
+          isVi
+            ? 'Không thể khởi chạy tác vụ gắn kho ảnh vào hệ thống. Hãy bấm "Thử lại".'
+            : 'Could not start binding image storage to Core. Please press "Try again".'
+        );
+        return;
+      }
+      if (bindRes.alreadyBound) {
+        setStorageConfigured(true);
+        storageProbeStartRef.current = Date.now();
+        await runStorageProbeLoop();
+        return;
+      }
+      scheduleNextPoll();
+    },
+    [isVi, runStorageProbeLoop]
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -1014,16 +1081,29 @@ const MediaPage = () => {
               size="sm"
               data-testid="media-storage-retry-btn"
               onClick={() => {
-                // L10(b): Retry ONLY the check/bind — NEVER re-ask Cloudflare consent!
+                // L10(b) & M4(a): Retry ONLY the check/bind — NEVER re-ask Cloudflare consent!
+                // After `error` (`failed` / dispatch failure), forceStartNew sends a new POST /storage-bind.
                 if (storageSetupPhase === 'timeout') {
                   storageProbeStartRef.current = Date.now();
                   void runStorageProbeLoop();
                 } else {
-                  void pollStorageBindUntilBound();
+                  void pollStorageBindUntilBound({ forceStartNew: true });
                 }
               }}
             >
               {isVi ? 'Thử lại' : 'Try again'}
+            </Button>
+          )}
+          {storageSetupPhase === 'recovery_required' && (
+            <Button
+              type="button"
+              size="sm"
+              data-testid="media-storage-recovery-btn"
+              onClick={() => {
+                window.location.assign('/webbios/updates');
+              }}
+            >
+              {isVi ? 'Mở trang Cập nhật để khôi phục' : 'Open Updates to recover'}
             </Button>
           )}
         </div>

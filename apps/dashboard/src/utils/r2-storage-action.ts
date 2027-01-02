@@ -40,8 +40,8 @@ export interface StorageBindStatusResponse {
   publicStorageConfigured: boolean;
   publicCdnUrl: string | null;
   bound: boolean;
-  activeOperation: { opId: string; state: string } | null;
-  latestOperation: { opId: string; state: string; errorCode?: string | null } | null;
+  activeOperation: { opId: string; state: string; dispatchAccepted?: boolean | null; errorCode?: string | null } | null;
+  latestOperation: { opId: string; state: string; dispatchAccepted?: boolean | null; errorCode?: string | null } | null;
 }
 
 export interface PublicStorageProbeResponse {
@@ -51,13 +51,20 @@ export interface PublicStorageProbeResponse {
   httpStatus?: number;
 }
 
+// M5: 401, 408, 425, and 429 are NEVER a definite refusal by the App.
+const NON_REFUSAL_4XX_STATUSES = new Set([401, 408, 425, 429]);
+// Track every idempotency key that has already been sent or experienced an uncertain attempt
+// (including across separate button presses) so a subsequent 4xx NEVER deletes a potentially live cover.
+const attemptedCoverIdemKeys = new Set<string>();
+const uncertainCoverIdemKeys = new Set<string>();
+
 /**
- * L1 & L9: Uses real `webbios.client.get('/updates/status')` (zero casts, auto token refresh).
+ * L1 / L9 / M6: Explicitly pass `?probeStorage=1` so routine `/updates/status` polling never hits Executor.
  * Unknown/missing `executorCapabilities` OR missing `'r2_image_storage'` routes to `/webbios/updates` BEFORE Cloudflare.
  */
 export async function launchTurnOnImageStorageFlow(isVi: boolean): Promise<TurnOnStorageResult> {
   try {
-    const statusJson = (await webbios.client.get('/updates/status')) as {
+    const statusJson = (await webbios.client.get('/updates/status?probeStorage=1')) as {
       data?: {
         instanceId?: string | null;
         platformControlPlaneUrl?: string | null;
@@ -345,7 +352,9 @@ export async function runUseAsCoverFlow(params: {
     }
 
     // 3. Call App cover endpoint via real SDK (`webbios.client.requestAppGateway` -> `/v1/apps/{slug}{route}`)
-    // L3 & L4: Send stable `Idempotency-Key`; on definite 4xx refusal delete uploaded file; on 5xx/network lost answer KEEP file and retry once with same key!
+    // M5: A 4xx counts as a definite refusal ONLY if it is the App's answer to the FIRST attempt of that
+    // idempotency key, and 401/408/425/429 are NEVER a refusal by the App. After ANY uncertain attempt
+    // (including from an earlier press), keep the public file, read the article, and report what really happened.
     onPhase?.('attaching');
     const chosenTemplate = target.publishRouteTemplate || target.routeTemplate;
     const resolvedRoute = chosenTemplate.replace(':id', encodeURIComponent(target.itemId));
@@ -380,41 +389,70 @@ export async function runUseAsCoverFlow(params: {
         body: JSON.stringify({ featured_media: appliedMedia }),
       })) as CoverAppResp;
 
+    const buildItemUrl = (): string => {
+      const subPath = target.openSubPathTemplate
+        ? target.openSubPathTemplate.replace(':id', encodeURIComponent(target.itemId))
+        : `/${encodeURIComponent(target.itemId)}`;
+      return `${target.entryRoute.replace(/\/+$/, '')}${subPath.startsWith('/') ? subPath : `/${subPath}`}`;
+    };
+
     let appJson: CoverAppResp | null = null;
     let definiteClientRefusal = false;
     let lastErrorCode = 'APP_COVER_REJECTED';
 
     for (let attempt = 0; attempt < 2; attempt += 1) {
+      const isFirstAttemptOfKey =
+        attempt === 0 &&
+        !attemptedCoverIdemKeys.has(idempotencyKey) &&
+        !uncertainCoverIdemKeys.has(idempotencyKey);
+      attemptedCoverIdemKeys.add(idempotencyKey);
       try {
         const res = await callCoverOnce();
         if (res?.success) {
           appJson = res;
           break;
         }
-        definiteClientRefusal = true;
         lastErrorCode = res?.error_code || 'APP_COVER_REJECTED';
+        if (isFirstAttemptOfKey) {
+          definiteClientRefusal = true;
+        } else {
+          uncertainCoverIdemKeys.add(idempotencyKey);
+        }
         break;
       } catch (err) {
         if (err instanceof ApiHttpError) {
           lastErrorCode = err.errorCode || `HTTP_${err.status}`;
-          if (err.status >= 400 && err.status < 500) {
-            // Definite 4xx refusal from the App -> safe to delete the newly uploaded public file
+          if (
+            err.status >= 400 &&
+            err.status < 500 &&
+            !NON_REFUSAL_4XX_STATUSES.has(err.status) &&
+            isFirstAttemptOfKey
+          ) {
+            // Definite 4xx refusal from the App on the VERY FIRST attempt of this key -> safe to delete uploaded file
             definiteClientRefusal = true;
             break;
           }
-          // 5xx (e.g. 502 lost answer after App wrote!) -> NEVER delete public file; retry once with same Idempotency-Key!
-          if (attempt === 0) continue;
+          // 5xx, 401/408/425/429, or any 4xx after an earlier uncertain attempt -> NEVER delete public file!
+          uncertainCoverIdemKeys.add(idempotencyKey);
+          if (attempt === 0 && (err.status >= 500 || err.status === 408 || err.status === 425)) {
+            continue;
+          }
+          break;
         } else {
           lastErrorCode = 'NETWORK_ERROR';
-          // Network error / timeout -> NEVER delete public file; retry once with same Idempotency-Key!
+          uncertainCoverIdemKeys.add(idempotencyKey);
           if (attempt === 0) continue;
+          break;
         }
       }
     }
 
     if (!appJson?.success) {
-      if (definiteClientRefusal && uploadedId) {
-        await webbios.media.delete(uploadedId).catch(() => {});
+      if (definiteClientRefusal && !uncertainCoverIdemKeys.has(idempotencyKey)) {
+        attemptedCoverIdemKeys.delete(idempotencyKey);
+        if (uploadedId) {
+          await webbios.media.delete(uploadedId).catch(() => {});
+        }
         return {
           ok: false,
           code: lastErrorCode,
@@ -423,21 +461,98 @@ export async function runUseAsCoverFlow(params: {
             : 'Could not attach cover image to the article. The uploaded public copy was removed.',
         };
       }
-      // L3: Uncertain/5xx/network failure -> file is KEPT so a live article never points to a deleted picture!
+
+      // M5: Uncertain outcome -> KEEP the public file, read the article to see what really happened, and report accurately.
+      const articleReadRoute = target.routeTemplate
+        .replace(/\/cover(?:\/publish)?\/?$/, '')
+        .replace(':id', encodeURIComponent(target.itemId));
+      const mediaMatches = (candidate: unknown): boolean => {
+        if (!candidate || typeof candidate !== 'object') return false;
+        const rec = candidate as { id?: unknown; url?: unknown };
+        return (
+          (typeof rec.url === 'string' && rec.url === uploadedUrl) ||
+          (Boolean(uploadedId) && typeof rec.id === 'string' && rec.id === uploadedId)
+        );
+      };
+
+      try {
+        const readRes = (await webbios.client.requestAppGateway(target.appSlug, articleReadRoute, {
+          method: 'GET',
+        })) as {
+          success?: boolean;
+          data?: {
+            is_published?: boolean;
+            has_unpublished_changes?: boolean;
+            current_revision_id?: string;
+            published_revision_id?: string | null;
+            etag?: string;
+            current_revision?: { id?: string; featured_media?: CoverMediaRef | null } | null;
+            published_revision?: { id?: string; featured_media?: CoverMediaRef | null } | null;
+          };
+        };
+        if (readRes?.success && readRes.data) {
+          const curMedia = readRes.data.current_revision?.featured_media ?? null;
+          const pubMedia =
+            readRes.data.published_revision?.featured_media ??
+            (readRes.data.is_published && !readRes.data.has_unpublished_changes ? curMedia : null);
+          const appliedLive = mediaMatches(pubMedia);
+          const appliedDraft = !appliedLive && mediaMatches(curMedia);
+          if (appliedLive || appliedDraft) {
+            uncertainCoverIdemKeys.delete(idempotencyKey);
+            attemptedCoverIdemKeys.delete(idempotencyKey);
+            const itemUrl = buildItemUrl();
+            dispatchExternalItemUpdated({
+              appSlug: target.appSlug,
+              id: target.itemId,
+              featuredMedia: appliedMedia,
+              revisionId: readRes.data.current_revision?.id || readRes.data.current_revision_id,
+              publishedRevisionId: readRes.data.published_revision_id ?? null,
+              etag: readRes.data.etag,
+              published: appliedLive,
+            });
+            return {
+              ok: true,
+              published: appliedLive,
+              itemUrl,
+              undo: {
+                appSlug: target.appSlug,
+                route: resolvedRoute,
+                itemId: target.itemId,
+                appliedFeaturedMedia: appliedMedia,
+                previousPublished: null,
+                previousDraft: null,
+                uploadedMediaId: uploadedId,
+                undoIdempotencyKey: `undo_${idempotencyKey}`.slice(0, 120),
+              },
+            };
+          }
+          // Article was read cleanly and does NOT point to the uploaded image
+          return {
+            ok: false,
+            code: lastErrorCode,
+            message: isVi
+              ? 'Bài viết chưa được gắn ảnh đại diện này. Bản sao công khai vẫn được giữ an toàn trong Media — hãy bấm thử lại.'
+              : 'The article does not have this cover attached yet. The public image was kept safely in Media — press again to retry.',
+          };
+        }
+      } catch {
+        // Could not read article (e.g. 401 session expired or 502/network still down) -> keep public file!
+      }
+
       return {
         ok: false,
         code: lastErrorCode,
         message: isVi
-          ? 'Mất kết nối trong lúc gắn ảnh đại diện. Ảnh công khai vẫn được giữ an toàn — hãy bấm thử lại để hoàn tất.'
-          : 'Connection dropped while attaching the cover image. The public image was kept safely — press again to finish.',
+          ? 'Không thể xác nhận trạng thái ảnh đại diện của bài viết lúc này. Ảnh công khai vẫn được giữ an toàn — hãy kiểm tra bài viết hoặc bấm thử lại.'
+          : 'Could not confirm whether the article cover was updated. The public image was kept safely — check the article or try again.',
       };
     }
 
+    uncertainCoverIdemKeys.delete(idempotencyKey);
+    attemptedCoverIdemKeys.delete(idempotencyKey);
+
     const published = Boolean(appJson.data?.published);
-    const subPath = target.openSubPathTemplate
-      ? target.openSubPathTemplate.replace(':id', encodeURIComponent(target.itemId))
-      : `/${encodeURIComponent(target.itemId)}`;
-    const itemUrl = `${target.entryRoute.replace(/\/+$/, '')}${subPath.startsWith('/') ? subPath : `/${subPath}`}`;
+    const itemUrl = buildItemUrl();
 
     dispatchExternalItemUpdated({
       appSlug: target.appSlug,

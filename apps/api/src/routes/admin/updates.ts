@@ -330,10 +330,13 @@ app.get('/status', authMiddleware, checkPermission('settings:view'), async (c) =
         resolveNormalizedHttpsBaseUrl(c.env.EXECUTOR_DISPATCH_URL) &&
         (c.env.EXECUTOR_DISPATCH_TOKEN || '').trim()
     );
-    // L9: Probe live Executor health & capabilities so Dashboard detects older Executors before opening Cloudflare consent.
-    const executorHealth = c.env.EXECUTOR_DISPATCH_URL
-      ? await probeExecutorHealth(c.env.EXECUTOR_DISPATCH_URL).catch(() => null)
-      : null;
+    // M6: Probe Executor health & capabilities ONLY when explicitly requested (e.g. ?probeStorage=1 from the turn-on button),
+    // never on routine 60s idle or 3.5s update status polls.
+    const shouldProbeStorage = c.req.query('probeStorage') === '1';
+    const executorHealth =
+      shouldProbeStorage && c.env.EXECUTOR_DISPATCH_URL
+        ? await probeExecutorHealth(c.env.EXECUTOR_DISPATCH_URL).catch(() => null)
+        : null;
     const executorCapabilities =
       executorHealth && executorHealth.ok && Array.isArray(executorHealth.capabilities)
         ? [...executorHealth.capabilities]
@@ -842,7 +845,7 @@ app.post('/executor/prerequisite-upgrade', authMiddleware, checkPermission('sett
   }
 
   // Expire any stale unclaimed `approved` operation on this instance before checking concurrency
-  const nowIso = new Date().toISOString();
+  const nowIso = new Date(Date.now()).toISOString();
   await reconcileStuckExecutorUpgradeLocks(c.env.DB, {
     lockKey: identity.lockKey,
     executorDispatchUrl: c.env.EXECUTOR_DISPATCH_URL,
@@ -1391,6 +1394,71 @@ app.post(
 );
 
 /**
+ * M1: Shared signed Core descriptor lookup against the real Control Plane channel route
+ * (`/api/v1/control-plane/channels/core/{slug}/{channel}`), enforcing bounded JSON fetch,
+ * exact version match, and refusal of revoked releases. Used by both `plans/from-catalog` and `storage-bind`.
+ */
+async function resolveSignedCoreDescriptorFromControlPlane(params: {
+  baseUrl: string;
+  readToken: string;
+  channel: string;
+  targetVersion: string;
+}): Promise<
+  | { ok: true; descriptorJwt: string }
+  | { ok: false; status: 404 | 409 | 502 | 503 | 504; code: string; error: string }
+> {
+  const res = await fetchBoundedControlPlaneJson({
+    baseUrl: params.baseUrl,
+    pathWithQuery: `/api/v1/control-plane/channels/core/${DEFAULT_CORE_RELEASE_SLUG}/${encodeURIComponent(params.channel)}`,
+    bearerToken: params.readToken,
+  });
+  if (!res.ok) {
+    const status = (res.status === 404 || res.status === 502 || res.status === 503 || res.status === 504 ? res.status : 502) as
+      | 404
+      | 502
+      | 503
+      | 504;
+    const err = res as { ok: false; code: string; error: string };
+    return { ok: false, status, code: err.code, error: err.error };
+  }
+  const payload = (isPlainObject(res.data.data) ? res.data.data : res.data) as Record<string, unknown>;
+  const candidates: Record<string, unknown>[] = [];
+  if (Array.isArray(payload.availableReleases)) {
+    for (const item of payload.availableReleases.slice(0, 25)) {
+      if (isPlainObject(item)) candidates.push(item);
+    }
+  }
+  candidates.push(payload);
+  const matched = candidates.find((entry) => typeof entry.version === 'string' && entry.version.trim() === params.targetVersion);
+  if (!matched) {
+    return {
+      ok: false,
+      status: 404,
+      code: 'RELEASE_VERSION_NOT_FOUND',
+      error: `Core release version "${params.targetVersion}" was not found on channel "${params.channel}".`,
+    };
+  }
+  if (matched.status === 'revoked') {
+    return {
+      ok: false,
+      status: 409,
+      code: 'RELEASE_REVOKED',
+      error: `Core release version "${params.targetVersion}" has been revoked.`,
+    };
+  }
+  const descriptorJwt = typeof matched.descriptorJwt === 'string' ? matched.descriptorJwt.trim() : '';
+  if (!descriptorJwt) {
+    return {
+      ok: false,
+      status: 502,
+      code: 'MISSING_DESCRIPTOR_JWT',
+      error: 'Matched release record is missing signed descriptorJwt.',
+    };
+  }
+  return { ok: true, descriptorJwt };
+}
+
+/**
  * Server-side catalog-backed Core update plan creation (`POST /v1/admin/updates/plans/from-catalog`).
  * Browser selects only `(channel, targetVersion)`; Core fetches and ES256-verifies the signed
  * Layer 2A descriptor strictly server-side from the configured Control Plane / private release feed.
@@ -1475,49 +1543,18 @@ app.post(
       return jsonResponse(400, { success: false, error_code: 'INVALID_TARGET_VERSION', error: 'A valid targetVersion SemVer string is required.' });
     }
 
-    const res = await fetchBoundedControlPlaneJson({
+    const resolved = await resolveSignedCoreDescriptorFromControlPlane({
       baseUrl,
-      pathWithQuery: `/api/v1/control-plane/channels/core/${DEFAULT_CORE_RELEASE_SLUG}/${encodeURIComponent(rawChannel)}`,
-      bearerToken: readToken,
+      readToken,
+      channel: rawChannel,
+      targetVersion,
     });
-    if (!res.ok) {
-      const status = (res.status === 404 || res.status === 502 || res.status === 503 || res.status === 504 ? res.status : 502) as
-        | 404
-        | 502
-        | 503
-        | 504;
-      const err = res as { ok: false; code: string; error: string };
-      return jsonResponse(status, { success: false, error_code: err.code, error: err.error });
-    }
-    const payload = (isPlainObject(res.data.data) ? res.data.data : res.data) as Record<string, unknown>;
-    const candidates: Record<string, unknown>[] = [];
-    if (Array.isArray(payload.availableReleases)) {
-      for (const item of payload.availableReleases.slice(0, 25)) {
-        if (isPlainObject(item)) candidates.push(item);
-      }
-    }
-    candidates.push(payload);
-    const matched = candidates.find((entry) => typeof entry.version === 'string' && entry.version.trim() === targetVersion);
-    if (!matched) {
-      return jsonResponse(404, {
+    if (!resolved.ok) {
+      const err = resolved as { ok: false; status: 404 | 409 | 502 | 503 | 504; code: string; error: string };
+      return jsonResponse(err.status, {
         success: false,
-        error_code: 'RELEASE_VERSION_NOT_FOUND',
-        error: `Core release version "${targetVersion}" was not found on channel "${rawChannel}".`,
-      });
-    }
-    if (matched.status === 'revoked') {
-      return jsonResponse(409, {
-        success: false,
-        error_code: 'RELEASE_REVOKED',
-        error: `Core release version "${targetVersion}" has been revoked.`,
-      });
-    }
-    const descriptorJwt = typeof matched.descriptorJwt === 'string' ? matched.descriptorJwt.trim() : '';
-    if (!descriptorJwt) {
-      return jsonResponse(502, {
-        success: false,
-        error_code: 'MISSING_DESCRIPTOR_JWT',
-        error: 'Matched release record is missing signed descriptorJwt.',
+        error_code: err.code,
+        error: err.error,
       });
     }
 
@@ -1526,7 +1563,7 @@ app.post(
       actor,
       identity,
       publisherKeys,
-      descriptorJwt,
+      descriptorJwt: resolved.descriptorJwt,
       expectedTargetVersion: targetVersion,
       expiresInSeconds: typeof body.expiresInSeconds === 'number' ? body.expiresInSeconds : undefined,
     });
@@ -2264,7 +2301,7 @@ app.post(
 );
 
 // ─────────────────────────────────────────────────────────────────────────────
-// L2 (Issue #81): Signed same-version Core R2 storage bind (Dashboard-driven)
+// L2 / M1 / M4 / M6: Signed same-version Core R2 storage bind (Dashboard-driven)
 // ─────────────────────────────────────────────────────────────────────────────
 app.get('/storage-bind/status', authMiddleware, checkPermission('settings:view'), async (c) => {
   try {
@@ -2276,33 +2313,50 @@ app.get('/storage-bind/status', authMiddleware, checkPermission('settings:view')
     let activeOperation: Record<string, unknown> | null = null;
     let latestOperation: Record<string, unknown> | null = null;
     if (identity) {
+      const nowIso = new Date(Date.now()).toISOString();
+      // Read only the exact columns and at most 2 storage-bind rows needed.
       const rows = (await c.env.DB.prepare(
-        `SELECT * FROM wb_operation_journal
-         WHERE instance_lock_key = ?1 AND operation_type = 'core_update'
+        `SELECT op_id, instance_lock_key, operation_type, operation_subtype, target_slug, plan_hash, state, steps_json, created_at, updated_at
+         FROM wb_operation_journal
+         WHERE instance_lock_key = ?1
+           AND operation_type = 'core_update'
+           AND (
+             json_extract(steps_json, '$.plan.r2StorageBind') IN (1, 'true')
+             OR json_extract(steps_json, '$.r2StorageBind') IN (1, 'true')
+           )
          ORDER BY created_at DESC
-         LIMIT 10`
+         LIMIT 2`
       )
         .bind(identity.lockKey)
         .all()) as { results?: OperationJournalRow[] };
-      for (const row of rows.results ?? []) {
-        let isR2Bind = false;
-        try {
-          const envObj = JSON.parse(row.steps_json) as { plan?: { r2StorageBind?: boolean }; r2StorageBind?: boolean };
-          isR2Bind = envObj?.plan?.r2StorageBind === true || envObj?.r2StorageBind === true;
-        } catch {
-          isR2Bind = false;
-        }
-        if (!isR2Bind) continue;
-        const sanitized = sanitizeOperationForAdmin(row) as unknown as Record<string, unknown>;
-        if (!latestOperation) latestOperation = sanitized;
-        if (
-          !activeOperation &&
-          (row.state === 'planned' ||
-            row.state === 'approved' ||
-            row.state === 'locked_executing' ||
-            row.state === 'verifying')
-        ) {
-          activeOperation = sanitized;
+      for (const rawRow of rows.results ?? []) {
+        // M4(b): Expire stale unclaimed approved storage-bind operations immediately
+        const row =
+          rawRow.state === 'approved'
+            ? (await expireUnclaimedApprovedOperationIfNeeded(c.env.DB, rawRow, nowIso)).row
+            : rawRow;
+        const sanitized = sanitizeOperationForAdmin(row);
+        const dispatchAccepted =
+          sanitized.dispatch && typeof sanitized.dispatch.accepted === 'boolean'
+            ? sanitized.dispatch.accepted
+            : null;
+        const errorCode =
+          (sanitized.receipt as { errorCode?: string | null } | null)?.errorCode ??
+          (dispatchAccepted === false ? sanitized.dispatch?.errorCode ?? 'EXECUTOR_DISPATCH_FAILED' : null);
+        const summary: Record<string, unknown> = {
+          opId: sanitized.opId,
+          state: sanitized.state,
+          dispatchAccepted,
+          errorCode,
+          updatedAt: sanitized.updatedAt,
+        };
+        if (!latestOperation) latestOperation = summary;
+        const isActivelyRunning =
+          row.state === 'locked_executing' ||
+          row.state === 'verifying' ||
+          (row.state === 'approved' && dispatchAccepted !== false);
+        if (!activeOperation && isActivelyRunning) {
+          activeOperation = summary;
         }
       }
     }
@@ -2363,31 +2417,111 @@ app.post('/storage-bind', authMiddleware, checkPermission('settings:edit'), asyn
     });
   }
 
-  // Check if an active storage-bind op is already running -> idempotent 200
+  const nowIso = new Date(Date.now()).toISOString();
+  await reconcileStuckExecutorUpgradeLocks(c.env.DB, {
+    lockKey: identity.lockKey,
+    executorDispatchUrl: c.env.EXECUTOR_DISPATCH_URL,
+    nowIso,
+  }).catch(() => {});
+
+  // M4(b): Inspect existing active storage-bind operations.
+  // - Expire stale unclaimed `approved` operations so they are closed and replaced.
+  // - Re-dispatch an unexpired `approved` operation whose previous dispatch was refused/not accepted.
+  // - Cancel an expired `planned` operation so it does not block a fresh bind.
   const existingRows = (await c.env.DB.prepare(
-    `SELECT * FROM wb_operation_journal
-     WHERE instance_lock_key = ?1 AND operation_type = 'core_update'
+    `SELECT op_id, instance_lock_key, operation_type, operation_subtype, target_slug, plan_hash, state, steps_json, created_at, updated_at
+     FROM wb_operation_journal
+     WHERE instance_lock_key = ?1
+       AND operation_type = 'core_update'
        AND state IN ('planned', 'approved', 'locked_executing', 'verifying')
+       AND (
+         json_extract(steps_json, '$.plan.r2StorageBind') IN (1, 'true')
+         OR json_extract(steps_json, '$.r2StorageBind') IN (1, 'true')
+       )
      ORDER BY created_at DESC
      LIMIT 5`
   )
     .bind(identity.lockKey)
     .all()) as { results?: OperationJournalRow[] };
-  for (const row of existingRows.results ?? []) {
-    try {
-      const envObj = JSON.parse(row.steps_json) as { plan?: { r2StorageBind?: boolean }; r2StorageBind?: boolean };
-      if (envObj?.plan?.r2StorageBind === true || envObj?.r2StorageBind === true) {
+
+  for (const rawRow of existingRows.results ?? []) {
+    if (rawRow.state === 'approved') {
+      const expCheck = await expireUnclaimedApprovedOperationIfNeeded(c.env.DB, rawRow, nowIso);
+      if (expCheck.expired) {
+        continue;
+      }
+      const envObj = parseOperationEnvelope(rawRow.steps_json);
+      if (envObj?.dispatch?.accepted !== true) {
+        const redispatch = await dispatchApprovedOperation({
+          enabled: c.env.EXECUTOR_DISPATCH_ENABLED === 'true',
+          dispatchUrl: c.env.EXECUTOR_DISPATCH_URL,
+          dispatchToken: c.env.EXECUTOR_DISPATCH_TOKEN,
+          instanceId: identity.instanceId,
+          opId: rawRow.op_id,
+          planHash: rawRow.plan_hash,
+          nowIso,
+        });
+        await recordOperationDispatch(c.env.DB, {
+          opId: rawRow.op_id,
+          expectedPlanHash: rawRow.plan_hash,
+          dispatch: redispatch,
+        });
+        const refreshed = (await c.env.DB.prepare(
+          `SELECT op_id, instance_lock_key, operation_type, operation_subtype, target_slug, plan_hash, state, steps_json, created_at, updated_at
+           FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`
+        )
+          .bind(rawRow.op_id)
+          .first()) as OperationJournalRow;
+        if (!redispatch.accepted) {
+          return jsonResponse(502, {
+            success: false,
+            error_code: redispatch.errorCode || 'EXECUTOR_DISPATCH_FAILED',
+            error: redispatch.note || 'Executor refused the storage-bind dispatch.',
+            data: {
+              operation: sanitizeOperationForAdmin(refreshed),
+              dispatch: redispatch,
+            },
+          });
+        }
         return jsonResponse(200, {
           success: true,
           data: {
-            alreadyInProgress: true,
-            operation: sanitizeOperationForAdmin(row),
+            redispatched: true,
+            operation: sanitizeOperationForAdmin(refreshed),
+            dispatch: redispatch,
           },
         });
       }
-    } catch {
-      // ignore malformed
+      return jsonResponse(200, {
+        success: true,
+        data: {
+          alreadyInProgress: true,
+          operation: sanitizeOperationForAdmin(rawRow),
+        },
+      });
     }
+    if (rawRow.state === 'planned') {
+      const envObj = parseOperationEnvelope(rawRow.steps_json);
+      const planExp = envObj?.plan?.expiresAt;
+      if (typeof planExp === 'string' && Number.isFinite(Date.parse(planExp)) && Date.parse(planExp) <= Date.parse(nowIso)) {
+        await cancelUnclaimedOperationPlan(c.env.DB, rawRow, actor.sub, nowIso).catch(() => {});
+        continue;
+      }
+      return jsonResponse(200, {
+        success: true,
+        data: {
+          alreadyInProgress: true,
+          operation: sanitizeOperationForAdmin(rawRow),
+        },
+      });
+    }
+    return jsonResponse(200, {
+      success: true,
+      data: {
+        alreadyInProgress: true,
+        operation: sanitizeOperationForAdmin(rawRow),
+      },
+    });
   }
 
   const publisherKeys = parseTrustedJwksJson(c.env.RELEASE_PUBLISHER_JWKS_JSON);
@@ -2418,35 +2552,27 @@ app.post('/storage-bind', authMiddleware, checkPermission('settings:edit'), asyn
     });
   }
 
-  // Fetch the publisher-signed descriptor for the exact current Core version from the release feed
+  // M1: Reuse the exact same Control Plane channel lookup (`plans/from-catalog` helper)
+  // against `/api/v1/control-plane/channels/core/{slug}/{channel}` reading `descriptorJwt`.
   let signedDescriptorJwt = '';
   for (const ch of ['preview', 'dev'] as const) {
-    try {
-      const res = await fetch(
-        `${baseUrl}/v1/releases/core?channel=${ch}&version=${encodeURIComponent(currentVersion)}`,
-        {
-          method: 'GET',
-          headers: { Authorization: `Bearer ${readToken}`, Accept: 'application/json' },
-        }
-      );
-      if (!res.ok) continue;
-      const body = (await res.json()) as {
-        data?: {
-          signedDescriptorJwt?: string;
-          availableReleases?: Array<{ version?: string; signedDescriptorJwt?: string }>;
-        };
-      };
-      const direct = body.data?.signedDescriptorJwt;
-      const matched = Array.isArray(body.data?.availableReleases)
-        ? body.data!.availableReleases.find((r) => r.version === currentVersion && typeof r.signedDescriptorJwt === 'string')
-        : null;
-      const candidate = matched?.signedDescriptorJwt || direct || '';
-      if (candidate) {
-        signedDescriptorJwt = candidate.trim();
-        break;
-      }
-    } catch {
-      // try next channel
+    const resolved = await resolveSignedCoreDescriptorFromControlPlane({
+      baseUrl,
+      readToken,
+      channel: ch,
+      targetVersion: currentVersion,
+    });
+    if (resolved.ok) {
+      signedDescriptorJwt = resolved.descriptorJwt;
+      break;
+    }
+    const resolvedErr = resolved as { ok: false; status: 404 | 409 | 502 | 503 | 504; code: string; error: string };
+    if (resolvedErr.code === 'RELEASE_REVOKED') {
+      return jsonResponse(409, {
+        success: false,
+        error_code: resolvedErr.code,
+        error: resolvedErr.error,
+      });
     }
   }
   if (!signedDescriptorJwt) {
@@ -2512,9 +2638,24 @@ app.post('/storage-bind', authMiddleware, checkPermission('settings:edit'), asyn
     dispatch,
   });
 
-  const refreshed = (await c.env.DB.prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
+  const refreshed = (await c.env.DB.prepare(
+    `SELECT op_id, instance_lock_key, operation_type, operation_subtype, target_slug, plan_hash, state, steps_json, created_at, updated_at
+     FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`
+  )
     .bind(appRes.row.op_id)
     .first()) as OperationJournalRow;
+
+  if (!dispatch.accepted) {
+    return jsonResponse(502, {
+      success: false,
+      error_code: dispatch.errorCode || 'EXECUTOR_DISPATCH_FAILED',
+      error: dispatch.note || 'Executor refused the storage-bind dispatch.',
+      data: {
+        operation: sanitizeOperationForAdmin(refreshed),
+        dispatch,
+      },
+    });
+  }
 
   return jsonResponse(200, {
     success: true,
