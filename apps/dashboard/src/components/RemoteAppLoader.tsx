@@ -6,6 +6,7 @@ import { Button, ConfirmDialog, MediaManager } from '@webbios/ui';
 import { RemoteErrorBoundary } from './RemoteErrorBoundary';
 import AppPublicAddressModal from './AppPublicAddressModal';
 import { webbios } from '../api';
+import { launchTurnOnImageStorageFlow } from '../utils/r2-storage-action';
 import { useAuth } from '../App';
 import { useOptionalLifecycle } from '../contexts/LifecycleContext';
 import {
@@ -927,6 +928,18 @@ export default function RemoteAppLoader({
           multiple={Boolean(mediaPickerSession.options.multiple)}
           allowPrivate={mediaPickerSession.options.allowPrivate !== false}
           title={mediaPickerSession.options.title}
+          canManageStorage={Boolean(
+            user?.role === 'owner' ||
+              (Array.isArray(permissions) && permissions.includes('settings:edit'))
+          )}
+          onTurnOnStorage={async () => {
+            const isVi = (i18n.resolvedLanguage || i18n.language || 'vi').toLowerCase().startsWith('vi');
+            const res = await launchTurnOnImageStorageFlow(isVi);
+            if (res.ok && res.action === 'executor_upgrade_required') {
+              closeMediaPickerSession({ status: 'cancelled' });
+              navigate(res.updatesPath);
+            }
+          }}
           onClose={() => closeMediaPickerSession({ status: 'cancelled' })}
           onSelect={(selected: string | string[], selectedItems?: Array<{ id?: string; url: string; filename?: string; mimeType?: string; visibility?: 'public' | 'private' }>) => {
             const rawList = Array.isArray(selected) ? selected : typeof selected === 'string' ? [selected] : [];

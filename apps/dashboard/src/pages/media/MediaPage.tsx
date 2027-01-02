@@ -16,7 +16,12 @@ import {
 } from '@webbios/sdk';
 import { resolveSafeMediaUrl, sanitizeSafeExternalUrl } from '../../utils/security';
 import { sanitizeAdminError } from '../../utils/admin-i18n';
-import { launchTurnOnImageStorageFlow } from '../../utils/r2-storage-action';
+import {
+  fetchStorageBindStatus,
+  launchTurnOnImageStorageFlow,
+  probeCorePublicStorageInDashboard,
+  triggerCoreStorageBind,
+} from '../../utils/r2-storage-action';
 import { Button, ConfirmDialog, DropdownMenu, DropdownMenuItem, Select, SearchInput, SegmentedControl, Drawer, FormField, Input, uiIconProps, useToast, PageHeader, Modal } from '@webbios/ui';
 
 const isPublicMedia = (media: any): boolean => media?.visibility === 'public';
@@ -66,6 +71,13 @@ const MediaPage = () => {
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [storageConfigured, setStorageConfigured] = useState<boolean | null>(null);
+  const [storageSetupPhase, setStorageSetupPhase] = useState<
+    'idle' | 'binding' | 'probing' | 'ready' | 'private_only' | 'timeout' | 'error'
+  >('idle');
+  const [storageSetupMessage, setStorageSetupMessage] = useState<string | null>(null);
+  const [storagePublicCdnUrl, setStoragePublicCdnUrl] = useState<string | null>(null);
+  const storageProbeStartRef = useRef<number>(0);
+  const storagePollTimerRef = useRef<number | null>(null);
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
   const [confirmBulkDeleteOpen, setConfirmBulkDeleteOpen] = useState(false);
 
@@ -137,6 +149,127 @@ const MediaPage = () => {
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, []);
+
+  // L2 & L10(b,c): Automatic continuation after returning from Cloudflare (`/media?storage=continue`)
+  // OR resuming an in-progress storage-bind when the tab is closed and reopened!
+  const runStorageProbeLoop = useCallback(async () => {
+    if (!storageProbeStartRef.current) storageProbeStartRef.current = Date.now();
+    setStorageSetupPhase('probing');
+    const probe = await probeCorePublicStorageInDashboard();
+    if (probe.ok && probe.data?.ready) {
+      setStorageConfigured(true);
+      if (probe.data.privateOnly) {
+        setStorageSetupPhase('private_only');
+        setStoragePublicCdnUrl(null);
+        setStorageSetupMessage(
+          isVi
+            ? 'Kho ảnh riêng tư đã sẵn sàng. Ảnh công khai đang tắt vì trang web chưa có tên miền riêng trên Cloudflare.'
+            : 'Private image storage is ready. Public images are off because this site has no custom domain on Cloudflare.'
+        );
+      } else {
+        setStorageSetupPhase('ready');
+        setStoragePublicCdnUrl(probe.data.publicCdnUrl);
+        setStorageSetupMessage(
+          isVi
+            ? `Kho ảnh đã sẵn sàng${probe.data.publicCdnUrl ? ` tại ${probe.data.publicCdnUrl}` : ''}.`
+            : `Image storage is ready${probe.data.publicCdnUrl ? ` at ${probe.data.publicCdnUrl}` : ''}.`
+        );
+      }
+      return;
+    }
+    if (Date.now() - storageProbeStartRef.current >= 10 * 60 * 1000) {
+      setStorageSetupPhase('timeout');
+      setStorageSetupMessage(
+        isVi
+          ? 'Địa chỉ ảnh công khai chưa sẵn sàng sau 10 phút. Hãy kiểm tra DNS/SSL trên Cloudflare rồi bấm "Thử lại".'
+          : 'The public image address was not ready after 10 minutes. Check DNS/SSL in Cloudflare and press "Try again".'
+      );
+      return;
+    }
+    storagePollTimerRef.current = window.setTimeout(() => {
+      void runStorageProbeLoop();
+    }, 3000);
+  }, [isVi]);
+
+  const pollStorageBindUntilBound = useCallback(async () => {
+    const st = await fetchStorageBindStatus();
+    if (!st) {
+      setStorageSetupPhase('error');
+      setStorageSetupMessage(
+        isVi
+          ? 'Không thể kiểm tra trạng thái gắn kho ảnh. Hãy bấm "Thử lại".'
+          : 'Could not check image storage bind status. Please press "Try again".'
+      );
+      return;
+    }
+    if (st.bound) {
+      setStorageConfigured(true);
+      storageProbeStartRef.current = Date.now();
+      await runStorageProbeLoop();
+      return;
+    }
+    if (st.activeOperation) {
+      setStorageSetupPhase('binding');
+      storagePollTimerRef.current = window.setTimeout(() => {
+        void pollStorageBindUntilBound();
+      }, 2500);
+      return;
+    }
+    if (st.latestOperation && (st.latestOperation.state === 'failed' || st.latestOperation.state === 'recovery_required')) {
+      setStorageSetupPhase('error');
+      setStorageSetupMessage(
+        isVi
+          ? 'Quá trình gắn kho ảnh vào hệ thống bị gián đoạn. Không có dữ liệu nào bị mất — hãy bấm "Thử lại".'
+          : 'Binding image storage to Core was interrupted. No data was lost — please press "Try again".'
+      );
+      return;
+    }
+    // Not bound and no active op yet -> start bind
+    setStorageSetupPhase('binding');
+    const bindRes = await triggerCoreStorageBind();
+    if (!bindRes.ok) {
+      setStorageSetupPhase('error');
+      setStorageSetupMessage(
+        isVi
+          ? 'Không thể khởi chạy tác vụ gắn kho ảnh vào hệ thống. Hãy bấm "Thử lại".'
+          : 'Could not start binding image storage to Core. Please press "Try again".'
+      );
+      return;
+    }
+    if (bindRes.alreadyBound) {
+      setStorageConfigured(true);
+      storageProbeStartRef.current = Date.now();
+      await runStorageProbeLoop();
+      return;
+    }
+    storagePollTimerRef.current = window.setTimeout(() => {
+      void pollStorageBindUntilBound();
+    }, 2500);
+  }, [isVi, runStorageProbeLoop]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const params = new URLSearchParams(window.location.search);
+    const shouldContinue = params.get('storage') === 'continue';
+    const init = async () => {
+      if (shouldContinue) {
+        if (!cancelled) await pollStorageBindUntilBound();
+        return;
+      }
+      const st = await fetchStorageBindStatus();
+      if (!cancelled && st?.activeOperation) {
+        setStorageSetupPhase('binding');
+        await pollStorageBindUntilBound();
+      }
+    };
+    void init();
+    return () => {
+      cancelled = true;
+      if (storagePollTimerRef.current !== null) {
+        window.clearTimeout(storagePollTimerRef.current);
+      }
+    };
+  }, [pollStorageBindUntilBound]);
 
   useEffect(() => {
     webbios.settings.getSettings().then(settingsData => {
@@ -851,6 +984,50 @@ const MediaPage = () => {
           </div>
         }
       />
+
+      {/* L2 & L10(b,c): Dashboard-driven storage bind & readiness progress banner */}
+      {storageSetupPhase !== 'idle' && (
+        <div
+          role="status"
+          data-testid="media-storage-setup-progress"
+          className="rounded-[12px] border border-[var(--ws-line)] bg-[var(--ws-surface)] px-4 py-3 text-[14px] text-[var(--ws-ink)] flex flex-wrap items-center justify-between gap-3"
+        >
+          <span>
+            {storageSetupPhase === 'binding'
+              ? isVi
+                ? 'Đang gắn kho ảnh vào hệ thống (có thể đóng trang và mở lại sau)...'
+                : 'Binding image storage to Core (safe to close and reopen this tab)...'
+              : storageSetupPhase === 'probing'
+                ? isVi
+                  ? 'Đang kiểm tra địa chỉ ảnh công khai trên Cloudflare...'
+                  : 'Checking public image address on Cloudflare...'
+                : storageSetupMessage ||
+                  (storagePublicCdnUrl
+                    ? isVi
+                      ? `Kho ảnh đã sẵn sàng tại ${storagePublicCdnUrl}.`
+                      : `Image storage is ready at ${storagePublicCdnUrl}.`
+                    : '')}
+          </span>
+          {(storageSetupPhase === 'timeout' || storageSetupPhase === 'error') && (
+            <Button
+              type="button"
+              size="sm"
+              data-testid="media-storage-retry-btn"
+              onClick={() => {
+                // L10(b): Retry ONLY the check/bind — NEVER re-ask Cloudflare consent!
+                if (storageSetupPhase === 'timeout') {
+                  storageProbeStartRef.current = Date.now();
+                  void runStorageProbeLoop();
+                } else {
+                  void pollStorageBindUntilBound();
+                }
+              }}
+            >
+              {isVi ? 'Thử lại' : 'Try again'}
+            </Button>
+          )}
+        </div>
+      )}
 
       {/* Storage not configured notice (N-4 & Part 1.1: Turn on image storage button) */}
       {storageConfigured === false && (

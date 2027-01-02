@@ -192,10 +192,11 @@ export function WorkspacePage() {
     void refreshSourceLinks();
   }, [refreshSourceLinks]);
 
-  // Issue #81 Part D (Part 1.2): Generic imageReceiver cover wiring (zero hardcoded App names)
+  // Issue #81 Part D (Part 1.2, L4, L5, L8, L10e, L10f): Generic imageReceiver cover wiring (zero hardcoded App names)
   const isViLocale = (i18n.resolvedLanguage || i18n.language || 'vi').toLowerCase().startsWith('vi');
   const [coverStatusByKey, setCoverStatusByKey] = useState<Record<string, ChatImageCoverStatus>>({});
   const [coverUndoByKey, setCoverUndoByKey] = useState<Record<string, CoverUndoPayload>>({});
+  const coverIdemKeyByKeyRef = useRef<Record<string, string>>({});
   const [pendingCoverChoice, setPendingCoverChoice] = useState<{
     key: string;
     dataUrl: string;
@@ -234,7 +235,7 @@ export function WorkspacePage() {
 
   const defaultCoverLabel = (() => {
     const firstApp = (capabilities?.apps ?? []).find((a) => Boolean(a.imageReceiver?.enabled));
-    if (!firstApp?.imageReceiver?.label) return isViLocale ? 'Dùng làm ảnh bìa' : 'Use as cover';
+    if (!firstApp?.imageReceiver?.label) return isViLocale ? 'Dùng làm ảnh đại diện' : 'Use as cover';
     return isViLocale ? firstApp.imageReceiver.label.vi : firstApp.imageReceiver.label.en;
   })();
 
@@ -246,40 +247,62 @@ export function WorkspacePage() {
       idempotencySeed: string,
       target: ImageReceiverTarget
     ) => {
+      // L4(b): Reuse one stable Idempotency-Key across retries of the same press; mint a fresh key after success or Undo!
+      const idemSlot = `${key}:${target.itemId}`;
+      let idemKey = coverIdemKeyByKeyRef.current[idemSlot];
+      if (!idemKey) {
+        const rand = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID().slice(0, 8) : String(Date.now());
+        idemKey = `cov_${idempotencySeed.replace(/[^A-Za-z0-9_.:-]/g, '').slice(0, 36)}_${target.itemId.slice(0, 24)}_${rand}`;
+        coverIdemKeyByKeyRef.current[idemSlot] = idemKey;
+      }
       setCoverStatusByKey((prev) => ({ ...prev, [key]: { phase: 'saving' } }));
-      const res = await runUseAsCoverFlow({
-        dataUrl,
-        alt,
-        idempotencySeed,
-        target,
-        isVi: isViLocale,
-        onPhase: (phase) => setCoverStatusByKey((prev) => ({ ...prev, [key]: { phase } })),
-      });
-      if (res.ok) {
-        setCoverUndoByKey((prev) => ({ ...prev, [key]: res.undo }));
-        setCoverStatusByKey((prev) => ({
-          ...prev,
-          [key]: {
-            phase: res.published ? 'done_published' : 'done_draft',
-            itemUrl: res.itemUrl,
-            canUndo: true,
-          },
-        }));
-      } else if (res.storageNeeded) {
-        setCoverStatusByKey((prev) => ({
-          ...prev,
-          [key]: {
-            phase: 'storage_needed',
-            message: res.message,
-            canManageStorage: settings !== null,
-          },
-        }));
-      } else {
+      try {
+        const res = await runUseAsCoverFlow({
+          dataUrl,
+          alt,
+          idempotencyKey: idemKey,
+          target,
+          isVi: isViLocale,
+          onPhase: (phase) => setCoverStatusByKey((prev) => ({ ...prev, [key]: { phase } })),
+        });
+        if (res.ok) {
+          // Clear stable key after success so any future press gets a brand-new key
+          delete coverIdemKeyByKeyRef.current[idemSlot];
+          setCoverUndoByKey((prev) => ({ ...prev, [key]: res.undo }));
+          setCoverStatusByKey((prev) => ({
+            ...prev,
+            [key]: {
+              phase: res.published ? 'done_published' : 'done_draft',
+              itemUrl: res.itemUrl,
+              canUndo: true,
+            },
+          }));
+        } else if (res.storageNeeded) {
+          setCoverStatusByKey((prev) => ({
+            ...prev,
+            [key]: {
+              phase: 'storage_needed',
+              message: res.message,
+              canManageStorage: settings !== null,
+            },
+          }));
+        } else {
+          setCoverStatusByKey((prev) => ({
+            ...prev,
+            [key]: {
+              phase: 'error',
+              message: res.message,
+            },
+          }));
+        }
+      } catch {
         setCoverStatusByKey((prev) => ({
           ...prev,
           [key]: {
             phase: 'error',
-            message: res.message,
+            message: isViLocale
+              ? 'Mất kết nối trong lúc gắn ảnh đại diện. Vui lòng thử lại.'
+              : 'Connection dropped while setting the cover image. Please try again.',
           },
         }));
       }
@@ -303,22 +326,34 @@ export function WorkspacePage() {
     async (key: string) => {
       const undo = coverUndoByKey[key];
       if (!undo) return;
-      const ok = await runUndoCoverFlow(undo);
-      if (ok) {
+      const res = await runUndoCoverFlow(undo, isViLocale);
+      if (res.ok) {
+        delete coverIdemKeyByKeyRef.current[`${key}:${undo.itemId}`];
         setCoverUndoByKey((prev) => {
           const next = { ...prev };
           delete next[key];
           return next;
         });
+        // L10(f): Show one-line confirmation that uploaded picture stays in Media and remains public
         setCoverStatusByKey((prev) => ({
           ...prev,
           [key]: {
-            phase: 'idle',
+            phase: 'undone',
+            message: res.message,
+          },
+        }));
+      } else {
+        // L8: Surface 409 COVER_CHANGED_CONCURRENTLY or network error clearly on screen!
+        setCoverStatusByKey((prev) => ({
+          ...prev,
+          [key]: {
+            phase: 'error',
+            message: res.message,
           },
         }));
       }
     },
-    [coverUndoByKey]
+    [coverUndoByKey, isViLocale]
   );
 
   const handleTurnOnStorageFromChat = useCallback(async () => {
@@ -904,11 +939,16 @@ export function WorkspacePage() {
                             isStreaming={msg.status === 'streaming'}
                             hasLinkedImageTarget={linkedImageTargets.length > 0}
                             coverButtonLabel={defaultCoverLabel}
-                            coverStatus={coverStatusByKey[`svg:${msg.id}`]}
-                            onUseSvgAsCover={({ dataUrl, alt }) =>
-                              handleRequestUseAsCover(`svg:${msg.id}`, dataUrl, alt, `svg-${msg.id}`)
+                            getCoverStatus={(svgIdx) => coverStatusByKey[`svg:${msg.id}:${svgIdx}`]}
+                            onUseSvgAsCover={({ dataUrl, alt, svgIndex }) =>
+                              handleRequestUseAsCover(
+                                `svg:${msg.id}:${svgIndex}`,
+                                dataUrl,
+                                alt,
+                                `svg-${msg.id}-${svgIndex}`
+                              )
                             }
-                            onUndoCover={() => void handleUndoCover(`svg:${msg.id}`)}
+                            onUndoCover={(svgIdx) => void handleUndoCover(`svg:${msg.id}:${svgIdx}`)}
                             onOpenLinkedItem={(url) => navigate(url)}
                             onTurnOnStorage={() => void handleTurnOnStorageFromChat()}
                           />
@@ -1395,7 +1435,7 @@ export function WorkspacePage() {
             onClick={(e) => e.stopPropagation()}
           >
             <h3 className="text-base font-semibold text-[var(--ws-ink)]">
-              {isViLocale ? 'Chọn bài viết để gắn ảnh bìa' : 'Choose an article for this cover'}
+              {isViLocale ? 'Chọn bài viết để gắn ảnh đại diện' : 'Choose an article for this cover'}
             </h3>
             <div className="space-y-2 max-h-64 overflow-y-auto">
               {linkedImageTargets.map((target) => (

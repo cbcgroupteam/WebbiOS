@@ -29,7 +29,7 @@ function uint8ArrayToBase64(bytes: Uint8Array): string {
 }
 
 export interface ChatImageCoverStatus {
-  phase: 'idle' | 'saving' | 'attaching' | 'done_published' | 'done_draft' | 'error' | 'storage_needed';
+  phase: 'idle' | 'saving' | 'attaching' | 'done_published' | 'done_draft' | 'undone' | 'error' | 'storage_needed';
   message?: string;
   itemUrl?: string;
   canUndo?: boolean;
@@ -430,8 +430,16 @@ export function ChatImageCard({
             )}
           </div>
         )}
+        {coverStatus?.phase === 'undone' && coverStatus.message && (
+          <div
+            data-testid="chat-image-cover-undone"
+            className="rounded-[8px] bg-slate-50 dark:bg-slate-900/50 border border-[var(--ws-line)] px-2.5 py-2 text-[12px] text-[var(--ws-muted)]"
+          >
+            {coverStatus.message}
+          </div>
+        )}
         {coverStatus?.phase === 'error' && coverStatus.message && (
-          <div role="alert" className="text-[12px] text-red-600 dark:text-red-400">
+          <div role="alert" data-testid="chat-image-cover-error" className="text-[12px] text-red-600 dark:text-red-400">
             {coverStatus.message}
           </div>
         )}

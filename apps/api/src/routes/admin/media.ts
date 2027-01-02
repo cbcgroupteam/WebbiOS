@@ -626,6 +626,19 @@ mediaApp.get('/', checkPermission('media:view'), async (c) => {
 // ──────────────────────────────────────────────
 mediaApp.post('/public-storage-probe', checkPermission('settings:edit'), async (c) => {
   const db = getDb(c.env.DB)
+  const publicCdnUrl = await readConfiguredPublicCdnUrl(c.env, db)
+  // L10(c): If private STORAGE is bound but PUBLIC_STORAGE / CDN URL is off (e.g. free_domain), report privateOnly cleanly
+  if (c.env.STORAGE && (!c.env.PUBLIC_STORAGE || !publicCdnUrl)) {
+    return c.json({
+      success: true,
+      data: {
+        ready: true,
+        privateOnly: true,
+        publicCdnUrl: null,
+        httpStatus: 200,
+      },
+    })
+  }
   if (!c.env.PUBLIC_STORAGE || typeof c.env.PUBLIC_STORAGE.put !== 'function') {
     return c.json(
       {
@@ -636,7 +649,6 @@ mediaApp.post('/public-storage-probe', checkPermission('settings:edit'), async (
       503
     )
   }
-  const publicCdnUrl = await readConfiguredPublicCdnUrl(c.env, db)
   if (!publicCdnUrl) {
     return c.json(
       {

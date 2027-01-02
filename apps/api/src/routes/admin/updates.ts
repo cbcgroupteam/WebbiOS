@@ -330,12 +330,21 @@ app.get('/status', authMiddleware, checkPermission('settings:view'), async (c) =
         resolveNormalizedHttpsBaseUrl(c.env.EXECUTOR_DISPATCH_URL) &&
         (c.env.EXECUTOR_DISPATCH_TOKEN || '').trim()
     );
+    // L9: Probe live Executor health & capabilities so Dashboard detects older Executors before opening Cloudflare consent.
+    const executorHealth = c.env.EXECUTOR_DISPATCH_URL
+      ? await probeExecutorHealth(c.env.EXECUTOR_DISPATCH_URL).catch(() => null)
+      : null;
+    const executorCapabilities =
+      executorHealth && executorHealth.ok && Array.isArray(executorHealth.capabilities)
+        ? [...executorHealth.capabilities]
+        : null;
 
     return jsonResponse(200, {
       success: true,
       data: {
         releaseSlug: DEFAULT_CORE_RELEASE_SLUG,
         instanceId: identity?.instanceId ?? null,
+        platformControlPlaneUrl: resolveNormalizedHttpsBaseUrl(c.env.PLATFORM_CONTROL_PLANE_URL) ?? null,
         ...observed,
         ...schema,
         domainMode: c.env.CORE_DOMAIN_MODE === 'custom_domain' ? 'custom_domain' : 'free_domain',
@@ -345,6 +354,11 @@ app.get('/status', authMiddleware, checkPermission('settings:view'), async (c) =
             : 'basic_t2',
         controlPlaneConfigured,
         executorDispatchConfigured,
+        executorVersion: executorHealth?.ok ? executorHealth.version : null,
+        executorCapabilities,
+        storageConfigured: Boolean(c.env.STORAGE),
+        publicStorageConfigured: Boolean(c.env.PUBLIC_STORAGE),
+        publicCdnUrl: (c.env.CORE_PUBLIC_CDN_URL || '').trim() || null,
         activeBlockingOperation: blocking.blocked ? { opId: blocking.opId, state: blocking.state } : null,
       },
     });
@@ -1118,8 +1132,9 @@ async function createVerifiedCoreUpdatePlan(params: {
   descriptorJwt: string;
   expectedTargetVersion?: string;
   expiresInSeconds?: number;
+  r2StorageBind?: boolean;
 }): Promise<Response> {
-  const { env, actor, identity, publisherKeys, descriptorJwt, expectedTargetVersion, expiresInSeconds } = params;
+  const { env, actor, identity, publisherKeys, descriptorJwt, expectedTargetVersion, expiresInSeconds, r2StorageBind } = params;
   const descRes = await verifySignedReleaseDescriptor({
     descriptorJwt,
     resolvePublisherKey: async (kid) => publisherKeys.get(kid) ?? null,
@@ -1196,7 +1211,16 @@ async function createVerifiedCoreUpdatePlan(params: {
         'Authoritative aligned baseline Core API, Dashboard, and overlay identity (versions, 64-hex digests, overlayConfigVersion) is required before planning a Core update.',
     });
   }
-  if (compareSemVer(descriptor.version, currentVersion) <= 0) {
+  const semverCmp = compareSemVer(descriptor.version, currentVersion);
+  // L2: Allow same-version Core operation ONLY for r2StorageBind with identical API & Dashboard digests
+  // when STORAGE or PUBLIC_STORAGE is not yet bound on Core. Every other same-version or older plan is refused.
+  const isAllowedSameVersionR2Bind =
+    r2StorageBind === true &&
+    semverCmp === 0 &&
+    coreApiDigest === observed.apiReleaseDigest &&
+    coreDashDigest === observed.dashboardReleaseDigest &&
+    (!env.STORAGE || !env.PUBLIC_STORAGE);
+  if (semverCmp <= 0 && !isAllowedSameVersionR2Bind) {
     return jsonResponse(409, {
       success: false,
       error_code: 'DOWNGRADE_BLOCKED',
@@ -1238,6 +1262,7 @@ async function createVerifiedCoreUpdatePlan(params: {
     targetReleaseId: descriptor.releaseId,
     targetVersion: descriptor.version,
     targetDigest: descriptor.bundleSha256,
+    ...(r2StorageBind === true ? { r2StorageBind: true } : {}),
     manifestSha256: null,
     manifestJson: null,
     routesAllowlistJson: null,
@@ -2237,5 +2262,267 @@ app.post(
     }
   }
 );
+
+// ─────────────────────────────────────────────────────────────────────────────
+// L2 (Issue #81): Signed same-version Core R2 storage bind (Dashboard-driven)
+// ─────────────────────────────────────────────────────────────────────────────
+app.get('/storage-bind/status', authMiddleware, checkPermission('settings:view'), async (c) => {
+  try {
+    const identity = getInstanceIdentity(c.env);
+    const storageConfigured = Boolean(c.env.STORAGE);
+    const publicStorageConfigured = Boolean(c.env.PUBLIC_STORAGE);
+    const publicCdnUrl = (c.env.CORE_PUBLIC_CDN_URL || '').trim() || null;
+
+    let activeOperation: Record<string, unknown> | null = null;
+    let latestOperation: Record<string, unknown> | null = null;
+    if (identity) {
+      const rows = (await c.env.DB.prepare(
+        `SELECT * FROM wb_operation_journal
+         WHERE instance_lock_key = ?1 AND operation_type = 'core_update'
+         ORDER BY created_at DESC
+         LIMIT 10`
+      )
+        .bind(identity.lockKey)
+        .all()) as { results?: OperationJournalRow[] };
+      for (const row of rows.results ?? []) {
+        let isR2Bind = false;
+        try {
+          const envObj = JSON.parse(row.steps_json) as { plan?: { r2StorageBind?: boolean }; r2StorageBind?: boolean };
+          isR2Bind = envObj?.plan?.r2StorageBind === true || envObj?.r2StorageBind === true;
+        } catch {
+          isR2Bind = false;
+        }
+        if (!isR2Bind) continue;
+        const sanitized = sanitizeOperationForAdmin(row) as unknown as Record<string, unknown>;
+        if (!latestOperation) latestOperation = sanitized;
+        if (
+          !activeOperation &&
+          (row.state === 'planned' ||
+            row.state === 'approved' ||
+            row.state === 'locked_executing' ||
+            row.state === 'verifying')
+        ) {
+          activeOperation = sanitized;
+        }
+      }
+    }
+
+    return jsonResponse(200, {
+      success: true,
+      data: {
+        storageConfigured,
+        publicStorageConfigured,
+        publicCdnUrl,
+        bound: storageConfigured && (c.env.CORE_DOMAIN_MODE !== 'custom_domain' || publicStorageConfigured),
+        activeOperation,
+        latestOperation,
+      },
+    });
+  } catch {
+    return jsonResponse(500, {
+      success: false,
+      error_code: 'STORAGE_BIND_STATUS_FAILED',
+      error: 'Failed to read image storage bind status.',
+    });
+  }
+});
+
+app.post('/storage-bind', authMiddleware, checkPermission('settings:edit'), async (c) => {
+  const originCheck = verifyAdminMutationOrigin(c.req.header('origin'), c.env.CORE_ADMIN_ORIGIN, c.req.url);
+  if (!originCheck.ok) {
+    const err = originCheck as { ok: false; status: 403; code: string; error: string };
+    return jsonResponse(err.status, { success: false, error_code: err.code, error: err.error });
+  }
+  const actor = getHumanPrincipal(c);
+  if (!actor) {
+    return jsonResponse(403, {
+      success: false,
+      error_code: 'HUMAN_SESSION_REQUIRED',
+      error: 'Binding image storage requires a human session JWT.',
+    });
+  }
+  const identity = getInstanceIdentity(c.env);
+  if (!identity) {
+    return jsonResponse(503, {
+      success: false,
+      error_code: 'INSTANCE_UNCONFIGURED',
+      error: 'CORE_INSTANCE_ID must be configured.',
+    });
+  }
+
+  // Already bound -> idempotent 200
+  if (c.env.STORAGE && (c.env.CORE_DOMAIN_MODE !== 'custom_domain' || c.env.PUBLIC_STORAGE)) {
+    return jsonResponse(200, {
+      success: true,
+      data: {
+        alreadyBound: true,
+        storageConfigured: true,
+        publicStorageConfigured: Boolean(c.env.PUBLIC_STORAGE),
+        publicCdnUrl: (c.env.CORE_PUBLIC_CDN_URL || '').trim() || null,
+      },
+    });
+  }
+
+  // Check if an active storage-bind op is already running -> idempotent 200
+  const existingRows = (await c.env.DB.prepare(
+    `SELECT * FROM wb_operation_journal
+     WHERE instance_lock_key = ?1 AND operation_type = 'core_update'
+       AND state IN ('planned', 'approved', 'locked_executing', 'verifying')
+     ORDER BY created_at DESC
+     LIMIT 5`
+  )
+    .bind(identity.lockKey)
+    .all()) as { results?: OperationJournalRow[] };
+  for (const row of existingRows.results ?? []) {
+    try {
+      const envObj = JSON.parse(row.steps_json) as { plan?: { r2StorageBind?: boolean }; r2StorageBind?: boolean };
+      if (envObj?.plan?.r2StorageBind === true || envObj?.r2StorageBind === true) {
+        return jsonResponse(200, {
+          success: true,
+          data: {
+            alreadyInProgress: true,
+            operation: sanitizeOperationForAdmin(row),
+          },
+        });
+      }
+    } catch {
+      // ignore malformed
+    }
+  }
+
+  const publisherKeys = parseTrustedJwksJson(c.env.RELEASE_PUBLISHER_JWKS_JSON);
+  if (!publisherKeys) {
+    return jsonResponse(503, {
+      success: false,
+      error_code: 'PUBLISHER_JWKS_UNCONFIGURED',
+      error: 'RELEASE_PUBLISHER_JWKS_JSON is not configured.',
+    });
+  }
+  const baseUrl = resolveNormalizedHttpsBaseUrl(c.env.PLATFORM_CONTROL_PLANE_URL);
+  const readToken = (c.env.PLATFORM_RELEASE_READ_TOKEN || '').trim();
+  if (!baseUrl || !readToken) {
+    return jsonResponse(503, {
+      success: false,
+      error_code: 'CONTROL_PLANE_UNCONFIGURED',
+      error: 'Control Plane URL or release:read token is not configured.',
+    });
+  }
+
+  const observed = await getObservedCoreState(c.env.DB, c.env);
+  const currentVersion = observed.coreReleaseVersion || observed.apiVersion;
+  if (!currentVersion) {
+    return jsonResponse(503, {
+      success: false,
+      error_code: 'INSTANCE_CONFIG_INCOMPLETE',
+      error: 'Current Core version is unavailable.',
+    });
+  }
+
+  // Fetch the publisher-signed descriptor for the exact current Core version from the release feed
+  let signedDescriptorJwt = '';
+  for (const ch of ['preview', 'dev'] as const) {
+    try {
+      const res = await fetch(
+        `${baseUrl}/v1/releases/core?channel=${ch}&version=${encodeURIComponent(currentVersion)}`,
+        {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${readToken}`, Accept: 'application/json' },
+        }
+      );
+      if (!res.ok) continue;
+      const body = (await res.json()) as {
+        data?: {
+          signedDescriptorJwt?: string;
+          availableReleases?: Array<{ version?: string; signedDescriptorJwt?: string }>;
+        };
+      };
+      const direct = body.data?.signedDescriptorJwt;
+      const matched = Array.isArray(body.data?.availableReleases)
+        ? body.data!.availableReleases.find((r) => r.version === currentVersion && typeof r.signedDescriptorJwt === 'string')
+        : null;
+      const candidate = matched?.signedDescriptorJwt || direct || '';
+      if (candidate) {
+        signedDescriptorJwt = candidate.trim();
+        break;
+      }
+    } catch {
+      // try next channel
+    }
+  }
+  if (!signedDescriptorJwt) {
+    return jsonResponse(502, {
+      success: false,
+      error_code: 'CORE_DESCRIPTOR_UNAVAILABLE',
+      error: `Could not fetch signed Core descriptor for current version "${currentVersion}".`,
+    });
+  }
+
+  // 1. Create verified same-version r2StorageBind plan
+  const planRes = await createVerifiedCoreUpdatePlan({
+    env: c.env,
+    actor,
+    identity,
+    publisherKeys,
+    descriptorJwt: signedDescriptorJwt,
+    expectedTargetVersion: currentVersion,
+    r2StorageBind: true,
+  });
+  if (!planRes.ok) {
+    return planRes;
+  }
+  const planJson = (await planRes.json()) as { data?: { opId?: string; planHash?: string } };
+  const opId = planJson.data?.opId || '';
+  const planHash = planJson.data?.planHash || '';
+  if (!opId || !planHash) {
+    return jsonResponse(500, {
+      success: false,
+      error_code: 'STORAGE_BIND_PLAN_MALFORMED',
+      error: 'Created storage-bind plan missing opId or planHash.',
+    });
+  }
+
+  // 2. Approve plan atomically
+  const appRes = await approveOperationPlan(c.env.DB, {
+    opId,
+    expectedInstanceId: identity.instanceId,
+    expectedPlanHash: planHash,
+    expectedArtifactType: 'core',
+    approvedBySub: actor.sub,
+    approvedBySid: actor.sid,
+    approvalNonce: generateToken(16),
+  });
+  if (!appRes.ok) {
+    const err = appRes as { ok: false; status: 400 | 403 | 404 | 409 | 500; code: string; error: string };
+    return jsonResponse(err.status, { success: false, error_code: err.code, error: err.error });
+  }
+
+  // 3. Dispatch to Executor
+  const dispatch = await dispatchApprovedOperation({
+    enabled: c.env.EXECUTOR_DISPATCH_ENABLED === 'true',
+    dispatchUrl: c.env.EXECUTOR_DISPATCH_URL,
+    dispatchToken: c.env.EXECUTOR_DISPATCH_TOKEN,
+    instanceId: identity.instanceId,
+    opId: appRes.row.op_id,
+    planHash: appRes.row.plan_hash,
+    nowIso: new Date().toISOString(),
+  });
+  await recordOperationDispatch(c.env.DB, {
+    opId: appRes.row.op_id,
+    expectedPlanHash: appRes.row.plan_hash,
+    dispatch,
+  });
+
+  const refreshed = (await c.env.DB.prepare(`SELECT * FROM wb_operation_journal WHERE op_id = ?1 LIMIT 1`)
+    .bind(appRes.row.op_id)
+    .first()) as OperationJournalRow;
+
+  return jsonResponse(200, {
+    success: true,
+    data: {
+      operation: sanitizeOperationForAdmin(refreshed),
+      dispatch,
+    },
+  });
+});
 
 export default app;

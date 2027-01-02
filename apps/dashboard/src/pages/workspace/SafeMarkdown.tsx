@@ -236,6 +236,7 @@ export function computeSvgPngDimensions(
 
 function SvgPreviewBlock({
   rawCode,
+  svgIndex,
   hasLinkedImageTarget,
   coverButtonLabel,
   coverStatus,
@@ -245,11 +246,12 @@ function SvgPreviewBlock({
   onTurnOnStorage,
 }: {
   rawCode: string;
+  svgIndex: number;
   hasLinkedImageTarget?: boolean;
   coverButtonLabel?: string;
   coverStatus?: ChatImageCoverStatus;
-  onUseSvgAsCover?: (params: { dataUrl: string; alt: string }) => void;
-  onUndoCover?: () => void;
+  onUseSvgAsCover?: (params: { dataUrl: string; alt: string; svgIndex: number }) => void;
+  onUndoCover?: (svgIndex: number) => void;
   onOpenLinkedItem?: (url: string) => void;
   onTurnOnStorage?: () => void;
 }) {
@@ -313,8 +315,8 @@ function SvgPreviewBlock({
             <button
               type="button"
               disabled={coverStatus?.phase === 'saving' || coverStatus?.phase === 'attaching'}
-              onClick={() => onUseSvgAsCover({ dataUrl, alt: 'SVG diagram' })}
-              data-testid="chat-svg-use-as-cover"
+              onClick={() => onUseSvgAsCover({ dataUrl, alt: '', svgIndex })}
+              data-testid={`chat-svg-use-as-cover-${svgIndex}`}
               className="inline-flex items-center gap-1 px-2 py-1 rounded-[7px] bg-[var(--ws-brand)] text-white hover:opacity-90 disabled:opacity-50 transition-colors"
             >
               <ImageIcon className="w-3.5 h-3.5" />
@@ -322,8 +324,8 @@ function SvgPreviewBlock({
                 {coverStatus?.phase === 'saving'
                   ? isVi ? 'Đang lưu ảnh...' : 'Saving image...'
                   : coverStatus?.phase === 'attaching'
-                    ? isVi ? 'Đang gắn ảnh bìa...' : 'Attaching cover...'
-                    : coverButtonLabel || (isVi ? 'Dùng làm ảnh bìa' : 'Use as cover')}
+                    ? isVi ? 'Đang gắn ảnh đại diện...' : 'Attaching cover...'
+                    : coverButtonLabel || (isVi ? 'Dùng làm ảnh đại diện' : 'Use as cover')}
               </span>
             </button>
           )}
@@ -378,14 +380,14 @@ function SvgPreviewBlock({
           />
           {coverStatus && coverStatus.phase !== 'idle' && (
             <div
-              data-testid="chat-svg-cover-status"
+              data-testid={`chat-svg-cover-status-${svgIndex}`}
               className="w-full rounded-lg border border-[var(--ws-line)] bg-[var(--ws-surface)] px-3 py-2 text-xs text-[var(--ws-ink)] flex flex-wrap items-center justify-between gap-2"
             >
               <span>
                 {coverStatus.phase === 'done_published'
-                  ? isVi ? 'Đã cập nhật ảnh bìa bài viết.' : 'Article cover updated.'
+                  ? isVi ? 'Đã cập nhật ảnh đại diện bài viết.' : 'Article cover updated.'
                   : coverStatus.phase === 'done_draft'
-                    ? isVi ? 'Đã lưu ảnh bìa vào bản nháp.' : 'Cover saved to draft.'
+                    ? isVi ? 'Đã lưu ảnh đại diện vào bản nháp.' : 'Cover saved to draft.'
                     : coverStatus.message || ''}
               </span>
               <div className="flex flex-wrap items-center gap-2">
@@ -401,7 +403,8 @@ function SvgPreviewBlock({
                 {coverStatus.canUndo && onUndoCover && (
                   <button
                     type="button"
-                    onClick={onUndoCover}
+                    onClick={() => onUndoCover(svgIndex)}
+                    data-testid={`chat-svg-cover-undo-${svgIndex}`}
                     className="underline font-medium text-[var(--ws-muted)] hover:text-[var(--ws-ink)]"
                   >
                     {isVi ? 'Hoàn tác' : 'Undo'}
@@ -435,7 +438,7 @@ export function SafeMarkdown({
   isStreaming = false,
   hasLinkedImageTarget,
   coverButtonLabel,
-  coverStatus,
+  getCoverStatus,
   onUseSvgAsCover,
   onUndoCover,
   onOpenLinkedItem,
@@ -445,13 +448,14 @@ export function SafeMarkdown({
   isStreaming?: boolean;
   hasLinkedImageTarget?: boolean;
   coverButtonLabel?: string;
-  coverStatus?: ChatImageCoverStatus;
-  onUseSvgAsCover?: (params: { dataUrl: string; alt: string }) => void;
-  onUndoCover?: () => void;
+  getCoverStatus?: (svgIndex: number) => ChatImageCoverStatus | undefined;
+  onUseSvgAsCover?: (params: { dataUrl: string; alt: string; svgIndex: number }) => void;
+  onUndoCover?: (svgIndex: number) => void;
   onOpenLinkedItem?: (url: string) => void;
   onTurnOnStorage?: () => void;
 }) {
   const segments = splitMarkdownWithTables(content);
+  let svgCounter = 0;
 
   return (
     <div className="prose prose-sm dark:prose-invert max-w-none break-words leading-[1.68] text-[15px] text-[var(--ws-ink)]">
@@ -531,12 +535,15 @@ export function SafeMarkdown({
                 const isBlock = Boolean(className) || String(children).includes('\n');
                 if (isBlock) {
                   if (!isStreaming && lang === 'svg') {
+                    const currentSvgIndex = svgCounter;
+                    svgCounter += 1;
                     return (
                       <SvgPreviewBlock
                         rawCode={rawCode}
+                        svgIndex={currentSvgIndex}
                         hasLinkedImageTarget={hasLinkedImageTarget}
                         coverButtonLabel={coverButtonLabel}
-                        coverStatus={coverStatus}
+                        coverStatus={getCoverStatus?.(currentSvgIndex)}
                         onUseSvgAsCover={onUseSvgAsCover}
                         onUndoCover={onUndoCover}
                         onOpenLinkedItem={onOpenLinkedItem}
